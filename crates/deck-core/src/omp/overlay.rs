@@ -4,7 +4,8 @@
 //! running session follows a rewrite.
 //!
 //! It carries what OmpDeck's settings decide for omp: while "Let sessions message each other" is
-//! off, `task.crossInstance` (omp ≥ 19's same-folder agent messaging, on by default since 19.2)
+//! off, `task.crossInstance` (omp ≥ 19's agent messaging between omp instances, on by default
+//! since 19.2; same-folder up to 19.2, across projects since 19.3)
 //! is off too; while it is on, the file sets nothing and the user's own omp setting applies.
 //! omp starts that messaging in interactive sessions only, so headless `--mode rpc` runs need no
 //! overlay.
@@ -21,7 +22,7 @@ pub const CONFIG_FILES_ENV: &str = "PI_CONFIG_FILES";
 
 const MESSAGES_OFF: &str = concat!(
     "# Written by OmpDeck. \"Let sessions message each other\" is off: the omp sessions it\n",
-    "# launches stay out of omp's same-folder agent messaging.\n",
+    "# launches stay out of omp's messaging between omp instances.\n",
     "task:\n",
     "  crossInstance: false\n",
 );

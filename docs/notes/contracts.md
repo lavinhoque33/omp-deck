@@ -5277,6 +5277,8 @@ instances in this folder read agent outputs and send messages that can wake agen
 unit of omp's per-user daemon scoped to `realpath(cwd)`, one lease per joined session, and starts/stops it live when the
 setting changes). User decision: "Let sessions message each other" (`AgentTools.message_session`, default off) governs it
 for the sessions OmpDeck launches.
+omp 19.3 made the mesh global (one `agents` unit in the daemon's `global` scope; `agent://peers?all`, `agent://<pid>` reach
+instances of any folder); the setting and the overlay are unchanged, the toggle now keeps sessions out of that wider mesh.
 - Overlay `<gateway state dir>/omp-overlay.yml` (`deck_core::omp::overlay`, per profile so test gateways never touch the
   user's file): off = `task: {crossInstance: false}`, on = `{}` (the user's own omp setting applies), each with a `#`
   header. Written atomically (`platform::write_private`) and only when the text differs, at `Engine::new` and in

@@ -1,8 +1,8 @@
 //! A real omp (`OMPDECK_TEST_OMP`, else skipped) under OmpDeck's session settings overlay
 //! (`deck_core::omp::overlay`): with "Let sessions message each other" off the session stays out
-//! of omp's same-folder agent mesh (`task.crossInstance`), and a running session follows each
-//! rewrite of the overlay. Mesh membership = the leases of the `agents` unit omp's per-user daemon
-//! reports for the project folder (`omp ps --json`).
+//! of omp's agent mesh (`task.crossInstance`), and a running session follows each rewrite of the
+//! overlay. Mesh membership = the leases of the `agents` unit omp's per-user daemon reports: per
+//! project folder up to omp 19.2, one global mesh since 19.3 (`omp ps --json`).
 
 mod support;
 
@@ -12,7 +12,9 @@ use deck_core::omp::overlay;
 use serde_json::Value;
 use support::{Live, Reply, wait_for};
 
-/// Sessions joined to the agent mesh of `live`'s project folder.
+/// Sessions joined to the agent mesh `live`'s session can join: its project folder's (omp ≤ 19.2)
+/// or the global one (omp ≥ 19.3). The sandbox has its own daemon, so only this test's session
+/// can hold a lease.
 fn mesh_leases(live: &Live) -> u64 {
     let dir = std::fs::canonicalize(&live.proj).expect("project dir");
     // `omp ps` lists the current directory's scope unless told otherwise.
@@ -30,7 +32,10 @@ fn mesh_leases(live: &Live) -> u64 {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|r| r["scope"]["kind"] == "project" && r["scope"]["dir"] == dir.to_str().unwrap())
+        .filter(|r| {
+            r["scope"]["kind"] == "global"
+                || (r["scope"]["kind"] == "project" && r["scope"]["dir"] == dir.to_str().unwrap())
+        })
         .flat_map(|r| r["units"].as_array().into_iter().flatten())
         .filter(|u| u["kind"] == "agents")
         .filter_map(|u| u["leases"].as_u64())
