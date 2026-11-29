@@ -875,10 +875,18 @@ export default async function ompdeckCtl(api: any) {
           }
         }
       };
-      const wrapUi = (ui: any) => {
-        if (!ui || typeof ui !== "object") return;
+      const wrapUi = (view: any) => {
+        if (!view || typeof view !== "object") return;
+        // omp >= 19.3 hands each extension its own view `Object.create(hostUi, { setWidget })`: a member set on the view only
+        // shadows the extension's own calls, and the dialogs tools open (ask, approvals) would bypass the hook. Wrap the
+        // object that owns the dialog members (through omp's user-wait proxy, which writes to and reads from its target at
+        // call time, so the tools' own proxy of the same host sees the wrappers).
+        let ui = view;
+        for (let t = view; t && t !== Object.prototype; t = Object.getPrototypeOf(t)) {
+          if (Object.hasOwn(t, "select")) { ui = t; break; }
+        }
         const MARK = Symbol.for("ompdeck.wrapped");
-        if (ui[MARK]) return; // wrapped by an earlier start() of this process; its closures share `uiState`
+        if (ui[MARK]) { if (uiState.hook) uiState.parkHooks.add(view); return; } // wrapped by an earlier start() of this process; its closures share `uiState`
         ui[MARK] = true;
         const sigAt: Record<string, number> = { select: 2, confirm: 2, input: 2, editor: 2, askDialog: 1, approve: 1 };
         let wrapped = 0;
@@ -919,6 +927,7 @@ export default async function ompdeckCtl(api: any) {
             finally { uiState.dialogs--; }
           };
           uiState.parkHooks.add(ui);
+          uiState.parkHooks.add(view);
         }
       };
 
