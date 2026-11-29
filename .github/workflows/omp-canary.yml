@@ -5,6 +5,8 @@ name: omp canary
 # in full. OmpDeck leans on omp's internals and its screens, and omp ships often: CI pins omp
 # (OMP_VERSION in ci.yml) so that a new omp never turns an unrelated commit red, and this job is
 # where the drift shows up instead. When it fails: fix the drift, then bump OMP_VERSION.
+# A failing run is reported in one open issue (label omp-canary), so a canary that stays red for
+# days is still seen; the first passing run closes it.
 on:
   schedule:
     - cron: '43 6 * * *'
@@ -12,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: omp-canary
@@ -51,7 +54,7 @@ jobs:
       - name: Control extension loads in the newest omp
         run: |
           cargo build -p deck-host
-          if ! OMPDECK_TEST_OMP="$HOME/.local/bin/omp" cargo test -p deck-core --test extension_imports --test ctl_live; then
+          if ! OMPDECK_TEST_OMP="$HOME/.local/bin/omp" cargo test -p deck-core --test extension_imports --test ctl_live 2>&1 | tee -a "$RUNNER_TEMP/canary.log"; then
             echo "::error title=Control extension check failed on $("$HOME/.local/bin/omp" --version)::Without the control extension, sessions run without live control (model before the first reply, phone dialogs, agent tools, checkpoints). omp's reason is in this step's log."
             exit 1
           fi
@@ -60,4 +63,45 @@ jobs:
       # omp-deck-host built in the test profile. Sandboxed HOME, scripted model: no account.
       - name: Live suites (real omp)
         run: |
-          OMPDECK_TEST_OMP="$HOME/.local/bin/omp" cargo test -p deck-core -p deck-service --no-fail-fast
+          OMPDECK_TEST_OMP="$HOME/.local/bin/omp" cargo test -p deck-core -p deck-service --no-fail-fast 2>&1 | tee -a "$RUNNER_TEMP/canary.log"
+
+      - name: Report the failure in the canary issue
+        if: failure() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          version=$("$HOME/.local/bin/omp" --version 2>/dev/null || echo "omp (not installed)")
+          # Each failing test with its panic message, from the logs of the two test steps.
+          failures=$( { sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/canary.log" 2>/dev/null || true; } |
+            awk '/^---- .* stdout ----$/ { name = $2 } /panicked at/ { if (name != "" && (getline msg) > 0) { print "- `" name "`: " msg; name = "" } }')
+          {
+            echo "The [omp canary run]($RUN_URL) failed on \`$version\`."
+            echo
+            if [ -n "$failures" ]; then
+              echo "$failures"
+            else
+              echo "No failing test was parsed: setup, the omp install or the build failed. See the run."
+            fi
+          } > "$RUNNER_TEMP/body.md"
+          gh label create omp-canary --color B60205 --description "The daily omp canary is failing" 2>/dev/null || true
+          issue=$(gh issue list --label omp-canary --state open --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body-file "$RUNNER_TEMP/body.md"
+            gh issue edit "$issue" --title "omp canary failing on $version"
+          else
+            gh issue create --label omp-canary --title "omp canary failing on $version" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+      - name: Close the canary issue
+        if: success() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          issue=$(gh issue list --label omp-canary --state open --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "The [omp canary run]($RUN_URL) passed on \`$("$HOME/.local/bin/omp" --version)\`."
+          fi
