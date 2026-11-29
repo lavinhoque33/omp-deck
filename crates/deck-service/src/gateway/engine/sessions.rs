@@ -45,6 +45,8 @@ const COPY_SLACK: Duration = Duration::from_secs(2);
 const RESTART_WAIT: Duration = Duration::from_secs(5);
 /// How long a live-control command waits for the session's socket.
 const CTL_CONNECT: Duration = Duration::from_secs(3);
+/// The failure of a live-control job whose session ended before omp answered it.
+const SESSION_ENDED: &str = "the session ended before omp answered";
 /// Close polls while the controller still flushes.
 const CLOSE_POLL: Duration = Duration::from_millis(50);
 /// How often the sessions' live folders (terminal breadcrumbs) are re-read.
@@ -233,6 +235,12 @@ pub(super) struct LiveLink {
 }
 
 impl LiveLink {
+    /// The jobs waiting on this link: queued for the socket, or sent and not yet answered.
+    fn into_jobs(self) -> impl Iterator<Item = RequestKey> {
+        let queued = self.queued.into_iter().filter_map(|(key, _, _)| key);
+        queued.chain(self.pending.into_values().filter_map(|pending| pending.key))
+    }
+
     fn observe_leaf_snapshot(
         &mut self,
         interest: &super::interest::Interest,
@@ -1519,13 +1527,7 @@ impl Engine {
         });
         // In-flight live-control commands of the session will never be answered.
         if let Some(link) = m.live.take() {
-            for key in link.queued.into_iter().filter_map(|(key, _, _)| key) {
-                self.job_failed(
-                    key,
-                    GatewayError::Failed("the session was closed".to_owned()),
-                );
-            }
-            for key in link.pending.into_values().filter_map(|pending| pending.key) {
+            for key in link.into_jobs() {
                 self.job_failed(
                     key,
                     GatewayError::Failed("the session was closed".to_owned()),
@@ -1901,7 +1903,13 @@ impl Engine {
             });
             let probing = !m.ctl_probed && m.ctl_key.is_some() && !m.exited();
             if m.exited() || (!monitored && !busy && !unresolved && !tools && !probing) {
-                if m.live.take().is_some() {
+                if let Some(link) = m.live.take() {
+                    // An ended session answers none of its live-control commands: their jobs end
+                    // here (a model change would otherwise stay open and block every drain).
+                    finished.extend(
+                        link.into_jobs()
+                            .map(|key| (key, Err(GatewayError::Failed(SESSION_ENDED.to_owned())))),
+                    );
                     changed.push((key, true));
                 }
                 continue;
