@@ -282,44 +282,32 @@ export default async function ompdeckCtl(api: any) {
     // Optional: the /context breakdown. Literal specifiers; a missing module just omits `context` from snapshots.
     let contextRuntime: any;
     try { contextRuntime = await import("@oh-my-pi/pi-coding-agent/session/context-usage-runtime"); } catch (e) { log("context-usage-runtime import failed: " + e); }
-    // Optional: per-tool schema tokens for the /context tooltip (else a plain token count). Each omp has only one of the
-    // two modules, so static imports cannot work: newer omp (verified 19.2.1) moved `estimateToolSchemaTokens` from
-    // pi-tui into the coding agent and takes `{ sourceRevision, pruneDescriptions }` as its third argument; older omp
-    // takes the revision number.
+    // Optional: per-tool schema tokens for the /context tooltip (else a plain token count). Since omp 19.2.1 the
+    // estimator lives in the coding agent and takes `{ sourceRevision, pruneDescriptions }`. Never fall back to its old
+    // `@oh-my-pi/pi-tui/…` home: omp >= 19.3 refuses to load an extension that names any pi-tui subpath, even in a
+    // guarded dynamic import (tests/extension_imports.rs).
     let estimateToolSchema: ((tools: unknown[], tokenizer: unknown, revision: number, prune: boolean) => number) | undefined;
     try {
       const { estimateToolSchemaTokens: est } = await import("@oh-my-pi/pi-coding-agent/session/context-usage");
       if (typeof est === "function") estimateToolSchema = (tools, tokenizer, sourceRevision, pruneDescriptions) => est(tools, tokenizer, { sourceRevision, pruneDescriptions });
     } catch {}
-    if (!estimateToolSchema) {
-      try {
-        const { estimateToolSchemaTokens: est } = await import("@oh-my-pi/pi-tui/status-line/context-usage");
-        if (typeof est === "function") estimateToolSchema = (tools, tokenizer, revision) => est(tools, tokenizer, revision);
-      } catch {}
-    }
     if (!estimateToolSchema) log("tool schema estimator unavailable");
     // Optional: live IRC unread counts (`createAgentHubRuntime({}).irc.unreadCount(id)`). A missing
     // module (older omp) just leaves `unread` null in snapshots. Cached like the context imports:
     // constructing the runtime once keeps every snapshot cheap and never throws into omp.
     let hubRuntime: any = null;
     try { hubRuntime = (await import("@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime")).createAgentHubRuntime({}); } catch (e) { log("agent-hub-runtime import failed: " + e); }
-    // Optional (omp >= 18.18): the HTML-form ask; without it a formDialog request gets no pending entry (the TUI dialog
-    // still runs). Each omp has only one of the two module paths, so static imports cannot work: newer omp (verified
-    // 19.2.1) moved them from pi-tui into the coding agent.
+    // Optional (omp >= 19.2.1, where the modules moved into the coding agent): the HTML-form ask; without it a formDialog
+    // request gets no pending entry (the TUI dialog still runs).
     let formLib: any;
-    for (const load of [
-      async () => [await import("@oh-my-pi/pi-coding-agent/tools/html-form/parse"), await import("@oh-my-pi/pi-coding-agent/tools/html-form/data")],
-      async () => [await import("@oh-my-pi/pi-tui/html-form/parse"), await import("@oh-my-pi/pi-tui/html-form/data")],
-    ]) {
-      try {
-        const [parse, data]: Record<string, unknown>[] = await load();
-        if (["parseHtmlForm", "spansText"].every(k => typeof parse[k] === "function")
-          && ["fieldQuestions", "defaultFormData", "choiceValue", "textValue", "fieldError"].every(k => typeof data[k] === "function")) {
-          formLib = { ...parse, ...data };
-          break;
-        }
-      } catch {}
-    }
+    try {
+      const parse: Record<string, unknown> = await import("@oh-my-pi/pi-coding-agent/tools/html-form/parse");
+      const data: Record<string, unknown> = await import("@oh-my-pi/pi-coding-agent/tools/html-form/data");
+      if (["parseHtmlForm", "spansText"].every(k => typeof parse[k] === "function")
+        && ["fieldQuestions", "defaultFormData", "choiceValue", "textValue", "fieldError"].every(k => typeof data[k] === "function")) {
+        formLib = { ...parse, ...data };
+      }
+    } catch {}
     if (!formLib) log("html-form API unavailable");
     if (!AgentLifecycleManager || !AgentRegistry || typeof sessionFileBelongsToRoot !== "function") { log("internal API missing"); return; }
 
