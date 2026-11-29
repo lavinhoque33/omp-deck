@@ -85,6 +85,24 @@ fn kv(k: &str, v: impl AsRef<Path>) -> (String, String) {
     (k.to_owned(), v.as_ref().to_string_lossy().into_owned())
 }
 
+/// omp's own reason when it refused to load an extension (`Failed to load extension` in its log
+/// under the sandbox HOME). Without the extension no endpoint ever appears, so the wait below
+/// would end in a bare timeout that names no cause.
+fn extension_load_error(home: &Path) -> Option<String> {
+    let logs = fs::read_dir(home.join(".omp").join("logs")).ok()?;
+    logs.flatten().find_map(|entry| {
+        let text = fs::read_to_string(entry.path()).ok()?;
+        text.lines()
+            .find(|line| line.contains("Failed to load extension"))
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| line.to_owned())
+            })
+    })
+}
+
 #[test]
 fn live_omp_serves_a_snapshot_of_its_session_through_the_host() {
     let Some(omp) = std::env::var_os("OMPDECK_TEST_OMP").map(PathBuf::from) else {
@@ -181,12 +199,17 @@ fn live_omp_serves_a_snapshot_of_its_session_through_the_host() {
     let start = Instant::now();
     let mut screen = String::new();
     let mut last_peek = Instant::now();
+    let mut refused = None;
     while client.latest().is_none() && start.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(100));
         if last_peek.elapsed() >= Duration::from_millis(500) {
             last_peek = Instant::now();
             if let Ok((_, vt)) = deck_host::peek(host.namespace(), name, 200) {
                 screen = plain_text(&vt);
+            }
+            refused = extension_load_error(&home);
+            if refused.is_some() {
+                break;
             }
         }
     }
@@ -209,6 +232,13 @@ fn live_omp_serves_a_snapshot_of_its_session_through_the_host() {
             dir.display(),
         )
     };
+    if let Some(error) = refused {
+        panic!(
+            "omp {} refused the control extension: {error}\n{}",
+            omp.display(),
+            diagnostics()
+        );
+    }
     let Some(snap) = client.latest() else {
         panic!("no snapshot within 30 s\n{}", diagnostics());
     };

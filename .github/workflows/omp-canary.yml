@@ -45,9 +45,19 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/omp" --version
 
+      # First and on its own: without the control extension every session runs without live control,
+      # and the suites below would only fail as a pile of timeouts that name no cause. ctl_live fails
+      # at once with omp's own "Failed to load extension" reason.
+      - name: Control extension loads in the newest omp
+        run: |
+          cargo build -p deck-host
+          if ! OMPDECK_TEST_OMP="$HOME/.local/bin/omp" cargo test -p deck-core --test extension_imports --test ctl_live; then
+            echo "::error title=Control extension check failed on $("$HOME/.local/bin/omp" --version)::Without the control extension, sessions run without live control (model before the first reply, phone dialogs, agent tools, checkpoints). omp's reason is in this step's log."
+            exit 1
+          fi
+
       # The live tests skip themselves without omp (OMPDECK_TEST_OMP, or omp on PATH) and need
       # omp-deck-host built in the test profile. Sandboxed HOME, scripted model: no account.
       - name: Live suites (real omp)
         run: |
-          cargo build -p deck-host
           OMPDECK_TEST_OMP="$HOME/.local/bin/omp" cargo test -p deck-core -p deck-service --no-fail-fast
