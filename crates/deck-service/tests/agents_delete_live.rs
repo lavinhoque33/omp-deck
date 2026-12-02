@@ -289,7 +289,11 @@ fn deleting_subagents_stops_and_removes_them_but_spares_running_ones_on_request(
         eprintln!("skipped: omp is not installed");
         return;
     };
-    let config = format!("{OMP_CONFIG}modelRoles:\n  default: {}\n", fm::MODEL);
+    // Nester spawns a Grandchild: omp ≥ 19.4 allows one task level by default.
+    let config = format!(
+        "{OMP_CONFIG}modelRoles:\n  default: {}\ntask:\n  maxRecursionDepth: 2\n",
+        fm::MODEL
+    );
     let sb = Sandbox::new("agdel", &config);
     ensure_host_exe();
     let model = FakeModel::start(script());
@@ -542,8 +546,14 @@ fn deleting_subagents_stops_and_removes_them_but_spares_running_ones_on_request(
     });
     let text = fm::last_user_text(&notice);
     eprintln!("the parent saw for Held: {text}");
+    // omp ≥ 19.4.1 may report several finished jobs in one notice: judge Held's own result.
+    let held_result = text
+        .split(r#"<task-result id="Held""#)
+        .nth(1)
+        .and_then(|rest| rest.split("</task-result>").next())
+        .unwrap_or_default();
     assert!(
-        !text.contains(r#"status="completed""#),
+        !held_result.contains(r#"status="completed""#),
         "the deleted task is reported as stopped: {text}"
     );
     wait_for("the parent's closing text", TURN, || {

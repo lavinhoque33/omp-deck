@@ -940,6 +940,89 @@ const TERMINAL_VARS: [&str; 8] = [
     "WT_SESSION",
 ];
 
+/// What a headless `omp --mode rpc --resume <file>` helper that only reads a session may leave in
+/// it: omp ≥ 19.4 appends a `session_activation` marker each time a top-level session opens
+/// (and a `session_exit` marker on some shutdowns). Neither is conversation, but the append moves
+/// the file's mtime, which orders the sidebar and drives its relative age and project-sync
+/// fingerprints.
+const RESUME_MARKERS: [&str; 2] = ["session_activation", "session_exit"];
+
+/// A session file's modification time and entry ids before a read-only headless resume.
+struct ReadOnlyResume {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    ids: std::collections::HashSet<String>,
+}
+
+impl ReadOnlyResume {
+    /// `None` when the file cannot be read (then nothing is restored).
+    fn before(path: &Path) -> Option<Self> {
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        let mut ids = std::collections::HashSet::new();
+        for_each_entry(path, |id, _| {
+            ids.insert(id.to_owned());
+        })
+        .ok()?;
+        Some(Self {
+            path: path.to_owned(),
+            modified,
+            ids,
+        })
+    }
+
+    /// Puts the modification time back when the file still holds every entry it had and gained
+    /// only [`RESUME_MARKERS`] (metadata only; anything else, such as a live omp having written
+    /// in the meantime, keeps omp's time).
+    fn restore(self) {
+        let mut kept = 0usize;
+        let mut only_markers = true;
+        let read = for_each_entry(&self.path, |id, custom| {
+            if self.ids.contains(id) {
+                kept += 1;
+            } else if !custom.is_some_and(|c| RESUME_MARKERS.contains(&c)) {
+                only_markers = false;
+            }
+        });
+        if read.is_err() || !only_markers || kept != self.ids.len() {
+            return;
+        }
+        if std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|now| now == self.modified)
+        {
+            return;
+        }
+        if let Err(e) = std::fs::File::options()
+            .write(true)
+            .open(&self.path)
+            .and_then(|f| f.set_modified(self.modified))
+        {
+            log::warn!("cannot restore the time of {}: {e}", self.path.display());
+        }
+    }
+}
+
+/// Calls `each(id, customType)` for every jsonl line with an `id` (`customType` only on
+/// `custom` entries); unparsable lines (a truncated last line) are skipped.
+fn for_each_entry(path: &Path, mut each: impl FnMut(&str, Option<&str>)) -> std::io::Result<()> {
+    use std::io::BufRead;
+    for line in std::io::BufReader::new(std::fs::File::open(path)?).lines() {
+        let Ok(v) = serde_json::from_str::<Value>(&line?) else {
+            continue;
+        };
+        let Some(id) = v.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let custom = if v.get("type").and_then(Value::as_str) == Some("custom") {
+            v.get("customType").and_then(Value::as_str)
+        } else {
+            None
+        };
+        each(id, custom);
+    }
+    Ok(())
+}
+
 /// Removes [`TERMINAL_VARS`] from `cmd`'s environment and hides its console window.
 fn headless(cmd: &mut Command) -> &mut Command {
     for var in TERMINAL_VARS {
@@ -1308,28 +1391,36 @@ impl Omp {
     /// Forks the session file at `entry_id` into a new file via a headless
     /// `omp --mode rpc --resume <file>` (cwd = the header's cwd, else `$HOME`): sends
     /// `{"type":"fork","entryId"}` then `get_state` for the new `sessionFile`, closes stdin and
-    /// reaps the process. omp cuts a tool batch after its last result, like `/fork`; the source
-    /// file is untouched. Fails with omp's own text when a live omp holds the session lease. 30 s
-    /// timeout. Blocking: run on a worker.
+    /// reaps the process. omp cuts a tool batch after its last result, like `/fork`. The source's
+    /// conversation is untouched; omp ≥ 19.4 appends a `session_activation` marker to it on
+    /// resume, so its modification time is put back ([`ReadOnlyResume`]) and the sidebar's order
+    /// and relative age stay. Fails with omp's own text when a live omp holds the session lease.
+    /// 30 s timeout. Blocking: run on a worker.
     pub fn fork_at(&self, session_file: &Path, entry_id: &str) -> Result<PathBuf, OmpError> {
         let file = std::path::absolute(session_file)?;
         let cwd = crate::sessions::header_cwd(&file)
             .filter(|d| d.is_dir())
             .or_else(dirs::home_dir)
             .unwrap_or_else(platform::root_dir);
+        let stamp = ReadOnlyResume::before(&file);
         let args = vec![OsString::from("--resume"), file.into_os_string()];
-        self.rpc_session_file(
+        let forked = self.rpc_session_file(
             &args,
             cwd,
             Some(entry_id),
             std::time::Duration::from_secs(30),
-        )
+        );
+        if let Some(stamp) = stamp {
+            stamp.restore();
+        }
+        forked
     }
 
     /// Moves a closed session (jsonl + sibling artifacts) into `dest`'s bucket with omp's own
     /// `/move`, headless: `omp --mode rpc --resume <file> --no-extensions` with process cwd
-    /// `dest`, one `{"type":"prompt","message":"/move <dest>"}` (no model call, nothing appended
-    /// to the session), then `get_state` for the new session file (else the same file name under
+    /// `dest`, one `{"type":"prompt","message":"/move <dest>"}` (no model call and no
+    /// conversation entry; omp ≥ 19.4 adds a `session_activation` marker), then `get_state` for
+    /// the new session file (else the same file name under
     /// `dest`'s bucket, verified by its header cwd). `dest` must be an existing absolute
     /// directory without control characters; `file` a `.jsonl` regular file. A header cwd that
     /// already is `dest` returns `file` without running omp. A live omp holding the session is
@@ -1564,6 +1655,7 @@ impl Omp {
             cmd.env(k, v);
         }
         headless(&mut cmd);
+        overlay::exclude_helper(self, &mut cmd);
         let mut child = platform::spawn_killable(cmd)?;
         let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -1788,6 +1880,7 @@ impl Omp {
                 cmd.env(k, v);
             }
             headless(&mut cmd);
+            overlay::exclude_helper(self, &mut cmd);
             Ok(platform::spawn_killable(cmd)?)
         })();
         let mut child = match started {

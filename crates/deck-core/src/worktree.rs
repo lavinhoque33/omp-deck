@@ -410,39 +410,10 @@ pub fn check_branch_name(repo: &Path, name: &str) -> Result<(), WorktreeError> {
 // ---------------------------------------------------------------------------------------------
 // Create
 
-/// OmpDeck-owned omp settings overlay (never `~/.omp`): `<data dir>/omp-deck/worktree-overlay.yml`.
-/// The data dir follows the environment `omp` is configured with ([`Omp::with_env`]) before the
-/// process environment, so sandboxed runs stay sandboxed.
-fn overlay_path(omp: &Omp) -> PathBuf {
-    let abs = |v: &std::ffi::OsString| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
-    let data = if cfg!(windows) {
-        omp.env_value("APPDATA").and_then(abs)
-    } else if cfg!(target_os = "macos") {
-        omp.env_value("HOME")
-            .and_then(abs)
-            .map(|h| h.join("Library").join("Application Support"))
-    } else {
-        omp.env_value("XDG_DATA_HOME").and_then(abs).or_else(|| {
-            omp.env_value("HOME")
-                .and_then(abs)
-                .map(|h| h.join(".local").join("share"))
-        })
-    };
-    data.or_else(dirs::data_dir)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("omp-deck")
-        .join("worktree-overlay.yml")
-}
-
+/// OmpDeck's own `worktree-overlay.yml` ([`crate::omp::overlay::data_file`]), written when needed.
 fn ensure_overlay(omp: &Omp) -> std::io::Result<PathBuf> {
-    let path = overlay_path(omp);
-    if std::fs::read_to_string(&path).is_ok_and(|t| t == OVERLAY_YAML) {
-        return Ok(path);
-    }
-    if let Some(dir) = path.parent() {
-        crate::platform::create_private_dir_all(dir)?;
-    }
-    crate::platform::write_private(&path, OVERLAY_YAML.as_bytes())?;
+    let path = crate::omp::overlay::data_file(omp, "worktree-overlay.yml");
+    crate::omp::overlay::ensure(&path, OVERLAY_YAML)?;
     Ok(path)
 }
 

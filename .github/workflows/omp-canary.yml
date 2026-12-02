@@ -27,6 +27,11 @@ jobs:
   live:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
+    # Explicit bash runs steps with `-eo pipefail`: the test steps pipe cargo into `tee`, and without
+    # it a failing suite reported success (the default shell is `bash -e` only).
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Install system dependencies

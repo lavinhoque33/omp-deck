@@ -7,12 +7,17 @@
 //! off, `task.crossInstance` (omp ≥ 19's agent messaging between omp instances, on by default
 //! since 19.2; same-folder up to 19.2, across projects since 19.3)
 //! is off too; while it is on, the file sets nothing and the user's own omp setting applies.
-//! omp starts that messaging in interactive sessions only, so headless `--mode rpc` runs need no
-//! overlay.
+//!
+//! OmpDeck's headless `--mode rpc` helpers (forks, moves, deletes, logins, session commands) get
+//! a second, static file instead ([`exclude_helper`]): omp ≥ 19.4 binds that messaging for rpc
+//! runs too, and a short-lived helper is never a peer, whatever the toggle says.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use super::Omp;
 
 /// The overlay's file name in the gateway's state directory.
 pub const FILE_NAME: &str = "omp-overlay.yml";
@@ -31,6 +36,16 @@ const MESSAGES_ON: &str = concat!(
     "# Written by OmpDeck. \"Let sessions message each other\" is on: omp's own\n",
     "# task.crossInstance setting applies.\n",
     "{}\n",
+);
+
+/// The helpers' file name in OmpDeck's data directory ([`data_file`]).
+pub const HELPER_FILE_NAME: &str = "omp-helper-overlay.yml";
+
+const HELPER: &str = concat!(
+    "# Written by OmpDeck. Its headless omp helpers (forks, moves, deletes, logins) stay out\n",
+    "# of omp's messaging between omp instances.\n",
+    "task:\n",
+    "  crossInstance: false\n",
 );
 
 /// Writes the overlay for "Let sessions message each other" (`allow_messages`): atomically, and
@@ -55,4 +70,66 @@ pub fn config_files(overlay: &Path) -> Option<OsString> {
         .filter(|p| !p.as_os_str().is_empty() && p != overlay)
         .chain(std::iter::once(overlay.to_path_buf()));
     std::env::join_paths(files).ok()
+}
+
+/// An OmpDeck-owned omp settings file (never `~/.omp`): `<data dir>/omp-deck/<name>`. The data
+/// dir follows the environment `omp` is configured with ([`Omp::with_env`]) before the process
+/// environment, so sandboxed runs stay sandboxed.
+pub(crate) fn data_file(omp: &Omp, name: &str) -> PathBuf {
+    let abs = |v: &OsString| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
+    let data = if cfg!(windows) {
+        omp.env_value("APPDATA").and_then(abs)
+    } else if cfg!(target_os = "macos") {
+        omp.env_value("HOME")
+            .and_then(abs)
+            .map(|h| h.join("Library").join("Application Support"))
+    } else {
+        omp.env_value("XDG_DATA_HOME").and_then(abs).or_else(|| {
+            omp.env_value("HOME")
+                .and_then(abs)
+                .map(|h| h.join(".local").join("share"))
+        })
+    };
+    data.or_else(dirs::data_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("omp-deck")
+        .join(name)
+}
+
+/// Writes `text` to `path` (private, creating its directory) unless it already says exactly that.
+pub(crate) fn ensure(path: &Path, text: &str) -> io::Result<()> {
+    if std::fs::read_to_string(path).is_ok_and(|t| t == text) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        crate::platform::create_private_dir_all(dir)?;
+    }
+    crate::platform::write_private(path, text.as_bytes())
+}
+
+/// Keeps the headless helper `cmd` (an `omp --mode rpc` spawned for `omp`) out of omp's messaging
+/// between omp instances: names the helper file last in its [`CONFIG_FILES_ENV`] (the value `cmd`
+/// already sets, else the inherited one). When the file cannot be written `cmd` stays as it is
+/// (logged; the helper then follows the user's own setting).
+pub(crate) fn exclude_helper(omp: &Omp, cmd: &mut Command) {
+    let path = data_file(omp, HELPER_FILE_NAME);
+    if let Err(e) = ensure(&path, HELPER) {
+        log::warn!("cannot write {}: {e}", path.display());
+        return;
+    }
+    let current = cmd
+        .get_envs()
+        .find(|(k, _)| *k == OsStr::new(CONFIG_FILES_ENV))
+        .map(|(_, v)| v.map(OsStr::to_os_string))
+        .unwrap_or_else(|| std::env::var_os(CONFIG_FILES_ENV))
+        .unwrap_or_default();
+    let files = std::env::split_paths(&current)
+        .filter(|p| !p.as_os_str().is_empty() && *p != path)
+        .chain(std::iter::once(path.clone()));
+    match std::env::join_paths(files) {
+        Ok(joined) => {
+            cmd.env(CONFIG_FILES_ENV, joined);
+        }
+        Err(e) => log::warn!("cannot name {} for omp: {e}", path.display()),
+    }
 }

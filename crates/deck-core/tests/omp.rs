@@ -269,16 +269,52 @@ fn fork_at_creates_a_new_file_ending_at_the_entry_and_keeps_the_source() {
         return;
     };
     let src = write_session(&agent, &cwd);
-    let before = fs::read(&src).unwrap();
+    // An old time, so a rewrite by the fork would show.
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&src)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let before = fs::read_to_string(&src).unwrap();
 
     let new = omp.fork_at(&src, "a1").unwrap();
     assert_ne!(new, src);
     assert!(new.is_file(), "{}", new.display());
     assert_eq!(entry_ids(&new), ["u1", "a1"]);
-    assert_eq!(fs::read(&src).unwrap(), before, "source untouched");
+    // omp ≥ 19.4 may rewrite the source in its current format and append activation markers:
+    // every original entry stays, nothing else is added, and the sidebar's time is kept.
+    let after = fs::read_to_string(&src).unwrap();
+    let entries = |text: &str| -> Vec<serde_json::Value> {
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v.get("id").is_some())
+            .collect()
+    };
+    let (was, now) = (entries(&before), entries(&after));
+    for e in &was {
+        assert!(
+            now.iter()
+                .any(|n| n["id"] == e["id"] && n["type"] == e["type"]),
+            "source lost {e}"
+        );
+    }
+    for n in now
+        .iter()
+        .filter(|n| !was.iter().any(|e| e["id"] == n["id"]))
+    {
+        assert_eq!(n["type"], "custom", "source gained {n}");
+        assert!(
+            ["session_activation", "session_exit"].contains(&n["customType"].as_str().unwrap()),
+            "source gained {n}"
+        );
+    }
+    assert_eq!(fs::metadata(&src).unwrap().modified().unwrap(), old);
 
     let err = omp.fork_at(&src, "no-such-entry").unwrap_err();
     assert!(!err.to_string().is_empty());
+    assert_eq!(fs::metadata(&src).unwrap().modified().unwrap(), old);
 }
 
 #[test]

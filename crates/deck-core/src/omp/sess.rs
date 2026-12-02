@@ -243,6 +243,7 @@ impl Omp {
                 cmd.current_dir(platform::home_or_root());
             }
             headless(&mut cmd);
+            super::overlay::exclude_helper(self, &mut cmd);
             platform::spawn_killable(cmd)
         })();
         let mut child = match started {

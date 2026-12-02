@@ -382,6 +382,7 @@ impl AuthRun {
             .env("OMPDECK_AUTH_OUT", out_path)
             .env("OMPDECK_AUTH_DIR", work.path());
         headless(&mut command);
+        super::overlay::exclude_helper(omp, &mut command);
         let child = platform::spawn_killable(command)?;
         Ok(Self {
             child: Some(child),

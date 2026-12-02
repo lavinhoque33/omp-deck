@@ -463,7 +463,9 @@ fn finish_removes(
     let c = controllers(client)
         .into_iter()
         .find(|c| match &target {
-            Some(t) => c.target == *t,
+            // The key, not the whole target: once omp writes the moved file (19.4.1's move
+            // notice), the gateway follows it and bumps the target's generation by design.
+            Some(t) => c.target.key == t.key,
             None => c
                 .session_path
                 .as_deref()

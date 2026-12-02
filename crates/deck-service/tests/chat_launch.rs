@@ -335,16 +335,26 @@ fn a_chat_launch_runs_on_the_host_and_a_restart_switches_the_view_in_place() {
     assert!(host_info(&ns, "omp-chat-b").tsp);
     drawn(&ns, "omp-chat-b");
 
-    // The session file was only ever resumed, never replaced.
+    // The session file was only ever resumed, never replaced: omp ≥ 19.4.1 may rewrite a legacy
+    // file in its current format and appends `session_activation` markers, so compare entries.
     let after = std::fs::read_to_string(&file).expect("session file still there");
-    assert!(
-        after.starts_with(&before),
-        "the resumed file keeps its content: {after:?}"
-    );
+    let entries = |text: &str| -> Vec<Value> {
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    };
+    let now = entries(&after);
+    for e in entries(&before) {
+        assert!(
+            now.iter()
+                .any(|n| n["type"] == e["type"] && n["id"] == e["id"]),
+            "the resumed file keeps {e}: {after:?}"
+        );
+    }
     assert_eq!(
-        serde_json::from_str::<Value>(after.lines().next().unwrap_or_default())
-            .map(|h| h["id"].clone())
-            .ok(),
+        now.iter()
+            .find(|v| v["type"] == "session")
+            .map(|h| h["id"].clone()),
         Some(json!(SEEDED))
     );
 }
