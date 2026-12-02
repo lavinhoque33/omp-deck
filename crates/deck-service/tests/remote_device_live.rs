@@ -892,6 +892,7 @@ fn interactive_paths_with_a_real_omp() {
                 checked: vec![1],
                 other: None,
             }],
+            cards: vec![],
         },
     ));
     let req = model_request(&mut a, &mut w, &model, before, "with the ask result", |r| {

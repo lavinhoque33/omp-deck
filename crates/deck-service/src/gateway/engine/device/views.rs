@@ -132,18 +132,35 @@ pub(super) fn blob_name(blob: &str, mime: &str) -> String {
 
 // ---- pending UI ---------------------------------------------------------------------------------
 
-/// The requests of `pending` a device is shown: [`PendingUiKind::Form`] only when it announced
-/// [`api::FEATURE_FORM`] (`form`), at most [`api::MAX_PENDING_UI`].
-pub(super) fn pending_ui(pending: &[PendingUi], form: bool) -> Vec<api::UiRequestView> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FormSupport {
+    None,
+    /// [`api::FEATURE_FORM`]: regular forms only.
+    Fields,
+    /// [`api::FEATURE_FORM_CARDS`]: also yes/no cards and declinable forms.
+    Cards,
+}
+
+/// At most [`api::MAX_PENDING_UI`] requests this device can render and answer.
+pub(super) fn pending_ui(pending: &[PendingUi], form: FormSupport) -> Vec<api::UiRequestView> {
     pending
         .iter()
-        .filter(|u| form || u.kind != PendingUiKind::Form)
+        .filter(|u| {
+            u.kind != PendingUiKind::Form
+                || match form {
+                    FormSupport::None => false,
+                    FormSupport::Fields => {
+                        !u.declinable && u.form.as_ref().is_none_or(|f| f.cards.is_empty())
+                    }
+                    FormSupport::Cards => true,
+                }
+        })
         .take(api::MAX_PENDING_UI)
         .map(ui_request)
         .collect()
 }
 
-pub(super) fn ui_request(u: &PendingUi) -> api::UiRequestView {
+fn ui_request(u: &PendingUi) -> api::UiRequestView {
     let t = |s: &str| cut(s, api::MAX_UI_TEXT);
     let options = |list: &[deck_core::ctl::UiOption]| -> Vec<api::UiOption> {
         list.iter()
@@ -201,6 +218,7 @@ pub(super) fn ui_request(u: &PendingUi) -> api::UiRequestView {
                 .collect(),
         }),
         form: u.form.as_ref().map(ui_form),
+        declinable: u.declinable,
     }
 }
 
@@ -297,7 +315,7 @@ fn ui_form(f: &deck_core::ctl::UiForm) -> api::UiFormView {
         })
         .collect();
     let listed = fields.len();
-    let block = |b: &B| -> Option<api::UiFormBlock> {
+    let block = |b: &B, listed: usize| -> Option<api::UiFormBlock> {
         Some(match b {
             B::Text { spans: s, heading } => api::UiFormBlock::Text {
                 spans: spans(s),
@@ -342,12 +360,29 @@ fn ui_form(f: &deck_core::ctl::UiForm) -> api::UiFormView {
                 blocks: s
                     .blocks
                     .iter()
-                    .filter_map(block)
+                    .filter_map(|b| block(b, listed))
                     .take(api::MAX_FORM_BLOCKS)
                     .collect(),
             })
             .collect(),
         fields,
+        cards: f
+            .cards
+            .iter()
+            .take(api::MAX_FORM_CARDS)
+            .map(|c| api::UiFormCardView {
+                name: t(&c.name),
+                question: t(&c.question),
+                blocks: c
+                    .blocks
+                    .iter()
+                    .filter_map(|b| block(b, 0))
+                    .take(api::MAX_FORM_BLOCKS)
+                    .collect(),
+                yes: t(&c.yes),
+                no: t(&c.no),
+            })
+            .collect(),
     }
 }
 
@@ -385,7 +420,7 @@ pub(super) fn ui_answer(a: api::UiAnswer) -> crate::ui_answer::UiAnswer {
                 api::ApproveDecision::Grant { index, always } => D::Grant { index, always },
             },
         },
-        api::UiAnswer::Form { fields } => U::Form {
+        api::UiAnswer::Form { fields, cards } => U::Form {
             fields: fields
                 .into_iter()
                 .map(|f| match f {
@@ -395,7 +430,9 @@ pub(super) fn ui_answer(a: api::UiAnswer) -> crate::ui_answer::UiAnswer {
                     api::UiFormAnswer::Text { text } => FormAnswer::Text { text },
                 })
                 .collect(),
+            cards,
         },
+        api::UiAnswer::Decline {} => U::Decline,
         api::UiAnswer::Cancel {} => U::Cancel,
     }
 }
@@ -1006,6 +1043,8 @@ mod tests {
             approve: None,
             form: None,
             timeout_ms: Some(5000),
+            internal: false,
+            declinable: false,
         };
         let v = ui_request(&ui);
         assert_eq!(v.request, "u-3");
@@ -1098,8 +1137,11 @@ mod tests {
                     })
                     .collect(),
                 fields,
+                cards: Vec::new(),
             }),
             timeout_ms: None,
+            internal: false,
+            declinable: false,
         }
     }
 
@@ -1154,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn a_form_is_listed_only_to_a_form_device() {
+    fn pending_forms_require_matching_device_features() {
         let select = PendingUi {
             id: 3,
             kind: PendingUiKind::Select,
@@ -1168,21 +1210,105 @@ mod tests {
             approve: None,
             form: None,
             timeout_ms: None,
+            internal: false,
+            declinable: false,
         };
-        let pending = [form_ui(4), select];
-        let ids = |form| -> Vec<String> {
-            pending_ui(&pending, form)
+        let form = PendingUi {
+            id: 4,
+            kind: PendingUiKind::Form,
+            form: Some(deck_core::ctl::UiForm::default()),
+            ..select.clone()
+        };
+        let decline = PendingUi {
+            id: 5,
+            declinable: true,
+            ..form.clone()
+        };
+        let deck = PendingUi {
+            id: 6,
+            form: Some(deck_core::ctl::UiForm {
+                cards: vec![deck_core::ctl::UiFormCard::default()],
+                ..Default::default()
+            }),
+            ..form.clone()
+        };
+        let many = std::iter::repeat_n(deck.clone(), api::MAX_PENDING_UI);
+        let pending: Vec<_> = many.chain([decline, deck, form, select]).collect();
+        let ids = |support| -> Vec<String> {
+            pending_ui(&pending, support)
                 .into_iter()
                 .map(|u| u.request)
                 .collect()
         };
-        assert_eq!(ids(true), ["u-4", "u-3"]);
-        assert_eq!(ids(false), ["u-3"]);
-        // An older device's view carries no form at all.
-        let text = serde_json::to_string(&pending_ui(&pending, false)).expect("json");
-        assert!(!text.contains("form"), "{text}");
-        let many: Vec<PendingUi> = (0..20).map(form_ui).collect();
-        assert_eq!(pending_ui(&many, true).len(), api::MAX_PENDING_UI);
+        assert_eq!(ids(FormSupport::None), ["u-3"]);
+        assert_eq!(ids(FormSupport::Fields), ["u-4", "u-3"]);
+        assert_eq!(ids(FormSupport::Cards), vec!["u-6"; api::MAX_PENDING_UI]);
+        let views = pending_ui(&pending[api::MAX_PENDING_UI..], FormSupport::Cards);
+        assert!(views[0].declinable);
+        assert_eq!(views[1].form.as_ref().expect("deck").cards.len(), 1);
+    }
+
+    #[test]
+    fn cards_preserve_order_and_only_project_bounded_content() {
+        use deck_core::ctl::{UiForm, UiFormBlock, UiFormCard, UiFormField};
+        let diagram = UiFormBlock::Pre {
+            text: "graph LR; A --> B".into(),
+        };
+        let cards = (0..=api::MAX_FORM_CARDS)
+            .map(|i| UiFormCard {
+                name: format!("card-{i}"),
+                question: "Proceed?".into(),
+                blocks: [UiFormBlock::Field { field: 0 }, UiFormBlock::Other]
+                    .into_iter()
+                    .chain(std::iter::repeat_n(
+                        diagram.clone(),
+                        api::MAX_FORM_BLOCKS + 1,
+                    ))
+                    .collect(),
+                yes: "Proceed".into(),
+                no: "Stop".into(),
+            })
+            .collect();
+        let view = ui_form(&UiForm {
+            cards,
+            fields: vec![
+                serde_json::from_value::<UiFormField>(serde_json::json!({"kind": "text"}))
+                    .expect("text field"),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(view.cards.len(), api::MAX_FORM_CARDS);
+        let blocks = vec![
+            api::UiFormBlock::Pre {
+                text: "graph LR; A --> B".into()
+            };
+            api::MAX_FORM_BLOCKS
+        ];
+        for (i, card) in view.cards.iter().enumerate() {
+            assert_eq!(card.name, format!("card-{i}"));
+            assert_eq!(card.question, "Proceed?");
+            assert_eq!(card.yes, "Proceed");
+            assert_eq!(card.no, "Stop");
+            assert_eq!(card.blocks, blocks);
+        }
+    }
+
+    #[test]
+    fn phone_form_answer_preserves_no_skip_and_decline() {
+        use crate::ui_answer::{FormAnswer, UiAnswer};
+
+        assert_eq!(
+            ui_answer(api::UiAnswer::Form {
+                fields: vec![api::UiFormAnswer::Text { text: "x".into() }],
+                cards: vec![Some(true), None, Some(false)],
+            }),
+            UiAnswer::Form {
+                fields: vec![FormAnswer::Text { text: "x".into() }],
+                cards: vec![Some(true), None, Some(false)],
+            }
+        );
+        assert_eq!(ui_answer(api::UiAnswer::Decline {}), UiAnswer::Decline);
+        assert_eq!(ui_answer(api::UiAnswer::Cancel {}), UiAnswer::Cancel);
     }
 
     #[test]

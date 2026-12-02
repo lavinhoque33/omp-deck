@@ -488,6 +488,14 @@ pub struct PendingUi {
     /// omp answers by itself (default option) after this long.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// omp opened it on its TUI by itself, not through `ctx.ui` (a `cfg://` approval, tool
+    /// feedback, a slash command's prompt): the user's to answer, never forwarded to an agent.
+    #[serde(default)]
+    pub internal: bool,
+    /// `form` from `declinableFormDialog` (omp ≥ 19.4.1, an MCP elicitation): besides an answer
+    /// or a cancel, it can be refused (`"decline"`).
+    #[serde(default)]
+    pub declinable: bool,
 }
 
 /// A run of inline text of a form; `\n` inside `text` is a hard line break.
@@ -508,6 +516,31 @@ pub struct UiForm {
     /// In document order; a [`UiFormBlock::Field`] and an answer refer to an index here.
     #[serde(default)]
     pub fields: Vec<UiFormField>,
+    /// The yes/no cards of the form's `<booldeck>` decks (omp ≥ 19.4), in order (capped at 40).
+    /// omp draws a form with cards as a swipe deck of only its cards.
+    #[serde(default)]
+    pub cards: Vec<UiFormCard>,
+}
+
+/// One yes/no question of a `<booldeck>` deck: answered `true` (its `yes` side), `false` (`no`)
+/// or skipped (no value).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, serde::Serialize)]
+pub struct UiFormCard {
+    /// The name its answer is submitted under; empty when it has none (its answer is dropped).
+    #[serde(default)]
+    pub name: String,
+    /// omp's `cardQuestion`: the card as one line of text.
+    #[serde(default)]
+    pub question: String,
+    /// Its content in document order (never fields).
+    #[serde(default)]
+    pub blocks: Vec<UiFormBlock>,
+    /// What answering `true` means (`Yes` unless the deck or card says otherwise).
+    #[serde(default)]
+    pub yes: String,
+    /// What answering `false` means.
+    #[serde(default)]
+    pub no: String,
 }
 
 /// A `<fieldset>` (titled by its legend) or loose content between fieldsets (untitled).

@@ -71,6 +71,7 @@ pub fn requests() -> Vec<(&'static str, Request)> {
                             text: s("line 1\nline 2"),
                         },
                     ],
+                    cards: vec![],
                 },
             ),
         ),
@@ -102,12 +103,19 @@ pub fn requests() -> Vec<(&'static str, Request)> {
                             text: String::new(),
                         },
                     ],
+                    cards: vec![],
                 },
             ),
         ),
         (
             "answer form without fields",
-            answer(303, UiAnswer::Form { fields: vec![] }),
+            answer(
+                303,
+                UiAnswer::Form {
+                    fields: vec![],
+                    cards: vec![],
+                },
+            ),
         ),
     ]
 }
@@ -272,10 +280,11 @@ pub fn form() -> UiFormView {
                 rows: 4,
             },
         ],
+        cards: vec![],
     }
 }
 
-fn events() -> Vec<(&'static str, Event)> {
+pub(super) fn live_event(pending_ui: Vec<UiRequestView>) -> Event {
     let live_session = LiveSession {
         live: live(),
         kind: LiveKind::Session,
@@ -295,22 +304,26 @@ fn events() -> Vec<(&'static str, Event)> {
         views: 0,
         requests: vec![],
         progress: None,
-        pending_ui: vec![UiRequestView {
+        pending_ui,
+    };
+    Event::Feed {
+        feed: Feed::Live {},
+        value: FeedValue::Live {
+            sessions: vec![live_session],
+            truncated: false,
+        },
+    }
+}
+
+fn events() -> Vec<(&'static str, Event)> {
+    vec![(
+        "feed live with a form request",
+        live_event(vec![UiRequestView {
             title: s("Ask"),
             timeout_ms: Some(60_000),
             form: Some(form()),
             ..s4::ui("u-21", UiKind::Form)
-        }],
-    };
-    vec![(
-        "feed live with a form request",
-        Event::Feed {
-            feed: Feed::Live {},
-            value: FeedValue::Live {
-                sessions: vec![live_session],
-                truncated: false,
-            },
-        },
+        }]),
     )]
 }
 

@@ -83,12 +83,16 @@ export function approveChoices(
 
 /** A label for the answer (the journaled request's label). */
 export function answerLabel(request: api.UiRequestView, answer: api.UiAnswer): string {
-  // A form's title is omp's fixed "Ask"; its first question says what is being answered.
-  const question = request.kind === 'form' ? request.form?.fields[0]?.question.trim() : undefined;
+  // A form's title is often omp's fixed "Ask"; its first card or field names the question.
+  const question = request.kind === 'form'
+    ? (request.form?.cards?.[0]?.question ?? request.form?.fields[0]?.question)?.trim()
+    : undefined;
   const title = question !== undefined && question.length > 0 ? question : request.title.length > 0 ? request.title : request.kind;
   switch (answer.type) {
     case 'cancel':
       return `Dismiss “${title}”`;
+    case 'decline':
+      return `Decline “${title}”`;
     case 'approve':
       return answer.decision.type === 'deny' ? `Deny “${title}”` : `Approve “${title}”`;
     case 'confirm':
@@ -220,8 +224,12 @@ export function formFieldError(field: api.UiFormFieldView, draft: FormDraft | un
   return null;
 }
 
-/** The `form` answer, one entry per field in order; null while a field fails {@link formFieldError}. */
-export function formAnswer(form: api.UiFormView, drafts: readonly FormDraft[]): Extract<api.UiAnswer, { type: 'form' }> | null {
+/** One answer per field and card in order, or null while a field fails {@link formFieldError}. */
+export function formAnswer(
+  form: api.UiFormView,
+  drafts: readonly FormDraft[],
+  cardDrafts: readonly (boolean | null)[] = [],
+): Extract<api.UiAnswer, { type: 'form' }> | null {
   const fields: api.UiFormAnswer[] = [];
   for (const [index, field] of form.fields.entries()) {
     const draft = drafts[index];
@@ -234,6 +242,9 @@ export function formAnswer(form: api.UiFormView, drafts: readonly FormDraft[]): 
     const checked = choice.checked.filter((option) => field.options[option]?.disabled === false);
     if (!field.multi && checked.length > 1) return null;
     fields.push({ type: 'choice', checked, other: otherChosen(field, choice) ? choice.other : null });
+  }
+  if (form.cards !== undefined && form.cards.length > 0) {
+    return { type: 'form', fields, cards: form.cards.map((_, index) => cardDrafts[index] ?? null) };
   }
   return { type: 'form', fields };
 }

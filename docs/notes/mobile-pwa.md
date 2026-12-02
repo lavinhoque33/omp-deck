@@ -190,6 +190,9 @@ Types not defined here are v1 types. `Id`s are strings. The class determines the
 - `LiveSession.pending_ui: Vec<UiRequestView>` (see below).
 - `RunningView.recent_unix_ms?: u64` and `RunningView.activity?: Activity` (omitted when unknown): the Running
   section's order (active first, then most recent; `contracts.md` "Running lists ordered by recency").
+- `Resp::Attached.chat: bool` (omitted when false, 2026-12-02): the session runs in the chat view. omp then draws only
+  through TSP, which the phone's terminal drops, so its screen stays empty; the Terminal screen shows a note instead of
+  a blank screen (keys still reach omp).
 
 ### New types (sketch; exact Rust in `api.rs`)
 
@@ -251,6 +254,13 @@ Facts (`agent://AskHook`, proven live on omp 18.14.0):
 - This is internal omp API, so a guard is required. If any wrapped member is not a function, the extension skips that
   member and reports `ui_hook: false` in its hello. The gateway then never lists pending requests for that session,
   and the terminal path still works.
+- omp also opens dialogs of its own straight on the TUI controller, not through `ctx.ui` (19.4: `cfg://` approvals,
+  tool feedback, the coding-plan reserve confirm, slash-command prompts). Since 2026-12-02 the extension also wraps the
+  controller's dialog methods on `ExtensionUiController.prototype` (`showHookSelector/Confirm/Input/Editor`,
+  `showAskDialog`, `showFormDialog`, `showCollabAwareApproval`; optional, older omp keeps the `ctx.ui` hook only). A
+  `ctx.ui` member reaches its controller method synchronously, and a nesting counter keeps that from listing one
+  dialog twice. Controller-only entries carry `internal: true` (`PendingUi.internal`): listed for the phone, Needs
+  you and the desktop like any other, but never forwarded to an orchestrating agent.
 
 Ctl protocol (`deck_core::ctl` + `ompdeck-ctl.ts`, additive):
 - The snapshot gains `pendingUi: [...]`; `LiveSnapshot.pending_ui: Vec<PendingUi>` (lenient, so unknown kinds are dropped).
@@ -291,6 +301,18 @@ Device wire (`api`):
   Contract: `docs/notes/contracts.md` "omp 18.18 HTML-form `ask` on the phone".
 
 The terminal path (attach `input`/`control`) keeps working for every kind.
+
+### Yes/no cards and declinable forms (omp 19.4+)
+
+The phone shows each card's content with its Yes and No labels and a Skip option. Unanswered
+cards are skipped on Submit. Declinable forms (for example, MCP elicitations) offer **Decline**
+beside **Cancel**: declining refuses the form, while cancelling dismisses it.
+
+Both sides announce `form_cards` alongside `form`. The gateway leaves these requests out of the
+phone's list if it lacks either feature; they can still be answered on the desktop. The additive
+wire fields are `UiFormView.cards` (up to 40) and `UiRequestView.declinable`. The form answer
+carries one `true`, `false` or `null` per card in order, or uses `{"type":"decline"}` to refuse
+the form. The earlier vectors are unchanged; these shapes are covered by `api-form-cards.json`.
 
 ## Web Push (gateway, `deck-service`)
 

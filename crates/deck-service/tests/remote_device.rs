@@ -878,7 +878,7 @@ fn devices_drive_a_real_session_through_the_relay() {
             mode: ViewMode::Observe,
         },
     ) {
-        ReplyResult::Ok(Resp::Attached { view, mode }) => {
+        ReplyResult::Ok(Resp::Attached { view, mode, .. }) => {
             assert_eq!(mode, ViewMode::Observe);
             view
         }

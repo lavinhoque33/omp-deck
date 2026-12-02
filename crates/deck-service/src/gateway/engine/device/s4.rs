@@ -1848,7 +1848,7 @@ impl Engine {
             } => {
                 let target = self.live_target(&live)?;
                 let project = self
-                    .live_sessions(&key.client, false, false)
+                    .live_sessions(&key.client, views::FormSupport::None, false)
                     .into_iter()
                     .find(|s| s.live.key == live.key)
                     .and_then(|s| s.project)

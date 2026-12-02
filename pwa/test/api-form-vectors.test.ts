@@ -12,6 +12,7 @@ import {
   decodeReply,
   decodeWelcome,
   FEATURE_FORM,
+  FEATURE_FORM_CARDS,
   FEATURE_PROGRESS,
   FEATURE_S4,
   opJournaled,
@@ -33,10 +34,10 @@ const vectors: FormVectors = JSON.parse(
   readFileSync(new URL('../../crates/deck-remote/tests/vectors/api-form.json', import.meta.url), 'utf8'),
 );
 
-test('protocol version and form features stay frozen; the app also announces progress', () => {
+test('protocol version and original form features stay frozen', () => {
   expect(vectors.protocol).toBe(PROTOCOL);
   expect(vectors.features).toEqual([FEATURE_S4, FEATURE_FORM]);
-  expect(DEVICE_FEATURES).toEqual([...vectors.features, FEATURE_PROGRESS, 'tree_nav']);
+  expect(DEVICE_FEATURES).toEqual([...vectors.features, FEATURE_PROGRESS, 'tree_nav', FEATURE_FORM_CARDS]);
 });
 
 describe('form answers encode canonically', () => {

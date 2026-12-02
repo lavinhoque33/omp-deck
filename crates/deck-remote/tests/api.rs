@@ -6,7 +6,8 @@
 //! `tests/vectors/api-form.json`, the model-picker preferences in `api_models` against
 //! `tests/vectors/api-models.json`, and live progress in `api_progress` against
 //! `tests/vectors/api-progress.json`. Tree navigation is in `api_treenav` against
-//! `tests/vectors/api-treenav.json`; variant coverage spans all API vector files.
+//! `tests/vectors/api-treenav.json`, and form cards and decline are in `api_form_cards` against
+//! `tests/vectors/api-form-cards.json`; variant coverage spans all API vector files.
 //!
 //! Rewrite after an intentional protocol change:
 //! `OMPDECK_WRITE_VECTORS=1 cargo test -p deck-remote --test api`
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 
 mod api_android;
 mod api_form;
+mod api_form_cards;
 mod api_models;
 mod api_progress;
 mod api_s4;
@@ -717,6 +719,7 @@ fn replies() -> Vec<(&'static str, Reply)> {
                 Resp::Attached {
                     view: 2,
                     mode: ViewMode::Input,
+                    chat: false,
                 },
             ),
         ),
@@ -1739,6 +1742,27 @@ fn build() -> Value {
     })
 }
 
+/// `chat` is additive: a terminal-view attach still encodes as the frozen vector, a chat-view one
+/// carries the flag, and a device reading an older gateway's reply sees `false`.
+#[test]
+fn attached_names_a_chat_view_session_only_when_it_is_one() {
+    let attached = |chat| Resp::Attached {
+        view: 2,
+        mode: ViewMode::Input,
+        chat,
+    };
+    assert_eq!(
+        serde_json::to_value(attached(false)).unwrap(),
+        json!({"type": "attached", "view": 2, "mode": "input"})
+    );
+    let chat = json!({"type": "attached", "view": 2, "mode": "input", "chat": true});
+    assert_eq!(serde_json::to_value(attached(true)).unwrap(), chat);
+    assert_eq!(
+        serde_json::from_value::<Resp>(chat).unwrap(),
+        attached(true)
+    );
+}
+
 #[test]
 fn shared_vectors_match() {
     let built = build();
@@ -1882,6 +1906,7 @@ fn unknown_tags_and_enum_values_anywhere_in_an_op_are_unsupported() {
         .into_iter()
         .chain(s4::requests())
         .chain(form::requests())
+        .chain(api_form_cards::requests())
     {
         let value = serde_json::to_value(&request).unwrap();
         let mut paths = Vec::new();
@@ -2008,7 +2033,8 @@ variants!(UiAnswer, Some("type"), {
     UiAnswer::Approve { .. } => UiAnswer::Approve {
         decision: ApproveDecision::Once {},
     },
-    UiAnswer::Form { .. } => UiAnswer::Form { fields: vec![] },
+    UiAnswer::Form { .. } => UiAnswer::Form { fields: vec![], cards: vec![] },
+    UiAnswer::Decline {} => UiAnswer::Decline {},
     UiAnswer::Cancel {} => UiAnswer::Cancel {},
 });
 
@@ -2590,6 +2616,7 @@ variants!(Resp, Some("type"), {
     Resp::Attached { .. } => Resp::Attached {
         view: 1,
         mode: ViewMode::Observe,
+        chat: false,
     },
     Resp::Text { .. } => Resp::Text {
         text: e(),
@@ -2841,7 +2868,7 @@ impl Seen {
                 self.add(value);
                 match value {
                     UiAnswer::Approve { decision } => self.add(decision),
-                    UiAnswer::Form { fields } => {
+                    UiAnswer::Form { fields, .. } => {
                         for f in fields {
                             self.add(f);
                         }
@@ -3043,6 +3070,8 @@ fn the_vectors_cover_every_variant() {
     let s4_file: Value = serde_json::from_str(&std::fs::read_to_string(s4::PATH).unwrap()).unwrap();
     let form_file: Value =
         serde_json::from_str(&std::fs::read_to_string(form::PATH).unwrap()).unwrap();
+    let form_cards_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(api_form_cards::PATH).unwrap()).unwrap();
     let android_file: Value =
         serde_json::from_str(include_str!("vectors/api-android.json")).unwrap();
     let models_file: Value =
@@ -3058,6 +3087,7 @@ fn the_vectors_cover_every_variant() {
         .iter()
         .chain(s4_file["messages"].as_array().unwrap())
         .chain(form_file["messages"].as_array().unwrap())
+        .chain(form_cards_file["messages"].as_array().unwrap())
         .chain(android_file["messages"].as_array().unwrap())
         .chain(models_file["messages"].as_array().unwrap())
         .chain(progress_file["messages"].as_array().unwrap())
@@ -3133,6 +3163,7 @@ fn the_vectors_cover_every_variant() {
         .into_iter()
         .chain(s4::requests())
         .chain(form::requests())
+        .chain(api_form_cards::requests())
     {
         assert_eq!(serde_json::to_value(&r.op).unwrap()["op"], r.op.name());
     }

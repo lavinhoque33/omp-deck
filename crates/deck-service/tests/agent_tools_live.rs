@@ -1078,7 +1078,8 @@ fn exercise_forwarded_child_questions() {
                             fields: vec![deck_service::ui_answer::FormAnswer::Choice {
                                 checked: vec![1],
                                 other: None
-                            }]
+                            }],
+                            cards: Vec::new(),
                         }
                     }
                 )

@@ -4773,10 +4773,9 @@ sessions with live control, per-tool Settings toggle, ≤ 4 pending per session,
   `env_value()` short names `send_prompt`, `wait_session` (after `sessions`); extension `TOOL_NAMES` in the same order.
 - Settings → General "Agent tools": two more toggles ("Send prompts to sessions it opened", "Wait for a session's
   reply"). `ompdeck_sessions` rows show `handle: s-…` for the caller's children. Phone: unchanged.
-- Tool descriptions (extension): open_session mentions the handle; send_prompt "Send a prompt to a session you opened
-  with ompdeck_open_session (by its handle). mode send needs the session idle; follow_up queues after the current turn;
-  steer interrupts it."; wait_session "Wait until a session you opened finishes the turn of the last prompt you gave it
-  (default 600 s, max 3600) and return its final reply. Returns early if it needs the user's attention or exits."
+- Tool descriptions (extension): open_session mentions the handle; send_prompt and wait_session name their modes and
+  limits. Rewritten 2026-12-02 (section "omp 19.4.1 drift, booldeck and declinable dialogs"): every child-session tool
+  takes a handle or the session's ref.
 
 ### As built (send/wait)
 - deck-core: `status::{TurnWatch, TurnScan}` in `status/turn.rs`; `CtlClient::tools() -> Vec<String>` (the `hello`'s
@@ -4857,8 +4856,9 @@ them when the user asks it to. User picked: approvals are forwarded too, but the
 - Subagents run headless (`hasUI: false`, `task/executor.ts:4611–4665`): `ask` is not in their toolset
   (`tools/ask.ts:580`), approval-required calls fail without an interactive runner (`wrapper.ts:422–439`). So the
   child's **main** session is the only asker; its `ctx.ui` calls are already the ctl `pendingUi` entries (ask/form,
-  select, confirm, input, editor, approve). omp's own TUI screens (`/login` prompts, plan-mode exit confirm) are not
-  `ctx.ui` calls and are not forwarded.
+  select, confirm, input, editor, approve). omp's own TUI dialogs (`cfg://` approvals, tool feedback, `/login`
+  prompts, plan-mode exit confirm) are not `ctx.ui` calls: since 2026-12-02 they are listed too (controller hook,
+  `PendingUi.internal`, see `mobile-pwa.md` "Structured UI requests") but are the user's and never forwarded.
 - 18.19.0's `ask` uses `formDialog(html)` (kind `form`); older omp uses `askDialog` (kind `ask`). Approvals use
   `ui.approve({full, compact, session?, grants?})` (kind `approve`); answers `"once" | "session" | "deny" | {grant, always}`.
 - Answers already go through `ui_answer::value_for` + `CtlCommand::AnswerUi { id, value, root }` (first answer wins
@@ -5285,7 +5285,8 @@ instances of any folder); the setting and the overlay are unchanged, the toggle 
   `refresh_settings` when the toggle changes.
 - Every `SessionRole::Session` launch (`sessions.rs` `prepare`) gets `PI_CONFIG_FILES` = the gateway's inherited list
   (empties and the overlay removed) + the overlay last (last layer wins; omp passes it on to child omps). Tool runs get
-  none; headless `--mode rpc` helpers need none (omp joins the mesh only in interactive sessions).
+  none. Headless `--mode rpc` helpers get the static helper overlay instead (omp ≥ 19.4 binds the mesh for rpc too; see
+  "omp 19.4.1 drift, booldeck and declinable dialogs").
 - The file always exists, so omp's config poll (`fs.watchFile`, 500 ms, includes `PI_CONFIG_FILES` layers) sees flips
   both ways: running sessions join/leave without a restart. Sessions launched before this change keep omp's default
   until restarted. Off also hides OmpDeck's sessions from `agent://peers` of omps started elsewhere in the folder.
@@ -5628,3 +5629,30 @@ never carries a pin. User decision (default of "move, copy or leave"): the bookm
 - Limits: tmux tabs follow (and so move the bookmark) only once omp holds the new file open (its next write);
   direct-PTY tabs never follow. OmpDeck's own tree-view Fork (`fork_at`) leaves the live session in place: nothing
   moves.
+
+## omp 19.4.1 drift, booldeck and declinable dialogs (user, 2026-12-02)
+
+User: "Do 1 and 2" after the 19.3.0 → 19.4.1 drift report (1 = make OmpDeck correct on 19.4.1; 2 = clearer agent tool
+descriptions, wording only, no tool consolidation). CI pins `OMP_VERSION: '19.4.1'`.
+
+- **Dialogs.** omp 19.4 forms may hold `<booldeck>` swipe cards (`HtmlForm.cards`, `SwipeCard { name, blocks, yes, no }`;
+  omp draws such a form as a deck of only its cards) and MCP elicitations use `ctx.ui.declinableFormDialog` (answer
+  `{data}` or `"decline"`/`"cancel"`). `ompdeck-ctl.ts` wraps `showDeclinableFormDialog` (controller) and the optional
+  `ctx.ui.declinableFormDialog`; summaries list `form.cards` (≤ 40; question via omp's `cardQuestion`; image/svg →
+  `image{alt}`, mermaid → `pre{source}`) and set `declinable: true`. `answer_ui` takes `{fields, cards: [true|false|null]}`
+  (exact count; `null` skips) and `"decline"` (declinable entries only; there `null` resolves `"cancel"`).
+- `deck_core::ctl::{PendingUi.declinable, UiForm.cards, UiFormCard}` (serde default); `deck_service::ui_answer::UiAnswer::
+  Form { fields, cards: Vec<Option<bool>> }` + `UiAnswer::Decline` (`AnswerError::{CardCount, NotDeclinable}`).
+  `ompdeck_answer_question` takes `cards` and `decline: true`; its rendering lists `Card N (true: yes, false: no, null:
+  skip)` and `declinable: true`. Desktop Needs-you and the phone (additive device feature) render cards and Decline.
+- **fork_at keeps the source's time.** omp ≥ 19.4 appends a `session_activation` custom entry on every top-level open,
+  rpc `--resume` included (no flag skips it). `Omp::fork_at` records the source's mtime and entry ids and, after the
+  fork, puts the mtime back when every entry is still there and only `session_activation`/`session_exit` entries were
+  added (metadata only, user-approved like the restore mtime; anything else keeps omp's time).
+- **Helpers stay out of the mesh.** omp ≥ 19.4 binds the agent mesh for `--mode rpc` too. Every headless rpc helper
+  (`rpc_exchange`, delete, `omp::auth`, `omp::sess`) appends `<data dir>/omp-deck/omp-helper-overlay.yml`
+  (`task: {crossInstance: false}`, static, `overlay::exclude_helper`) last in its `PI_CONFIG_FILES`, regardless of the
+  messaging toggle. The worktree overlay shares `overlay::data_file`/`ensure`.
+- Canary: the job runs steps with `shell: bash` (`-eo pipefail`), so a failing suite piped into `tee` fails the run.
+- Tests adapted to omp's change: entry-wise comparisons instead of byte prefixes (19.4.1 rewrites legacy files),
+  `task.maxRecursionDepth: 2` where a subagent nests (default 1 since 19.4.0).

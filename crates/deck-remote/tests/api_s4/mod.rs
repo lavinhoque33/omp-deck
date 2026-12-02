@@ -1192,6 +1192,7 @@ pub fn ui(request: &str, kind: UiKind) -> UiRequestView {
         questions: vec![],
         approve: None,
         form: None,
+        declinable: false,
     }
 }
 

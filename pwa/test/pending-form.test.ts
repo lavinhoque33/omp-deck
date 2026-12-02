@@ -186,6 +186,15 @@ describe('form answer', () => {
     });
   });
 
+  test('card answers keep every position, including a No and untouched cards', () => {
+    const cards = ['Include docs?', 'Include tests?', 'Keep the preview?', 'Share the result?'].map((question) => ({
+      name: question, question, blocks: [], yes: 'Yes', no: 'No',
+    }));
+    const form = { ...formOf(), cards };
+    expect(formAnswer(form, [])).toEqual({ type: 'form', fields: [], cards: [null, null, null, null] });
+    expect(formAnswer(form, [], [true, null, false])).toEqual({ type: 'form', fields: [], cards: [true, null, false, null] });
+  });
+
   test('a form label names its first question', () => {
     const request: api.UiRequestView = {
       request: 'u-1',
@@ -204,5 +213,8 @@ describe('form answer', () => {
     expect(answerLabel(request, { type: 'form', fields: [] })).toBe('Answer “Pick a color?”');
     expect(answerLabel(request, { type: 'cancel' })).toBe('Dismiss “Pick a color?”');
     expect(answerLabel({ ...request, form: formOf() }, { type: 'cancel' })).toBe('Dismiss “Ask”');
+    const deck = { ...request, form: { ...formOf(), cards: [{ name: 'index', question: 'Index the project?', blocks: [], yes: 'Index', no: 'Ignore' }] }, declinable: true };
+    expect(answerLabel(deck, { type: 'decline' })).toBe('Decline “Index the project?”');
+    expect(answerLabel(deck, { type: 'cancel' })).toBe('Dismiss “Index the project?”');
   });
 });

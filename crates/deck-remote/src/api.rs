@@ -19,8 +19,8 @@
 //! a new enum variant, `Event` or `Item` type only to a device that announced it. Additive
 //! fields on existing types ([`Welcome::push_key`], [`SessionSummary::stub`],
 //! [`LiveSession::pending_ui`], `images`, `args_value` and `details` of [`Item`],
-//! [`RunningView::recent_unix_ms`], [`RunningView::activity`], and the additive `tree`
-//! request and reply fields) are the exception to "`None` is written as `null`":
+//! [`RunningView::recent_unix_ms`], [`RunningView::activity`], `chat` of [`Resp::Attached`], and
+//! the additive `tree` request and reply fields) are the exception to "`None` is written as `null`":
 //! they are omitted when empty, absent or `false` (`#[serde(default, skip_serializing_if = …)]`),
 //! so the frozen messages still encode byte-identically (`tests/vectors/api-v1.json`,
 //! `tests/vectors/api-s4.json`).
@@ -31,6 +31,8 @@
 //! [`UiRequestView::form`] (omitted when absent, like the additive fields above) capped by the
 //! `MAX_FORM_*` bounds; the device answers it with [`UiAnswer::Form`]. The vectors are
 //! `tests/vectors/api-form.json`.
+//! Forms with yes/no cards or a Decline action require [`FEATURE_FORM_CARDS`] in addition to
+//! `form`; their additive wire shapes are in `tests/vectors/api-form-cards.json`.
 //! Live todo/goal progress is additive behind [`FEATURE_PROGRESS`], carried by
 //! [`LiveSession::progress`] and bounded by [`ProgressView::new`] on decode.
 //! Tree navigation is additive behind [`FEATURE_TREE_NAV`]: devices send `tree.at_leaf` only
@@ -181,15 +183,19 @@ pub const MAX_UI_OPTIONS: usize = 50;
 /// The HTML-form feature name ([`UiKind::Form`], [`UiAnswer::Form`]; [`Welcome::features`],
 /// `DeviceHello.features`).
 pub const FEATURE_FORM: &str = "form";
+/// Yes/no form cards and declinable forms, in addition to [`FEATURE_FORM`].
+pub const FEATURE_FORM_CARDS: &str = "form_cards";
 /// Live todo/goal progress on session rows and conversation headers.
 pub const FEATURE_PROGRESS: &str = "progress";
 /// Tree paging around the active leaf and structured `navigate` outcomes.
 pub const FEATURE_TREE_NAV: &str = "tree_nav";
 /// Fields of a [`UiFormView`] at most.
 pub const MAX_FORM_FIELDS: usize = 40;
+/// Cards of a [`UiFormView`] at most.
+pub const MAX_FORM_CARDS: usize = 40;
 /// Sections of a [`UiFormView`] at most.
 pub const MAX_FORM_SECTIONS: usize = 20;
-/// Blocks of one [`UiFormSectionView`] at most.
+/// Blocks of one [`UiFormSectionView`] or [`UiFormCardView`] at most.
 pub const MAX_FORM_BLOCKS: usize = 60;
 /// Items of a [`UiFormBlock::List`] and rows of a [`UiFormBlock::Table`] at most.
 pub const MAX_FORM_ITEMS: usize = 50;
@@ -1049,7 +1055,14 @@ pub enum UiAnswer {
     /// `approve`.
     Approve { decision: ApproveDecision },
     /// `form` ([`FEATURE_FORM`]): one answer per [`UiFormView::fields`] entry, in order.
-    Form { fields: Vec<UiFormAnswer> },
+    Form {
+        fields: Vec<UiFormAnswer>,
+        /// One answer per card, in order: yes (`true`), no (`false`), or skip (`None`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cards: Vec<Option<bool>>,
+    },
+    /// Refuse a [`UiRequestView::declinable`] form rather than cancel it.
+    Decline {},
     /// Any kind: dismiss it (omp sees a cancel).
     Cancel {},
 }
@@ -1057,7 +1070,7 @@ pub enum UiAnswer {
 impl UiAnswer {
     /// Every `type` tag.
     pub const NAMES: &'static [&'static str] = &[
-        "choice", "choices", "text", "confirm", "ask", "approve", "form", "cancel",
+        "choice", "choices", "text", "confirm", "ask", "approve", "form", "decline", "cancel",
     ];
 }
 
@@ -2536,10 +2549,14 @@ pub enum Resp {
     Diff {
         diff: Diff,
     },
-    /// Terminal records of `view` follow.
+    /// Terminal records of `view` follow. `chat` (omitted when false): the session runs in the
+    /// chat view, where omp draws through TSP and its terminal screen stays empty; input still
+    /// reaches omp.
     Attached {
         view: u32,
         mode: ViewMode,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chat: bool,
     },
     // ---- slice 4 ----
     /// `last_reply`: cut to [`MAX_LAST_REPLY`] bytes with `truncated`.
@@ -2779,6 +2796,9 @@ pub struct UiRequestView {
     /// [`UiKind::Form`]; omitted when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<UiFormView>,
+    /// A form that can be refused rather than answered or cancelled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub declinable: bool,
 }
 
 /// omp's parsed HTML form (`parseHtmlForm`), capped by the `MAX_FORM_*` bounds; strings at most
@@ -2790,6 +2810,20 @@ pub struct UiFormView {
     /// In document order, at most [`MAX_FORM_FIELDS`]; [`UiFormBlock::Field`] and
     /// [`UiAnswer::Form`] refer to an index here.
     pub fields: Vec<UiFormFieldView>,
+    /// Yes/no cards in document order, at most [`MAX_FORM_CARDS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<UiFormCardView>,
+}
+
+/// One yes/no card in a form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiFormCardView {
+    pub name: String,
+    pub question: String,
+    /// In document order, at most [`MAX_FORM_BLOCKS`]. Never a [`UiFormBlock::Field`].
+    pub blocks: Vec<UiFormBlock>,
+    pub yes: String,
+    pub no: String,
 }
 
 /// A `<fieldset>` (titled by its legend) or loose content between fieldsets (untitled).

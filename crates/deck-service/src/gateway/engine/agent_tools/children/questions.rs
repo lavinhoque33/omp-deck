@@ -52,18 +52,14 @@ impl QuestionWatch {
         }
     }
 
-    pub(super) fn pending(&self) -> &[PendingUi] {
+    /// A question the parent could be asked is pending (omp's internal dialogs are the user's).
+    pub(super) fn has_pending(&self) -> bool {
         let Some(snapshot) = &self.snapshot else {
-            return &[];
+            return false;
         };
-        if self
-            .current_snapshot()
+        self.current_snapshot()
             .is_some_and(|current| Arc::ptr_eq(&current, snapshot))
-        {
-            &snapshot.pending_ui
-        } else {
-            &[]
-        }
+            && snapshot.pending_ui.iter().any(|ui| !ui.internal)
     }
 
     pub(super) fn pending_tokens(&self) -> Vec<String> {
@@ -156,7 +152,9 @@ impl QuestionQueue {
             self.seen.clear();
             self.held.clear();
         }
-        for ui in &snapshot.pending_ui {
+        // omp's internal dialogs (a `cfg://` approval, tool feedback) are the user's: never forwarded,
+        // so they get no token and no other method sees them.
+        for ui in snapshot.pending_ui.iter().filter(|ui| !ui.internal) {
             let token = self.tokens.entry(ui.id).or_insert_with(|| {
                 format!("q-{:016x}", NEXT_QUESTION.fetch_add(1, Ordering::Relaxed))
             });
@@ -249,6 +247,8 @@ struct AnswerArgs {
     text: Option<String>,
     decision: Option<String>,
     fields: Option<Vec<FieldArgs>>,
+    cards: Option<Vec<Option<bool>>>,
+    decline: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -292,8 +292,14 @@ fn expected(ui: &PendingUi) -> String {
         PendingUiKind::Select => "choice: option label or 1-based number",
         PendingUiKind::Confirm => "yes: boolean",
         PendingUiKind::Input | PendingUiKind::Editor => "text: string",
-        PendingUiKind::Ask | PendingUiKind::Form => {
+        PendingUiKind::Ask => {
             "fields: one answer per listed field, in order; choice fields use choices: [option label or 1-based number], text fields use text: string; optional other text only where offered"
+        }
+        PendingUiKind::Form if ui.declinable => {
+            "fields: one answer per listed field, in order (choice fields use choices: [option label or 1-based number], text fields use text: string; optional other text only where offered), cards: one of true, false or null per listed card, in order; or decline: true to refuse the form"
+        }
+        PendingUiKind::Form => {
+            "fields: one answer per listed field, in order (choice fields use choices: [option label or 1-based number], text fields use text: string; optional other text only where offered), cards: one of true, false or null per listed card, in order"
         }
         PendingUiKind::Approve => {
             "decision: once or deny; session and always grants are not allowed"
@@ -370,6 +376,7 @@ impl AnswerArgs {
             .choices
             .as_ref()
             .is_some_and(|v| v.len() > 40 || v.iter().any(|v| !bounded(v)))
+            || self.cards.as_ref().is_some_and(|v| v.len() > 40)
             || self.fields.as_ref().is_some_and(|v| {
                 v.len() > 40
                     || v.iter().any(|f| {
@@ -381,7 +388,7 @@ impl AnswerArgs {
             })
         {
             return Err(
-                "answers allow at most 40 fields/choices and 16384 bytes per string".into(),
+                "answers allow at most 40 fields/cards/choices and 16384 bytes per string".into(),
             );
         }
         Ok(())
@@ -396,13 +403,18 @@ impl AnswerArgs {
             self.text.is_some(),
             self.decision.is_some(),
             self.fields.is_some(),
+            self.cards.is_some(),
+            self.decline.is_some(),
         ];
-        let only = |index: usize| {
-            supplied
-                .iter()
-                .enumerate()
-                .all(|(i, present)| *present == (i == index))
+        // Exactly the answer shapes in `allowed` are present, and at least one of them.
+        let only_of = |allowed: &[usize]| {
+            supplied.iter().any(|present| *present)
+                && supplied
+                    .iter()
+                    .enumerate()
+                    .all(|(i, present)| !*present || allowed.contains(&i))
         };
+        let only = |index: usize| only_of(&[index]);
         let answer = match ui.kind {
             PendingUiKind::Select if ui.multi && only(1) => UiAnswer::Choices {
                 indices: indices(
@@ -453,10 +465,15 @@ impl AnswerArgs {
                     .collect::<Result<_, String>>()?;
                 UiAnswer::Ask { answers }
             }
-            PendingUiKind::Form if only(5) => {
-                let fields = self.fields.as_ref().expect("shape");
+            PendingUiKind::Form if only(7) => match self.decline {
+                Some(true) => UiAnswer::Decline,
+                _ => return Err(wrong()),
+            },
+            PendingUiKind::Form if only_of(&[5, 6]) => {
                 let form = ui.form.as_ref().ok_or_else(wrong)?;
-                if fields.len() != form.fields.len() {
+                let fields = self.fields.as_deref().unwrap_or_default();
+                let cards = self.cards.clone().unwrap_or_default();
+                if fields.len() != form.fields.len() || cards.len() != form.cards.len() {
                     return Err(wrong());
                 }
                 let fields = fields
@@ -488,7 +505,7 @@ impl AnswerArgs {
                         _ => Err(wrong()),
                     })
                     .collect::<Result<_, String>>()?;
-                UiAnswer::Form { fields }
+                UiAnswer::Form { fields, cards }
             }
             _ => return Err(wrong()),
         };
@@ -529,6 +546,9 @@ fn render(ui: &PendingUi, token: &str, waiting: bool) -> String {
         truncated: false,
     };
     let _ = writeln!(out, "kind: {}\n{}", kind_name(ui.kind), ui.title);
+    if ui.declinable {
+        let _ = writeln!(out, "declinable: true (decline: true refuses it)");
+    }
     if let Some(message) = &ui.message {
         let _ = writeln!(out, "{message}");
     }
@@ -668,6 +688,16 @@ fn render(ui: &PendingUi, token: &str, waiting: bool) -> String {
                             let _ = writeln!(out);
                         }
                     }
+                }
+                for (i, card) in form.cards.iter().enumerate() {
+                    let _ = writeln!(
+                        out,
+                        "Card {} (true: {}, false: {}, null: skip): {}",
+                        i + 1,
+                        card.yes,
+                        card.no,
+                        card.question
+                    );
                 }
             }
         }
@@ -997,9 +1027,7 @@ impl Engine {
             .entries
             .get(handle)
             .is_some_and(|child| {
-                child.forward_questions
-                    && !child.invalidated
-                    && !child.questions.pending().is_empty()
+                child.forward_questions && !child.invalidated && child.questions.has_pending()
             })
     }
 
@@ -1013,7 +1041,7 @@ impl Engine {
             return false;
         };
         let watch = &mut child.questions;
-        if !attention || !child.forward_questions || !watch.pending().is_empty() {
+        if !attention || !child.forward_questions || watch.has_pending() {
             watch.attention = None;
             return false;
         }
@@ -1163,6 +1191,46 @@ mod tests {
         serde_json::from_value(args).expect("answer args")
     }
 
+    /// A declinable `<booldeck>` form: two cards, no fields.
+    fn deck() -> PendingUi {
+        let mut ui = ui("form");
+        ui.declinable = true;
+        let form = ui.form.as_mut().expect("form");
+        form.fields.clear();
+        form.cards = serde_json::from_value(json!([
+            {"name":"a","question":"Ship alpha?","yes":"Approve","no":"Reject"},
+            {"name":"b","question":"Ship beta?","yes":"Approve","no":"Reject"}
+        ]))
+        .expect("cards");
+        ui
+    }
+
+    #[test]
+    fn a_deck_is_answered_per_card_or_declined_and_rendered_with_its_labels() {
+        let ui = deck();
+        assert_eq!(
+            args(json!({"cards":[false,null]})).value(&ui).unwrap(),
+            json!({"fields":[],"cards":[false,null]})
+        );
+        assert!(args(json!({"cards":[true]})).value(&ui).is_err());
+        assert_eq!(
+            args(json!({"decline":true})).value(&ui).unwrap(),
+            json!("decline")
+        );
+        // A decline is the whole answer.
+        assert!(
+            args(json!({"decline":true,"cards":[true,true]}))
+                .value(&ui)
+                .is_err()
+        );
+        let text = render(&ui, "q-deck", false);
+        assert!(text.contains("declinable: true"), "{text}");
+        assert!(
+            text.contains("Card 1 (true: Approve, false: Reject, null: skip): Ship alpha?"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn renders_every_kind_and_keeps_instruction_and_id_inside_byte_cap() {
         let token = "q-0123456789abcdef";
@@ -1210,6 +1278,31 @@ mod tests {
             pending_ui,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn omps_internal_dialogs_are_never_forwarded_or_answerable_by_the_parent() {
+        let mut setting = ui("select");
+        setting.internal = true;
+        let pending = snapshot(101, vec![setting]);
+        let mut queue = QuestionQueue::default();
+        queue.observe(&pending, true);
+        assert!(queue.held.is_empty());
+        assert!(queue.take(&pending).is_none());
+        assert!(queue.pending_tokens(&pending).is_empty());
+        let mut beside = ui("confirm");
+        beside.id = 8;
+        let both = snapshot(101, vec![pending.pending_ui[0].clone(), beside]);
+        queue.observe(&both, true);
+        let tokens = queue.pending_tokens(&both);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(
+            queue
+                .resolve(&tokens[0], &both)
+                .expect("the extension's")
+                .id,
+            8
+        );
     }
 
     #[test]
@@ -1319,7 +1412,7 @@ mod tests {
         let token = watch.queue.pending_tokens(&pending).remove(0);
         watch.snapshot = Some(Arc::new(pending.clone()));
         watch.observe(None, true); // The transport clears latest during reconnect.
-        assert!(watch.pending().is_empty());
+        assert!(!watch.has_pending());
         assert!(
             watch.pending_tokens().is_empty(),
             "no stale rows while disconnected"
@@ -1538,7 +1631,15 @@ mod tests {
                 .unwrap();
         assert_eq!(
             form,
-            json!({"fields":[{"checked":[1],"other":"another"},{"text":"reason"}]})
+            json!({"fields":[{"checked":[1],"other":"another"},{"text":"reason"}],"cards":[]})
+        );
+        // A form refuses a decline unless omp marked it declinable.
+        assert!(args(json!({"decline":true})).value(&ui("form")).is_err());
+        assert!(
+            args(json!({"fields":[{"choices":["1"]},{"text":"r"}],"cards":[true]}))
+                .value(&ui("form"))
+                .is_err(),
+            "a card answer for a form without cards"
         );
         for decision in ["once", "deny"] {
             assert_eq!(

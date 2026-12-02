@@ -95,6 +95,11 @@ export function PendingUiCard({
           <button type="button" className="button ghost" disabled={!allowed} onClick={() => void answer({ type: 'cancel' })}>
             {request.kind === 'form' ? 'Cancel' : 'Dismiss'}
           </button>
+          {request.kind === 'form' && request.declinable === true && (
+            <button type="button" className="button danger" disabled={!allowed} onClick={() => void answer({ type: 'decline' })}>
+              Decline
+            </button>
+          )}
           {busy && (
             <span className="muted small">
               <span className="busy" /> Sending…
@@ -381,8 +386,8 @@ function Spans({ spans }: { spans: readonly api.UiSpan[] }): ReactNode {
 }
 
 /**
- * omp's HTML form (18.18 `ask`): its sections (a titled one boxed like an `ask` question), their
- * context blocks and the fields in place; Submit only once every field passes omp's checks.
+ * omp's HTML form: its sections, context blocks and fields in place, or a deck of yes/no cards.
+ * Submit only once every field passes omp's checks; cards can always be skipped.
  */
 function FormEditor({
   form,
@@ -394,15 +399,17 @@ function FormEditor({
   onAnswer: (value: api.UiAnswer) => void;
 }): ReactNode {
   const [drafts, setDrafts] = useState<readonly FormDraft[]>(() => initialFormDrafts(form));
+  const [cards, setCards] = useState<readonly (boolean | null)[]>(() => form.cards?.map(() => null) ?? []);
   // Errors show once a field was changed or Submit tried, not on a form just opened.
   const [touched, setTouched] = useState<ReadonlySet<number>>(() => new Set());
   const update = (index: number, draft: FormDraft) => {
     setDrafts(drafts.map((entry, at) => (at === index ? draft : entry)));
     if (!touched.has(index)) setTouched(new Set(touched).add(index));
   };
-  const value = formAnswer(form, drafts);
+  const value = formAnswer(form, drafts, cards);
   const failing = form.fields.filter((field, index) => formFieldError(field, drafts[index]) !== null).length;
-  const placed = new Set(form.sections.flatMap((section) => section.blocks.flatMap((block) => (block.kind === 'field' ? [block.index] : []))));
+  const sections = form.fields.length > 0 || !form.cards?.length ? form.sections : [];
+  const placed = new Set(sections.flatMap((section) => section.blocks.flatMap((block) => (block.kind === 'field' ? [block.index] : []))));
 
   const field = (index: number): ReactNode => {
     const view = form.fields[index];
@@ -491,7 +498,35 @@ function FormEditor({
         if (allowed && value !== null) onAnswer(value);
       }}
     >
-      {form.sections.map((section, index) =>
+      {form.cards?.map((card, index) => (
+        <fieldset key={index} className="ui-question">
+          <legend>
+            <span className="chip accent">Card {index + 1}</span>
+          </legend>
+          {card.question.length > 0 && <p className="ui-question-text">{card.question}</p>}
+          {card.blocks.map(block)}
+          <div className="buttons">
+            {([[card.yes, true], [card.no, false], ['Skip', null]] as const).map(([label, verdict]) => {
+              const selected = (cards[index] ?? null) === verdict;
+              return (
+                <button
+                  key={String(verdict)}
+                  type="button"
+                  className={`button${selected ? ' primary' : ''}`}
+                  aria-pressed={selected}
+                  disabled={!allowed}
+                  onClick={() => setCards((current) => current[index] === verdict
+                    ? current
+                    : current.map((entry, at) => (at === index ? verdict : entry)))}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </fieldset>
+      ))}
+      {sections.map((section, index) =>
         section.title.length > 0 ? (
           <fieldset key={index} className="ui-question ui-form-section">
             <legend>

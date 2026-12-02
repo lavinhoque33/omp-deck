@@ -207,7 +207,7 @@ describe('connection', () => {
     expect(client.getState().conn.phase).toBe('connecting');
     expect(last().target.hello.ts).toBe(11);
     expect(store.value?.last).toBe(11);
-    expect(last().target.hello.features).toEqual(['s4', 'form', 'progress', 'tree_nav']);
+    expect(last().target.hello.features).toEqual(['s4', 'form', 'progress', 'tree_nav', 'form_cards']);
     welcome(last());
     expect(client.getState().conn.phase).toBe('online');
     expect(client.getState().welcome?.next_seq).toBe(28);
@@ -673,6 +673,21 @@ describe('slice 4', () => {
     client.follow({ feed: 'live' });
     client.setVisible(false);
     expect(requests(entry).map((request) => request.op.op)).toEqual(['subscribe']);
+  });
+
+  test('an older form-capable desktop does not receive card answers or declines', async () => {
+    await client.start();
+    await settle();
+    const entry = last();
+    welcome(entry, { features: ['s4', 'form'] });
+    const form: api.Op = { op: 'answer_ui', live: LIVE, request: 'u-1', value: { type: 'form', fields: [] } };
+    expect(client.canSend(form)).toBe(true);
+    for (const value of [{ type: 'decline' }, { type: 'form', fields: [], cards: [null, false] }] satisfies api.UiAnswer[]) {
+      const op: api.Op = { ...form, value };
+      expect(client.canSend(op)).toBe(false);
+      await expect(client.mutate(op, 'Answer form')).rejects.toMatchObject({ kind: 'unsupported' });
+    }
+    expect(requests(entry).map((request) => request.op.op)).not.toContain('answer_ui');
   });
 
   test('presence follows visibility and is re-sent after a reconnect', async () => {

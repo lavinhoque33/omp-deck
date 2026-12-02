@@ -2,7 +2,7 @@
 //! extension hands the dialog function ([`deck_core::ctl::CtlCommand::AnswerUi`]). Every client
 //! answers through the same translation, validated against the request it answers.
 
-use deck_core::ctl::{PendingUi, PendingUiKind, UiFormField, UiOption};
+use deck_core::ctl::{PendingUi, PendingUiKind, UiForm, UiFormField, UiOption};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -22,8 +22,15 @@ pub enum UiAnswer {
     Ask { answers: Vec<AskAnswer> },
     /// `approve`.
     Approve { decision: ApproveDecision },
-    /// `form`: one answer per listed field, in order.
-    Form { fields: Vec<FormAnswer> },
+    /// `form`: one answer per listed field, in order, and one per listed card (`true` = its yes
+    /// side, `false` = its no side, `None` = skipped).
+    Form {
+        fields: Vec<FormAnswer>,
+        #[serde(default)]
+        cards: Vec<Option<bool>>,
+    },
+    /// A declinable `form` ([`PendingUi::declinable`]): refuse it (omp sees `"decline"`).
+    Decline,
     /// Any kind: dismiss it (omp sees a cancel).
     Cancel,
 }
@@ -85,6 +92,10 @@ pub enum AnswerError {
     NoSuchGrant(u32),
     #[error("the form takes {0} answers")]
     FieldCount(usize),
+    #[error("the form takes {0} card answers")]
+    CardCount(usize),
+    #[error("this form cannot be declined")]
+    NotDeclinable,
     #[error("answer {0} does not fit its field")]
     FieldKind(usize),
     #[error("option {0} is checked twice")]
@@ -117,12 +128,14 @@ fn label(options: &[UiOption], index: u32) -> Result<&str, AnswerError> {
 
 /// The dialog function's own result for `answer` to `ui`: a label (`select`), a bool (`confirm`),
 /// text (`input`/`editor`), omp's `{kind:"submit",results:[…]}` (`ask`), `"once"` / `"session"` /
-/// `"deny"` / `{grant,always}` (`approve`), the extension's `{fields:[…]}` (`form`), or `null`
-/// (cancel).
+/// `"deny"` / `{grant,always}` (`approve`), the extension's `{fields:[…],cards:[…]}` or
+/// `"decline"` (`form`), or `null` (cancel).
 pub fn value_for(ui: &PendingUi, answer: &UiAnswer) -> Result<Value, AnswerError> {
     let wrong = || AnswerError::WrongKind(kind_name(ui.kind));
     match (ui.kind, answer) {
         (_, UiAnswer::Cancel) => Ok(Value::Null),
+        (PendingUiKind::Form, UiAnswer::Decline) if ui.declinable => Ok(json!("decline")),
+        (PendingUiKind::Form, UiAnswer::Decline) => Err(AnswerError::NotDeclinable),
         (PendingUiKind::Select, UiAnswer::Choice { index }) if !ui.multi => {
             Ok(json!(label(&ui.options, *index)?))
         }
@@ -133,8 +146,8 @@ pub fn value_for(ui: &PendingUi, answer: &UiAnswer) -> Result<Value, AnswerError
         (PendingUiKind::Confirm, UiAnswer::Confirm { yes }) => Ok(json!(yes)),
         (PendingUiKind::Input | PendingUiKind::Editor, UiAnswer::Text { text }) => Ok(json!(text)),
         (PendingUiKind::Ask, UiAnswer::Ask { answers }) => ask_value(ui, answers),
-        (PendingUiKind::Form, UiAnswer::Form { fields }) => {
-            form_value(&ui.form.as_ref().ok_or_else(wrong)?.fields, fields)
+        (PendingUiKind::Form, UiAnswer::Form { fields, cards }) => {
+            form_value(ui.form.as_ref().ok_or_else(wrong)?, fields, cards)
         }
         (PendingUiKind::Approve, UiAnswer::Approve { decision }) => {
             let approve = ui.approve.as_ref().ok_or_else(wrong)?;
@@ -196,12 +209,21 @@ fn ask_value(ui: &PendingUi, answers: &[AskAnswer]) -> Result<Value, AnswerError
     Ok(json!({"kind": "submit", "results": results}))
 }
 
-/// The extension's form answer: `{"fields":[…]}`, one `{"checked":[…],"other":…}` or
-/// `{"text":…}` per listed field. Only the shape is checked here; omp's own `fieldError`
-/// (required, pattern, number bounds) runs in the extension.
-fn form_value(fields: &[UiFormField], answers: &[FormAnswer]) -> Result<Value, AnswerError> {
+/// The extension's form answer: `{"fields":[…],"cards":[…]}`, one `{"checked":[…],"other":…}`
+/// or `{"text":…}` per listed field and one `true`/`false`/`null` per listed card. Only the shape
+/// is checked here; omp's own `fieldError` (required, pattern, number bounds) runs in the
+/// extension.
+fn form_value(
+    form: &UiForm,
+    answers: &[FormAnswer],
+    cards: &[Option<bool>],
+) -> Result<Value, AnswerError> {
+    let fields = &form.fields;
     if answers.len() != fields.len() {
         return Err(AnswerError::FieldCount(fields.len()));
+    }
+    if cards.len() != form.cards.len() {
+        return Err(AnswerError::CardCount(form.cards.len()));
     }
     let mut out = Vec::with_capacity(fields.len());
     for (i, (field, answer)) in fields.iter().zip(answers).enumerate() {
@@ -242,7 +264,7 @@ fn form_value(fields: &[UiFormField], answers: &[FormAnswer]) -> Result<Value, A
             _ => return Err(AnswerError::FieldKind(i)),
         }
     }
-    Ok(json!({"fields": out}))
+    Ok(json!({"fields": out, "cards": cards}))
 }
 
 #[cfg(test)]
@@ -275,6 +297,8 @@ mod tests {
             approve: None,
             form: None,
             timeout_ms: None,
+            internal: false,
+            declinable: false,
         }
     }
 
@@ -375,6 +399,7 @@ mod tests {
                     choice("extras", true, false),
                     text_field("retries"),
                 ],
+                cards: Vec::new(),
             }),
             ..ui(PendingUiKind::Form)
         }
@@ -570,6 +595,7 @@ mod tests {
             &form(),
             &UiAnswer::Form {
                 fields: vec![picked(&[1], None), picked(&[0, 1], None), typed("3")],
+                cards: Vec::new(),
             },
         );
         assert_eq!(
@@ -578,13 +604,14 @@ mod tests {
                 {"checked": [1], "other": null},
                 {"checked": [0, 1], "other": null},
                 {"text": "3"},
-            ]}))
+            ], "cards": []}))
         );
         // Nothing checked plus an own answer; omp's `fieldError` judges `required` and bounds.
         let v = value_for(
             &form(),
             &UiAnswer::Form {
                 fields: vec![picked(&[], Some("teal")), picked(&[], None), typed("99")],
+                cards: Vec::new(),
             },
         );
         assert_eq!(
@@ -593,13 +620,92 @@ mod tests {
                 {"checked": [], "other": "teal"},
                 {"checked": [], "other": null},
                 {"text": "99"},
-            ]}))
+            ], "cards": []}))
+        );
+    }
+
+    /// A `<booldeck>` form: two cards, no fields.
+    fn deck(declinable: bool) -> PendingUi {
+        let card = |name: &str| deck_core::ctl::UiFormCard {
+            name: name.to_owned(),
+            question: format!("{name}?"),
+            blocks: Vec::new(),
+            yes: "Fix".to_owned(),
+            no: "Ignore".to_owned(),
+        };
+        PendingUi {
+            form: Some(UiForm {
+                sections: Vec::new(),
+                fields: Vec::new(),
+                cards: vec![card("a"), card("b")],
+            }),
+            declinable,
+            ..ui(PendingUiKind::Form)
+        }
+    }
+
+    #[test]
+    fn a_deck_answers_one_verdict_per_card_and_skips_with_none() {
+        let answer = |cards: Vec<Option<bool>>| {
+            value_for(
+                &deck(false),
+                &UiAnswer::Form {
+                    fields: Vec::new(),
+                    cards,
+                },
+            )
+        };
+        assert_eq!(
+            answer(vec![Some(true), None]),
+            Ok(json!({"fields": [], "cards": [true, null]}))
+        );
+        assert_eq!(answer(vec![Some(false)]), Err(AnswerError::CardCount(2)));
+        assert_eq!(
+            answer(vec![None, None, Some(true)]),
+            Err(AnswerError::CardCount(2))
+        );
+        // Card answers never fit a form without cards.
+        assert_eq!(
+            value_for(
+                &form(),
+                &UiAnswer::Form {
+                    fields: vec![picked(&[0], None), picked(&[], None), typed("1")],
+                    cards: vec![Some(true)],
+                },
+            ),
+            Err(AnswerError::CardCount(0))
         );
     }
 
     #[test]
+    fn only_a_declinable_form_can_be_declined() {
+        assert_eq!(
+            value_for(&deck(true), &UiAnswer::Decline),
+            Ok(json!("decline"))
+        );
+        assert_eq!(
+            value_for(&deck(false), &UiAnswer::Decline),
+            Err(AnswerError::NotDeclinable)
+        );
+        assert_eq!(
+            value_for(&ui(PendingUiKind::Confirm), &UiAnswer::Decline),
+            Err(AnswerError::WrongKind("confirm"))
+        );
+        // A cancel stays a cancel; the extension hands omp its "cancel".
+        assert_eq!(value_for(&deck(true), &UiAnswer::Cancel), Ok(Value::Null));
+    }
+
+    #[test]
     fn a_form_refuses_answers_that_do_not_fit() {
-        let answer = |fields| value_for(&form(), &UiAnswer::Form { fields });
+        let answer = |fields| {
+            value_for(
+                &form(),
+                &UiAnswer::Form {
+                    fields,
+                    cards: Vec::new(),
+                },
+            )
+        };
         let ok = || vec![picked(&[0], None), picked(&[], None), typed("1")];
         let with = |i: usize, a: FormAnswer| {
             let mut fields = ok();
@@ -643,7 +749,13 @@ mod tests {
         );
         // A form answer fits only a form, and a form only a form answer (or cancel).
         assert_eq!(
-            value_for(&ask(), &UiAnswer::Form { fields: ok() }),
+            value_for(
+                &ask(),
+                &UiAnswer::Form {
+                    fields: ok(),
+                    cards: Vec::new()
+                }
+            ),
             Err(AnswerError::WrongKind("ask"))
         );
         assert_eq!(
@@ -654,7 +766,10 @@ mod tests {
         assert_eq!(
             value_for(
                 &ui(PendingUiKind::Form),
-                &UiAnswer::Form { fields: Vec::new() }
+                &UiAnswer::Form {
+                    fields: Vec::new(),
+                    cards: Vec::new()
+                }
             ),
             Err(AnswerError::WrongKind("form"))
         );

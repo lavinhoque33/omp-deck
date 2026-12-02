@@ -1076,6 +1076,11 @@ textarea.input {
   inset: auto 12px 12px;
   z-index: 3;
 }
+.term-note {
+  position: absolute;
+  inset: 12px 12px auto;
+  z-index: 3;
+}
 .keys {
   height: 43px;
   flex: none;

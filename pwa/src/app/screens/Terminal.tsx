@@ -1,7 +1,8 @@
 // A live session's terminal: xterm 6 as a renderer only (DOM renderer), fed by the view's
 // snapshot and output. Input comes from our own field and key bar, never from xterm, so terminal
 // queries are never answered; OSC 52 (clipboard) is swallowed, APC strings (omp's TSP frames)
-// are dropped before xterm. Observe/Input/Control modes; in
+// are dropped before xterm. A chat-view session draws only through TSP, so its screen stays
+// empty: a note says so (keys still reach omp). Observe/Input/Control modes; in
 // Control the phone owns the terminal size (`geometry_owned` falls back to Input).
 
 import { FitAddon } from '@xterm/addon-fit';
@@ -91,6 +92,8 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
   const [held, setHeld] = useState(false);
   /** The mode of the view attached now; null while (re)attaching (typing would be lost). */
   const [attached, setAttached] = useState<api.ViewMode | null>(null);
+  /** The attached view's session runs in the chat view (nothing is drawn on its terminal). */
+  const [chat, setChat] = useState(false);
   const [size, setSize] = useState<{ cols: number; rows: number } | null>(null);
   const [ctrl, setCtrl] = useState(false);
   const [line, setLine] = useState('');
@@ -182,6 +185,7 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
         }
         viewRef.current = view;
         setAttached(view.mode);
+        setChat(view.chat);
         if (view.mode === 'control') {
           const fit = fitRef.current;
           term.options.fontSize = 11;
@@ -304,6 +308,14 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
             <button type="button" className="button" disabled={live === null || !online} onClick={() => setAttachEpoch((n) => n + 1)}>
               Reattach
             </button>
+          </div>
+        )}
+        {chat && ended === null && live !== null && (
+          <div className="banner term-note">
+            <span className="grow">
+              This session is in chat view: omp draws it natively, so nothing shows here. Keys you send still reach omp. The
+              conversation shows the transcript and omp’s dialogs.
+            </span>
           </div>
         )}
         {live === null && (

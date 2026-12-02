@@ -127,6 +127,8 @@ function toolArgError(name: ToolName, args: Record<string, unknown>): string | u
   if (name === "answer_question") {
     if (typeof args.question !== "string" || args.question.length === 0 || Buffer.byteLength(args.question) > 32) return "question must contain 1 to 32 bytes";
     if (args.decision !== undefined && args.decision !== "once" && args.decision !== "deny") return "decision must be once or deny";
+    if (args.decline !== undefined && args.decline !== true) return "decline must be true";
+    if (args.cards !== undefined && (!Array.isArray(args.cards) || args.cards.length > 40 || !args.cards.every((c: unknown) => c === true || c === false || c === null))) return "cards must contain at most 40 entries of true, false or null";
     const error = bytes("choice", 16 * 1024) ?? bytes("text", 16 * 1024);
     if (error) return error;
     const choicesError = (choices: unknown, label: string): string | undefined => {
@@ -311,23 +313,26 @@ export default async function ompdeckCtl(api: any) {
     if (!formLib) log("html-form API unavailable");
     if (!AgentLifecycleManager || !AgentRegistry || typeof sessionFileBelongsToRoot !== "function") { log("internal API missing"); return; }
 
+    // omp's TUI controller: every dialog the TUI opens reaches one of its dialog methods, including the ones omp opens
+    // itself without `ctx.ui` (cfg:// approvals, tool feedback, plan-reserve confirm), and it binds the extension hooks.
+    // Older omp does not bundle this module, so the import must stay optional: version drift must not stop the
+    // extension loading.
+    let uiProto: any;
+    try {
+      uiProto = (await import("@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller")).ExtensionUiController?.prototype;
+    } catch (e) { log("ui controller unavailable: " + e); }
     // The extension UI can read text but cannot clear image attachments. Observe the TUI
-    // controller when it binds the hooks. Older omp does not bundle this module, so this
-    // import must stay optional: version drift must not stop the extension loading.
+    // controller when it binds the hooks.
     if (!G.__ompdeckComposers) {
-      try {
-        const { ExtensionUiController } = await import("@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller");
-        const proto = ExtensionUiController?.prototype;
-        const init = proto?.initHooksAndCustomTools;
-        if (typeof init === "function" && !G.__ompdeckComposers) {
-          const composers = new WeakMap<object, DraftComposer>();
-          proto.initHooksAndCustomTools = function (this: ComposerController, ...args: unknown[]) {
-            if (this.ctx?.session && this.ctx.composer) composers.set(this.ctx.session, this.ctx.composer);
-            return init.apply(this, args);
-          };
-          G.__ompdeckComposers = composers;
-        }
-      } catch (e) { log("composer access unavailable: " + e); }
+      const init = uiProto?.initHooksAndCustomTools;
+      if (typeof init === "function") {
+        const composers = new WeakMap<object, DraftComposer>();
+        uiProto.initHooksAndCustomTools = function (this: ComposerController, ...args: unknown[]) {
+          if (this.ctx?.session && this.ctx.composer) composers.set(this.ctx.session, this.ctx.composer);
+          return init.apply(this, args);
+        };
+        G.__ompdeckComposers = composers;
+      } else log("composer access unavailable");
     }
 
     const isMain = (ctx: any) => ctx?.agent?.kind === "main";
@@ -482,44 +487,44 @@ export default async function ompdeckCtl(api: any) {
         const definitions = {
           open_session: {
             label: "Open OmpDeck session", approval: "exec",
-            description: "Start a parallel omp session; returns a handle for session tools. cwd defaults to this directory; placement defaults to tab. worktree gives the child its own git worktree (branch/base optional); use one per parallel child. The result includes its worktree, branch and merge base. forward_questions defaults to true: child questions arrive as messages; answer with ompdeck_answer_question only when the user asked you to.",
+            description: "Start a separate interactive omp session in an OmpDeck tab (not a headless task subagent: it has its own tab, turns and dialogs, and the user can type into it). Returns a handle for ompdeck_send_prompt, ompdeck_wait_session, ompdeck_answer_question and ompdeck_finish_worktree. cwd defaults to this directory; placement defaults to tab. worktree gives the child its own git worktree (branch/base optional); use one per parallel child. The result includes its worktree, branch and merge base. forward_questions defaults to true: child dialogs arrive as messages; answer with ompdeck_answer_question only when the user asked you to.",
             parameters: Type.Object({ prompt: Type.Optional(Type.String({ description: "Initial prompt, at most 16 KiB." })), cwd: Type.Optional(Type.String({ description: "Absolute existing directory; defaults to this session's cwd. With worktree, must be inside a git repo with commits." })), model: Type.Optional(Type.String()), placement: Type.Optional(Type.Union([Type.Literal("tab"), Type.Literal("split_right"), Type.Literal("split_down")])), title: Type.Optional(Type.String({ description: "Session title, at most 80 characters." })), forward_questions: Type.Optional(Type.Boolean({ description: "default true: child questions are forwarded as messages; answer only when the user asked you to." })), worktree: Type.Optional(Type.Object({ branch: Type.Optional(Type.String({ maxLength: 200, description: "New branch, at most 200 characters; defaults to wt/<timestamp>." })), base: Type.Optional(Type.String({ maxLength: 200, description: "Base ref, at most 200 characters; defaults to the primary checkout's current branch, else HEAD." })) })) }),
           },
           notify: {
             label: "Notify OmpDeck user", approval: "read",
-            description: "Tell the user something needing attention outside the chat: finished long work, a blocker, or a decision needed. Returns Posted, or Agent notifications are turned off (not an error).",
+            description: "Post a notification to the user in OmpDeck's inbox (and as a desktop pop-up per the user's settings), not a chat message: finished long work, a blocker, or a decision needed. One-way: no reply comes back (to collect review comments use ompdeck_request_review). Rate-limited. Returns Posted, or Agent notifications are turned off (not an error).",
             parameters: Type.Object({ title: Type.String({ description: "Notification title, at most 120 characters." }), body: Type.Optional(Type.String({ description: "Additional context, at most 2 KiB." })), level: Type.Optional(Type.Union([Type.Literal("info"), Type.Literal("success"), Type.Literal("warning"), Type.Literal("error")])) }),
           },
           show_changes: {
             label: "Show OmpDeck changes", approval: "read",
-            description: "Open this session's Changes panel in OmpDeck, optionally selecting a repo-relative path. Returns Opened the Changes panel (N changed files).",
+            description: "Open this session's Changes panel in OmpDeck, optionally selecting a repo-relative path. Does not wait for the user (to collect comments use ompdeck_request_review). Returns Opened the Changes panel (N changed files).",
             parameters: Type.Object({ path: Type.Optional(Type.String({ description: "Repository-relative file to select." })) }),
           },
           request_review: {
             label: "Request OmpDeck review", approval: "read",
-            description: "Ask the user to review changes in OmpDeck and wait for their comments. Provide an optional summary (at most 4 KiB) and up to 50 paths to highlight. Returns review comments, The user had no comments, or The user dismissed the review request. Stop cancels the request.",
+            description: "Ask the user to review changes in OmpDeck's Changes panel (opened for them) and wait for their comments. Provide an optional summary (at most 4 KiB) and up to 50 paths to highlight. Returns review comments, The user had no comments, or The user dismissed the review request. Stop cancels the request.",
             parameters: Type.Object({ summary: Type.Optional(Type.String({ description: "What to review, at most 4 KiB." })), paths: Type.Optional(Type.Array(Type.String(), { description: "At most 50 paths to highlight." })) }),
           },
           sessions: {
             label: "List OmpDeck sessions", approval: "read",
-            description: "Check up to 30 OmpDeck sessions: each row has a stable ref for ompdeck_watch_session or ompdeck_message_session, title, directory, busy/idle/needs attention/exited status, model, open-tab state and last reply (up to 300 characters). Rows identify sessions you opened; their handles work with child-session tools.",
+            description: "List up to 30 OmpDeck sessions (its tabs and session history; not omp's agent://peers list, whose PIDs do not work with OmpDeck tools). Each row has a ref for ompdeck_watch_session and ompdeck_message_session, title, directory, busy/idle/needs attention/exited status, model, open-tab state, progress and last reply (up to 300 characters). Rows of sessions you opened also carry their handle for the child-session tools.",
             parameters: Type.Object({}),
           },
           send_prompt: {
             label: "Send prompt to OmpDeck session", approval: "exec",
-            description: "Send a prompt to a session you opened with ompdeck_open_session (by its handle). mode send needs the session idle; follow_up queues after the current turn; steer interrupts it.",
-            parameters: Type.Object({ session: Type.String({ description: "Handle of a session you opened with ompdeck_open_session; at most 32 bytes." }), prompt: Type.String({ description: "Prompt text, 1 to 16 KiB." }), mode: Type.Optional(Type.Union([Type.Literal("send"), Type.Literal("follow_up"), Type.Literal("steer")])) }),
+            description: "Give a session you opened a new prompt, as if the user typed it into its composer. mode send needs the session idle; follow_up queues after the current turn; steer interrupts it. Refused while the user has a draft in its composer or it waits on a dialog. The prompt becomes what ompdeck_wait_session waits for. To pass information without prompting, use ompdeck_message_session where available; to answer its dialog, ompdeck_answer_question.",
+            parameters: Type.Object({ session: Type.String({ description: "Handle from ompdeck_open_session or ompdeck_fan_out, or the session's ref from ompdeck_sessions; at most 32 bytes." }), prompt: Type.String({ description: "Prompt text, 1 to 16 KiB." }), mode: Type.Optional(Type.Union([Type.Literal("send"), Type.Literal("follow_up"), Type.Literal("steer")])) }),
           },
           wait_session: {
             label: "Wait for OmpDeck session", approval: "read",
-            description: "Wait until a session you opened finishes the turn of the last prompt you gave it (default 600 s, max 3600) and return its final reply. Returns early if it needs the user's attention or exits. background: true returns immediately and the result arrives later as a message; you can keep working. Background waits have no timeout by default, or an explicit timeout of up to 86400 seconds.",
-            parameters: Type.Object({ session: Type.String({ description: "Handle of a session you opened with ompdeck_open_session; at most 32 bytes." }), timeout_seconds: Type.Optional(Type.Integer({ description: "Wait timeout in seconds: 1 to 3600 normally (default 600), or 1 to 86400 with background true (no default timeout)." })), background: Type.Optional(Type.Boolean({ description: "Return immediately and receive the result later as a message; default false." })) }),
+            description: "Wait until a session you opened finishes the turn of the last prompt you gave it (with ompdeck_open_session, ompdeck_fan_out or ompdeck_send_prompt; messages and reports do not change it) and return its final reply (default 600 s, max 3600). Returns early if it needs the user's attention or exits; a blocking wait returns a forwarded question the session waits on, a background wait keeps waiting (the question arrives as its own message). background: true returns immediately and the result arrives later as a message; you can keep working. Background waits have no timeout by default, or an explicit timeout of up to 86400 seconds. To follow any other session, use ompdeck_watch_session.",
+            parameters: Type.Object({ session: Type.String({ description: "Handle from ompdeck_open_session or ompdeck_fan_out, or the session's ref from ompdeck_sessions; at most 32 bytes." }), timeout_seconds: Type.Optional(Type.Integer({ description: "Wait timeout in seconds: 1 to 3600 normally (default 600), or 1 to 86400 with background true (no default timeout)." })), background: Type.Optional(Type.Boolean({ description: "Return immediately and receive the result later as a message; default false." })) }),
           },
           answer_question: {
             label: "Answer OmpDeck child question", approval: "exec",
-            description: "Answer a forwarded question from a session you opened, only when the user asked you to answer that session's questions. Use the question id from its message. For select use choice, or choices for multi-select; for confirm use yes; for input/editor use text; for ask/form use fields in the listed order (choice fields use choices, text fields use text; other text is allowed only where the field permits it); for approval use decision once or deny, never session or always grants. Options may be named by label (trimmed, case-insensitive) or listed 1-based number. The user can also answer in that session; the first answer wins.",
+            description: "Answer a dialog of a session you opened (forwarded to you as a message with a question id), only when the user asked you to answer that session's questions. For select use choice, or choices for multi-select; for confirm use yes; for input/editor use text; for ask use fields in the listed order; for form use fields in the listed order and, for its swipe cards, cards (true, false or null to skip, per listed card); choice fields use choices, text fields use text; other text is allowed only where the field permits it; decline: true refuses a form marked declinable; for approval use decision once or deny, never session or always grants. Options may be named by label (trimmed, case-insensitive) or listed 1-based number. A prompt or message is not an answer. The user can also answer in that session; the first answer wins.",
             parameters: Type.Object({
-              session: Type.String({ description: "Session handle returned by ompdeck_open_session; 1 to 32 bytes." }),
+              session: Type.String({ description: "Handle from ompdeck_open_session or ompdeck_fan_out, or the session's ref from ompdeck_sessions; 1 to 32 bytes." }),
               question: Type.String({ description: "Question id from the forwarded message; 1 to 32 bytes." }),
               choice: Type.Optional(Type.String({ description: "Single-select option label or listed 1-based number; at most 16 KiB." })),
               choices: Type.Optional(Type.Array(Type.String(), { description: "Multi-select option labels or listed 1-based numbers; at most 40 choices, each at most 16 KiB." })),
@@ -530,21 +535,23 @@ export default async function ompdeckCtl(api: any) {
                 choices: Type.Optional(Type.Array(Type.String(), { description: "Choice-field option labels or listed 1-based numbers; at most 40 choices, each at most 16 KiB." })),
                 text: Type.Optional(Type.String({ description: "Text-field answer or permitted other text; at most 16 KiB." })),
               }), { description: "Ask/form answers in listed field order; at most 40 fields." })),
+              cards: Type.Optional(Type.Array(Type.Union([Type.Boolean(), Type.Null()]), { description: "Form swipe-card answers in listed card order: true (its yes side), false (its no side) or null (skip); at most 40." })),
+              decline: Type.Optional(Type.Literal(true, { description: "Refuse a form marked declinable instead of answering it." })),
             }),
           },
           finish_worktree: {
             label: "Finish OmpDeck worktree", approval: "exec",
-            description: "Ask a session you opened to commit and merge its worktree, following the project's rules. Returns once Finish starts; the outcome arrives as a message. OmpDeck removes the worktree only once it is clean and merged.",
-            parameters: Type.Object({ session: Type.String({ description: "Child session handle returned by ompdeck_open_session; 1 to 32 bytes." }) }),
+            description: "Start OmpDeck's Finish for a worktree session you opened: it is asked to commit and merge following the project's rules, through OmpDeck's per-repository merge queue. Returns once Finish starts; the outcome arrives as a message. OmpDeck removes the worktree only once it is clean and merged. Asking it to merge with ompdeck_send_prompt does none of this.",
+            parameters: Type.Object({ session: Type.String({ description: "Handle from ompdeck_open_session or ompdeck_fan_out, or the session's ref from ompdeck_sessions; 1 to 32 bytes." }) }),
           },
           report: {
             label: "Report to OmpDeck parent", approval: "read",
-            description: "Report progress, a blocker or completion to the session that opened this one. kind defaults to progress; reports do not end waits. Send only when something changes (rate-limited). Returns Reported to <opener title>.",
+            description: "Report progress, a blocker or completion to the session that opened this one (no ref needed): it reaches the opener as a message and shows in OmpDeck's Orchestration view. kind defaults to progress. A report never ends the opener's ompdeck_wait_session; that ends with your turn. Send only when something changes (rate-limited). Returns Reported to <opener title>.",
             parameters: Type.Object({ text: Type.String({ description: "Report text, 1 byte to 4 KiB." }), kind: Type.Optional(Type.Union([Type.Literal("progress"), Type.Literal("blocked"), Type.Literal("done")])) }),
           },
           fan_out: {
             label: "Fan out OmpDeck sessions", approval: "exec",
-            description: "Open up to 8 parallel sessions in one call, each in its own worktree by default. Returns handles; their combined result arrives as one message when all have finished. forward_questions defaults to true; timeout_seconds optionally limits each child's initial turn to one day.",
+            description: "Open up to 8 parallel interactive sessions in one call (each like ompdeck_open_session in a tab), each in its own worktree by default. Returns handles for the child-session tools; one combined result message arrives when every child has finished its first turn (for later prompts use ompdeck_wait_session). forward_questions defaults to true; timeout_seconds optionally limits each child's initial turn to one day.",
             parameters: Type.Object({
               tasks: Type.Array(Type.Object({
                 prompt: Type.String({ description: "Task prompt, 1 byte to 16 KiB." }),
@@ -561,7 +568,7 @@ export default async function ompdeckCtl(api: any) {
           },
           watch_session: {
             label: "Watch OmpDeck session", approval: "read",
-            description: "Read-only watch of any session by its ref from ompdeck_sessions, not just sessions you opened. If busy, wait for its current turn to end; if idle, return its last reply immediately. next: true waits for the next turn to start and end. Returns early on attention, exit or timeout. background: true returns immediately and delivers the result later as a message.",
+            description: "Read-only watch of any OmpDeck session by its ref from ompdeck_sessions, not just sessions you opened. If busy, wait for its current turn to end; if idle, return its last reply immediately. next: true waits for the next turn to start and end. Returns early on attention (it cannot answer that session's dialogs), exit or timeout. background: true returns immediately and delivers the result later as a message. For a session you prompted, ompdeck_wait_session follows your own prompt.",
             parameters: Type.Object({
               session: Type.String({ description: "Any session's ref from ompdeck_sessions (last 8 hex digits), full session id, or unique id prefix of at least 8 hex digits." }),
               next: Type.Optional(Type.Boolean({ description: "Wait for the next turn to start and end; default false." })),
@@ -571,7 +578,7 @@ export default async function ompdeckCtl(api: any) {
           },
           message_session: {
             label: "Message OmpDeck session", approval: "exec",
-            description: "Send a message to another running session by its ref from ompdeck_sessions. By default this wakes its agent to act on the message; it can reply with ompdeck_message_session to your ref. wake: false delivers without starting a turn. Never changes the target's composer draft.",
+            description: "Send a message to another running OmpDeck session by its ref from ompdeck_sessions (sessions you opened included). It reaches that session's agent as a message from you, not as a user prompt: by default it wakes the agent (starts a turn when idle, arrives during the current one when busy); wake: false delivers it with its next turn without starting one. It does not change what ompdeck_wait_session waits for and never touches the target's composer draft. A reply, if any, arrives as a message to your ref. Not omp's agent:// messaging (refs are not PIDs). To give a session you opened a new task, use ompdeck_send_prompt.",
             parameters: Type.Object({
               session: Type.String({ description: "Target session's ref from ompdeck_sessions (last 8 hex digits), full session id, or unique id prefix of at least 8 hex digits." }),
               text: Type.String({ description: "Message text, 1 byte to 8 KiB." }),
@@ -769,16 +776,20 @@ export default async function ompdeckCtl(api: any) {
       const schedule = () => { if (pending) return; pending = setTimeout(() => { pending = undefined; push(snapshot()); }, 50); };
 
       // ---- structured UI requests: omp's dialogs (ask, approvals, select/confirm/input/editor, formDialog) raced against a remote answer ----
-      // `ctx.ui` is one object shared by the TUI and the tools, so wrapping its members in place sees every request. The original (TUI) call
-      // and the remote answer race; the loser is aborted through the merged signal, so a phone answer closes the TUI dialog.
-      // Internal omp API: a member that is not a function is skipped and `uiHook` stays false (the gateway then lists no requests).
-      // `formDialog` (omp >= 18.18, the html `ask`) is optional: when absent it is neither wrapped nor counted.
+      // `ctx.ui` is one object shared by the TUI and the tools, so wrapping its members in place sees every request an extension or tool
+      // makes. omp also opens dialogs of its own straight on the TUI controller (cfg:// approvals, tool feedback, plan-reserve confirm), so
+      // the controller's dialog methods are wrapped too (`wrapController`). The original (TUI) call and the remote answer race; the loser is
+      // aborted through the merged signal, so a phone answer closes the TUI dialog.
+      // Internal omp API: a `ctx.ui` member that is not a function is skipped and `uiHook` stays false (the gateway then lists no requests).
+      // `formDialog` (omp >= 18.18, the html `ask`) is optional: when absent it is neither wrapped nor counted. So is
+      // `declinableFormDialog` (omp >= 19.4.1, MCP elicitations): a form that can also be refused (`"decline"`).
       type PendingEntry = { summary: any; resolve: (v: any) => void; form?: any };
-      const uiState = (G.__ompdeckUi ??= { pending: new Map<number, PendingEntry>(), seq: 0, hook: false, dialogs: 0, parkHooks: new WeakSet<object>(), onChange: () => {} });
+      const uiState = (G.__ompdeckUi ??= { pending: new Map<number, PendingEntry>(), seq: 0, hook: false, dialogs: 0, nesting: 0, parkHooks: new WeakSet<object>(), onChange: () => {} });
       const pendingUi: Map<number, PendingEntry> = uiState.pending;
       uiState.onChange = schedule;
       // formDialog(html, opts): the parsed form stays with the entry (option values and validation never leave the extension).
-      const FORM_CAPS = { sections: 20, blocks: 60, fields: 40, options: 100, items: 50, rows: 50, cols: 10 };
+      // A `<booldeck>` form (omp >= 19.4) lists its yes/no cards too; omp draws such a form as a deck of only its cards.
+      const FORM_CAPS = { sections: 20, blocks: 60, fields: 40, cards: 40, options: 100, items: 50, rows: 50, cols: 10 };
       const summarizeForm = (a: any[]): { summary: any; form: any } => {
         if (!formLib) throw new Error("html-form API unavailable");
         if (typeof a[0] !== "string") throw new Error("formDialog html is not a string");
@@ -796,6 +807,7 @@ export default async function ompdeckCtl(api: any) {
             case "pre": return { kind: "pre", text: str(b.text) ?? "" };
             case "table": return { kind: "table", rows: b.rows.slice(0, FORM_CAPS.rows).map((r: any) => r.slice(0, FORM_CAPS.cols).map(spans)), headerRows: b.headerRows };
             case "image": case "svg": return { kind: "image", alt: str(b.alt) ?? "" };
+            case "mermaid": return { kind: "pre", text: str(b.source) ?? "" };
             case "field": return index.has(b.field) ? { kind: "field", field: index.get(b.field) } : undefined;
             default: return undefined;
           }
@@ -812,12 +824,20 @@ export default async function ompdeckCtl(api: any) {
         const sections = form.sections.slice(0, FORM_CAPS.sections).map((s: any) => ({
           title: spans(s.title), blocks: s.blocks.slice(0, FORM_CAPS.blocks).map(block).filter((b: any) => b),
         }));
-        return { summary: { kind: "form", title: "Ask", timeoutMs, form: { sections, fields: fields.map(field) } }, form };
+        const cardQuestion = typeof formLib.cardQuestion === "function" ? formLib.cardQuestion : () => "";
+        const cards = (Array.isArray(form.cards) ? form.cards : []).slice(0, FORM_CAPS.cards).map((c: any) => ({
+          name: str(c.name) ?? "", question: str(cardQuestion(c)) ?? "", yes: str(c.yes) ?? "Yes", no: str(c.no) ?? "No",
+          blocks: (Array.isArray(c.blocks) ? c.blocks : []).slice(0, FORM_CAPS.blocks).map(block).filter((b: any) => b),
+        }));
+        return { summary: { kind: "form", title: "Ask", timeoutMs, form: { sections, fields: fields.map(field), cards } }, form };
       };
-      // A phone answer `{fields:[{checked,other}|{text}]}` -> omp's `{data}`, validated with omp's own `fieldError`.
-      const formAnswer = (form: any, listed: number, value: any): { ok: true; value: any } | { ok: false; error: string } => {
+      // A phone answer `{fields:[{checked,other}|{text}], cards:[true|false|null]}` -> omp's `{data}`, validated with omp's own
+      // `fieldError`. A card answers `true` (its yes side) or `false`; `null` skips it (omp then submits nothing for it).
+      const formAnswer = (form: any, listed: number, listedCards: number, value: any): { ok: true; value: any } | { ok: false; error: string } => {
         const bad = { ok: false as const, error: "bad form answer" };
         if (!formLib || !Array.isArray(value?.fields) || value.fields.length !== listed) return bad;
+        const verdicts = value.cards ?? [];
+        if (!Array.isArray(verdicts) || verdicts.length !== listedCards || !verdicts.every((v: any) => v === true || v === false || v === null)) return bad;
         const questions: Map<any, string> = formLib.fieldQuestions(form);
         const data: Record<string, any> = formLib.defaultFormData(form);
         for (let i = 0; i < listed; i++) {
@@ -833,6 +853,10 @@ export default async function ompdeckCtl(api: any) {
           }
           if (!f.name) continue;
           if (v === undefined) delete data[f.name]; else data[f.name] = v;
+        }
+        for (let i = 0; i < listedCards; i++) {
+          const name = form.cards[i]?.name;
+          if (name && verdicts[i] !== null) data[name] = verdicts[i];
         }
         for (const f of form.fields) {
           if (!f.name) continue;
@@ -875,8 +899,58 @@ export default async function ompdeckCtl(api: any) {
           }
         }
       };
+      // One dialog: listed in `pendingUi` until the TUI or the remote answer settles it. `kind` names the `ctx.ui` member
+      // (`summarize`), `at` the argument index of its options (the abort signal goes there). `internal`: omp opened it on the
+      // controller itself, not through `ctx.ui` (the gateway never forwards those to an orchestrating agent).
+      const hookDialog = (self: any, orig: (...a: any[]) => any, kind: string, at: number, args: any[], internal: boolean): Promise<any> => {
+        const id = ++uiState.seq, ac = new AbortController();
+        const call = args.slice();
+        while (call.length <= at) call.push(undefined);
+        const o = { ...(call[at] ?? {}) };
+        o.signal = o.signal ? AbortSignal.any([o.signal, ac.signal]) : ac.signal;
+        call[at] = o;
+        const { promise: remoteP, resolve: remote } = Promise.withResolvers<any>();
+        try {
+          const flag = { ...(internal ? { internal: true } : {}), ...(kind === "declinableFormDialog" ? { declinable: true } : {}) };
+          if (kind === "formDialog" || kind === "declinableFormDialog") { const f = summarizeForm(args); pendingUi.set(id, { summary: { id, ...f.summary, ...flag }, resolve: remote, form: f.form }); }
+          else pendingUi.set(id, { summary: { id, ...summarize(kind, args), ...flag }, resolve: remote });
+        } catch (e) { log("ui summarize failed: " + e); }
+        uiState.onChange();
+        uiState.dialogs++;
+        // A `ctx.ui` member reaches the controller method it delegates to (and `showHookConfirm` reaches `showHookSelector`)
+        // synchronously inside this call: `nesting` keeps those wrappers from listing the same dialog twice.
+        let local: Promise<any>;
+        uiState.nesting++;
+        try { local = Promise.resolve(orig.apply(self, call)); } catch (e) { local = Promise.reject(e); } finally { uiState.nesting--; }
+        return Promise.race([local, remoteP]).finally(() => {
+          uiState.dialogs--;
+          pendingUi.delete(id); ac.abort(); uiState.onChange();
+        });
+      };
+      // The TUI controller's dialog methods: [method, `summarize` kind, options index]. `showHookSelector` also serves
+      // `showCollabAwareSelector` (ctx.ui `select`); `showAskDialog`/`showFormDialog`/`showDeclinableFormDialog`/
+      // `showCollabAwareApproval` back `askDialog`/`formDialog`/`declinableFormDialog`/`approve`. Wrapped once per process on
+      // the prototype; a missing method is logged and skipped (`ctx.ui` keeps its own hook).
+      const CONTROLLER_DIALOGS: [string, string, number][] = [
+        ["showHookSelector", "select", 2], ["showHookConfirm", "confirm", 2], ["showHookInput", "input", 2], ["showHookEditor", "editor", 2],
+        ["showAskDialog", "askDialog", 1], ["showCollabAwareApproval", "approve", 1], ["showFormDialog", "formDialog", 1],
+        ["showDeclinableFormDialog", "declinableFormDialog", 1],
+      ];
+      const MARK = Symbol.for("ompdeck.wrapped");
+      const wrapController = () => {
+        if (!uiProto || Object.hasOwn(uiProto, MARK)) return;
+        uiProto[MARK] = true;
+        for (const [m, kind, at] of CONTROLLER_DIALOGS) {
+          const orig = uiProto[m];
+          if (typeof orig !== "function") { log(`controller ${m} is not a function: not hooked`); continue; }
+          uiProto[m] = function (this: any, ...args: any[]) {
+            return uiState.nesting > 0 ? orig.apply(this, args) : hookDialog(this, orig, kind, at, args, true);
+          };
+        }
+      };
       const wrapUi = (view: any) => {
         if (!view || typeof view !== "object") return;
+        wrapController();
         // omp >= 19.3 hands each extension its own view `Object.create(hostUi, { setWidget })`: a member set on the view only
         // shadows the extension's own calls, and the dialogs tools open (ask, approvals) would bypass the hook. Wrap the
         // object that owns the dialog members (through omp's user-wait proxy, which writes to and reads from its target at
@@ -885,36 +959,17 @@ export default async function ompdeckCtl(api: any) {
         for (let t = view; t && t !== Object.prototype; t = Object.getPrototypeOf(t)) {
           if (Object.hasOwn(t, "select")) { ui = t; break; }
         }
-        const MARK = Symbol.for("ompdeck.wrapped");
         if (ui[MARK]) { if (uiState.hook) uiState.parkHooks.add(view); return; } // wrapped by an earlier start() of this process; its closures share `uiState`
         ui[MARK] = true;
         const sigAt: Record<string, number> = { select: 2, confirm: 2, input: 2, editor: 2, askDialog: 1, approve: 1 };
         let wrapped = 0;
         const members = Object.entries(sigAt);
-        if (typeof ui.formDialog === "function") members.push(["formDialog", 1]); // optional: never counted in `wrapped`
+        for (const m of ["formDialog", "declinableFormDialog"]) if (typeof ui[m] === "function") members.push([m, 1]); // optional: never counted in `wrapped`
         for (const [m, at] of members) {
           const orig = ui[m];
           if (typeof orig !== "function") { log(`ui.${m} is not a function: not hooked`); continue; }
-          ui[m] = (...args: any[]) => {
-            const id = ++uiState.seq, ac = new AbortController();
-            const call = args.slice();
-            while (call.length <= at) call.push(undefined);
-            const o = { ...(call[at] ?? {}) };
-            o.signal = o.signal ? AbortSignal.any([o.signal, ac.signal]) : ac.signal;
-            call[at] = o;
-            const { promise: remoteP, resolve: remote } = Promise.withResolvers<any>();
-            try {
-              if (m === "formDialog") { const f = summarizeForm(args); pendingUi.set(id, { summary: { id, ...f.summary }, resolve: remote, form: f.form }); }
-              else pendingUi.set(id, { summary: { id, ...summarize(m, args) }, resolve: remote });
-            } catch (e) { log("ui summarize failed: " + e); }
-            uiState.onChange();
-            uiState.dialogs++;
-            return Promise.race([(async () => orig.apply(ui, call))(), remoteP]).finally(() => {
-              uiState.dialogs--;
-              pendingUi.delete(id); ac.abort(); uiState.onChange();
-            });
-          };
-          if (m !== "formDialog") wrapped++;
+          ui[m] = (...args: any[]) => hookDialog(ui, orig, m, at, args, false);
+          if (m in sigAt) wrapped++;
         }
         // A partial wrap would hide the requests of the skipped members, so only a complete one reports a hook.
         uiState.hook = wrapped === Object.keys(sigAt).length;
@@ -1410,8 +1465,13 @@ export default async function ompdeckCtl(api: any) {
           if (typeof cmd.pid === "number" && cmd.pid !== process.pid) return { ok: false, error: "no such request" };
           const p = pendingUi.get(Number(cmd.id));
           if (!p) return { ok: false, error: "no such request" };
+          if (p.summary.declinable && (cmd.value === null || cmd.value === undefined || cmd.value === "decline")) {
+            p.resolve(cmd.value === "decline" ? "decline" : "cancel"); // omp's ExtensionFormDismissal
+            return { ok: true };
+          }
+          if (cmd.value === "decline") return { ok: false, error: "this form cannot be declined" };
           if (p.form && cmd.value !== null && cmd.value !== undefined) {
-            const r = formAnswer(p.form, p.summary.form.fields.length, cmd.value);
+            const r = formAnswer(p.form, p.summary.form.fields.length, p.summary.form.cards.length, cmd.value);
             if (!r.ok) return { ok: false, error: r.error }; // stays pending: the phone corrects and resubmits
             p.resolve(r.value);
             return { ok: true };

@@ -25,7 +25,13 @@ import type { Dialer, Link, LinkClose, PairingResult, PairingStage } from './lin
 import { decideRetry, type Stop } from './retry.ts';
 
 /** Optional features this app announces in `DeviceHello.features`. */
-export const DEVICE_FEATURES: readonly string[] = [api.FEATURE_S4, api.FEATURE_FORM, api.FEATURE_PROGRESS, api.FEATURE_TREE_NAV];
+export const DEVICE_FEATURES: readonly string[] = [
+  api.FEATURE_S4,
+  api.FEATURE_FORM,
+  api.FEATURE_PROGRESS,
+  api.FEATURE_TREE_NAV,
+  api.FEATURE_FORM_CARDS,
+];
 
 /** Feeds of protocol v1; every other feed needs a gateway announcing `s4`. */
 const V1_FEEDS: Partial<Record<api.Feed['feed'], true>> = {
@@ -88,6 +94,14 @@ export function isS4Op(op: api.Op): boolean {
 /** Whether the gateway behind `welcome` speaks slice 4. */
 export function hasS4(welcome: api.Welcome | null): boolean {
   return welcome !== null && welcome.features.includes(api.FEATURE_S4);
+}
+
+function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
+  if (!hasS4(welcome) && isS4Op(op)) return false;
+  if (op.op === 'answer_ui' && (op.value.type === 'decline' || (op.value.type === 'form' && (op.value.cards?.length ?? 0) > 0))) {
+    return welcome?.features.includes(api.FEATURE_FORM) === true && welcome.features.includes(api.FEATURE_FORM_CARDS);
+  }
+  return true;
 }
 
 /** Shown where a slice-4 surface meets an older desktop. */
@@ -391,6 +405,8 @@ export interface ViewSink {
 export interface TermView {
   readonly view: number;
   readonly mode: api.ViewMode;
+  /** A chat-view session: omp draws through TSP, so the terminal screen stays empty (input still reaches omp). */
+  readonly chat: boolean;
   /** Types bytes (Ctrl+C sets the `INPUT` flag); false when offline or the view ended. */
   input(bytes: Uint8Array<ArrayBuffer>, ctrlC: boolean): boolean;
   /** Control views only. */
@@ -539,7 +555,7 @@ export class Client {
   /** Whether `op` may be sent now: online and permitted (every mutation is disabled offline). */
   canSend(op: api.Op): boolean {
     const welcome = this.#state.welcome;
-    return this.online && welcome !== null && api.opAllowed(op, welcome.permissions) && (hasS4(welcome) || !isS4Op(op));
+    return this.online && welcome !== null && api.opAllowed(op, welcome.permissions) && supportsOp(welcome, op);
   }
 
   /** Journaled requests still waiting for their final outcome. */
@@ -1086,7 +1102,7 @@ export class Client {
     if (welcome !== null && !api.opAllowed(op, welcome.permissions)) {
       throw new ClientError('not_allowed', `This phone lacks the ${api.opClass(op)} permission.`);
     }
-    if (!hasS4(welcome) && isS4Op(op)) throw new ClientError('unsupported', NEEDS_S4);
+    if (!supportsOp(welcome, op)) throw new ClientError('unsupported', NEEDS_S4);
     if (this.#waiters.size >= (welcome?.limits.max_inflight ?? api.MAX_INFLIGHT)) {
       throw new ClientError('busy', 'Too many requests at once; wait a moment.');
     }
@@ -1366,6 +1382,7 @@ export class Client {
     return {
       view,
       mode: resp.mode,
+      chat: resp.chat === true,
       input: (bytes, ctrlC) => {
         if (!this.online || !this.#views.has(view) || entry.mode === 'observe') return false;
         if (bytes.length === 0 && !ctrlC) return true;

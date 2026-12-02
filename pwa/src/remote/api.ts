@@ -5,8 +5,9 @@
 // struct variants only; `None` is `null` except for fields added to existing types under the
 // v1 freeze rules. Those fields may be absent on the wire and are optional here. A device uses
 // slice-4 ops and feeds only when `Welcome.features` lists {@link FEATURE_S4}; it gets `form`
-// requests only after announcing {@link FEATURE_FORM}. Send `tree.at_leaf` only when the gateway
-// lists {@link FEATURE_TREE_NAV}; a device gets `moved` outcomes only after announcing it.
+// requests only after announcing {@link FEATURE_FORM}. Card forms and Decline also require
+// {@link FEATURE_FORM_CARDS}. Send `tree.at_leaf` only when the gateway lists
+// {@link FEATURE_TREE_NAV}; a device gets `moved` outcomes only after announcing it.
 //
 // Gateway → device JSON (`Welcome`, `Reply`, `Event`, `TermEnd`) is validated at runtime:
 // unknown fields are ignored, wrong types and unknown variants refused, except that an unknown
@@ -60,6 +61,8 @@ export const MAX_DIFF_TEXT = 768 * 1024;
 export const FEATURE_S4 = 's4';
 /** omp 18.18's HTML-form `ask` (`UiKind` `form`): listed to a device that announced it. */
 export const FEATURE_FORM = 'form';
+/** Yes/no form cards and declinable forms, in addition to {@link FEATURE_FORM}. */
+export const FEATURE_FORM_CARDS = 'form_cards';
 /** Live todo phases and goal state, sent only after the device announces this feature. */
 export const FEATURE_PROGRESS = 'progress';
 /** Tree paging around the active leaf and structured `navigate` outcomes. */
@@ -109,9 +112,11 @@ export const MAX_UI_TEXT = 4 * 1024;
 export const MAX_UI_OPTIONS = 50;
 /** `UiFormView.fields` at most. */
 export const MAX_FORM_FIELDS = 40;
+/** `UiFormView.cards` at most. */
+export const MAX_FORM_CARDS = 40;
 /** `UiFormView.sections` at most. */
 export const MAX_FORM_SECTIONS = 20;
-/** Blocks of one form section at most. */
+/** Blocks of one form section or card at most. */
 export const MAX_FORM_BLOCKS = 60;
 /** Spans of one span list of a form at most. */
 export const MAX_FORM_SPANS = 64;
@@ -231,8 +236,9 @@ export type UiAnswer =
   | { type: 'text'; text: string }
   | { type: 'confirm'; yes: boolean }
   | { type: 'ask'; answers: UiAskAnswer[] }
-  | { type: 'form'; fields: UiFormAnswer[] }
+  | { type: 'form'; fields: UiFormAnswer[]; cards?: (boolean | null)[] }
   | { type: 'approve'; decision: ApproveDecision }
+  | { type: 'decline' }
   | { type: 'cancel' };
 
 /** Any JSON value (Rust `serde_json::Value`). */
@@ -820,10 +826,20 @@ export type UiFormFieldView =
       rows: number;
     };
 
+/** One yes/no card. `blocks` holds its context, never a field reference. */
+export interface UiFormCardView {
+  name: string;
+  question: string;
+  blocks: Exclude<UiFormBlock, { kind: 'field' }>[];
+  yes: string;
+  no: string;
+}
+
 /** omp's parsed HTML form of a `form` request. */
 export interface UiFormView {
   sections: UiFormSectionView[];
   fields: UiFormFieldView[];
+  cards?: UiFormCardView[];
 }
 
 export interface UiOption {
@@ -869,6 +885,8 @@ export interface UiRequestView {
   approve: ApproveView | null;
   /** Kind `form` only (absent otherwise). */
   form?: UiFormView;
+  /** A form with a separate Decline action. */
+  declinable?: boolean;
 }
 
 /** Tag `type`. */
@@ -1484,7 +1502,8 @@ export type Resp =
   | { type: 'outcome'; outcome: OutcomeView }
   | { type: 'models'; models: Model[]; truncated: boolean; favorites?: string[]; provider?: string | null }
   | { type: 'diff'; diff: Diff }
-  | { type: 'attached'; view: number; mode: ViewMode }
+  /** `chat` (absent when false): a chat-view session; omp draws through TSP, its terminal screen stays empty. */
+  | { type: 'attached'; view: number; mode: ViewMode; chat?: boolean }
   // slice 4
   | { type: 'text'; text: string; truncated: boolean }
   | { type: 'download'; download: string; name: string; mime: string; size: number }
@@ -1769,20 +1788,18 @@ const imageRef = struct<ImageRef>({ blob: str, mime: str, bytes: u64 });
 const uiOption = struct<UiOption>({ label: str, description: nullable(str) });
 const uiSpan = struct<UiSpan>({ text: str, style: nullable(oneOf<SpanStyle>(['code', 'strong', 'em'])) });
 const uiSpans = list(uiSpan);
+const uiFormContent = {
+  text: { spans: uiSpans, heading: bool },
+  list: { items: list(uiSpans), ordered: bool },
+  pre: { text: str },
+  table: { rows: list(list(uiSpans)), header_rows: u32 },
+  image: { alt: str },
+};
 const uiFormView = struct<UiFormView>({
   sections: list(
     struct<UiFormSectionView>({
       title: uiSpans,
-      blocks: list(
-        tagged<UiFormBlock, 'kind'>('kind', {
-          text: { spans: uiSpans, heading: bool },
-          list: { items: list(uiSpans), ordered: bool },
-          pre: { text: str },
-          table: { rows: list(list(uiSpans)), header_rows: u32 },
-          image: { alt: str },
-          field: { index: u32 },
-        }),
-      ),
+      blocks: list(tagged<UiFormBlock, 'kind'>('kind', { ...uiFormContent, field: { index: u32 } })),
     }),
   ),
   fields: list(
@@ -1815,6 +1832,17 @@ const uiFormView = struct<UiFormView>({
       },
     }),
   ),
+  cards: optional(
+    list(
+      struct<UiFormCardView>({
+        name: str,
+        question: str,
+        blocks: list(tagged<UiFormCardView['blocks'][number], 'kind'>('kind', uiFormContent)),
+        yes: str,
+        no: str,
+      }),
+    ),
+  ),
 });
 const uiRequestView = struct<UiRequestView>({
   request: str,
@@ -1845,6 +1873,7 @@ const uiRequestView = struct<UiRequestView>({
     }),
   ),
   form: optional(uiFormView),
+  declinable: optional(bool),
 });
 const runningView = struct<RunningView>({
   id: str,
@@ -2369,7 +2398,7 @@ const resp = tagged<Resp, 'type'>('type', {
     provider: optional(nullable(str)),
   },
   diff: { diff },
-  attached: { view: u32, mode: viewMode },
+  attached: { view: u32, mode: viewMode, chat: optional(bool) },
   text: { text: str, truncated: bool },
   download: { download: str, name: str, mime: str, size: u64 },
   chunk: { data: str, eof: bool },
@@ -2465,6 +2494,7 @@ const approveDecision = tagged<ApproveDecision, 'type'>('type', {
   deny: {},
   grant: { index: u32, always: bool },
 });
+const cardAnswers = list(nullable(bool));
 const uiAnswer = tagged<UiAnswer, 'type'>('type', {
   choice: { index: u32 },
   choices: { indices: list(u32) },
@@ -2478,8 +2508,13 @@ const uiAnswer = tagged<UiAnswer, 'type'>('type', {
         text: { text: str },
       }),
     ),
+    cards: optional((value, path) => {
+      const cards = cardAnswers(value, path);
+      return cards.length === 0 ? undefined : cards;
+    }),
   },
   approve: { decision: approveDecision },
+  decline: {},
   cancel: {},
 });
 const opV = tagged<Op, 'op'>('op', {

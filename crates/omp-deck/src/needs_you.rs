@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use deck_core::ctl::{
-    PendingUi, PendingUiKind, UiFormBlock, UiFormField, UiFormSection, UiQuestion, UiSpan,
+    PendingUi, PendingUiKind, UiFormBlock, UiFormCard, UiFormField, UiFormSection, UiQuestion,
+    UiSpan,
 };
 use deck_service::controller::SessionTarget;
 use deck_service::gateway::protocol::ControllerInfo;
@@ -265,28 +266,32 @@ fn popover(ui: &mut Ui, input: &Input<'_>) -> Option<Action> {
         .min_scrolled_height(max_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            for e in input.index.entries() {
-                let key = (e.info.target.clone(), e.ui.id);
-                let sending = mem.sent.contains_key(&key);
-                let draft = mem
-                    .drafts
-                    .entry(key.clone())
-                    .or_insert_with(|| model::initial(e.ui));
-                // Ids of the card and every control in it follow the request, never its
-                // position: a shifting list must not move a click onto another request.
-                let picked = ui
-                    .push_id((&key.0, key.1), |ui| {
-                        request_card(ui, input, &e, draft, sending)
-                    })
-                    .inner;
-                if let Some(a) = picked {
-                    if let Action::Answer { .. } = a {
-                        mem.sent.insert(key, now_t);
+            // The popup lays out top-down *justified*, which makes every wrapped label justify
+            // its lines: prose gets stretched word gaps and `<pre>` blocks lose their spacing.
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for e in input.index.entries() {
+                    let key = (e.info.target.clone(), e.ui.id);
+                    let sending = mem.sent.contains_key(&key);
+                    let draft = mem
+                        .drafts
+                        .entry(key.clone())
+                        .or_insert_with(|| model::initial(e.ui));
+                    // Ids of the card and every control in it follow the request, never its
+                    // position: a shifting list must not move a click onto another request.
+                    let picked = ui
+                        .push_id((&key.0, key.1), |ui| {
+                            request_card(ui, input, &e, draft, sending)
+                        })
+                        .inner;
+                    if let Some(a) = picked {
+                        if let Action::Answer { .. } = a {
+                            mem.sent.insert(key, now_t);
+                        }
+                        action = Some(a);
                     }
-                    action = Some(a);
                 }
-            }
+            });
         });
     if !mem.sent.is_empty() {
         ui.ctx()
@@ -300,7 +305,7 @@ fn popover(ui: &mut Ui, input: &Input<'_>) -> Option<Action> {
 }
 
 /// One request: who asks (title + model/thinking, project), the kind and age, then its
-/// controls; Cancel and "Open session" at the bottom.
+/// controls; Cancel (and Decline for a declinable form) and "Open session" at the bottom.
 fn request_card(
     ui: &mut Ui,
     input: &Input<'_>,
@@ -411,6 +416,17 @@ fn request_card(
                         .clicked()
                     {
                         action = Some(answer(UiAnswer::Cancel));
+                    }
+                    if e.ui.declinable
+                        && DraftButton::new("Decline")
+                            .kind(DraftKind::Danger)
+                            .enabled(!sending)
+                            .min_width(72.0)
+                            .show(ui)
+                            .on_hover_text("Refuse the request (omp sees a decline, not a cancel)")
+                            .clicked()
+                    {
+                        action = Some(answer(UiAnswer::Decline));
                     }
                     if sending {
                         ui.add(crate::widgets::Spin::new(14.0, pal.accent));
@@ -547,14 +563,21 @@ fn controls(ui: &mut Ui, req: &PendingUi, draft: &mut Draft) -> Option<UiAnswer>
             out
         }
         PendingUiKind::Form => {
-            let (Some(form), Draft::Form(drafts)) = (req.form.as_ref(), draft) else {
+            let (Some(form), Draft::Form { fields, cards }) = (req.form.as_ref(), draft) else {
                 return None;
             };
             let headline = model::headline(req);
-            for (s, section) in form.sections.iter().enumerate() {
-                form_section(ui, req.id, s, section, &form.fields, drafts, headline);
+            // omp draws a form with cards as a deck of only its cards; sections still show
+            // when fields came along, so none of them is left unanswerable.
+            if form.cards.is_empty() || !form.fields.is_empty() {
+                for (s, section) in form.sections.iter().enumerate() {
+                    form_section(ui, req.id, s, section, &form.fields, fields, headline);
+                }
             }
-            let answer = model::form_answer(&form.fields, drafts);
+            for (c, (card, verdict)) in form.cards.iter().zip(cards.iter_mut()).enumerate() {
+                form_card(ui, req.id, c, card, verdict);
+            }
+            let answer = model::form_answer(form, fields, cards);
             send_button(ui, answer.is_some())
                 .then_some(answer)
                 .flatten()
@@ -710,7 +733,87 @@ fn form_section(
     if !section.title.is_empty() && !spans_are(&section.title, headline) {
         ui.label(spans(ui, &section.title, 13.0, pal.text_strong, true));
     }
-    for (b, block) in section.blocks.iter().enumerate() {
+    form_blocks(
+        ui,
+        request,
+        ("form-section", s),
+        &section.blocks,
+        fields,
+        drafts,
+        &section.title,
+    );
+}
+
+/// One `<booldeck>` card: its blocks (else its one-line question), then its yes / no sides
+/// and Skip as a choice; the picked one is the primary button.
+fn form_card(ui: &mut Ui, request: u64, c: usize, card: &UiFormCard, verdict: &mut Option<bool>) {
+    let pal = Palette::of_ui(ui);
+    // Outlined like an option row, unfilled so its pre blocks keep their panel fill.
+    Frame::NONE
+        .stroke(Stroke::new(1.0, pal.stroke))
+        .corner_radius(theme::ui_rad(6))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if card.blocks.is_empty() {
+                note(ui, &card.question);
+            } else {
+                form_blocks(
+                    ui,
+                    request,
+                    ("form-card", c),
+                    &card.blocks,
+                    &[],
+                    &mut [],
+                    &[],
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+                let label = |s: &str, fallback: &'static str| {
+                    if s.trim().is_empty() {
+                        fallback.to_owned()
+                    } else {
+                        s.to_owned()
+                    }
+                };
+                let sides = [
+                    (label(&card.yes, "Yes"), Some(true)),
+                    (label(&card.no, "No"), Some(false)),
+                    ("Skip".to_owned(), None),
+                ];
+                for (text, side) in sides {
+                    let kind = if *verdict == side {
+                        DraftKind::Primary
+                    } else {
+                        DraftKind::Secondary
+                    };
+                    if DraftButton::new(&text)
+                        .kind(kind)
+                        .min_width(72.0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        *verdict = side;
+                    }
+                }
+            });
+        });
+}
+
+/// Text / list / pre / table / image blocks and fields, in order; `owner` (section or card)
+/// keys the tables.
+fn form_blocks(
+    ui: &mut Ui,
+    request: u64,
+    owner: (&str, usize),
+    blocks: &[UiFormBlock],
+    fields: &[UiFormField],
+    drafts: &mut [FormDraft],
+    legend: &[UiSpan],
+) {
+    let pal = Palette::of_ui(ui);
+    for (b, block) in blocks.iter().enumerate() {
         match block {
             UiFormBlock::Text { spans: t, heading } => {
                 let (size, color) = if *heading {
@@ -751,7 +854,7 @@ fn form_section(
                     });
             }
             UiFormBlock::Table { rows, header_rows } => {
-                egui::Grid::new(("form-table", request, s, b))
+                egui::Grid::new(("form-table", request, owner, b))
                     .striped(true)
                     .spacing(vec2(10.0, 4.0))
                     .show(ui, |ui| {
@@ -780,7 +883,7 @@ fn form_section(
             UiFormBlock::Field { field } => {
                 let i = *field as usize;
                 if let (Some(f), Some(d)) = (fields.get(i), drafts.get_mut(i)) {
-                    form_field(ui, (request, i), f, d, &section.title);
+                    form_field(ui, (request, i), f, d, legend);
                 }
             }
             UiFormBlock::Other => {}

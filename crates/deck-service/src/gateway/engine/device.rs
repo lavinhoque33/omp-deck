@@ -164,9 +164,15 @@ impl DeviceConn {
         self.features.contains(api::FEATURE_S4)
     }
 
-    /// The device renders and answers HTML forms ([`api::FEATURE_FORM`]).
-    fn form(&self) -> bool {
-        self.features.contains(api::FEATURE_FORM)
+    /// Which pending forms this device can render and answer.
+    fn form_support(&self) -> views::FormSupport {
+        if !self.features.contains(api::FEATURE_FORM) {
+            views::FormSupport::None
+        } else if self.features.contains(api::FEATURE_FORM_CARDS) {
+            views::FormSupport::Cards
+        } else {
+            views::FormSupport::Fields
+        }
     }
 
     /// The device renders live todo/goal progress ([`api::FEATURE_PROGRESS`]).
@@ -1064,6 +1070,7 @@ impl Engine {
             api::FEATURE_FORM.to_owned(),
             api::FEATURE_PROGRESS.to_owned(),
             api::FEATURE_TREE_NAV.to_owned(),
+            api::FEATURE_FORM_CARDS.to_owned(),
         ];
         if self.notify.push.android_configured() {
             // Only with a valid FCM service account: a phone must not offer a registration the
@@ -1232,7 +1239,7 @@ impl Engine {
             return;
         };
         let lowered = d.permissions.control && !perms.control;
-        let form = d.form();
+        let form = d.form_support();
         let progress = d.progress();
         d.permissions = perms;
         let now = std::time::Instant::now();
@@ -1367,7 +1374,12 @@ impl Engine {
     }
 
     /// The live sessions as `device` sees them, gated by its form and progress features.
-    fn live_sessions(&self, device: &str, form: bool, progress: bool) -> Vec<api::LiveSession> {
+    fn live_sessions(
+        &self,
+        device: &str,
+        form: views::FormSupport,
+        progress: bool,
+    ) -> Vec<api::LiveSession> {
         let groups = self.groups();
         self.controller_infos()
             .iter()
@@ -1400,7 +1412,7 @@ impl Engine {
     fn refresh_feed(
         &self,
         device: &str,
-        form: bool,
+        form: views::FormSupport,
         progress: bool,
         feed: &Feed,
         st: &mut FeedState,
@@ -1676,6 +1688,13 @@ impl Engine {
         if let Err(need) = req.op.allowed(api_permissions(perms)) {
             return self.device_answer(conn, id, Err(ApiError::NotAllowed { need }));
         }
+        if let Op::AnswerUi { value, .. } = &req.op
+            && (matches!(value, api::UiAnswer::Decline {})
+                || matches!(value, api::UiAnswer::Form { cards, .. } if !cards.is_empty()))
+            && link.form_support() != views::FormSupport::Cards
+        {
+            return self.device_answer(conn, id, Err(ApiError::Unsupported {}));
+        }
         if req.op.journaled() {
             let Some(seq) = req.seq else {
                 return self.device_answer(conn, id, Err(bad("seq is required")));
@@ -1852,14 +1871,11 @@ impl Engine {
             ViewMode::Input => ViewRole::Input,
             ViewMode::Control => ViewRole::Controlling,
         };
-        if role == ViewRole::Controlling
-            && self
-                .sess
-                .find(&target.key)
-                .is_some_and(|i| self.sess.managed[i].controlling().is_some())
-        {
+        let managed = self.sess.find(&target.key).map(|i| &self.sess.managed[i]);
+        if role == ViewRole::Controlling && managed.is_some_and(|m| m.controlling().is_some()) {
             return Err(ApiError::GeometryOwned {});
         }
+        let chat = managed.is_some_and(|m| m.view == deck_core::config::SessionView::Chat);
         let engine = next_id();
         let side = Arc::new(ViewSide::polled(out.link_waker()));
         self.attach_view(engine, target, role, side.clone(), Some(conn))
@@ -1874,7 +1890,7 @@ impl Engine {
         d.next_view = d.next_view.wrapping_add(1).max(1);
         d.views.insert(view, engine);
         // The reply goes before the view's first record.
-        out.reply(id, ReplyResult::Ok(Resp::Attached { view, mode }));
+        out.reply(id, ReplyResult::Ok(Resp::Attached { view, mode, chat }));
         out.attach(NewView {
             id: view,
             engine,

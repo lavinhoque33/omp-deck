@@ -3,7 +3,7 @@
 //! (`pwa/src/app/screens/conversation/pending.ts`) so both clients answer omp the same way; the
 //! gateway validates every answer again ([`deck_service::ui_answer::value_for`]).
 
-use deck_core::ctl::{PendingUi, PendingUiKind, UiApprove, UiFormField, UiQuestion};
+use deck_core::ctl::{PendingUi, PendingUiKind, UiApprove, UiForm, UiFormField, UiQuestion};
 use deck_service::ui_answer::{ApproveDecision, AskAnswer, FormAnswer, UiAnswer};
 
 /// One question's draft of an `ask` dialog.
@@ -27,13 +27,17 @@ pub enum FormDraft {
 }
 
 /// What the popover edits before an answer is sent. `select`, `confirm` and `approve` answer
-/// with one click and keep no draft.
+/// with one click and keep no draft. A form keeps one draft per field and one verdict per
+/// `<booldeck>` card (`Some(true)` its yes side, `Some(false)` its no side, `None` skipped).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Draft {
     None,
     Text(String),
     Ask(Vec<AskDraft>),
-    Form(Vec<FormDraft>),
+    Form {
+        fields: Vec<FormDraft>,
+        cards: Vec<Option<bool>>,
+    },
 }
 
 /// The starting draft of a dialog: prefilled text, recommended ask options, checked form
@@ -43,12 +47,15 @@ pub fn initial(ui: &PendingUi) -> Draft {
         PendingUiKind::Input => Draft::Text(String::new()),
         PendingUiKind::Editor => Draft::Text(ui.prefill.clone().unwrap_or_default()),
         PendingUiKind::Ask => Draft::Ask(ui.questions.iter().map(initial_ask).collect()),
-        PendingUiKind::Form => Draft::Form(
-            ui.form
-                .as_ref()
-                .map(|f| f.fields.iter().map(initial_field).collect())
-                .unwrap_or_default(),
-        ),
+        PendingUiKind::Form => {
+            let form = ui.form.as_ref();
+            Draft::Form {
+                fields: form
+                    .map(|f| f.fields.iter().map(initial_field).collect())
+                    .unwrap_or_default(),
+                cards: vec![None; form.map_or(0, |f| f.cards.len())],
+            }
+        }
         PendingUiKind::Select | PendingUiKind::Confirm | PendingUiKind::Approve => Draft::None,
     }
 }
@@ -391,9 +398,14 @@ fn looks_like_url(text: &str) -> bool {
         && !text.contains(char::is_whitespace)
 }
 
-/// The `form` answer, one entry per field in order; `None` while a field fails
-/// [`form_field_error`].
-pub fn form_answer(fields: &[UiFormField], drafts: &[FormDraft]) -> Option<UiAnswer> {
+/// The `form` answer, one entry per field and one verdict per card, each in order (a card
+/// without a draft is skipped); `None` while a field fails [`form_field_error`].
+pub fn form_answer(
+    form: &UiForm,
+    drafts: &[FormDraft],
+    verdicts: &[Option<bool>],
+) -> Option<UiAnswer> {
+    let fields = &form.fields;
     let mut out = Vec::with_capacity(fields.len());
     for (i, field) in fields.iter().enumerate() {
         let draft = drafts.get(i);
@@ -426,7 +438,12 @@ pub fn form_answer(fields: &[UiFormField], drafts: &[FormDraft]) -> Option<UiAns
             }
         }
     }
-    Some(UiAnswer::Form { fields: out })
+    Some(UiAnswer::Form {
+        fields: out,
+        cards: (0..form.cards.len())
+            .map(|i| verdicts.get(i).copied().flatten())
+            .collect(),
+    })
 }
 
 /// The kind's short name on the card's badge.
@@ -480,7 +497,7 @@ pub fn badge_text(n: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_core::ctl::{UiForm, UiFormOption, UiGrant, UiOption};
+    use deck_core::ctl::{UiFormCard, UiFormOption, UiGrant, UiOption};
 
     fn ui(kind: PendingUiKind) -> PendingUi {
         PendingUi {
@@ -496,6 +513,8 @@ mod tests {
             approve: None,
             form: None,
             timeout_ms: None,
+            internal: false,
+            declinable: false,
         }
     }
 
@@ -666,14 +685,17 @@ mod tests {
             text_field("", "text", true),
         ];
         let form = UiForm {
-            sections: Vec::new(),
             fields: fields.clone(),
+            ..UiForm::default()
         };
         let mut d = match initial(&PendingUi {
-            form: Some(form),
+            form: Some(form.clone()),
             ..ui(PendingUiKind::Form)
         }) {
-            Draft::Form(d) => d,
+            Draft::Form { fields, cards } => {
+                assert!(cards.is_empty());
+                fields
+            }
             other => panic!("{other:?}"),
         };
         // Option 0 starts checked in both choices; the number is still empty.
@@ -681,7 +703,7 @@ mod tests {
             form_field_error(&fields[2], d.get(2)),
             Some("Required".into())
         );
-        assert_eq!(form_answer(&fields, &d), None);
+        assert_eq!(form_answer(&form, &d, &[]), None);
         d[2] = FormDraft::Text("12".into());
         assert_eq!(
             form_field_error(&fields[2], d.get(2)),
@@ -703,7 +725,7 @@ mod tests {
             *other = "custom".into();
         }
         assert_eq!(
-            form_answer(&fields, &d),
+            form_answer(&form, &d, &[]),
             Some(UiAnswer::Form {
                 fields: vec![
                     FormAnswer::Choice {
@@ -718,7 +740,8 @@ mod tests {
                     FormAnswer::Text {
                         text: String::new()
                     },
-                ]
+                ],
+                cards: Vec::new(),
             })
         );
         // Picking a radio option sets Other aside again.
@@ -727,6 +750,57 @@ mod tests {
             &d[0],
             FormDraft::Choice { checked, other_picked: false, .. } if checked == &[1]
         ));
+    }
+
+    fn card(name: &str) -> UiFormCard {
+        UiFormCard {
+            name: name.to_owned(),
+            question: format!("{name}?"),
+            yes: "Yes".into(),
+            no: "No".into(),
+            ..UiFormCard::default()
+        }
+    }
+
+    #[test]
+    fn card_verdicts_answer_one_entry_per_card_in_order_and_skips_are_none() {
+        let form = UiForm {
+            cards: vec![card("a"), card("b"), card("c"), card("d")],
+            ..UiForm::default()
+        };
+        let (fields, mut cards) = match initial(&PendingUi {
+            form: Some(form.clone()),
+            ..ui(PendingUiKind::Form)
+        }) {
+            Draft::Form { fields, cards } => (fields, cards),
+            other => panic!("{other:?}"),
+        };
+        assert!(fields.is_empty());
+        // Untouched, a cards-only deck is submittable with every card skipped.
+        assert_eq!(
+            form_answer(&form, &fields, &cards),
+            Some(UiAnswer::Form {
+                fields: Vec::new(),
+                cards: vec![None; 4],
+            })
+        );
+        cards[0] = Some(false);
+        cards[2] = Some(true);
+        assert_eq!(
+            form_answer(&form, &fields, &cards),
+            Some(UiAnswer::Form {
+                fields: Vec::new(),
+                cards: vec![Some(false), None, Some(true), None],
+            })
+        );
+        // A short verdict list still answers every listed card.
+        assert_eq!(
+            form_answer(&form, &fields, &cards[..1]),
+            Some(UiAnswer::Form {
+                fields: Vec::new(),
+                cards: vec![Some(false), None, None, None],
+            })
+        );
     }
 
     #[test]

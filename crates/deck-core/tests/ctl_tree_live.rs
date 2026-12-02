@@ -294,10 +294,17 @@ fn navigate_takes_a_prompt_and_its_images_without_clobbering_existing_text() {
         },
     )
     .unwrap();
-    wait_for("snapshot advertising the persisted prompt", TURN, || {
-        live.client()
-            .latest()
-            .filter(|s| s.tail.as_deref() == Some("prompt"))
+    // omp 19.4.1 (exit diagnostics) appends a `session_activation` custom entry under the leaf
+    // when it opens the session, so the persisted prompt is the tail or that marker's parent.
+    let tail = wait_for("snapshot advertising the persisted prompt", TURN, || {
+        let tail = live.client().latest()?.tail.clone()?;
+        (tail == "prompt"
+            || live.entries().iter().any(|e| {
+                e["id"] == tail.as_str()
+                    && e["customType"] == "session_activation"
+                    && e["parentId"] == "prompt"
+            }))
+        .then_some(tail)
     });
     let navigate = |entry_id: &str| {
         live.ctl(
@@ -325,7 +332,7 @@ fn navigate_takes_a_prompt_and_its_images_without_clobbering_existing_text() {
     check_outcome(overlapping_navigations(&live, "prompt"));
 
     let restored = navigate("prompt");
-    assert_eq!(restored.tail.as_deref(), Some("prompt"));
+    assert_eq!(restored.tail.as_deref(), Some(tail.as_str()));
     check_outcome(restored);
     assert_eq!(
         live.ctl(CtlCommand::EditorState, TURN).editor_empty(),
@@ -757,7 +764,12 @@ fn ui_answers_are_fenced_to_the_omp_process_incarnation() {
             .filter(|snapshot| !snapshot.pending_ui.is_empty())
     });
     assert!(live.client().ui_hook());
-    let id = snapshot.pending_ui[0].id;
+    // `ctx.ui.formDialog` reaches the controller's `showFormDialog`, which is hooked as well.
+    let [ui] = &snapshot.pending_ui[..] else {
+        panic!("one dialog, listed once: {:?}", snapshot.pending_ui);
+    };
+    assert!(!ui.internal, "a tool's dialog: {ui:?}");
+    let id = ui.id;
     let root = snapshot
         .session_file
         .clone()
@@ -818,6 +830,228 @@ fn ui_answers_are_fenced_to_the_omp_process_incarnation() {
             .latest()
             .filter(|snapshot| snapshot.pending_ui.iter().all(|pending| pending.id != id))
     });
+}
+
+/// The model asks to change a setting through `cfg://`; after the approval it echoes the result.
+fn cfg_script(request: &Value) -> Reply {
+    if !fm::has_tools(request) {
+        return Reply::text(SUMMARY);
+    }
+    let tail = fm::after_last_user(request);
+    if let Some(result) = tail.iter().rev().find(|m| fm::role(m) == "tool") {
+        return Reply::text(&format!("Answered: {}", fm::text(result)));
+    }
+    if prompt_of(request) == "SETTING" {
+        return Reply::tool_call(
+            "write",
+            &json!({"path": "cfg://compaction/idleTimeoutSeconds", "content": "123"}),
+        );
+    }
+    Reply::text("unscripted")
+}
+
+/// omp opens the `cfg://` approval on its TUI controller, not through `ctx.ui`: it must still be
+/// listed (once, as the user's own) and answerable remotely.
+#[test]
+fn cfg_approvals_are_listed_once_and_answered_remotely() {
+    let Some(live) = Live::start("cfg-approve", cfg_script, |_| {}, |_| None) else {
+        eprintln!("skipping: OMPDECK_TEST_OMP is not set");
+        return;
+    };
+    live.send("SETTING");
+    let snapshot = wait_for("the pending settings approval", TURN, || {
+        live.client()
+            .latest()
+            .filter(|snapshot| !snapshot.pending_ui.is_empty())
+    });
+    // A second listing would come with the next snapshot: let it arrive.
+    std::thread::sleep(Duration::from_millis(500));
+    let snapshot = live.client().latest().unwrap_or(snapshot);
+    let [ui] = &snapshot.pending_ui[..] else {
+        panic!("one dialog, listed once: {:?}", snapshot.pending_ui);
+    };
+    assert_eq!(ui.kind, deck_core::ctl::PendingUiKind::Select);
+    assert!(ui.internal, "omp's own dialog: {ui:?}");
+    assert!(ui.title.contains("compaction.idleTimeoutSeconds"), "{ui:?}");
+    assert!(ui.options.iter().any(|o| o.label == "Allow once"), "{ui:?}");
+    let accepted = live.ctl(
+        CtlCommand::AnswerUi {
+            id: ui.id,
+            value: json!("Allow once"),
+            root: snapshot.session_file.clone().expect("conversation root"),
+            pid: Some(snapshot.pid),
+        },
+        TURN,
+    );
+    assert!(accepted.ok, "{accepted:?}");
+    let outcome = wait_for("the applied setting", TURN, || {
+        live.entries().into_iter().find_map(|e| {
+            (e["message"]["role"] == "toolResult" && e["message"]["toolName"] == "write")
+                .then(|| e["message"]["details"]["cfg"]["outcome"].clone())
+        })
+    });
+    assert_eq!(outcome, "applied");
+    wait_for("the answered dialog to close", TURN, || {
+        live.client()
+            .latest()
+            .filter(|snapshot| snapshot.pending_ui.is_empty())
+    });
+}
+
+/// The model asks a `<booldeck>` (omp ≥ 19.4 swipe cards) or calls the project extension's
+/// `elicit` tool (a declinable form, like an MCP elicitation); then echoes the result.
+fn dialog_script(request: &Value) -> Reply {
+    if !fm::has_tools(request) {
+        return Reply::text(SUMMARY);
+    }
+    let tail = fm::after_last_user(request);
+    if let Some(result) = tail.iter().rev().find(|m| fm::role(m) == "tool") {
+        return Reply::text(&format!("Answered: {}", fm::text(result)));
+    }
+    match prompt_of(request).as_str() {
+        "DECK" => Reply::tool_call(
+            "ask",
+            &json!({"html": "<form><booldeck yes=\"Approve\" no=\"Reject\">\
+                <card name=\"a\"><p>Ship alpha?</p></card>\
+                <card name=\"b\"><p>Ship beta?</p></card></booldeck></form>"}),
+        ),
+        "ELICIT" => Reply::tool_call("elicit", &json!({})),
+        _ => Reply::text("unscripted"),
+    }
+}
+
+/// A project extension whose `elicit` tool opens a declinable form and returns what it resolved.
+const ELICIT_EXT: &str = r#"import { Type } from "@sinclair/typebox";
+export default function elicit(api: any) {
+  api.registerTool({
+    name: "elicit", label: "Elicit", description: "Ask the user through a declinable form.",
+    parameters: Type.Object({}), loadMode: "essential",
+    execute: async (_id: string, _args: unknown, _signal: unknown, _update: unknown, ctx: any) => {
+      const r = await ctx.ui.declinableFormDialog("<form><label>Name <input type=\"text\" name=\"who\"></label></form>");
+      return { content: [{ type: "text", text: "elicit=" + JSON.stringify(r) }] };
+    },
+  });
+}
+"#;
+
+fn pending_one(live: &Live) -> (deck_core::ctl::PendingUi, std::path::PathBuf, u32) {
+    let snapshot = wait_for("a pending dialog", TURN, || {
+        live.client()
+            .latest()
+            .filter(|snapshot| !snapshot.pending_ui.is_empty())
+    });
+    let [ui] = &snapshot.pending_ui[..] else {
+        panic!("one dialog, listed once: {:?}", snapshot.pending_ui);
+    };
+    (
+        ui.clone(),
+        snapshot.session_file.clone().expect("conversation root"),
+        snapshot.pid,
+    )
+}
+
+/// omp 19.4's swipe cards are listed with their labels and answered per card; a form that is not
+/// declinable refuses a decline.
+#[test]
+fn booldeck_cards_are_listed_and_answered_per_card() {
+    let Some(live) = Live::start("deck", dialog_script, |_| {}, |_| None) else {
+        eprintln!("skipping: OMPDECK_TEST_OMP is not set");
+        return;
+    };
+    live.send("DECK");
+    let (ui, root, pid) = pending_one(&live);
+    assert!(!ui.declinable, "{ui:?}");
+    let form = ui.form.as_ref().expect("the parsed form");
+    let cards: Vec<_> = form
+        .cards
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.question.as_str(),
+                c.yes.as_str(),
+                c.no.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cards,
+        [
+            ("a", "Ship alpha?", "Approve", "Reject"),
+            ("b", "Ship beta?", "Approve", "Reject")
+        ]
+    );
+    let answer = |value: Value| {
+        live.ctl(
+            CtlCommand::AnswerUi {
+                id: ui.id,
+                value,
+                root: root.clone(),
+                pid: Some(pid),
+            },
+            TURN,
+        )
+    };
+    let refused = answer(json!("decline"));
+    assert_eq!(
+        refused.error.as_deref(),
+        Some("this form cannot be declined")
+    );
+    let refused = answer(json!({"fields": [], "cards": [true]}));
+    assert!(!refused.ok, "{refused:?}");
+    let accepted = answer(json!({"fields": [], "cards": [true, null]}));
+    assert!(accepted.ok, "{accepted:?}");
+    let answers = wait_for("the ask's result", TURN, || {
+        live.entries().into_iter().find_map(|e| {
+            (e["message"]["role"] == "toolResult" && e["message"]["toolName"] == "ask")
+                .then(|| e["message"]["details"]["answers"].clone())
+        })
+    });
+    assert_eq!(
+        answers
+            .as_array()
+            .expect("answers")
+            .iter()
+            .map(|a| (a["name"].clone(), a["answer"].clone()))
+            .collect::<Vec<_>>(),
+        [(json!("a"), json!("Approve")), (json!("b"), json!(""))]
+    );
+}
+
+/// `ctx.ui.declinableFormDialog` (MCP elicitations) is listed as declinable and a remote decline
+/// resolves omp's `"decline"`.
+#[test]
+fn a_declinable_form_is_declined_remotely() {
+    let seed = |live: &Live| {
+        let dir = live.proj.join(".omp/extensions");
+        std::fs::create_dir_all(&dir).expect("extensions dir");
+        std::fs::write(dir.join("elicit.ts"), ELICIT_EXT).expect("elicit extension");
+    };
+    let Some(live) = Live::start("elicit", dialog_script, seed, |_| None) else {
+        eprintln!("skipping: OMPDECK_TEST_OMP is not set");
+        return;
+    };
+    live.send("ELICIT");
+    let (ui, root, pid) = pending_one(&live);
+    assert!(ui.declinable, "{ui:?}");
+    assert_eq!(ui.kind, deck_core::ctl::PendingUiKind::Form);
+    let accepted = live.ctl(
+        CtlCommand::AnswerUi {
+            id: ui.id,
+            value: json!("decline"),
+            root,
+            pid: Some(pid),
+        },
+        TURN,
+    );
+    assert!(accepted.ok, "{accepted:?}");
+    let text = wait_for("the elicit result", TURN, || {
+        live.entries().into_iter().find_map(|e| {
+            (e["message"]["role"] == "toolResult" && e["message"]["toolName"] == "elicit")
+                .then(|| e["message"]["content"][0]["text"].clone())
+        })
+    });
+    assert_eq!(text, json!("elicit=\"decline\""));
 }
 
 #[test]
