@@ -619,12 +619,10 @@ room secret access to content or control.
     OmpDeck never wraps hashing in `catch_unwind`.
   - zbus_names / zvariant / zvariant_derive are unmaintained (RUSTSEC-2026-0370/0371/0372), merged into zbus 6, with
     no vulnerability. They are transitive (desktop notifications); migrate with zbus 6.
-  - curve25519-dalek 4.1.3 (RUSTSEC-2026-0620, AVX-512 backend miscomputes Edwards/Ristretto scalar multiplication;
-    added 2026-11-29): snow 0.10.0 (latest) and `deck-remote` need `^4.1.3`, and no fixed 4.x exists. Not affected:
-    4.1.3 compiles its AVX-512 backend only on a nightly compiler (`cfg(all(curve25519_dalek_backend = "simd",
-    nightly))` in `src/backend/mod.rs`; `nightly` is set by its `build.rs` from the rustc channel), and every build
-    uses the pinned stable toolchain (`rust-toolchain.toml`). OmpDeck also only uses X25519 (`MontgomeryPoint`), not
-    Edwards/Ristretto. The 5.x copy (russh) is locked to the fixed 5.1.0. Revisit when snow moves to curve25519-dalek 5.
+  - snow 0.10.0 (RUSTSEC-2026-0626, published 2026-12; its handshake error rollback did not restore the cipher
+    state) is fixed by snow 0.10.3. snow 0.10.3 moved to curve25519-dalek 5.1 / blake2 0.11 / getrandom 0.4, and
+    `deck-remote`'s own copies followed, so curve25519-dalek 4.1.3 (RUSTSEC-2026-0620, accepted on 2026-11-29) is
+    gone from the tree and its `deny.toml` ignore was removed.
 
 ## Protocol v1 freeze (R5, 2026-10-29)
 

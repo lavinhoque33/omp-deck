@@ -13,5 +13,4 @@ yanked = "deny"
 ignore = [
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via p256 0.13 (web-push-native 0.5): only ephemeral ECDH and public points; the VAPID key signs with ring. See docs/notes/mobile-pwa.md" },
   { id = "RUSTSEC-2023-0071", reason = "rsa via russh (SFTP backup destination): one RSA user-auth signature per login to a configured, host-key-pinned server; no fixed rsa release. See docs/notes/contracts.md" },
-  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via snow 0.10 (no fixed 4.x): its AVX-512 backend compiles only on nightly, builds use the pinned stable toolchain; 5.x locked to fixed 5.1.0. See docs/notes/mobile-relay.md" },
 ]
