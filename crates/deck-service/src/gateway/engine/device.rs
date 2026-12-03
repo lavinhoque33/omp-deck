@@ -74,6 +74,8 @@ pub(super) struct Devices {
     /// Attachment stores in flight and revocations of their owners: a store racing a
     /// revocation cleans up after itself.
     pub(super) revoked: Arc<crate::attachments::Revocations>,
+    /// Finished uploads of every device (they outlive its sessions).
+    pub(super) uploads: transfer::Finished,
 }
 
 struct CreatedFile {

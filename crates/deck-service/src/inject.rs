@@ -83,6 +83,10 @@ const AFTER_CLEAR: Duration = Duration::from_millis(650);
 const SCREEN_POLL: Duration = Duration::from_millis(30);
 /// omp must show the cleared composer and then the pasted text within this time.
 const SHOW_TIMEOUT: Duration = Duration::from_secs(3);
+/// omp reads a pasted attachment's file before its chip shows: an attachment gets this long.
+const ATTACH_SHOW_TIMEOUT: Duration = Duration::from_secs(10);
+/// ... and this long while its chip shows loading (a phone photo is decoded and resized).
+const ATTACH_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// The rows below the composer must hold still this long before the popup check: omp opens its
 /// autocomplete popup asynchronously, a frame or two after it draws the text.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -151,11 +155,13 @@ pub enum Payload {
     /// `Esc`, and a second `Esc` after [`STOP_RETRY`] if the turn still runs.
     Stop,
     /// Review comments, typed prompts and other multi-line text, written with
-    /// `Terminal::paste_bytes`. `attach`: quoted file paths (`deck_term::input::encode_dropped_paths`)
-    /// pasted on their own first, as a file drop, so omp attaches the images among them; the text
-    /// follows once omp shows them. Empty `text`: only the attachments.
+    /// `Terminal::paste_bytes`. `attach`: one quoted file path each
+    /// (`deck_term::input::encode_dropped_paths`), pasted one by one before the text, as file
+    /// drops, so omp attaches the images among them; each paste waits until omp shows the
+    /// previous one (all paths in one paste lose every image after the first: omp reads them in
+    /// turn, and the Enter lands before the next one starts). Empty `text`: only the attachments.
     Text {
-        attach: Option<String>,
+        attach: Vec<String>,
         text: String,
         mode: ComposeMode,
     },
@@ -213,21 +219,25 @@ impl Job {
         } else {
             ComposeMode::Insert
         };
-        Job::compose(label, None, text, mode)
+        Job::compose(label, &[], text, mode)
     }
 
-    /// Attachments (already quoted paths, pasted first as their own paste), then `text`, then
+    /// Attachments (already quoted paths, each pasted on its own first), then `text`, then
     /// the submit of `mode`. The text and the paths are sanitized with [`sanitize_text`].
     pub fn compose(
         label: impl Into<String>,
-        attach: Option<&str>,
+        attach: &[String],
         text: &str,
         mode: ComposeMode,
     ) -> Job {
         Job {
             label: label.into(),
             payload: Payload::Text {
-                attach: attach.map(sanitize_text).filter(|a| !a.is_empty()),
+                attach: attach
+                    .iter()
+                    .map(|a| sanitize_text(a))
+                    .filter(|a| !a.is_empty())
+                    .collect(),
                 text: sanitize_text(text),
                 mode,
             },
@@ -406,12 +416,14 @@ enum Stage {
     ClearPending,
     /// The composer must read empty from this instant on (Ctrl+C sent, or nothing to clear).
     Cleared(Instant),
-    /// The attachment paste was written at `at` onto a composer that read `before`; the text
-    /// follows once omp shows a change. `baseline`: the rows below the composer before it.
+    /// Attachment `next - 1` was pasted at `at` onto a composer that read `before`; the next
+    /// attachment (or the text) follows once omp shows a change and no chip loads any more.
+    /// `baseline`: the rows below the composer before it.
     Attached {
         at: Instant,
         before: String,
         baseline: Vec<String>,
+        next: usize,
     },
     /// Paste written at `at`; `baseline` = the rows below the empty composer before it.
     /// `settle` = the rows below the composer since it shows the text, and since when.
@@ -704,6 +716,8 @@ struct Obs {
     below: Option<Vec<String>>,
     /// Changes whenever the composer shows something new (its draft, or the attachments).
     shape: String,
+    /// (TSP) A chip still loads.
+    loading: bool,
     /// The composer shows something the job's paste can have produced.
     visible: bool,
     tsp: Option<TspComposer>,
@@ -721,6 +735,7 @@ fn observe(env: &Env<'_>, hint: Hint) -> Obs {
                 Vec::new()
             }),
             shape: t.fingerprint(),
+            loading: t.loading,
             visible: t.state != Composer::Missing,
             tsp: Some(t),
         };
@@ -744,6 +759,7 @@ fn observe(env: &Env<'_>, hint: Hint) -> Obs {
             Composer::Draft(d) if matches!(hint, Hint::NotThePaste) => d.clone(),
             _ => String::new(),
         },
+        loading: false,
         visible: matches!(composer, Composer::Draft(_)),
         composer,
         ambiguous,
@@ -824,10 +840,10 @@ fn atomic_text(payload: &Payload, tsp: Option<&TspComposer>) -> Option<String> {
     match payload {
         Payload::Slash(text) => Some(text.clone()),
         Payload::Text {
-            attach: None,
+            attach,
             text,
             mode: ComposeMode::Send,
-        } => Some(text.clone()),
+        } if attach.is_empty() => Some(text.clone()),
         _ => None,
     }
 }
@@ -875,7 +891,7 @@ fn step(a: &mut Active, env: &Env<'_>, ctrl_c: &mut Option<Instant>, out: &mut P
             Stage::Start,
         ) => {
             // Insert: pasted at omp's cursor; a draft stays, nothing is cleared, nothing submitted.
-            let first = attach.as_deref().unwrap_or(text);
+            let first = attach.first().unwrap_or(text);
             let Some(bytes) = (env.paste)(first) else {
                 return Step::Dropped(End::NoPaste);
             };
@@ -883,7 +899,7 @@ fn step(a: &mut Active, env: &Env<'_>, ctrl_c: &mut Option<Instant>, out: &mut P
             if obs.composer == Composer::Missing {
                 return Step::Dropped(End::DialogOpen);
             }
-            let single = attach.is_none() || text.is_empty();
+            let single = attach.is_empty() || (attach.len() == 1 && text.is_empty());
             write(a, out, Write::Bytes(bytes));
             if single {
                 return Step::Done;
@@ -892,6 +908,7 @@ fn step(a: &mut Active, env: &Env<'_>, ctrl_c: &mut Option<Instant>, out: &mut P
                 at: now,
                 before: obs.shape,
                 baseline: obs.below.unwrap_or_default(),
+                next: 1,
             };
             Step::Wait(SCREEN_POLL)
         }
@@ -903,7 +920,7 @@ fn step(a: &mut Active, env: &Env<'_>, ctrl_c: &mut Option<Instant>, out: &mut P
             let atomic = atomic_text(&a.job.payload, obs.tsp.as_ref()).is_some();
             if !atomic
                 && let Payload::Text { attach, text, .. } = &a.job.payload
-                && (env.paste)(attach.as_deref().unwrap_or(text)).is_none()
+                && (env.paste)(attach.first().unwrap_or(text)).is_none()
             {
                 return Step::Dropped(End::NoPaste);
             }
@@ -1008,12 +1025,13 @@ fn step(a: &mut Active, env: &Env<'_>, ctrl_c: &mut Option<Instant>, out: &mut P
                 };
             }
             a.editor_check = None;
+            let before = obs.shape;
             let baseline = obs.below.unwrap_or_default();
             let (bytes, attaching) = match &a.job.payload {
                 Payload::Slash(text) => ([PASTE_START, text.as_bytes(), PASTE_END].concat(), false),
                 Payload::Text { attach, text, .. } => {
-                    match (env.paste)(attach.as_deref().unwrap_or(text)) {
-                        Some(bytes) => (bytes, attach.is_some()),
+                    match (env.paste)(attach.first().unwrap_or(text)) {
+                        Some(bytes) => (bytes, !attach.is_empty()),
                         // The terminal's modes changed since the start: nothing was sent for this
                         // paste.
                         None => return Step::Aborted,
@@ -1025,8 +1043,9 @@ fn step(a: &mut Active, env: &Env<'_>, ctrl_c: &mut Option<Instant>, out: &mut P
             a.stage = if attaching {
                 Stage::Attached {
                     at: now,
-                    before: String::new(),
+                    before,
                     baseline,
+                    next: 1,
                 }
             } else {
                 Stage::Pasted {
@@ -1074,36 +1093,63 @@ fn shows_paste(payload: &Payload, obs: &Obs) -> bool {
     }
 }
 
-/// Attachment paste written: once omp shows it (the composer changed), the text is pasted (an
-/// Insert ends there); without a text the submit check follows at once.
+/// Attachment paste written: once omp shows it (the composer changed) and no chip loads any
+/// more, the next attachment is pasted, then the text (an Insert ends there); without a text the
+/// submit check follows at once.
 fn after_attach(a: &mut Active, env: &Env<'_>, out: &mut Poll) -> Step {
     let now = env.now;
     let Stage::Attached {
-        at,
-        before,
-        baseline,
-    } = &mut a.stage
+        at, before, next, ..
+    } = &a.stage
     else {
         return Step::Done;
     };
+    let (at, next) = (*at, *next);
     let obs = observe(env, Hint::NotThePaste);
-    let shown = obs.visible && obs.shape != *before;
-    if !shown {
-        return if now >= *at + SHOW_TIMEOUT {
+    if !obs.visible || obs.shape == *before || obs.loading {
+        let limit = if obs.loading {
+            ATTACH_LOAD_TIMEOUT
+        } else {
+            ATTACH_SHOW_TIMEOUT
+        };
+        return if now >= at + limit {
             Step::Stalled
         } else {
             Step::Wait(SCREEN_POLL)
         };
     }
-    let baseline = std::mem::take(baseline);
-    let Payload::Text { text, mode, .. } = &a.job.payload else {
+    let Payload::Text { attach, text, mode } = &a.job.payload else {
         return Step::Done;
     };
     let mode = *mode;
-    if !text.is_empty() {
+    if let Some(path) = attach.get(next) {
+        let Some(bytes) = (env.paste)(path) else {
+            return Step::Aborted;
+        };
+        if let Stage::Attached {
+            at, before, next, ..
+        } = &mut a.stage
+        {
+            *at = now;
+            *before = obs.shape;
+            *next += 1;
+        }
+        write(a, out, Write::Bytes(bytes));
+        return Step::Wait(SCREEN_POLL);
+    }
+    let text = if text.is_empty() {
+        None
+    } else {
         let Some(bytes) = (env.paste)(text) else {
             return Step::Aborted;
         };
+        Some(bytes)
+    };
+    let Stage::Attached { baseline, .. } = &mut a.stage else {
+        return Step::Done;
+    };
+    let baseline = std::mem::take(baseline);
+    if let Some(bytes) = text {
         write(a, out, Write::Bytes(bytes));
     }
     if !mode.submits() {
@@ -2257,7 +2303,7 @@ mod tests {
         assert_eq!(
             job.payload,
             Payload::Text {
-                attach: None,
+                attach: Vec::new(),
                 text: "a\nb\tc[201~\nde".to_owned(),
                 mode: ComposeMode::Send,
             }
@@ -2388,7 +2434,7 @@ mod tests {
     fn drain_ended(fx: &mut Fixture, inj: &mut Injector) -> (Vec<Write>, Vec<(String, End)>) {
         let mut writes = Vec::new();
         let mut ended = Vec::new();
-        for t in (0..5_000).step_by(10) {
+        for t in (0..15_000).step_by(10) {
             let p = fx.poll(inj, t);
             writes.extend(p.writes);
             ended.extend(p.ended.into_iter().map(|e| (e.label, e.end)));
@@ -2399,24 +2445,24 @@ mod tests {
     #[test]
     fn compose_modes_require_the_right_activity() {
         assert_eq!(
-            Job::compose("s", None, "x", ComposeMode::Steer).requires,
+            Job::compose("s", &[], "x", ComposeMode::Steer).requires,
             Requires::Busy
         );
         assert_eq!(
-            Job::compose("f", None, "x", ComposeMode::FollowUp).requires,
+            Job::compose("f", &[], "x", ComposeMode::FollowUp).requires,
             Requires::Busy
         );
         assert_eq!(
-            Job::compose("p", None, "x", ComposeMode::Send).requires,
+            Job::compose("p", &[], "x", ComposeMode::Send).requires,
             Requires::Idle
         );
         assert_eq!(
-            Job::compose("i", None, "x", ComposeMode::Insert).requires,
+            Job::compose("i", &[], "x", ComposeMode::Insert).requires,
             Requires::Any
         );
         // Control characters in the paths cannot end the paste early either.
-        let job = Job::compose("s", Some("/a\u{1b}[201~b"), "x", ComposeMode::Send);
-        assert!(matches!(job.payload, Payload::Text { attach: Some(a), .. } if a == "/a[201~b"));
+        let job = Job::compose("s", &["/a\u{1b}[201~b".to_owned()], "x", ComposeMode::Send);
+        assert!(matches!(job.payload, Payload::Text { attach, .. } if attach == ["/a[201~b"]));
     }
 
     #[test]
@@ -2424,7 +2470,7 @@ mod tests {
         let mut fx = Fixture::new();
         fx.activity = Activity::Busy;
         let mut inj = Injector::default();
-        inj.push(Job::compose("Steer", None, "go left", ComposeMode::Steer));
+        inj.push(Job::compose("Steer", &[], "go left", ComposeMode::Steer));
         let (writes, ended) = drain_ended(&mut fx, &mut inj);
         assert_eq!(writes, vec![paste("go left"), ENTER_KEY]);
         assert_eq!(ended, vec![("Steer".to_owned(), End::Completed)]);
@@ -2437,7 +2483,7 @@ mod tests {
         let mut inj = Injector::default();
         inj.push(Job::compose(
             "Follow-up",
-            None,
+            &[],
             "then tests",
             ComposeMode::FollowUp,
         ));
@@ -2450,7 +2496,7 @@ mod tests {
     fn steer_is_refused_while_idle() {
         let mut fx = Fixture::new();
         let mut inj = Injector::default();
-        inj.push(Job::compose("Steer", None, "x", ComposeMode::Steer));
+        inj.push(Job::compose("Steer", &[], "x", ComposeMode::Steer));
         let p = fx.poll(&mut inj, 0);
         assert_eq!(p.refused(), vec![("Steer".to_owned(), Requires::Busy)]);
         assert!(p.writes.is_empty());
@@ -2463,7 +2509,7 @@ mod tests {
         let mut fx = Fixture::new();
         fx.activity = Activity::Busy;
         let mut inj = Injector::default();
-        inj.push(Job::compose("Steer", None, "go left", ComposeMode::Steer));
+        inj.push(Job::compose("Steer", &[], "go left", ComposeMode::Steer));
         let p = fx.poll(&mut inj, 0);
         assert_eq!(p.writes, vec![paste("go left")]);
         fx.activity = Activity::Idle;
@@ -2479,7 +2525,7 @@ mod tests {
         fx.activity = Activity::Busy;
         fx.draft = "unsent".into();
         let mut inj = Injector::default();
-        inj.push(Job::compose("Steer", None, "go left", ComposeMode::Steer));
+        inj.push(Job::compose("Steer", &[], "go left", ComposeMode::Steer));
         let p = fx.poll(&mut inj, 0);
         assert_eq!(p.confirm.map(|c| c.draft), Some("unsent".to_owned()));
         inj.answer(true);
@@ -2494,7 +2540,7 @@ mod tests {
         let mut inj = Injector::default();
         inj.push(Job::compose(
             "Send prompt",
-            Some(ATTACH),
+            &[ATTACH.to_owned()],
             "what is this?",
             ComposeMode::Send,
         ));
@@ -2513,7 +2559,7 @@ mod tests {
         let mut inj = Injector::default();
         inj.push(Job::compose(
             "Send prompt",
-            Some(ATTACH),
+            &[ATTACH.to_owned()],
             "",
             ComposeMode::Send,
         ));
@@ -2530,7 +2576,7 @@ mod tests {
         let mut inj = Injector::default();
         inj.push(Job::compose(
             "Insert",
-            Some(ATTACH),
+            &[ATTACH.to_owned()],
             "look",
             ComposeMode::Insert,
         ));
@@ -2548,13 +2594,41 @@ mod tests {
         let mut inj = Injector::default();
         inj.push(Job::compose(
             "Send prompt",
-            Some(ATTACH),
+            &[ATTACH.to_owned()],
             "x",
             ComposeMode::Send,
         ));
         let (writes, ended) = drain_ended(&mut fx, &mut inj);
         assert_eq!(writes, vec![paste(ATTACH)]);
         assert_eq!(ended, vec![("Send prompt".to_owned(), End::Stalled)]);
+    }
+
+    /// Every path is its own paste, each after omp showed the previous one: one paste of all of
+    /// them lost every image after the first (omp reads them in turn; the Enter came earlier).
+    #[test]
+    fn several_attachments_are_pasted_one_at_a_time_before_the_text() {
+        let mut fx = Fixture::new();
+        fx.paste_opens_popup = false;
+        let mut inj = Injector::default();
+        let paths = ["/x/a.png", "/x/b.png", "/x/c.png"].map(str::to_owned);
+        inj.push(Job::compose(
+            "Send prompt",
+            &paths,
+            "these",
+            ComposeMode::Send,
+        ));
+        let (writes, ended) = drain_ended(&mut fx, &mut inj);
+        assert_eq!(
+            writes,
+            vec![
+                paste("/x/a.png"),
+                paste("/x/b.png"),
+                paste("/x/c.png"),
+                paste("these"),
+                ENTER_KEY
+            ]
+        );
+        assert_eq!(ended, vec![("Send prompt".to_owned(), End::Completed)]);
     }
 
     /// A scripted omp that speaks TSP: its composer is only in the document (the grid is blank).
@@ -2567,8 +2641,17 @@ mod tests {
         can_send: bool,
         chips: usize,
         popup: bool,
-        /// The next paste is an attachment drop: it adds a chip, not text.
-        paste_is_chip: bool,
+        /// The next this many pastes are attachment drops: each adds a chip, not text, which
+        /// shows loading for `load_ms`.
+        chip_pastes: usize,
+        load_ms: u64,
+        /// The last chip loads until this time (ms).
+        loading_until: u64,
+        now: u64,
+        /// A paste arrived while a chip still loaded.
+        pasted_while_loading: bool,
+        /// The chips each Enter submitted.
+        submitted_chips: Vec<usize>,
         sent: Vec<String>,
         submitted: Vec<String>,
         ctrl_c: bool,
@@ -2588,7 +2671,12 @@ mod tests {
                 can_send: true,
                 chips: 0,
                 popup: false,
-                paste_is_chip: false,
+                chip_pastes: 0,
+                load_ms: 0,
+                loading_until: 0,
+                now: 0,
+                pasted_while_loading: false,
+                submitted_chips: Vec::new(),
                 sent: Vec::new(),
                 submitted: Vec::new(),
                 ctrl_c: false,
@@ -2615,11 +2703,13 @@ mod tests {
                 viewing: self.viewing.clone(),
                 can_send: self.can_send,
                 chips: self.chips,
+                loading: self.now < self.loading_until,
                 popup: self.popup,
             }
         }
 
         fn poll(&mut self, inj: &mut Injector, ms: u64) -> Poll {
+            self.now = ms;
             let c = self.composer();
             let tsp = move || c.clone();
             let p = inj.poll(&Env {
@@ -2642,9 +2732,11 @@ mod tests {
             match w {
                 Write::Bytes(b) => {
                     let inner = &b[PASTE_START.len()..b.len() - PASTE_END.len()];
-                    if self.paste_is_chip {
+                    self.pasted_while_loading |= self.now < self.loading_until;
+                    if self.chip_pastes > 0 {
                         self.chips += 1;
-                        self.paste_is_chip = false;
+                        self.chip_pastes -= 1;
+                        self.loading_until = self.now + self.load_ms;
                     } else {
                         text.push_str(&String::from_utf8_lossy(inner));
                         self.popup = text.starts_with('/');
@@ -2662,6 +2754,7 @@ mod tests {
                 }
                 Write::Key(Key::Enter, _) => {
                     self.submitted.push(text.clone());
+                    self.submitted_chips.push(self.chips);
                     text.clear();
                     self.chips = 0;
                     self.popup = false;
@@ -2857,7 +2950,7 @@ mod tests {
             vec![("Prompt".to_owned(), End::Refused(Requires::Idle))]
         );
         fx.activity = Activity::Idle;
-        inj.push(Job::compose("Steer", None, "now", ComposeMode::Steer));
+        inj.push(Job::compose("Steer", &[], "now", ComposeMode::Steer));
         let (writes, ended) = fx.drain(&mut inj);
         assert!(writes.is_empty());
         assert_eq!(
@@ -2884,15 +2977,10 @@ mod tests {
         let mut fx = TspFixture::new();
         fx.activity = Activity::Busy;
         let mut inj = Injector::default();
-        inj.push(Job::compose(
-            "Steer",
-            None,
-            "use sqlite",
-            ComposeMode::Steer,
-        ));
+        inj.push(Job::compose("Steer", &[], "use sqlite", ComposeMode::Steer));
         inj.push(Job::compose(
             "Later",
-            None,
+            &[],
             "and tests",
             ComposeMode::FollowUp,
         ));
@@ -2925,11 +3013,11 @@ mod tests {
     #[test]
     fn tsp_attachments_are_pasted_first_and_shown_as_chips_before_the_text() {
         let mut fx = TspFixture::new();
-        fx.paste_is_chip = true;
+        fx.chip_pastes = 1;
         let mut inj = Injector::default();
         inj.push(Job::compose(
             "Prompt",
-            Some("'/tmp/a.png'"),
+            &["'/tmp/a.png'".to_owned()],
             "look at this",
             ComposeMode::Send,
         ));
@@ -2941,6 +3029,62 @@ mod tests {
         assert_eq!(ended, vec![("Prompt".to_owned(), End::Completed)]);
         assert_eq!(fx.submitted, vec!["look at this".to_owned()]);
         assert!(fx.sent.is_empty(), "a send would drop the attachments");
+    }
+
+    /// omp decodes and resizes a phone photo behind a loading chip: the next path, the text and
+    /// the Enter wait until it landed, so every chip goes with the message.
+    #[test]
+    fn tsp_each_attachment_lands_before_the_next_paste_and_the_submit() {
+        let mut fx = TspFixture::new();
+        fx.chip_pastes = 3;
+        fx.load_ms = 700;
+        let mut inj = Injector::default();
+        let paths = ["/x/a.jpg", "/x/b.jpg", "/x/c.jpg"].map(str::to_owned);
+        inj.push(Job::compose(
+            "Prompt",
+            &paths,
+            "three photos",
+            ComposeMode::Send,
+        ));
+        let (writes, ended) = fx.drain(&mut inj);
+        assert_eq!(
+            writes,
+            vec![
+                paste("/x/a.jpg"),
+                paste("/x/b.jpg"),
+                paste("/x/c.jpg"),
+                paste("three photos"),
+                ENTER_KEY
+            ]
+        );
+        assert_eq!(ended, vec![("Prompt".to_owned(), End::Completed)]);
+        assert!(
+            !fx.pasted_while_loading,
+            "nothing was typed over a loading chip"
+        );
+        assert_eq!(fx.submitted_chips, vec![3]);
+    }
+
+    /// A chip that keeps loading gets [`ATTACH_LOAD_TIMEOUT`], not the plain show timeout.
+    #[test]
+    fn tsp_a_slow_attachment_is_waited_for_while_it_shows_loading() {
+        let mut fx = TspFixture::new();
+        fx.chip_pastes = 1;
+        fx.load_ms = 8_000;
+        let mut inj = Injector::default();
+        inj.push(Job::compose(
+            "Prompt",
+            &["/x/big.jpg".to_owned()],
+            "big one",
+            ComposeMode::Send,
+        ));
+        let (writes, ended) = fx.drain(&mut inj);
+        assert_eq!(
+            writes,
+            vec![paste("/x/big.jpg"), paste("big one"), ENTER_KEY]
+        );
+        assert_eq!(ended, vec![("Prompt".to_owned(), End::Completed)]);
+        assert_eq!(fx.submitted_chips, vec![1]);
     }
 
     #[test]

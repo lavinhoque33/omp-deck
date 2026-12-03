@@ -1164,9 +1164,10 @@ impl SessionController {
         if self.is_busy() || (mode == ComposeMode::Send && self.activity().is_busy()) {
             return Err(Rejected::Busy);
         }
-        let attach = (!attachments.is_empty()).then(|| {
-            deck_term::input::encode_dropped_paths(attachments.iter().map(|p| p.as_path()))
-        });
+        let attach: Vec<String> = attachments
+            .iter()
+            .map(|p| deck_term::input::encode_dropped_paths([p.as_path()]))
+            .collect();
         let label = match mode {
             ComposeMode::Send => PROMPT_LABEL,
             ComposeMode::Steer => STEER_LABEL,
@@ -1174,7 +1175,7 @@ impl SessionController {
             ComposeMode::Insert => INSERT_LABEL,
         };
         let text = if blank { "" } else { text };
-        Ok((Job::compose(label, attach.as_deref(), text, mode), None))
+        Ok((Job::compose(label, &attach, text, mode), None))
     }
 
     /// Drops the oldest settled requests beyond [`HISTORY`]; pending ones always stay. Dropped

@@ -211,6 +211,7 @@ pub(crate) enum DeviceFin {
     Stored {
         conn: u64,
         id: u64,
+        device: String,
         upload: String,
         result: Result<PathBuf, AttachError>,
     },
@@ -845,6 +846,7 @@ impl Engine {
                     ChunkOutcome::Complete { name, bytes } => {
                         // Counted here, before a revocation on this thread could pass it.
                         let writer = self.devices.revoked.writer(device);
+                        let device = device.to_owned();
                         self.spawn_worker("attachment", move || {
                             let result = writer.and_then(|w| {
                                 AttachmentStore::open().and_then(|s| s.store_for(&w, &name, &bytes))
@@ -852,6 +854,7 @@ impl Engine {
                             Fin::Device(Box::new(DeviceFin::Stored {
                                 conn,
                                 id,
+                                device,
                                 upload,
                                 result,
                             }))
@@ -861,10 +864,12 @@ impl Engine {
                 }
             }
             Op::UploadCancel { upload } => {
-                let d = self
+                let cancelled = self
                     .device_mut(conn)
-                    .ok_or_else(|| bad("the session ended"))?;
-                if d.transfers.cancel_upload(&upload) {
+                    .ok_or_else(|| bad("the session ended"))?
+                    .transfers
+                    .cancel_upload(&upload);
+                if cancelled || self.devices.uploads.cancel(device, &upload) {
                     Ok(Some(Resp::Unit {}))
                 } else {
                     Err(not_found("upload"))
@@ -1032,27 +1037,29 @@ impl Engine {
             DeviceFin::Stored {
                 conn,
                 id,
+                device,
                 upload,
                 result,
             } => {
+                // A session that ended meanwhile never learnt the id (its device uploads again).
+                let held = self
+                    .device_mut(conn)
+                    .is_some_and(|d| d.transfers.stored(&upload));
                 let r = match result {
                     Ok(path) => {
-                        if let Some(d) = self.device_mut(conn) {
-                            d.transfers.stored(&upload, Some(path), Instant::now());
+                        if held {
+                            self.devices
+                                .uploads
+                                .insert(&device, upload, path, Instant::now());
                         }
                         Ok(Resp::Unit {})
                     }
-                    Err(e) => {
-                        if let Some(d) = self.device_mut(conn) {
-                            d.transfers.stored(&upload, None, Instant::now());
-                        }
-                        Err(match e {
-                            AttachError::TooLarge => ApiError::TooLarge {},
-                            e => ApiError::Failed {
-                                message: self.devices.canon.scrub(&e.to_string()),
-                            },
-                        })
-                    }
+                    Err(e) => Err(match e {
+                        AttachError::TooLarge => ApiError::TooLarge {},
+                        e => ApiError::Failed {
+                            message: self.devices.canon.scrub(&e.to_string()),
+                        },
+                    }),
                 };
                 self.device_answer(conn, id, r);
             }
@@ -1822,10 +1829,10 @@ impl Engine {
                 attachments,
                 mode,
             } => {
-                let d = self
-                    .device_mut(conn)
-                    .ok_or_else(|| bad("the session ended"))?;
-                let attachments = d.transfers.attachments(&attachments, Instant::now())?;
+                let attachments =
+                    self.devices
+                        .uploads
+                        .attachments(&key.client, &attachments, Instant::now())?;
                 Mutation::Submit {
                     target: self.live_target(&live)?,
                     command: Command::Compose {

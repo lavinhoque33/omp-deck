@@ -1,7 +1,10 @@
 //! A device's downloads and uploads (`docs/notes/mobile-pwa.md`, "Downloads are pull-based
-//! JSON"): handles bound to one device session, at most [`api::MAX_DOWNLOADS`] downloads and
-//! [`api::MAX_UPLOADS`] unfinished uploads open, each expiring [`api::TRANSFER_IDLE_SECS`] after
-//! its last use. Chunks carry at most [`api::MAX_TRANSFER_CHUNK`] raw bytes.
+//! JSON"): downloads and unfinished uploads are bound to one device session, at most
+//! [`api::MAX_DOWNLOADS`] downloads and [`api::MAX_UPLOADS`] unfinished uploads open, each
+//! expiring [`api::TRANSFER_IDLE_SECS`] after its last use. Finished uploads ([`Finished`]) are
+//! bound to the device instead: a phone reconnects whenever its link drops (a file picker in front
+//! of the app, a network change), and the chips it shows must still send. Chunks carry at most
+//! [`api::MAX_TRANSFER_CHUNK`] raw bytes.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -23,7 +26,7 @@ pub(crate) enum Slot {
     Blob,
 }
 
-/// Finished uploads kept for `compose` at most (the oldest go first).
+/// Finished uploads kept per device for `compose` at most (the oldest go first).
 const MAX_FINISHED: usize = 16;
 
 fn idle() -> Duration {
@@ -137,14 +140,12 @@ impl ChunkJob {
     }
 }
 
-/// An upload's state.
+/// An unfinished upload's state.
 enum Stage {
     /// Receiving: the bytes so far.
     Receiving(Vec<u8>),
     /// The last chunk arrived; the file is being stored.
     Storing,
-    /// Stored at this path.
-    Done(PathBuf),
 }
 
 struct Upload {
@@ -316,24 +317,8 @@ impl Transfers {
         if name.trim().is_empty() || name.len() > 1024 {
             return Err(bad("an attachment needs a name"));
         }
-        let open = self
-            .uploads
-            .values()
-            .filter(|u| !matches!(u.stage, Stage::Done(_)))
-            .count();
-        if open >= api::MAX_UPLOADS {
+        if self.uploads.len() >= api::MAX_UPLOADS {
             return Err(ApiError::TooManyRequests {});
-        }
-        let finished: Vec<(String, Instant)> = self
-            .uploads
-            .iter()
-            .filter(|(_, u)| matches!(u.stage, Stage::Done(_)))
-            .map(|(k, u)| (k.clone(), u.used))
-            .collect();
-        if finished.len() >= MAX_FINISHED
-            && let Some((oldest, _)) = finished.iter().min_by_key(|(_, t)| *t)
-        {
-            self.uploads.remove(oldest);
         }
         let id = random_id("up-");
         self.uploads.insert(
@@ -390,28 +375,60 @@ impl Transfers {
         })
     }
 
-    /// The complete upload was stored at `path` (`None`: storing failed, it is dropped).
-    pub(super) fn stored(&mut self, upload: &str, path: Option<PathBuf>, now: Instant) {
-        match path {
-            Some(p) => {
-                if let Some(u) = self.uploads.get_mut(upload) {
-                    u.stage = Stage::Done(p);
-                    u.used = now;
-                }
-            }
-            None => {
-                self.uploads.remove(upload);
-            }
-        }
+    /// The complete upload's store ended (either way): it leaves this session. False when the
+    /// session no longer held it.
+    pub(super) fn stored(&mut self, upload: &str) -> bool {
+        self.uploads.remove(upload).is_some()
     }
 
     pub(super) fn cancel_upload(&mut self, upload: &str) -> bool {
         self.uploads.remove(upload).is_some()
     }
+}
 
-    /// The stored files of finished uploads `ids`, in order.
+struct FinishedUpload {
+    device: String,
+    path: PathBuf,
+    used: Instant,
+}
+
+/// Finished uploads of every device, by upload id: they outlive the device session that sent
+/// them (a reconnect keeps them), at most [`MAX_FINISHED`] per device, each expiring
+/// [`api::TRANSFER_IDLE_SECS`] after its last use. Only the device that uploaded one can use it.
+#[derive(Default)]
+pub(crate) struct Finished {
+    uploads: HashMap<String, FinishedUpload>,
+}
+
+impl Finished {
+    fn expire(&mut self, now: Instant) {
+        self.uploads
+            .retain(|_, u| now.saturating_duration_since(u.used) < idle());
+    }
+
+    /// `device`'s upload `upload` is stored at `path`.
+    pub(super) fn insert(&mut self, device: &str, upload: String, path: PathBuf, now: Instant) {
+        self.expire(now);
+        let mine = || self.uploads.iter().filter(|(_, u)| u.device == device);
+        if mine().count() >= MAX_FINISHED
+            && let Some(oldest) = mine().min_by_key(|(_, u)| u.used).map(|(k, _)| k.clone())
+        {
+            self.uploads.remove(&oldest);
+        }
+        self.uploads.insert(
+            upload,
+            FinishedUpload {
+                device: device.to_owned(),
+                path,
+                used: now,
+            },
+        );
+    }
+
+    /// The stored files of `device`'s finished uploads `ids`, in order.
     pub(super) fn attachments(
         &mut self,
+        device: &str,
         ids: &[String],
         now: Instant,
     ) -> Result<Vec<PathBuf>, ApiError> {
@@ -421,16 +438,24 @@ impl Transfers {
                 let u = self
                     .uploads
                     .get_mut(id)
+                    .filter(|u| u.device == device)
                     .ok_or_else(|| not_found("upload"))?;
-                match &u.stage {
-                    Stage::Done(p) => {
-                        u.used = now;
-                        Ok(p.clone())
-                    }
-                    _ => Err(bad("the upload is not finished")),
-                }
+                u.used = now;
+                Ok(u.path.clone())
             })
             .collect()
+    }
+
+    pub(super) fn cancel(&mut self, device: &str, upload: &str) -> bool {
+        if !self.uploads.get(upload).is_some_and(|u| u.device == device) {
+            return false;
+        }
+        self.uploads.remove(upload).is_some()
+    }
+
+    /// The device was revoked (its files are being removed).
+    pub(crate) fn forget_device(&mut self, device: &str) {
+        self.uploads.retain(|_, u| u.device != device);
     }
 }
 
@@ -606,7 +631,6 @@ mod tests {
             Ok(ChunkOutcome::More)
         ));
         assert!(t.upload_chunk(&id, 3, b"def", now).is_err());
-        assert!(t.attachments(std::slice::from_ref(&id), now).is_err());
         match t.upload_chunk(&id, 3, b"de", now).unwrap() {
             ChunkOutcome::Complete { name, bytes } => {
                 assert_eq!(name, "a.png");
@@ -614,11 +638,10 @@ mod tests {
             }
             ChunkOutcome::More => panic!("complete"),
         }
-        t.stored(&id, Some(PathBuf::from("/x/a.png")), now);
-        assert_eq!(
-            t.attachments(std::slice::from_ref(&id), now).unwrap(),
-            vec![PathBuf::from("/x/a.png")]
-        );
+        // Being stored: still open, no more chunks.
+        assert!(t.upload_chunk(&id, 5, b"f", now).is_err());
+        assert!(t.stored(&id));
+        assert!(!t.stored(&id), "the store left the session");
         // At most MAX_UPLOADS unfinished at once; finished ones do not count.
         for _ in 0..api::MAX_UPLOADS {
             t.begin_upload("b", 1, now).unwrap();
@@ -629,6 +652,52 @@ mod tests {
         ));
         // Idle ones expire.
         assert!(t.begin_upload("b", 1, now + idle()).is_ok());
-        assert!(t.attachments(&[id], now + idle()).is_err());
+    }
+
+    /// A phone's link drops whenever a picker covers the app: the chips it already shows must
+    /// still send on the next session, and only from that phone.
+    #[test]
+    fn finished_uploads_belong_to_the_device_not_its_session() {
+        let now = Instant::now();
+        let mut f = Finished::default();
+        let path = |n: usize| PathBuf::from(format!("/x/{n}.png"));
+        let ids: Vec<String> = (0..3).map(|n| format!("up-{n}")).collect();
+        for (n, id) in ids.iter().enumerate() {
+            f.insert("phone", id.clone(), path(n), now);
+        }
+        // The session that uploaded them is gone; the device's next one sends them, in order.
+        let later = now + Duration::from_secs(60);
+        assert_eq!(
+            f.attachments("phone", &ids, later).unwrap(),
+            vec![path(0), path(1), path(2)]
+        );
+        // Another device cannot use or cancel them.
+        assert!(f.attachments("tablet", &ids[..1], later).is_err());
+        assert!(!f.cancel("tablet", &ids[0]));
+        assert!(f.cancel("phone", &ids[0]));
+        assert!(f.attachments("phone", &ids[..1], later).is_err());
+        // At most MAX_FINISHED per device; another device's do not count.
+        f.insert("tablet", "up-t".into(), path(99), later);
+        for n in 0..MAX_FINISHED {
+            f.insert(
+                "phone",
+                format!("up-more-{n}"),
+                path(100 + n),
+                later + Duration::from_millis(n as u64 + 1),
+            );
+        }
+        let t = later + Duration::from_secs(1);
+        assert!(
+            f.attachments("phone", &ids[1..2], t).is_err(),
+            "the oldest went first"
+        );
+        assert!(f.attachments("tablet", &["up-t".into()], t).is_ok());
+        // Revocation forgets them; idle ones expire.
+        f.forget_device("tablet");
+        assert!(f.attachments("tablet", &["up-t".into()], t).is_err());
+        assert!(
+            f.attachments("phone", &["up-more-0".into()], t + idle())
+                .is_err()
+        );
     }
 }

@@ -52,9 +52,11 @@ Recon facts used here (2026-10-30):
 - **Attachments are files on the desktop.**
   - The phone uploads bytes in chunks. The gateway writes them, owner-only, to
     `<data dir>/omp-deck/attachments/<device id>/<sha256-16hex>-<sanitized name>`.
-  - It then injects one bracketed paste of the quoted path, then the text, then submits. This mirrors desktop drag
-    and drop (`deck-term` `encode_dropped_paths`). omp attaches an image path as an image and keeps the original path,
-    so the files are durable, not temp files.
+  - It then injects one bracketed paste per quoted path, each once omp shows the previous one (its chip appeared
+    and no chip still loads), then the text, then submits. One paste of every path lost all images after the first:
+    omp reads the paths in turn and the Enter landed before the next one started. This mirrors desktop drag and drop
+    (`deck-term` `encode_dropped_paths`). omp attaches an image path as an image and keeps the original path, so the
+    files are durable, not temp files.
   - Limits: 20 MiB per file and 200 MiB per device. When over quota, the oldest files more than 30 days old are
     removed first, otherwise the upload is refused `too_large`. Revoking a device deletes its directory.
 - **Steering.**
@@ -69,8 +71,9 @@ Recon facts used here (2026-10-30):
   - Handles are bound to the device, expire 10 minutes after their last use, and at most 8 are open per device.
   - There is no new record kind.
 - **Uploads use the same scheme in reverse:** `upload_begin` → `upload_chunk { offset, data }` (base64, ≤ 512 KiB raw)
-  → the upload id is used in `compose`. Uploads are bound to the device, expire after 10 minutes idle, and at most 4 are
-  open per device.
+  → the upload id is used in `compose`. Unfinished uploads are bound to the device session (at most 4 open); finished
+  ones to the device, so they survive a reconnect (a file picker in front of the Android app, a network change).
+  Both expire after 10 minutes idle.
 - **Desktop-only logic moves into shared crates**, and the desktop cuts over in the same slice (clean cutover, no
   second implementation):
   - the worktree finish state machine, the park/continue/switch-back flows and the tab classification, from
@@ -629,7 +632,8 @@ Gateway (`crates/deck-service`):
   - Browse roots are home plus the parents of projects outside home.
   - `sync_add` adds a row with every part off (as on the desktop).
   - `app_update{apply}` is allowed only for UserDir, AppImage and WindowsDir installs.
-  - Finished uploads are kept up to 16 per device; the oldest is dropped first.
+  - Finished uploads are kept up to 16 per device across its sessions (`transfer::Finished`, only that device may
+    use or cancel them; revocation forgets them); the oldest is dropped first.
   - `unpair` revokes once the reply is flushed, at the latest after 5 s.
   - `DoneView::Text` is reserved: no gateway result maps to it yet.
 - `backup_delete` / `sync_delete` take 1–100 distinct ids and delete them in order in one journaled job (local

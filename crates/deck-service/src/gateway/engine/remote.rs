@@ -877,6 +877,7 @@ impl Engine {
                 // Its attachments go with it (off this thread: a directory removal). Marked
                 // first: a store still in flight removes what it writes after the removal. The
                 // mark lasts until that removal and those stores are done.
+                self.devices.uploads.forget_device(&id);
                 let cleanup = self.devices.revoked.revoke(&id);
                 self.spawn_worker("attachments", move || {
                     let result = crate::attachments::AttachmentStore::open()

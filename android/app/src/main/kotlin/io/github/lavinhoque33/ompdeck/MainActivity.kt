@@ -114,7 +114,23 @@ class MainActivity : ComponentActivity() {
     private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val callback = fileCallback ?: return@registerForActivityResult
         fileCallback = null
-        callback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data))
+        callback.onReceiveValue(pickedFiles(result.resultCode, result.data))
+    }
+
+    /**
+     * The files a chooser returned. WebView's `FileChooserParams.parseResult` reads only `Intent.getData()`,
+     * so a multi-select (its picks are in the ClipData, often with no data at all) came back as nothing or
+     * as its first file only.
+     */
+    private fun pickedFiles(resultCode: Int, data: Intent?): Array<Uri>? {
+        if (resultCode != RESULT_OK || data == null) return null
+        val clip = data.clipData
+        val uris = if (clip != null && clip.itemCount > 0) {
+            (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+        } else {
+            listOfNotNull(data.data)
+        }
+        return uris.distinct().takeIf { it.isNotEmpty() }?.toTypedArray()
     }
 
     private val takePicture = registerForActivityResult(ActivityResultContracts.TakePicture()) { taken ->

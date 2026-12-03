@@ -436,6 +436,9 @@ pub struct TspComposer {
     pub can_send: bool,
     /// Attachment chips the composer carries (a pasted file drop shows up as one).
     pub chips: usize,
+    /// A chip still loads (omp decodes and resizes a pasted image behind a spinner): a submit
+    /// now would leave it behind.
+    pub loading: bool,
     /// omp's autocomplete popup (an `omp.autocomplete` overlay) is open over the editor: Enter
     /// would pick its entry instead of submitting.
     pub popup: bool,
@@ -446,16 +449,17 @@ impl TspComposer {
     /// found by kind and `sendable`, never by id.
     pub fn of(document: &Document) -> TspComposer {
         let can_send = document.program().is_some_and(|p| p.supports("send"));
-        let missing = |chips, popup, viewing: Option<&str>| TspComposer {
+        let missing = |scan: &DockScan<'_>, popup| TspComposer {
             state: Composer::Missing,
             target: None,
-            viewing: viewing.map(str::to_owned),
+            viewing: scan.viewing.map(str::to_owned),
             can_send,
-            chips,
+            chips: scan.chips,
+            loading: scan.loading,
             popup,
         };
         let Some(surface) = document.inline() else {
-            return missing(0, false, None);
+            return missing(&DockScan::default(), false);
         };
         let mut scan = DockScan::default();
         if let Some(dock) = surface.node("dock") {
@@ -469,7 +473,7 @@ impl TspComposer {
             .iter()
             .any(|s| s.is_open() && s.mode() != Mode::Inline)
         {
-            return missing(scan.chips, false, scan.viewing);
+            return missing(&scan, false);
         }
         let mut layer = DockScan::default();
         if let Some(node) = surface.node("layer") {
@@ -477,10 +481,10 @@ impl TspComposer {
         }
         let popup = layer.popup;
         let Some((editor, text)) = scan.editor else {
-            return missing(scan.chips, popup, scan.viewing);
+            return missing(&scan, popup);
         };
         if scan.asking || scan.viewing.is_some() || surface.focus() != Some(editor) {
-            return missing(scan.chips, popup, scan.viewing);
+            return missing(&scan, popup);
         }
         TspComposer {
             state: draft_with_chips(text, scan.chips),
@@ -488,6 +492,7 @@ impl TspComposer {
             viewing: None,
             can_send,
             chips: scan.chips,
+            loading: scan.loading,
             popup,
         }
     }
@@ -539,6 +544,7 @@ struct DockScan<'a> {
     asking: bool,
     popup: bool,
     chips: usize,
+    loading: bool,
 }
 
 impl<'a> DockScan<'a> {
@@ -551,6 +557,7 @@ impl<'a> DockScan<'a> {
         }
         if role == "omp.composer.chip" {
             self.chips += 1;
+            self.loading |= chip_loading(node);
         }
         if self.editor.is_none()
             && node.kind() == "editor"
@@ -562,6 +569,11 @@ impl<'a> DockScan<'a> {
             self.visit(child);
         }
     }
+}
+
+/// omp draws a chip whose attachment is still being read with a spinner and a progress bar.
+fn chip_loading(node: NodeRef<'_>) -> bool {
+    matches!(node.kind(), "spinner" | "progress") || node.children().any(chip_loading)
 }
 
 fn focused_agent(node: NodeRef<'_>) -> Option<&str> {
