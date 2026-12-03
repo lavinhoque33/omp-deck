@@ -103,8 +103,8 @@ pub(super) enum Owner {
     /// A startup re-attach keeps the backend recorded in the manifest, even while queued.
     Restored(MuxKind),
     /// A restart ended the old session (the snapshot may still list it until it refreshes):
-    /// the session stays on this backend, or takes the ordinary choice for its view (`None`).
-    Restarted(Option<MuxKind>),
+    /// the relaunch takes the ordinary choice for its view, as a resume after a kill does.
+    Restarted,
 }
 
 /// One request to open a session.
@@ -1744,11 +1744,13 @@ impl Engine {
             SessionRole::Session => view.unwrap_or(m.view),
             SessionRole::Tool => SessionView::Terminal,
         };
+        // The same launch a resume after a kill makes: the folder omp runs in now (a `/move` or
+        // worktree finish changed it since the launch) and the ordinary backend choice.
         let job = LaunchJob {
             spec: LaunchSpec {
                 agent_child: false,
                 mux_name: m.mux_name.clone(),
-                cwd: m.cwd.clone(),
+                cwd: m.current_cwd().to_path_buf(),
                 session_path: m.ctl.session_path().map(Path::to_path_buf),
                 label: m.label.clone(),
                 argv,
@@ -1758,10 +1760,7 @@ impl Engine {
             },
             key: Some(key),
             exact: true,
-            owner: Owner::Restarted(match launch_view {
-                SessionView::Chat => None,
-                SessionView::Terminal => m.mux.as_ref().map(Mux::kind),
-            }),
+            owner: Owner::Restarted,
             restore: false,
             tool: m.tool.clone(),
             confine: None,
@@ -2439,7 +2438,7 @@ impl Engine {
         let owner = match job.owner {
             Owner::Snapshot => snap.owner_of(name),
             Owner::Restored(kind) => Some(kind),
-            Owner::Restarted(kept) => kept,
+            Owner::Restarted => None,
         };
         self.backends.for_launch(owner, job.spec.view).cloned()
     }

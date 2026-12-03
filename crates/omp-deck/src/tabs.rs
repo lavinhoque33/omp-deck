@@ -205,7 +205,12 @@ impl Tab {
     }
 
     /// Replaces the view with one on `target`, the session's current generation (same tab).
+    /// A new generation is a new omp process: its control socket has not been seen yet.
     pub fn reattach(&mut self, target: SessionTarget, term: Terminal) {
+        if target.generation != self.target.generation {
+            self.ctl_seen = false;
+            self.spawned = Instant::now();
+        }
         self.target = target;
         self.term = term;
         self.exit_handled = false;
