@@ -1395,6 +1395,22 @@ impl Engine {
     fn poll_parking(&mut self, now: Instant) {
         for i in (0..self.sess.managed.len()).rev() {
             let m = &self.sess.managed[i];
+            // Never viewed since it started or was adopted (a gateway restart or update, a
+            // restart without a tab): it waits like a session whose last view closed. An agent's
+            // child that never had a tab stays up: its opener re-attaches it by backend name.
+            if m.parking.is_none()
+                && self.cfg.park_idle_sessions
+                && m.agent_child.is_none()
+                && m.supports_parking()
+                && !self
+                    .views
+                    .values()
+                    .any(|v| v.target.key == m.ctl.target().key)
+            {
+                self.sess.managed[i].parking = Some(Parking::WAITING);
+                self.dirty.parking = true;
+            }
+            let m = &self.sess.managed[i];
             let Some(parking) = m.parking else {
                 continue;
             };
