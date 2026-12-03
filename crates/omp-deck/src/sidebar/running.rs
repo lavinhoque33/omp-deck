@@ -807,10 +807,20 @@ fn hover_card(
                             "Won’t park: this session uses an older control extension.".into(),
                             amber,
                         ),
-                        ParkingStatus::WaitingForIdle => (
-                            "Waiting for the session to be safe to park.".into(),
-                            pal.text_strong,
-                        ),
+                        ParkingStatus::WaitingForIdle => {
+                            match input.running.park_refusal_of(&row.name) {
+                                Some(reason) => (
+                                    format!(
+                                        "Not parked yet: {reason}. Checked again every minute."
+                                    ),
+                                    amber,
+                                ),
+                                None => (
+                                    "Waiting for the session to be safe to park.".into(),
+                                    pal.text_strong,
+                                ),
+                            }
+                        }
                         ParkingStatus::NotScheduled => (
                             "Open and detach this session to schedule parking.".into(),
                             amber,
