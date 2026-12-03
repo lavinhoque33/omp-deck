@@ -336,18 +336,6 @@ export default async function ompdeckCtl(api: any) {
     }
 
     const isMain = (ctx: any) => ctx?.agent?.kind === "main";
-    // The standalone omp binary does not export its kernel registry. Observe the built-in
-    // kernel entry points from startup and veto parking for the rest of the process after use.
-    const rememberEval = (event: { toolName: string }) => {
-      if (event.toolName === "eval") G.__ompdeckUsedEval = true;
-    };
-    let parkEvalHooks = false;
-    try {
-      api.on("tool_call", rememberEval);
-      api.on("tool_execution_start", rememberEval);
-      api.on("user_python", () => { G.__ompdeckUsedEval = true; });
-      parkEvalHooks = true;
-    } catch (e) { log("parking eval hooks failed: " + e); }
     if (process.env.OMPDECK_CHECKPOINTS === "1") {
       let checkpointed = false;
       const readOnly: Record<string, true> = { read: true, grep: true, glob: true, find: true, ast_grep: true, web_search: true, security_scan: true, ask: true, wait: true, todo: true, think: true, yield: true, goal: true };
@@ -1583,7 +1571,7 @@ export default async function ompdeckCtl(api: any) {
         if (mainCtx !== ctx || rootFile() !== root || mainSession() !== session || session.sessionManager !== ctx.sessionManager) {
           return "session changed";
         }
-        if (!parkEvalHooks || typeof worktreeOnExit?.get !== "function" || ctx.mode !== "tui" || ctx.hasUI !== true
+        if (typeof worktreeOnExit?.get !== "function" || ctx.mode !== "tui" || ctx.hasUI !== true
           || typeof ctx.shutdown !== "function" || typeof session.waitForIdle !== "function"
           || typeof session.getGoalModeState !== "function" || !uiState.parkHooks.has(ctx.ui)) {
           return "parking safety APIs unavailable";
@@ -1618,7 +1606,6 @@ export default async function ompdeckCtl(api: any) {
             return "session has running async jobs or pending results";
           }
         }
-        if (G.__ompdeckUsedEval) return "process has used eval or Python";
         if ((registry.list() as AgentRef[]).some(ref =>
           ref.kind !== "main" && (ref.session !== null || !["parked", "aborted"].includes(ref.status)))) {
           return "process has a live child agent";

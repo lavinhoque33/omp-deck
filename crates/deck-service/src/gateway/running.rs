@@ -71,6 +71,10 @@ pub struct RunningSnapshot {
     pub(super) park_capabilities: HashMap<String, bool>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) parking: HashMap<String, ParkingStatus>,
+    /// omp's reason for refusing the last automatic park of a session that is still waiting
+    /// (its status stays [`ParkingStatus::WaitingForIdle`]; older frontends ignore this).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) park_refusals: HashMap<String, String>,
 }
 
 impl RunningSnapshot {
@@ -95,6 +99,7 @@ impl RunningSnapshot {
             ctl: HashSet::new(),
             park_capabilities: HashMap::new(),
             parking: HashMap::new(),
+            park_refusals: HashMap::new(),
         }
     }
 
@@ -137,6 +142,11 @@ impl RunningSnapshot {
     /// Status from the gateway's scheduler, independent of the backend run status.
     pub fn parking_of(&self, name: &str) -> Option<&ParkingStatus> {
         self.parking.get(name)
+    }
+
+    /// Why omp refused the last automatic park of `name`; it is asked again while it stays idle.
+    pub fn park_refusal_of(&self, name: &str) -> Option<&str> {
+        self.park_refusals.get(name).map(String::as_str)
     }
 
     /// Records which backend each live session belongs to.

@@ -57,6 +57,9 @@ const CRUMB_SLACK: Duration = Duration::from_secs(2);
 const FILE_RECHECK: Duration = Duration::from_secs(1);
 const PARK_IDLE_AFTER: Duration = Duration::from_secs(5 * 60);
 const PARK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// After omp refused a park, ask again this often while the session stays idle and detached
+/// (an idle subagent stays live for omp's `task.agentIdleTtlMs`, 7 minutes by default).
+const PARK_RETRY_AFTER_REFUSAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 struct ParkDeadline {
@@ -66,12 +69,27 @@ struct ParkDeadline {
 
 #[derive(Clone, Copy)]
 enum Parking {
-    Detached { deadline: Option<ParkDeadline> },
-    Requested { id: u64, until: Instant },
-    Stopping { until: Instant },
+    /// `retry`: omp refused the last request (reason in `Managed::park_refusal`); ask again
+    /// then, without a new countdown, unless the session stops being ready meanwhile.
+    Detached {
+        deadline: Option<ParkDeadline>,
+        retry: Option<Instant>,
+    },
+    Requested {
+        id: u64,
+        until: Instant,
+    },
+    Stopping {
+        until: Instant,
+    },
 }
 
 impl Parking {
+    /// Detached, waiting for the session to be ready to count down.
+    const WAITING: Parking = Parking::Detached {
+        deadline: None,
+        retry: None,
+    };
     fn in_flight(self) -> bool {
         matches!(self, Self::Requested { .. } | Self::Stopping { .. })
     }
@@ -341,6 +359,8 @@ pub(super) struct Managed {
     stopped: bool,
     /// Set only for a deliberately detached backend session.
     parking: Option<Parking>,
+    /// omp's reason for refusing the last park request (meaningful while `Detached { retry: Some }`).
+    park_refusal: Option<String>,
     /// The view owning focus, geometry, palette and the clipboard.
     controlling: Option<u64>,
     copy: Option<CopyWatch>,
@@ -1009,7 +1029,7 @@ impl Engine {
                 if self.cfg.park_idle_sessions {
                     self.dirty.parking = true;
                     if m.supports_parking() {
-                        m.parking = Some(Parking::Detached { deadline: None });
+                        m.parking = Some(Parking::WAITING);
                     }
                 }
             }
@@ -1350,10 +1370,19 @@ impl Engine {
                 let status = match state {
                     Parking::Detached {
                         deadline: Some(due),
+                        ..
                     } => ParkingStatus::Countdown {
                         deadline_unix_ms: due.unix_ms,
                     },
-                    Parking::Detached { deadline: None } => ParkingStatus::WaitingForIdle,
+                    Parking::Detached {
+                        deadline: None,
+                        retry,
+                    } => {
+                        if let (Some(_), Some(reason)) = (retry, &m.park_refusal) {
+                            snap.park_refusals.insert(name.to_owned(), reason.clone());
+                        }
+                        ParkingStatus::WaitingForIdle
+                    }
                     Parking::Requested { .. } => ParkingStatus::Checking,
                     Parking::Stopping { .. } => ParkingStatus::Stopping,
                 };
@@ -1421,36 +1450,46 @@ impl Engine {
                             && snapshot.pending_ui.is_empty()
                     })
                 });
-            let Parking::Detached { deadline } = parking else {
+            let Parking::Detached { deadline, retry } = parking else {
                 continue;
             };
             let m = &mut self.sess.managed[i];
             if !ready {
-                if deadline.is_some() {
-                    m.parking = Some(Parking::Detached { deadline: None });
+                // Activity or a view in between: the next attempt starts a fresh countdown.
+                if deadline.is_some() || retry.is_some() {
+                    m.parking = Some(Parking::WAITING);
                     self.dirty.parking = true;
                 }
                 continue;
             }
-            let due = deadline.unwrap_or_else(|| ParkDeadline {
-                at: now + PARK_IDLE_AFTER,
-                unix_ms: crate::gateway::unix_ms() + PARK_IDLE_AFTER.as_millis() as u64,
-            });
-            if now < due.at {
-                if deadline.is_none() {
-                    m.parking = Some(Parking::Detached {
-                        deadline: Some(due),
-                    });
-                    self.dirty.parking = true;
+            if let Some(at) = retry {
+                // Ready ever since the refused request: ask again once the retry is due.
+                if now < at {
+                    self.wake_within(at - now);
+                    continue;
                 }
-                self.wake_within(due.at - now);
-                continue;
+            } else {
+                let due = deadline.unwrap_or_else(|| ParkDeadline {
+                    at: now + PARK_IDLE_AFTER,
+                    unix_ms: crate::gateway::unix_ms() + PARK_IDLE_AFTER.as_millis() as u64,
+                });
+                if now < due.at {
+                    if deadline.is_none() {
+                        m.parking = Some(Parking::Detached {
+                            deadline: Some(due),
+                            retry: None,
+                        });
+                        self.dirty.parking = true;
+                    }
+                    self.wake_within(due.at - now);
+                    continue;
+                }
             }
             let (Some(link), Some(root)) = (m.live.as_ref(), m.ctl.session_path()) else {
                 continue;
             };
             let Some(connection) = link.client.connection_with_feature("park_idle") else {
-                m.parking = Some(Parking::Detached { deadline: None });
+                m.parking = Some(Parking::WAITING);
                 self.dirty.parking = true;
                 continue;
             };
@@ -1551,7 +1590,7 @@ impl Engine {
         let m = &mut self.sess.managed[i];
         if self.cfg.park_idle_sessions && m.supports_parking() {
             // The frontend drops its own view. Retain accepted work and any other views.
-            m.parking = Some(Parking::Detached { deadline: None });
+            m.parking = Some(Parking::WAITING);
             self.dirty.parking = true;
             self.job_finished(key, Ok(Done::Unit));
             return;
@@ -2009,17 +2048,29 @@ impl Engine {
                     self.dirty.parking = true;
                     if reply.ok {
                         m.parking = Some(Parking::Stopping { until });
-                    } else if reply.code.as_deref() == Some("park_refused")
-                        || matches!(
-                            reply.error.as_deref(),
-                            Some("not connected" | "connection changed" | "control client stopped")
-                        )
-                    {
+                    } else if reply.code.as_deref() == Some("park_refused") {
+                        // Not ready by omp's own checks (e.g. an idle subagent still live):
+                        // keep the reason visible and ask again later, without restarting the
+                        // countdown.
+                        let reason = reply.error.clone().unwrap_or_else(|| "refused".to_owned());
+                        if m.park_refusal.as_deref() != Some(reason.as_str()) {
+                            log::info!("parking {key} refused: {reason}");
+                        }
+                        m.park_refusal = Some(reason);
+                        m.parking = Some(Parking::Detached {
+                            deadline: None,
+                            retry: Some(Instant::now() + PARK_RETRY_AFTER_REFUSAL),
+                        });
+                        self.waker.now();
+                    } else if matches!(
+                        reply.error.as_deref(),
+                        Some("not connected" | "connection changed" | "control client stopped")
+                    ) {
                         log::debug!(
                             "parking {key}: {}",
                             reply.error.as_deref().unwrap_or("refused")
                         );
-                        m.parking = Some(Parking::Detached { deadline: None });
+                        m.parking = Some(Parking::WAITING);
                         self.waker.now();
                     }
                     continue;
@@ -2716,6 +2767,7 @@ impl Engine {
                     closing: None,
                     stopped: false,
                     parking: None,
+                    park_refusal: None,
                     controlling: None,
                     copy,
                     live: None,

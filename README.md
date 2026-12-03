@@ -415,12 +415,14 @@ the tab, a banner says so, and sessions end with the tab.
 **Park idle detached sessions** (Settings → OmpDeck → General → Sessions) is off by default
 and applies only to this device. While the gateway is running, it asks omp to exit normally
 after five minutes detached and idle. Reopening a parked session starts a fresh omp process
-on the same saved conversation. OmpDeck skips sessions with unsaved work, queued input,
-pending extension dialogs, live jobs or child agents, or retained eval state. Sessions
-without compatible live control keep running. In the sidebar’s **Running** dock, a violet
-LED marks an active countdown. Hover the row to see the time until it is eligible to park
-in violet, or an amber explanation when the session is not scheduled to park. Parking does
-not change the gateway’s lifetime.
+on the same saved conversation; variables held in eval (JS/Python) kernels do not survive it.
+OmpDeck skips sessions with unsaved work, queued input, pending extension dialogs, running
+eval cells, live jobs or child agents (omp keeps a finished subagent live for 7 minutes);
+when omp refuses, the session is asked again every minute while it stays idle and detached.
+Sessions without compatible live control keep running. In the sidebar’s **Running** dock, a
+violet LED marks an active countdown. Hover the row to see the time until it is eligible to
+park in violet, or an amber explanation (including omp's reason for refusing) when it is not
+scheduled to park. Parking does not change the gateway’s lifetime.
 
 `omp-deck-host ls|info <name>|dump <name>|kill <name>` inspect and stop host sessions from a shell.
 
