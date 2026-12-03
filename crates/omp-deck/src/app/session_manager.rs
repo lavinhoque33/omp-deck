@@ -554,7 +554,7 @@ impl App {
     }
 
     /// Kill exactly `names` (same backend path as the single "Stop session process": tmux
-    /// detaches its clients first). Their tabs stay open and show the exit.
+    /// detaches its clients first). Their tabs close once they exited (`ControllerInfo.stopped`).
     pub(super) fn execute_kill_running(&mut self, names: Vec<String>) {
         if names.is_empty() || self.sessions.run.any_killing() {
             return;

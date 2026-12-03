@@ -927,12 +927,14 @@ impl Engine {
                 stop,
             } => {
                 self.accepted(conn, id, &key);
+                self.mark_stopped(&stop);
                 self.job(key, "move", None, false, Post::Refresh, move |ctx, _, _| {
                     jobs::move_session(ctx, &file, &dest_cwd, &stop)
                 });
             }
             Mutation::Delete { targets, stop } => {
                 self.accepted(conn, id, &key);
+                self.mark_stopped(&stop);
                 self.job(
                     key,
                     "delete",

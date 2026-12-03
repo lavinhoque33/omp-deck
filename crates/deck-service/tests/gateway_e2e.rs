@@ -482,6 +482,11 @@ fn headless_gateway_controls_real_omp_without_a_gui() {
         deck_service::status::TabStatus::Exited { clean: true },
         "a killed session reads as stopped: {ended:?}"
     );
+    // Every GUI closes the tabs of a session a user stopped, whichever client stopped it.
+    assert!(
+        ended.stopped,
+        "a killed session is marked stopped: {ended:?}"
+    );
 
     // Starting the session again runs omp anew instead of handing back the dead controller.
     let relaunch = client.mutate(Mutation::Launch(LaunchSpec {
@@ -507,17 +512,39 @@ fn headless_gateway_controls_real_omp_without_a_gui() {
         "a relaunch is a new generation: {fresh:?} vs {:?}",
         adopted.target
     );
-    wait_for("the relaunched omp", Duration::from_secs(60), || {
+    let live = wait_for("the relaunched omp", Duration::from_secs(60), || {
         controllers(&client)
             .into_iter()
             .find(|c| c.target == fresh && c.exit_code.is_none())
-            .map(|_| ())
     });
+    assert!(!live.stopped, "a fresh launch is not stopped: {live:?}");
     assert!(
         !controllers(&client)
             .iter()
             .any(|c| c.target == adopted.target),
         "the exited controller is gone"
+    );
+
+    // The phone's Running-view kill names backend sessions: those are stopped on purpose too
+    // (marked when the kill is accepted, before the process is gone).
+    let deck_service::gateway::protocol::BackendRef::Mux { name, .. } = live.backend.clone() else {
+        panic!("the relaunch runs in a backend: {live:?}");
+    };
+    let kill = client.mutate(Mutation::KillNames {
+        names: vec![name],
+        wait: true,
+    });
+    match kill.outcome.wait(Duration::from_secs(30)) {
+        Some(Ok(Outcome::Done(_))) => {}
+        other => panic!("kill-names outcome: {other:?}"),
+    }
+    let killed = controllers(&client)
+        .into_iter()
+        .find(|c| c.target == fresh)
+        .expect("a session killed by name stays listed until it is closed");
+    assert!(
+        killed.stopped,
+        "a session killed by name is marked stopped: {killed:?}"
     );
 }
 

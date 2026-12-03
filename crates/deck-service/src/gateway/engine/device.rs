@@ -2605,6 +2605,7 @@ mod tests {
             activity: Activity::Idle,
             exit_code: None,
             status: TabStatus::Bell,
+            stopped: false,
             busy: false,
             current_model: None,
             pending_switch: None,

@@ -857,7 +857,9 @@ impl App {
     }
 
     /// Every terminal tab takes the gateway's record of its session. A new generation (omp
-    /// moved to another file, a restart) ended the tab's view: it attaches a new one.
+    /// moved to another file, a restart) ended the tab's view: it attaches a new one. A session
+    /// a user stopped on purpose (here, from the phone or another client) closes its tabs once
+    /// it exited, as after this window's own Stop.
     fn sync_controllers(&mut self) {
         let revision = self.gw.revision(&Topic::Controllers);
         if revision == self.controllers_rev {
@@ -868,10 +870,15 @@ impl App {
             return;
         };
         let mut reattach = Vec::new();
+        let mut stopped = Vec::new();
         for (i, t) in self.tabs.iter_mut().enumerate() {
             let Some(info) = infos.iter().find(|c| c.target.key == t.target().key) else {
                 continue;
             };
+            if info.stopped && matches!(info.status, TabStatus::Exited { .. }) {
+                stopped.push(t.uid);
+                continue;
+            }
             t.set_info(info);
             if t.needs_reattach() {
                 reattach.push((i, info.target.clone()));
@@ -881,6 +888,9 @@ impl App {
             let term = self.open_view(&target);
             self.tabs[i].reattach(target, term);
             self.dirty = true;
+        }
+        if !stopped.is_empty() {
+            self.close_tabs_where(|t| stopped.contains(&t.uid));
         }
         if !infos.is_empty() {
             self.dirty = true;

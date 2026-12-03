@@ -904,6 +904,11 @@ pub struct ControllerInfo {
     pub exit_code: Option<i32>,
     /// The indicator without the client's own bell marker ([`ServerEvent::Bell`]).
     pub status: TabStatus,
+    /// A user stopped or killed this session's process on purpose, from any client (Stop,
+    /// Kill, a Running-view kill, delete or move): once it exited, every GUI closes its tabs,
+    /// as after its own Stop.
+    #[serde(default)]
+    pub stopped: bool,
     pub busy: bool,
     pub current_model: Option<String>,
     pub pending_switch: Option<SwitchInfo>,

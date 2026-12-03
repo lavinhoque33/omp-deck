@@ -797,6 +797,7 @@ impl Engine {
                     activity: m.ctl.activity(),
                     exit_code: m.ctl.terminal().exit_code(),
                     status: m.status(),
+                    stopped: m.stopped,
                     busy: m.ctl.is_busy() || self.checkpoint_restore_busy(m.ctl.target()),
                     current_model: m.ctl.current_model(),
                     pending_switch: m.ctl.pending_switch().map(SwitchInfo::from),
