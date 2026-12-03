@@ -91,7 +91,8 @@ The phone downloads an APK only when you choose to update. It verifies the relea
 and installed signing identity before opening Android's installer. Incorrect, corrupt or older APKs are refused.
 
 Android may first ask you to allow OmpDeck to **install unknown apps** (allow installs from this source), then
-asks you to confirm the installation. There is no silent installation. Cancelling leaves the current app usable;
+asks you to confirm the installation. There is no silent installation. When it finishes, Android's installer shows
+**Open** to start the updated app. Cancelling leaves the current app usable;
 you can retry. Successful upgrades preserve app data, desktop pairings and native notification keys. The browser
 app keeps its existing service-worker update flow; updating the relay alone still cannot update the APK.
 

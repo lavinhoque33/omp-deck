@@ -161,13 +161,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val updateInstaller = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+    // A successful self-update replaces this process, so a result only arrives when the installer did not finish.
+    private val updateInstaller = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (updateInstallerPending) {
             updateInstallerPending = false
-            updater.installationFinished(
-                if (result.resultCode == RESULT_OK) "Installation finished. Restart OmpDeck to use the new version."
-                else "Installation was canceled or did not finish. The verified APK is ready to retry.",
-            )
+            updater.installationFinished("Installation was canceled or did not finish. The verified APK is ready to retry.")
         }
     }
 
@@ -608,10 +606,12 @@ class MainActivity : ComponentActivity() {
                 return
             }
             val uri = FileProvider.getUriForFile(this, "$packageName.updates", file)
+            // No EXTRA_RETURN_RESULT: with it the system installer finishes silently on success instead of
+            // showing its "App installed" screen with Open. Updating ourselves ends this process, so that
+            // screen is the only way back into the app; a cancel or failure still returns a non-OK result.
             val intent = Intent(Intent.ACTION_INSTALL_PACKAGE)
                 .setDataAndType(uri, "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                .putExtra(Intent.EXTRA_RETURN_RESULT, true)
             updateInstallerPending = true
             updateInstaller.launch(intent)
         } catch (_: ActivityNotFoundException) {
