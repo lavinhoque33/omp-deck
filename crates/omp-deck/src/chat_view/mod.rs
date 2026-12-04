@@ -2602,6 +2602,134 @@ mod tests {
     }
 
     #[test]
+    fn a_height_correction_above_the_reader_does_not_move_their_line() {
+        // From issue #2 (@evilmash). Turn 10 sits above the view, inside the overscan: it is
+        // drawn and measured. Growing it moves every line below it down by the added height; the
+        // reader's line must stay where it is, in the very frame the growth is drawn (no one-frame
+        // jump) and after.
+        let later = vec![serde_json::json!([[
+            "text",
+            "t10",
+            "append",
+            "\n\nA much longer paragraph arrives here. ".repeat(40)
+        ]])];
+        let mut h = turns_harness("anchor-above", 40, &later);
+        h.scroll_to(&turn(20), 60.0);
+        let y_of = |out: &egui::FullOutput| {
+            galleys(out)
+                .into_iter()
+                .find(|g| g.2.starts_with(&turn(20)))
+                .map(|g| g.0.y)
+        };
+        let before = y_of(&h.settle()).expect("turn 20 is in view");
+        h.release_later();
+        h.wait_for("turn 10 grows", |d| {
+            d.surfaces().iter().any(|s| {
+                s.node("t10").is_some_and(|n| {
+                    n.props()
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t.len() > 400)
+                })
+            })
+        });
+        let first = y_of(&h.frame(vec![])).expect("turn 20 is in view as turn 10 grows");
+        assert!(
+            (first - before).abs() <= 1.0,
+            "the frame that drew the growth moved the reader's line: y {before} -> {first}"
+        );
+        let after = y_of(&h.settle()).expect("turn 20 is still in view");
+        assert!(
+            (after - before).abs() <= 1.0,
+            "the reader's line moved: y {before} -> {after}"
+        );
+        assert!(!h.local(|l| l.follow), "following stays off");
+    }
+
+    #[test]
+    fn a_reader_scrolled_up_stays_there_when_a_reply_streams_in() {
+        // From issue #2 (@evilmash): growth below the reader.
+        let later = vec![serde_json::json!([
+            ["add", "n1", "main", null, {"id": "n1", "k": "md", "p": {"text": "new turn"}}]
+        ])];
+        let mut h = turns_harness("scroll-grow", 60, &later);
+        assert!(h.local(|l| l.follow));
+        h.scroll_to(&turn(40), 60.0);
+        assert!(!h.local(|l| l.follow), "the reader is away from the end");
+        let before = h.local(|l| l.tsel.scroll_y);
+        h.release_later();
+        h.wait_for("the new turn arrives", |d| {
+            d.surfaces().iter().any(|s| s.node("n1").is_some())
+        });
+        let out = h.settle();
+        let after = h.local(|l| l.tsel.scroll_y);
+        assert!(
+            !h.local(|l| l.follow),
+            "a streaming reply must not take the view back to the end"
+        );
+        assert!(
+            (after - before).abs() < 1.0,
+            "the view jumped: {before} -> {after}"
+        );
+        assert!(
+            h.line_in_band(&out, &turn(40)).is_some(),
+            "the reader's line is still in view"
+        );
+    }
+
+    #[test]
+    fn wheeling_up_after_a_resize_moves_the_text_steadily() {
+        // After the pane narrows, every item off screen still stands in with the height it had at
+        // the old width; each is corrected when the view reaches it (wrapped paragraphs grow).
+        // Each wheel step must move the text by about the step, never by a correction's height.
+        let ops: Vec<serde_json::Value> = (0..60)
+            .map(|i| {
+                let id = format!("p{i:02}");
+                let text = (0..6)
+                    .map(|k| format!("P{i:02} line {k:02} {}", "lorem ipsum dolor sit amet ".repeat(8)))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                serde_json::json!(["add", id, "main", null, {"id": id, "k": "md", "p": {"text": text}}])
+            })
+            .collect();
+        let mut h = Harness::with_frames_later("wheel-up", &[serde_json::Value::Array(ops)], &[]);
+        h.wait_for("the items arrive", |d| {
+            d.surfaces().iter().any(|s| s.node("p59").is_some())
+        });
+        h.focus();
+        h.settle();
+        h.width *= 0.6;
+        h.settle();
+        let over = h.view().center();
+        let lines = |out: &egui::FullOutput| -> std::collections::HashMap<String, f32> {
+            galleys(out)
+                .into_iter()
+                .filter(|g| g.2.starts_with('P') && g.2.contains(" line "))
+                .map(|g| (g.2, g.0.y))
+                .collect()
+        };
+        let mut prev = lines(&h.frame(vec![]));
+        for step in 0..120 {
+            let now = lines(&h.frame(vec![Event::PointerMoved(over), wheel(60.0)]));
+            let moves: Vec<f32> = now
+                .iter()
+                .filter_map(|(t, y)| prev.get(t).map(|p| y - p))
+                .collect();
+            assert!(!moves.is_empty(), "step {step}: no line stayed in view");
+            // egui paints a frame at the offset before its wheel step; a redone pass starts after
+            // it, so that frame shows two steps at once (every line in its place). A correction
+            // shown instead would move the text by the corrected item's height.
+            for dy in moves {
+                assert!(
+                    (-1.0..=130.0).contains(&dy),
+                    "step {step}: the text moved {dy} px for one 60 px wheel step"
+                );
+            }
+            prev = now;
+        }
+    }
+
+    #[test]
     fn a_selection_survives_both_ends_scrolling_out_of_view_and_back() {
         let mut h = turns_harness("sel-scroll", 40, &[]);
         drag_turns(&mut h, 3, 35);

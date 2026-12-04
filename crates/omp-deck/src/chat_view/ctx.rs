@@ -161,6 +161,9 @@ pub struct Local {
     pub textures: HashMap<String, Option<TextureHandle>>,
     pub follow: bool,
     pub jump: bool,
+    /// The reader's place: the item at the top of the transcript's view and the distance from its
+    /// top to the view's top, as of the last frame (see `transcript::show`).
+    pub anchor: Option<(String, f32)>,
     /// Following, but not at the end (the content grew): scroll back there next frame unless
     /// the reader is scrolling.
     pub chase: bool,

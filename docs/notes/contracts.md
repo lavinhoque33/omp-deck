@@ -5775,3 +5775,20 @@ project-keyed; out of scope).
 - Fixed with it: `AppConfig.checkpoints` was missing from `settings!`, so the Settings toggle never reached the gateway
   (edits dropped it). Now `Checkpoints(checkpoints: bool) = Shared`; test
   `every_scalar_config_field_is_an_editable_setting` requires every bool/number config field to be an editable setting.
+
+## Chat transcript keeps the reader's place (issue #2, user, 2026-12-04)
+
+Reported by @evilmash (issue #2, with a working drift-correction patch): scrolling up a long chat-view session jumped
+toward newer content, because the transcript's scroll offset is in pixels and items off screen only have estimated (or
+older-width) heights; an item above the reader measured for the first time moved everything under the reader.
+- `Local.anchor: Option<(item id, dy)>` is the reader's place: the item at the view's top and the distance from its top
+  to the view's top, recorded after each pass from the final (post-wheel) offset against the prefix sums that pass used.
+  While not following, not held by an ask card and not drag-scrolling, the offset is `offsets[p] + dy` (set only when it
+  differs by > 0.5 px), so settled heights above the item carry the view with them. Prefix sums are computed once,
+  before the `ScrollArea` (`offsets[i]` = top of item `i`, `offsets[n]` = end).
+- A pass that drew an item above the reader at another height than it was placed with calls
+  `ctx.request_discard` (egui re-runs the frame before painting; `max_passes` 2), so the shifted frame is never shown.
+  The redone pass shows the frame's wheel step one frame early (two steps at once, every line in place).
+- Tests: `a_height_correction_above_the_reader_does_not_move_their_line` (from the issue; also asserts the very frame
+  of the growth), `a_reader_scrolled_up_stays_there_when_a_reply_streams_in` (from the issue),
+  `wheeling_up_after_a_resize_moves_the_text_steadily` (stale heights after a width change).

@@ -156,6 +156,37 @@ pub fn show(cx: &Cx, ui: &mut Ui, rect: Rect, id: Id, end_pad: f32) -> bool {
     child.style_mut().interaction.selectable_labels = false;
     let mut moved = false;
     let wbucket = cw.round() as i32;
+    // Prefix sums of the item heights: `offsets[i]` is the top of item `i`, `offsets[n]` the end
+    // of the last one (its gap included).
+    let mut offsets = cx.loc(|l| std::mem::take(&mut l.offsets));
+    offsets.clear();
+    let mut y = TOP;
+    for it in &items {
+        offsets.push(y);
+        // The measured height; while an item changes (a streaming reply grows every frame) its
+        // last measurement stands in until the new one is taken. An estimate says nothing about
+        // an item that is already thousands of lines long, and one that came out far shorter
+        // than the drawn item would leave the offset past the content end (a blank transcript).
+        let h = cx.loc(|l| l.heights.get(&it.id).map(|e| e.2));
+        let h = h.unwrap_or_else(|| estimated(cx, it, cw, wbucket));
+        y += h + GAP;
+    }
+    offsets.push(y);
+    let total = y + end_pad;
+    let n = items.len();
+    // The reader's place is an item and the distance from its top to the view's top, not a pixel
+    // offset: heights above it settle (an estimate replaced by a measurement, a reply that grew,
+    // an item added or removed) and the offset follows them, so the line being read stays put.
+    // Not while following the end, while an ask card holds the view, or while a selection drag
+    // scrolls it.
+    let anchoring = !follow && !held && auto == 0.0;
+    let place = cx
+        .loc(|l| {
+            let (id, dy) = l.anchor.as_ref().filter(|_| anchoring)?;
+            let p = items.iter().position(|it| it.id == *id)?;
+            Some(offsets[p] + dy)
+        })
+        .filter(|y| (y - cx.loc(|l| l.tsel.scroll_y)).abs() > 0.5);
     let mut area = ScrollArea::vertical()
         .id_salt(id.with("scroll"))
         .auto_shrink([false, false])
@@ -163,42 +194,29 @@ pub fn show(cx: &Cx, ui: &mut Ui, rect: Rect, id: Id, end_pad: f32) -> bool {
     if auto != 0.0 {
         let at = cx.loc(|l| l.tsel.scroll_y);
         area = area.vertical_scroll_offset((at + auto).max(0.0));
+    } else if let Some(y) = place {
+        area = area.vertical_scroll_offset(y.max(0.0));
     }
     let out = area.show_viewport(&mut child, |ui, viewport| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let x0 = ui.max_rect().left() + left;
-        // Prefix sums of the item heights (measured, else estimated).
-        let mut offsets = cx.loc(|l| std::mem::take(&mut l.offsets));
-        offsets.clear();
-        offsets.push(0.0);
-        let mut y = TOP;
-        for it in &items {
-            // The measured height; while an item changes (a streaming reply grows every
-            // frame) its last measurement stands in until the new one is taken. An estimate
-            // says nothing about an item that is already thousands of lines long, and one
-            // that came out far shorter than the drawn item would leave the offset past the
-            // content end (a blank transcript).
-            let h = cx.loc(|l| l.heights.get(&it.id).map(|e| e.2));
-            let h = h.unwrap_or_else(|| estimated(cx, it, cw, wbucket));
-            y += h + GAP;
-            offsets.push(y);
-        }
-        let total = y + end_pad;
-        let n = items.len();
         let lo = viewport.min.y - OVERSCAN;
         let hi = viewport.max.y + OVERSCAN;
         let first = offsets[1..].partition_point(|&o| o <= lo).min(n);
         let end = offsets[..n].partition_point(|&o| o < hi).max(first);
-        ui.add_space(if first == 0 { TOP } else { offsets[first] });
+        // The item at the view's top: what is drawn above it places everything the reader sees.
+        let top = offsets[1..].partition_point(|&o| o <= viewport.min.y);
+        let mut shifted = false;
+        ui.add_space(offsets[first]);
         let mut prev_user = first == 0;
         if first > 0
             && let Some(p) = items.get(first - 1)
         {
             prev_user = p.role() == "omp.user";
         }
-        for it in items.iter().take(end).skip(first) {
-            let top = ui.cursor().top();
-            let r = Rect::from_min_size(pos2(x0, top), vec2(cw, 10_000.0));
+        for (i, it) in items.iter().enumerate().take(end).skip(first) {
+            let top_y = ui.cursor().top();
+            let r = Rect::from_min_size(pos2(x0, top_y), vec2(cw, 10_000.0));
             let byline = prev_user && it.role() == "omp.assistant";
             let inner = ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
                 ui.set_width(cw);
@@ -215,10 +233,17 @@ pub fn show(cx: &Cx, ui: &mut Ui, rect: Rect, id: Id, end_pad: f32) -> bool {
                     moved |= e.is_some_and(|(_, w, old)| w == wbucket && (old - h).abs() > 0.5);
                 }
             });
+            shifted |= i < top && (offsets[i + 1] - offsets[i] - GAP - h).abs() > 0.5;
             ui.add_space(GAP);
         }
+        // An item above the reader came out another height than it was placed with: this pass
+        // drew everything under the reader shifted. Redo it with the measured heights (the place
+        // above puts the reader's line back) instead of showing the jump for a frame.
+        if anchoring && shifted {
+            ui.ctx()
+                .request_discard("chat transcript: heights above the reader changed");
+        }
         ui.add_space((total - offsets[end]).max(0.0));
-        cx.loc(|l| l.offsets = offsets);
         let (marker, _) = ui.allocate_exact_size(vec2(1.0, 1.0), Sense::hover());
         // A chase of the end gives way to the reader's own scrolling.
         let chase = cx.loc(|l| std::mem::take(&mut l.chase)) && !scrolling;
@@ -251,7 +276,21 @@ pub fn show(cx: &Cx, ui: &mut Ui, rect: Rect, id: Id, end_pad: f32) -> bool {
             }
         }
     });
-    cx.loc(|l| l.tsel.scroll_y = out.state.clamped_offset().y);
+    let at = out.state.clamped_offset().y;
+    // The reader's place, from the final offset (the wheel moves it after the pass laid out)
+    // against the heights this pass placed the items with.
+    let p = offsets[1..]
+        .partition_point(|&o| o <= at)
+        .min(n.saturating_sub(1));
+    let dy = at - offsets[p];
+    cx.loc(|l| {
+        l.tsel.scroll_y = at;
+        match (&mut l.anchor, items.get(p)) {
+            (Some((id, d)), Some(it)) if *id == it.id => *d = dy,
+            (a, it) => *a = it.map(|it| (it.id.clone(), dy)),
+        }
+        l.offsets = offsets;
+    });
     if moved {
         ui.ctx().request_repaint();
     }
