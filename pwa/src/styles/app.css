@@ -899,10 +899,147 @@ textarea.input {
   padding: 7px 10px;
   margin: 8px 0;
   background: var(--surface);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.notice-irc-text {
+  white-space: pre-wrap;
 }
 .notice.error {
   color: var(--danger-text);
   border-color: color-mix(in oklab, var(--danger-border) 50%, var(--border));
+}
+
+/* Notices (background job results, skill notices, …): a header line that expands to the text. */
+.notice-card {
+  margin: 9px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  min-width: 0;
+}
+.notice-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.notice-head[aria-expanded='true'] {
+  border-bottom: 1px solid var(--border);
+}
+.notice-head.static {
+  cursor: default;
+}
+.notice-head.static .notice-detail {
+  grid-column: 1 / -1;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.notice-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 11px;
+}
+.notice-name {
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.notice-exit {
+  flex: none;
+  font: 9.5px var(--mono);
+  padding: 1px 6px;
+  border-radius: calc(var(--r) * 0.6);
+  color: var(--danger-text);
+  border: 1px solid color-mix(in oklab, var(--danger-border) 60%, var(--border));
+}
+.notice-exit.ok {
+  color: var(--ok-text);
+  border-color: color-mix(in oklab, var(--ok) 40%, var(--border));
+}
+.notice-detail {
+  grid-column: 1;
+  margin-top: 3px;
+  font: 10px var(--mono);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.notice-chevron {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  color: var(--muted);
+  font-size: 15px;
+  transition: transform 0.15s;
+}
+.notice-head[aria-expanded='true'] .notice-chevron {
+  transform: rotate(90deg);
+}
+.notice-body {
+  padding: 8px 10px;
+  min-width: 0;
+}
+.notice-pre {
+  margin: 0;
+  font: 10.5px/1.5 var(--mono);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.notice-pre + .notice-tag,
+.notice-tag + .notice-pre,
+.notice-tag + .notice-tag,
+.notice-more + .notice-tag,
+.notice-more + .notice-pre {
+  margin-top: 8px;
+}
+.notice-more {
+  margin-top: 6px;
+  padding: 3px 8px;
+  font-size: 10px;
+  color: var(--accent);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--r) * 0.6);
+  cursor: pointer;
+}
+.notice-tag > header {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 4px;
+  font-size: 9.5px;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.notice-attrs {
+  text-transform: none;
+  letter-spacing: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.notice-tag-body {
+  padding: 7px 9px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--r) * 0.6);
+  min-width: 0;
 }
 .tool-fallback {
   font: 10px var(--mono);

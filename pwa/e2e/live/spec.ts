@@ -558,7 +558,7 @@ async function steps(live: LiveRun, stack: Stack, page: Page): Promise<void> {
     await live.shot('04-push-on');
     live.note('push (subscribe)', `stubbed subscription to ${subscription.endpoint} sent; the desktop reports the device subscribed`);
 
-    await page.getByRole('button', { name: 'Back' }).click();
+    await page.getByRole('button', { name: 'Back', exact: true }).click();
     await page.getByRole('navigation', { name: 'Main' }).getByRole('button', { name: /Sessions/ }).click();
   }
   // -- prompt: a new session in the fixture project --
@@ -821,7 +821,7 @@ async function steps(live: LiveRun, stack: Stack, page: Page): Promise<void> {
   await input.fill('TERM-TYPED from the phone');
   await input.press('Enter');
   const typed = await live.modelRequest(seen, 'the typed line', (request) => request.tools && request.last_user.includes('TERM-TYPED'), STEP);
-  await page.getByRole('button', { name: 'Back' }).click();
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
   await live.transcript(/LIVE-REPLY to: TERM-TYPED from the phone/, STEP);
   // Attach again after the reply: the snapshot replay and the live output both pass the filter.
   await page.getByRole('button', { name: 'Terminal' }).click();

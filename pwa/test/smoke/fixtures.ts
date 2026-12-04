@@ -391,6 +391,14 @@ export function transcript(now: number, session: string, agent: string | null): 
       model: 'anthropic/claude-opus-4-5',
       at_unix_ms: now - 3 * MIN,
     },
+    {
+      type: 'notice',
+      kind: 'async-result',
+      text:
+        "<system-notice>\nBackground job bg_13 (python3.10 - <<'PY'\\nimport json,os,urllib.request,hashlib\\nfrom PIL import Image\\nbase='/tmp/angelic/patreon';os.makedirs(base,exist_ok=True)\\nfor name in ['payback','costume','suited']:\\n  j=json.load(open(f'/tmp/angelic/{name}.json'))\\n…print(name,'downloaded',len(man))\\nPY) has completed. Resume your work using the result below.\npayback downloaded 113 bytes 68429174\nTraceback (most recent call last):\n  File \"<stdin>\", line 16, in <module>\n  File \"/home/user/.local/lib/python3.10/site-packages/PIL/Image.py\", line 3715, in open\n    raise UnidentifiedImageError(msg)\nPIL.UnidentifiedImageError: cannot identify image file '/tmp/angelic/patreon/costume/028_IMG_0623.png'\n" +
+        Array.from({ length: 14 }, (_, i) => `  frame ${i}: /tmp/angelic/patreon/costume/${String(i).padStart(3, '0')}_IMG_${6600 + i}.png ok`).join('\n') +
+        '\n[took 75.29s] [exit code 1]\n</system-notice>',
+    },
     { type: 'notice', kind: 'info', text: 'Context 62% full' },
   ];
   if (session === 's-exited') items.push({ type: 'error', message: 'provider returned 500' }, { type: 'exit', reason: 'omp exited with code 1' });

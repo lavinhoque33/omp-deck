@@ -127,7 +127,7 @@ try {
     await openSession(page, 'Refactor tmux launcher');
     await page.getByLabel('Message').fill('draft for the workstation');
     // A conversation is a pushed screen without the desktop chip: go back, then switch from Settings.
-    await page.getByRole('button', { name: 'Back' }).click();
+    await page.getByRole('button', { name: 'Back', exact: true }).click();
     await page.getByRole('navigation', { name: 'Main' }).getByRole('button', { name: /Settings/ }).click();
     await page.locator('button.desktop-row', { hasText: 'Laptop' }).click();
     await chip(page, 'Laptop').waitFor();
@@ -194,7 +194,7 @@ try {
     }, smoke.second.id);
     await page.locator('.composer').waitFor();
     await gatewayConnections(page, { first: 0, second: 1 });
-    await page.getByRole('button', { name: 'Back' }).click();
+    await page.getByRole('button', { name: 'Back', exact: true }).click();
     await chip(page, 'Laptop').waitFor();
     // A link naming a desktop this phone is not paired with is ignored: still on the Laptop, nothing opened.
     await page.evaluate(() => {
@@ -328,7 +328,7 @@ try {
       if (subscribed.length !== 1 || subscribed[0] !== `/d/${smoke.first.id}/`) throw new Error(`after enabling push for the Workstation: ${JSON.stringify(found)}`);
 
       // The Laptop is its own desktop: not subscribed until its own switch is turned on.
-      await page.getByRole('button', { name: 'Back' }).click();
+      await page.getByRole('button', { name: 'Back', exact: true }).click();
       await page.locator('button.desktop-row', { hasText: 'Laptop' }).click();
       await chip(page, 'Laptop').waitFor();
       await notifications();
@@ -340,7 +340,7 @@ try {
       if (JSON.stringify(both) !== JSON.stringify([`/d/${smoke.first.id}/`, `/d/${smoke.second.id}/`].sort())) throw new Error(`after enabling push for both: ${JSON.stringify(found)}`);
 
       // Forget the Laptop: its registration goes, the Workstation's stays subscribed.
-      await page.getByRole('button', { name: 'Back' }).click();
+      await page.getByRole('button', { name: 'Back', exact: true }).click();
       await page.locator('button.hub-row', { hasText: 'This device' }).click();
       await page.getByRole('button', { name: 'Forget on this phone only' }).click();
       await page.getByRole('button', { name: 'Forget', exact: true }).click();
@@ -438,9 +438,9 @@ try {
       await page.getByRole('button', { name: 'Session actions' }).click();
       await page.getByRole('button', { name: /Session tree/ }).click();
       await page.locator('#tree-here').getByRole('button', { name: 'You: Window entry 41', exact: true }).waitFor();
-      await page.getByRole('button', { name: 'Back' }).click();
+      await page.getByRole('button', { name: 'Back', exact: true }).click();
       await page.getByLabel('Message').waitFor();
-      await page.getByRole('button', { name: 'Back' }).click();
+      await page.getByRole('button', { name: 'Back', exact: true }).click();
       await page.getByRole('navigation', { name: 'Main' }).waitFor();
 
       // StrictMode may repeat a mount's initial request in this unminified build.
@@ -460,7 +460,7 @@ try {
       await page.getByRole('button', { name: /Go here/ }).click();
       await page.getByText('Moved there — new prompts continue from this point', { exact: true }).waitFor();
       await page.getByLabel('Message').waitFor();
-      await page.getByRole('button', { name: 'Back' }).click();
+      await page.getByRole('button', { name: 'Back', exact: true }).click();
       await page.getByRole('navigation', { name: 'Main' }).waitFor();
     });
 
@@ -634,7 +634,7 @@ try {
   await scenario('download: transcript image and HTML export', 'route=conversation&session=s-convo&title=Ship%20mobile%20relay', async (page) => {
     // The transcript image is pulled chunk by chunk and shown as a thumbnail.
     await page.locator('button.img-thumb img').first().waitFor();
-    await page.getByRole('button', { name: 'Back' }).click();
+    await page.getByRole('button', { name: 'Back', exact: true }).click();
     await openSession(page, 'Refactor tmux launcher');
     await page.getByRole('button', { name: 'Session actions' }).click();
     const [file] = await Promise.all([page.waitForEvent('download'), page.getByText('Export as HTML').click()]);
