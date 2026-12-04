@@ -16,7 +16,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings";
 
-type ToolName = "open_session" | "notify" | "show_changes" | "request_review" | "sessions" | "send_prompt" | "wait_session" | "answer_question" | "finish_worktree" | "report" | "fan_out" | "watch_session" | "message_session";
+type ToolName = "open_session" | "notify" | "show_changes" | "request_review" | "sessions" | "send_prompt" | "wait_session" | "answer_question" | "finish_worktree" | "report" | "fan_out" | "watch_session" | "message_session" | "follow_worktree";
 type ToolResult = { content: { type: "text"; text: string }[]; details?: Record<string, unknown>; isError?: boolean };
 type OutgoingLine = { bytes: Buffer; offset: number };
 type ClientWriter = { queue: OutgoingLine[]; bytes: number; closed: boolean; snapshot?: OutgoingLine };
@@ -47,7 +47,7 @@ function withoutAttachmentMarkers(text: string, images: number): string {
   return text.replace(/\[(?:Image|Video) #([1-9]\d*)(?:,[^\]\n]*)?\](?: attachment:\/\/\1(?!\d))? ?/g,
     (marker, index: string) => Number(index) <= images ? "" : marker);
 }
-const TOOL_NAMES: ToolName[] = ["open_session", "notify", "show_changes", "request_review", "sessions", "send_prompt", "wait_session", "answer_question", "finish_worktree", "report", "fan_out", "watch_session", "message_session"];
+const TOOL_NAMES: ToolName[] = ["open_session", "notify", "show_changes", "request_review", "sessions", "send_prompt", "wait_session", "answer_question", "finish_worktree", "report", "fan_out", "watch_session", "message_session", "follow_worktree"];
 const toolProcess = globalThis as typeof globalThis & { __ompdeckTools?: string[] };
 const toolResult = (text: string, isError = false, details?: Record<string, unknown>): ToolResult =>
   ({ content: [{ type: "text", text }], ...(isError ? { isError: true } : {}), ...(details ? { details } : {}) });
@@ -98,6 +98,10 @@ function toolArgError(name: ToolName, args: Record<string, unknown>): string | u
   if (name === "notify") return chars("title", 120) ?? bytes("body", 2 * 1024);
   if (name === "request_review") {
     return bytes("summary", 4 * 1024) ?? (Array.isArray(args.paths) && args.paths.length > 50 ? "paths must contain at most 50 entries" : undefined);
+  }
+  if (name === "follow_worktree" && args.path !== undefined) {
+    if (typeof args.path !== "string" || !path.isAbsolute(args.path)) return "path must be an absolute directory";
+    return bytes("path", 4096) ?? (/\p{Cc}/u.test(args.path) ? "path must not contain control characters" : undefined);
   }
   if (name === "send_prompt" || name === "wait_session" || name === "answer_question" || name === "finish_worktree") {
     if (typeof args.session !== "string" || !args.session.trim() || Buffer.byteLength(args.session) > 32) return "session must be a non-empty handle of at most 32 bytes";
@@ -572,6 +576,11 @@ export default async function ompdeckCtl(api: any) {
               text: Type.String({ description: "Message text, 1 byte to 8 KiB." }),
               wake: Type.Optional(Type.Boolean({ description: "Wake the target agent to act on the message; default true." })),
             }),
+          },
+          follow_worktree: {
+            label: "Follow worktree in OmpDeck", approval: "read",
+            description: "Point OmpDeck's git chip and Changes panel for this session at another git worktree of this repository, e.g. one you created with `git worktree add` to work in parallel. Display only: the session does not move and omp and your tools still run in this session's folder, so keep using `cd <worktree> && …` and absolute paths. Call without path to show this session's own folder again. Returns the folder now shown and its branch.",
+            parameters: Type.Object({ path: Type.Optional(Type.String({ description: "Absolute folder inside another git worktree of this repository; omit to show this session's own folder." })) }),
           },
         } as const;
         const registered: string[] = [];

@@ -5656,3 +5656,122 @@ descriptions, wording only, no tool consolidation). CI pins `OMP_VERSION: '19.4.
 - Canary: the job runs steps with `shell: bash` (`-eo pipefail`), so a failing suite piped into `tee` fails the run.
 - Tests adapted to omp's change: entry-wise comparisons instead of byte prefixes (19.4.1 rewrites legacy files),
   `task.maxRecursionDepth: 2` where a subagent nests (default 1 since 19.4.0).
+
+## Git chip follows the agent's worktree (user, 2026-12-04)
+
+Problem (observed, session `…baf5cc80` in verity-frontend): an orchestrator started in the main checkout decided the
+main checkout was busy, ran `git worktree add -b IVN-25210 /tmp/ivn25210/wt origin/master` and worked there with
+`cd /tmp/ivn25210/wt && …`. omp's own folder (header `cwd`, breadcrumb, process cwd) stays the main checkout, so the
+status bar's git chip and the Changes panel showed the main checkout. omp cannot run tools in another folder than its
+own (`docs/notes/worktrees.md` "Relocation"), and moving the session (`/move`) is refused mid-turn; the user chose a
+**display-only** follow, two sources, both **default off** (user, 2026-12-04):
+
+1. **Heuristic** — setting `AppConfig.follow_agent_worktree: bool` (serde default false; `settings!` entry
+   `FollowAgentWorktree(follow_agent_worktree: bool) = Shared`). Applies immediately (gateway pushes the policy).
+2. **Tool** `ompdeck_follow_worktree` — `AgentTools.follow_worktree: bool` (default **false**, short name
+   `follow_worktree`, last in `env_value` order). Registration is launch-bound like every tool; the gateway re-checks
+   the toggle at call time, and the status worker ignores recorded tool results while the toggle is off.
+
+Display only: omp, its tools, the session file, sidebar grouping, path chip, Finish/Remove/park, checkpoints,
+agents-dashboard fleet git and the phone keep using omp's own folder. The phone does not follow (its Changes feed is
+project-keyed; out of scope).
+
+### deck-core
+- `worktree`: `pub struct Checkout { pub root: PathBuf, pub primary: PathBuf, pub branch: Option<String> }` (`root` =
+  working-tree root; `primary` = main checkout root; for the primary checkout `root == primary`; `branch` from HEAD,
+  `None` detached); `pub fn checkout_of(dir: &Path) -> Option<Checkout>` (filesystem only like `resolve`: walk up for
+  `.git`; a dir = primary checkout, a file = linked worktree via `linked_from_file`; spawns nothing);
+  `pub fn sibling_checkout(home: &Path, dir: &Path) -> Option<Checkout>` = `checkout_of(dir)` when it is a **different
+  working tree of the same repository** as `checkout_of(home)` (same `primary`, different `root`), comparing
+  canonicalized paths (lexical fallback when canonicalize fails); `None` when `dir` is missing, not a repo, another
+  repo, or the same working tree.
+- `status`:
+  - `#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct GitFollowPolicy { pub tool: bool, pub commands: bool }`.
+  - `#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)] pub enum GitFollowSource { Tool, Commands }`.
+  - `#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] pub struct GitFollow { pub dir: PathBuf, pub source: GitFollowSource }`
+    (`dir` = root of the followed working tree).
+  - `SessionStatus.git_follow: Option<GitFollow>` (`#[serde(default)]`). `SessionStatus.cwd` stays omp's folder;
+    `git` (incl. `worktree_of`) and the PR lookup key are computed in `git_follow.dir` when set, else in `cwd`.
+  - `StatusWatcher::set_follow_policy(&self, GitFollowPolicy)`: no reset (no snapshot drop, reader kept), forces a
+    refresh; equal policy = no-op. Default policy: both off.
+  - `SessionStatsReader` records follow signals while parsing (private to the reader + worker; not in `SessionStats`):
+    `{"type":"message",…,"message":{"role":"toolResult","toolName":…,"details":{…},"isError":…}}` lines (role and
+    toolName in the first `ROLE_PEEK` bytes; parse with `IgnoredAny` for `content`, no full-value allocation):
+    - `toolName == "bash"` with string `details.cwd` → push onto a ring of recent command folders (newest last,
+      consecutive duplicates collapsed, at most 32). `isError` does not matter. No `details.cwd` → nothing.
+    - `toolName == "ompdeck_follow_worktree"`, `isError` false, `details` has key `follow`: string → explicit
+      `Some(dir)`, `null` → explicit "own folder"; latest wins. Other results ignored.
+    A file reset (new identity / shrink) clears the signals with the stats.
+  - Worker decision every tick (after `refresh_session`, before git), as a pure, unit-tested function of (policy,
+    signals, `cwd`, a resolver):
+    1. `policy.tool` and an explicit tool signal: `Some(dir)` → `sibling_checkout(cwd, dir)` → `GitFollow { dir:
+       root, source: Tool }`; if that is `None` (worktree removed, …) continue with 2. Explicit "own folder" →
+       no follow (heuristic not consulted).
+    2. `policy.commands`: walk the ring newest → oldest; relative entries are joined to `cwd`; `checkout_of(entry)`:
+       not a repo / another repository → skip; the same working tree as `cwd` → no follow (the agent went home);
+       another working tree of the same repository → `GitFollow { dir: root, source: Commands }`.
+    3. otherwise no follow.
+    Checkout lookups are cached per path and the cache is dropped at every git refresh (3 s) and on target reset,
+    so a removed worktree stops being followed within one git interval. A change of the effective git folder runs
+    git at once (`git_cwd` comparison against the effective folder).
+- `config`: `AgentTools.follow_worktree` (default false; `env_value` appends `follow_worktree` last);
+  `AppConfig.follow_agent_worktree` (default false).
+- Extension `assets/ompdeck-ctl.ts`: `ToolName` + `TOOL_NAMES` gain `"follow_worktree"` (last); `toolArgError`:
+  `path` optional, string, absolute, ≤ 4096 bytes, no control characters; definition:
+  label "Follow worktree in OmpDeck", approval "read", parameters `{ path?: string }`, description:
+  "Point OmpDeck's git chip and Changes panel for this session at another git worktree of this repository, e.g. one
+  you created with `git worktree add` to work in parallel. Display only: the session does not move and omp and your
+  tools still run in this session's folder, so keep using `cd <worktree> && …` and absolute paths. Call without path
+  to show this session's own folder again. Returns the folder now shown and its branch."
+  Results go through the existing `tool_result` path; `details` are persisted by omp in the toolResult entry
+  (observed: `ompdeck_notify` results carry `"details":{}`).
+
+### deck-service (gateway)
+- `route_agent_tool` arm `"follow_worktree"`: refuse when `self.cfg.agent_tools.follow_worktree` is off now ("Following
+  a worktree is turned off in OmpDeck's settings"). Args `{ path?: String }` (unknown fields rejected like other arms).
+  `home = m.current_cwd()`. No path, or `checkout_of(path).root == checkout_of(home).root` → ok, details
+  `{"follow": null}`, text "OmpDeck shows this session's own folder <~home root> again.". Relative path → error.
+  `checkout_of(path)` `None` → error "<path> is not an existing folder inside a git working tree OmpDeck can read
+  (bare-repository, --separate-git-dir and symlinked .git layouts are not supported)". Other repository → error "<path>
+  belongs to a different repository than this session (<~home root>)". Sibling → ok, details `{"follow": "<root>"}`,
+  text "OmpDeck's git chip and Changes panel for this session now show <~root> (branch <b>|detached HEAD). Display
+  only: omp and your tools still run in <~home>; keep using `cd <root> && …` and absolute paths there. Call
+  ompdeck_follow_worktree without path to show <~home root> again.". Filesystem-only checks (no git spawn) may run on
+  the actor. Answered directly (no GUI round trip, works without a GUI).
+- Tool results carry details: `tool_result`/`finish_agent_tool` take `details: Option<serde_json::Map<String,
+  Value>>` (every existing caller passes `None`); `CtlCommand::ToolResult.details` is filled from it.
+- Policy: the engine calls `status.set_follow_policy(GitFollowPolicy { tool: cfg.agent_tools.follow_worktree,
+  commands: cfg.follow_agent_worktree })` at start and in `refresh_settings`.
+- Agent review reply (`agent_review_reply`, root today `managed.current_cwd()`): when `self.status.latest()` is this
+  session's (same session file) and has `git_follow`, use `git_follow.dir` so quoted diffs come from the tree the
+  user reviewed.
+
+### omp-deck (GUI)
+- Changes panel `ChangesUi` `target_of`: `s.git_follow.dir` when the status is this tab's and has `git_follow`, else
+  `s.cwd`, else `tab.cwd`. (`retarget` already clears the listing on a folder change.)
+- Palette `active_worktree`: the `bar_view.git.worktree_of` fallback is skipped while the bar has `git_follow`
+  (Finish/Remove must never target a merely followed worktree).
+- Status bar: `BarView` keeps `git_follow`; the git chip's hover card adds a row `▸ SHOWING  <~dir>` with a badge
+  "set by agent" (Tool) / "from agent's commands" (Commands) and a row `▸ OMP RUNS IN  <~cwd>`. Chip content
+  otherwise unchanged (the worktree icon already follows `worktree_of`).
+- Settings → General → Agent tools: tool row "Let agents choose which worktree the git chip shows" (off) with a
+  one-line explanation (display only; the session stays in its folder); below the tool rows, separated (not a tool,
+  applies at once): "Follow the worktree the agent's commands run in" (off) — "When the agent's latest `cd <dir> && …`
+  commands run in another worktree of the session's repository, the git chip and Changes panel show that worktree.
+  An agent's explicit choice wins." (`SettingsInput`/`SettingsAction` gain the field; app applies to `cfg` + dirty.)
+
+## Agent tool defaults + composer Ctrl+A (user, 2026-12-04)
+
+- New defaults (user screenshot of Settings → General → Agent tools): `AgentTools.show_changes` and
+  `request_review` **off**, `message_session` **on** (so omp's own `task.crossInstance` follows on too), `AppConfig.checkpoints`
+  **off**; every other tool stays on, `follow_worktree` / `follow_agent_worktree` stay off. Supersedes the earlier
+  "messages default off" and "checkpoints default true". Only configs that never stored the field change: `AgentTools`
+  and `checkpoints` are persisted whole, so existing users keep their choices. Live tests enable what they exercise
+  through `support::device::edit_settings` before launching.
+- Chat view composer: Ctrl+A (Cmd+A) while the composer has omp's keys and holds text selects all of it as the view's own
+  `ComposerSel` (caret `edit` to the end when editable), never reaching omp; typing, Backspace, Ctrl+X/V and copy then act
+  on it like a drag selection. Empty composer, or keys elsewhere (ask, other field) → omp gets its Ctrl+A.
+  (`select::plan` takes `Option<select::Composer>`.)
+- Fixed with it: `AppConfig.checkpoints` was missing from `settings!`, so the Settings toggle never reached the gateway
+  (edits dropped it). Now `Checkpoints(checkpoints: bool) = Shared`; test
+  `every_scalar_config_field_is_an_editable_setting` requires every bool/number config field to be an editable setting.

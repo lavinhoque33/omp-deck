@@ -164,7 +164,7 @@ impl Engine {
             let key = child.key.clone();
             self.release_idle_child_attachment(&key);
         } else {
-            self.finish_agent_tool(request, result.ok, result.text);
+            self.finish_agent_tool(request, result.ok, result.text, None);
         }
     }
 
@@ -175,7 +175,7 @@ impl Engine {
             && self.cross_background_count(&child.opener_root) >= BACKGROUND_CAP
         {
             let key = child.key.clone();
-            self.finish_agent_tool(request, false, "Too many background waits".to_owned());
+            self.finish_agent_tool(request, false, "Too many background waits".to_owned(), None);
             self.release_idle_child_attachment(&key);
             return;
         }
@@ -187,14 +187,14 @@ impl Engine {
         let title = utf8_prefix(&title, 160).to_owned();
         let watch = BackgroundWatch::new(request, title.clone(), waiter);
         if let Err(error) = self.agent_tools.children.arm_background(&handle, watch) {
-            self.finish_agent_tool(request, false, error);
+            self.finish_agent_tool(request, false, error, None);
             let key = self.agent_tools.children.entries[&handle].key.clone();
             self.release_idle_child_attachment(&key);
             return;
         }
         self.finish_agent_tool(request, true, format!(
             "Watching {title} ({handle}) in the background; its result will arrive as a message."
-        ));
+        ), None);
     }
 
     pub(in crate::gateway::engine) fn drop_background_waits(&mut self) {

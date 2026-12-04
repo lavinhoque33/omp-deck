@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use support::fake_model::{self as fm, Reply};
 use support::{Live, TURN, wait_for};
 
-const ALL: &str = "open_session,notify,show_changes,request_review,sessions,send_prompt,wait_session,answer_question,finish_worktree,report,fan_out,watch_session,message_session";
+const ALL: &str = "open_session,notify,show_changes,request_review,sessions,send_prompt,wait_session,answer_question,finish_worktree,report,fan_out,watch_session,message_session,follow_worktree";
 const RESULT: &str = "Posted: verified round trip";
 const DELIVERED_IDLE: &str = "DELIVERED-IDLE: the child finished.";
 const DELIVERED_BUSY: &str = "DELIVERED-BUSY: the child finished during this tool.";
@@ -1713,11 +1713,12 @@ fn cross_session_tools_are_gated_and_forward_refs_and_options() {
 }
 
 #[test]
-fn cross_session_tool_short_names_gate_each_tool_independently() {
+fn tool_short_names_gate_each_tool_independently() {
     for (tag, policy, expected) in [
         ("peer-off", "sessions", "ompdeck_sessions"),
         ("peer-watch", "watch_session", "ompdeck_watch_session"),
         ("peer-msg", "message_session", "ompdeck_message_session"),
+        ("follow-wt", "follow_worktree", "ompdeck_follow_worktree"),
     ] {
         let Some(live) = start(tag, Some(policy)) else {
             return;

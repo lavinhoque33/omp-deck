@@ -128,6 +128,9 @@ pub struct AppConfig {
     /// Agent-facing OmpDeck tools enabled for sessions started or restarted afterwards.
     #[serde(default)]
     pub agent_tools: AgentTools,
+    /// Follow another worktree of this repository in the git chip when the agent runs commands there.
+    #[serde(default)]
+    pub follow_agent_worktree: bool,
     /// Capture the repository before the main agent's first mutating tool in each run.
     pub checkpoints: bool,
     /// Look for new OmpDeck releases at startup and every 6 h.
@@ -222,6 +225,7 @@ pub struct AgentTools {
     pub fan_out: bool,
     pub watch_session: bool,
     pub message_session: bool,
+    pub follow_worktree: bool,
 }
 
 impl Default for AgentTools {
@@ -229,8 +233,8 @@ impl Default for AgentTools {
         Self {
             open_session: true,
             notify: true,
-            show_changes: true,
-            request_review: true,
+            show_changes: false,
+            request_review: false,
             sessions: true,
             send_prompt: true,
             wait_session: true,
@@ -239,7 +243,8 @@ impl Default for AgentTools {
             report: true,
             fan_out: true,
             watch_session: true,
-            message_session: false,
+            message_session: true,
+            follow_worktree: false,
         }
     }
 }
@@ -262,6 +267,7 @@ impl AgentTools {
             (self.fan_out, "fan_out"),
             (self.watch_session, "watch_session"),
             (self.message_session, "message_session"),
+            (self.follow_worktree, "follow_worktree"),
         ] {
             if enabled {
                 if !value.is_empty() {
@@ -363,7 +369,8 @@ impl Default for AppConfig {
             worktree_bases: BTreeMap::new(),
             notify: NotifyConfig::default(),
             agent_tools: AgentTools::default(),
-            checkpoints: true,
+            follow_agent_worktree: false,
+            checkpoints: false,
             check_app_updates: true,
             skipped_app_version: None,
             palette_recent: Vec::new(),
@@ -1299,24 +1306,26 @@ mod tests {
     fn agent_settings_migrate_and_preserve_disabled_tools() {
         let old = load_str(r#"{"notify":{"desktop":false}}"#);
         assert!(old.notify.agent_messages);
-        assert!(old.checkpoints);
+        assert!(!old.checkpoints);
         assert!(old.agent_tools.watch_session);
-        assert!(!old.agent_tools.message_session);
+        assert!(old.agent_tools.message_session);
+        assert!(!old.agent_tools.follow_worktree);
+        assert!(!old.follow_agent_worktree);
         assert_eq!(
             old.agent_tools.env_value().as_deref(),
             Some(
-                "open_session,notify,show_changes,request_review,sessions,send_prompt,wait_session,answer_question,finish_worktree,report,fan_out,watch_session"
+                "open_session,notify,sessions,send_prompt,wait_session,answer_question,finish_worktree,report,fan_out,watch_session,message_session"
             )
         );
         let partial = load_str(r#"{"agent_tools":{"notify":false}}"#);
         assert_eq!(
             partial.agent_tools.env_value().as_deref(),
             Some(
-                "open_session,show_changes,request_review,sessions,send_prompt,wait_session,answer_question,finish_worktree,report,fan_out,watch_session"
+                "open_session,sessions,send_prompt,wait_session,answer_question,finish_worktree,report,fan_out,watch_session,message_session"
             )
         );
         let disabled = load_str(
-            r#"{"checkpoints":false,"notify":{"agent_messages":false},"agent_tools":{"open_session":false,"notify":false,"show_changes":false,"request_review":false,"sessions":false,"send_prompt":false,"wait_session":false,"answer_question":false,"finish_worktree":false,"report":false,"fan_out":false,"watch_session":false,"message_session":false}}"#,
+            r#"{"checkpoints":false,"notify":{"agent_messages":false},"agent_tools":{"open_session":false,"notify":false,"show_changes":false,"request_review":false,"sessions":false,"send_prompt":false,"wait_session":false,"answer_question":false,"finish_worktree":false,"report":false,"fan_out":false,"watch_session":false,"message_session":false,"follow_worktree":false}}"#,
         );
         assert_eq!(disabled.agent_tools.env_value(), None);
         assert!(!disabled.notify.agent_messages);
@@ -1329,17 +1338,19 @@ mod tests {
     }
 
     #[test]
-    fn cross_session_tool_overrides_round_trip_in_protocol_order() {
-        let mut configured =
-            load_str(r#"{"agent_tools":{"watch_session":false,"message_session":true}}"#);
+    fn opt_in_tool_overrides_round_trip_in_protocol_order() {
+        let mut configured = load_str(
+            r#"{"follow_agent_worktree":true,"agent_tools":{"watch_session":false,"message_session":true,"follow_worktree":true}}"#,
+        );
         assert!(!configured.agent_tools.watch_session);
         assert!(configured.agent_tools.message_session);
+        assert!(configured.agent_tools.follow_worktree);
         assert!(
             configured
                 .agent_tools
                 .env_value()
                 .unwrap()
-                .ends_with(",fan_out,message_session")
+                .ends_with(",fan_out,message_session,follow_worktree")
         );
         configured.agent_tools.watch_session = true;
         assert!(
@@ -1347,11 +1358,12 @@ mod tests {
                 .agent_tools
                 .env_value()
                 .unwrap()
-                .ends_with(",fan_out,watch_session,message_session")
+                .ends_with(",fan_out,watch_session,message_session,follow_worktree")
         );
         let back: AppConfig =
             serde_json::from_str(&serde_json::to_string(&configured).unwrap()).unwrap();
         assert_eq!(back.agent_tools, configured.agent_tools);
+        assert!(back.follow_agent_worktree);
     }
 
     fn load_str(json: &str) -> AppConfig {

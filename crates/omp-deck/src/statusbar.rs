@@ -18,7 +18,7 @@ use crate::icons::{
 use deck_core::ctl::{ContextBreakdown, LiveAccount, LiveModel, Progress};
 use deck_core::omp::ModelInfo;
 use deck_core::sessions::abbreviate_home;
-use deck_core::status::{GitInfo, SessionStats, SessionStatus};
+use deck_core::status::{GitFollow, GitFollowSource, GitInfo, SessionStats, SessionStatus};
 use egui::{
     Align, Align2, Color32, CursorIcon, Frame, Layout, Margin, Painter, Pos2, Rect, Response,
     RichText, Sense, Shape, Stroke, Ui, UiBuilder, pos2, vec2,
@@ -159,6 +159,8 @@ pub struct BarView {
     pub path_full: String,
 
     pub git: Option<GitView>,
+    /// The agent's worktree `git` describes instead of the session's own folder (display only).
+    pub git_follow: Option<GitFollow>,
 
     pub ctx_label: String,
     pub ctx_frac: Option<f32>,
@@ -410,6 +412,7 @@ impl BarView {
         self.path_text = abbreviate_home(&s.cwd);
 
         self.git = s.git.as_ref().map(git_view);
+        self.git_follow = s.git_follow.clone();
 
         let window = info.and_then(|i| i.context_window);
         self.ctx_jsonl = (st.context_tokens, window);
@@ -1002,7 +1005,8 @@ fn segment(ui: &mut Ui, ink: &Ink, v: &BarView, seg: Seg, path: &str, out: &mut 
         }
         Seg::Git => {
             if let Some(g) = &v.git {
-                git_chip(ui, ink, g, out);
+                let follow = v.git_follow.as_ref().map(|f| (f, v.path_text.as_str()));
+                git_chip(ui, ink, g, follow, out);
             }
         }
         Seg::Ctx => {
@@ -1537,8 +1541,9 @@ fn model_hover(resp: &Response, tip: &ModelTip) {
     );
 }
 
-/// Hover card of the git chip: branch, upstream distance, working-tree counts, worktree.
-fn git_hover(resp: &Response, g: &GitView) {
+/// Hover card of the git chip: branch, upstream distance, working-tree counts, worktree, and the
+/// followed worktree (`follow`: what the agent works in, and omp's own `~`-folder).
+fn git_hover(resp: &Response, g: &GitView, follow: Option<(&GitFollow, &str)>) {
     let pal = Palette::of_ctx(&resp.ctx);
     let c = g.counts;
     let icon = if g.worktree_of.is_some() {
@@ -1597,6 +1602,19 @@ fn git_hover(resp: &Response, g: &GitView) {
                 });
             } else {
                 card::kv(ui, KEY_W, "Working tree", |ui| tips::strong(ui, "clean"));
+            }
+            if let Some((f, home)) = follow {
+                let by = match f.source {
+                    GitFollowSource::Tool => "set by agent",
+                    GitFollowSource::Commands => "from agent's commands",
+                };
+                card::kv(ui, KEY_W, "Showing", |ui| {
+                    ui.vertical(|ui| {
+                        tips::path(ui, &f.dir);
+                        badge::show(ui, None, by, Hue::Blue, tips::VALUE);
+                    });
+                });
+                card::kv(ui, KEY_W, "Omp runs in", |ui| tips::mono(ui, home));
             }
             if let Some(primary) = &g.worktree_of {
                 card::kv(ui, KEY_W, "Worktree of", |ui| tips::path(ui, primary));
@@ -1814,7 +1832,13 @@ fn paint_pie(p: &Painter, c: Pos2, r: f32, fill: Option<f32>, color: Color32) {
     }
 }
 
-fn git_chip(ui: &mut Ui, ink: &Ink, g: &GitView, out: &mut Vec<BarAction>) {
+fn git_chip(
+    ui: &mut Ui,
+    ink: &Ink,
+    g: &GitView,
+    follow: Option<(&GitFollow, &str)>,
+    out: &mut Vec<BarAction>,
+) {
     let pal = ink.p;
     let r = chip(ui, ink, "git", Sense::click(), Tone::Plain, |ui| {
         ui.label(icon_text(
@@ -1841,7 +1865,7 @@ fn git_chip(ui: &mut Ui, ink: &Ink, g: &GitView, out: &mut Vec<BarAction>) {
         }
     });
     let r = r.on_hover_cursor(CursorIcon::PointingHand);
-    git_hover(&r, g);
+    git_hover(&r, g, follow);
     if r.clicked() {
         out.push(BarAction::ToggleChanges);
     }

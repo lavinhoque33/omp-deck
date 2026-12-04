@@ -11,7 +11,7 @@ use deck_service::gateway::protocol::{
     Answer, Done, LaunchSpec, Mutation, Query, Role, SessionRole, Topic, TopicValue,
 };
 use serde_json::json;
-use support::device::{GATEWAY, OMP_CONFIG, STEP, Sandbox, run, wait_for};
+use support::device::{GATEWAY, OMP_CONFIG, STEP, Sandbox, edit_settings, run, wait_for};
 use support::fake_model::{self as fm, FakeModel, Reply};
 
 #[test]
@@ -47,6 +47,8 @@ fn pending_tool_generation_change_still_returns_exactly_once() {
     wait_for("gateway", STEP, || {
         matches!(gui.link(), Link::Up(_)).then_some(())
     });
+    // Request review is off by default; tool schemas are fixed at launch.
+    edit_settings(&gui, |c| c.agent_tools.request_review = true);
     let Done::Session(target, _) = run(
         &gui,
         Mutation::Launch(LaunchSpec {

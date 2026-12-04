@@ -19,7 +19,8 @@ use deck_remote::relay::{self, DEVICE_PATH, HELLO_OK, Hello, RoomKey, close};
 use deck_service::gateway::Profile;
 use deck_service::gateway::client::{GatewayClient, GatewayOptions};
 use deck_service::gateway::protocol::{
-    Done, MobileView, Mutation, Outcome, PairingState, Permissions, Role,
+    Answer, Done, MobileView, Mutation, Outcome, PairingState, Permissions, Query, Role, Topic,
+    TopicValue,
 };
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
@@ -433,6 +434,37 @@ pub fn run(client: &GatewayClient, op: Mutation) -> Result<Done, String> {
         Some(Ok(Outcome::Done(d))) => Ok(*d),
         other => Err(format!("{other:?}")),
     }
+}
+
+/// Commits `edit` over the gateway's current settings. Tool schemas and checkpoints are fixed when a
+/// session launches, so call this before launching the sessions it should affect.
+pub fn edit_settings(client: &GatewayClient, edit: impl Fn(&mut deck_core::config::AppConfig)) {
+    let Answer::Topic(value) = client
+        .query(Query::Topic(Topic::Settings))
+        .wait(STEP)
+        .expect("settings response")
+        .expect("settings query")
+    else {
+        panic!("settings response");
+    };
+    let TopicValue::Settings(settings) = *value else {
+        panic!("settings topic");
+    };
+    let base = settings.config;
+    let mut edited = (*base).clone();
+    edit(&mut edited);
+    let done = run(
+        client,
+        Mutation::Settings(deck_service::settings::Edit::between(base, &edited)),
+    )
+    .expect("commit settings");
+    let Done::Settings(settings) = done else {
+        panic!("settings mutation: {done:?}");
+    };
+    // Other fields may have moved meanwhile; every field the edit sets must hold.
+    let mut again = (*settings.config).clone();
+    edit(&mut again);
+    assert_eq!(again, *settings.config);
 }
 
 pub fn wait_mobile(

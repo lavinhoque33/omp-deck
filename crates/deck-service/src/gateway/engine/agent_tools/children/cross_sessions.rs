@@ -1164,7 +1164,7 @@ impl Engine {
                     }
                 });
                 if let Err(error) = result {
-                    self.finish_agent_tool(request, false, error);
+                    self.finish_agent_tool(request, false, error, None);
                 }
             }
             Update::Resolved { request, result } => {
@@ -1220,7 +1220,7 @@ impl Engine {
                                 .watches
                                 .insert(request, watch);
                             if background {
-                                self.finish_agent_tool(request, true, label);
+                                self.finish_agent_tool(request, true, label, None);
                             }
                         }
                         Kind::Message { text, wake } => {
@@ -1251,7 +1251,7 @@ impl Engine {
                     Ok(())
                 })();
                 if let Err(error) = outcome {
-                    self.finish_agent_tool(request, false, error);
+                    self.finish_agent_tool(request, false, error, None);
                 }
             }
             Update::Scan {
@@ -1601,7 +1601,7 @@ impl Engine {
             w.observe(now, self.cfg.agent_tools.watch_session, snapshot.as_deref());
             if let Some(result) = w.result.take() {
                 if !w.background {
-                    self.finish_agent_tool(request, result.ok, result.text);
+                    self.finish_agent_tool(request, result.ok, result.text, None);
                     self.retire_cross_watch(w);
                     continue;
                 }
@@ -1771,8 +1771,8 @@ impl Engine {
             }
             if let Some(result) = result {
                 match result {
-                    Ok(text) => self.finish_agent_tool(request, true, text),
-                    Err(error) => self.finish_agent_tool(request, false, error),
+                    Ok(text) => self.finish_agent_tool(request, true, text, None),
+                    Err(error) => self.finish_agent_tool(request, false, error, None),
                 }
                 self.retire_cross_clients([Some(message.client), None]);
             } else {

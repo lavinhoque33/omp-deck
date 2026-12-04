@@ -115,6 +115,64 @@ fn git_path(raw: &str, base: &Path) -> PathBuf {
     normalize(&if p.is_absolute() { p } else { base.join(p) })
 }
 
+/// A working tree, whether primary or linked. Detached HEADs have no branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkout {
+    pub root: PathBuf,
+    pub primary: PathBuf,
+    pub branch: Option<String>,
+}
+
+fn checkout_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).map_or_else(|_| normalize(path), crate::platform::strip_verbatim)
+}
+
+/// The working tree containing an existing directory. Reads git metadata without running git.
+pub fn checkout_of(dir: &Path) -> Option<Checkout> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let start = checkout_path(dir);
+    let mut cur = start.as_path();
+    for _ in 0..MAX_WALK {
+        let dot_git = cur.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            if meta.is_dir() {
+                return Some(Checkout {
+                    root: cur.to_path_buf(),
+                    primary: cur.to_path_buf(),
+                    branch: head_branch(&dot_git)?,
+                });
+            }
+            let linked = linked_from_file(cur, &dot_git)?;
+            return Some(Checkout {
+                root: linked.path,
+                primary: checkout_path(&linked.primary),
+                branch: linked.branch,
+            });
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+/// The checkout containing `dir`, if it is a different working tree of `home`'s repository.
+pub fn sibling_checkout(home: &Path, dir: &Path) -> Option<Checkout> {
+    let home = checkout_of(home)?;
+    let checkout = checkout_of(dir)?;
+    (checkout.primary == home.primary && checkout.root != home.root).then_some(checkout)
+}
+
+fn head_branch(gitdir: &Path) -> Option<Option<String>> {
+    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    Some(
+        head.lines()
+            .next()
+            .and_then(|l| l.strip_prefix("ref: refs/heads/"))
+            .map(|b| b.trim().to_owned()),
+    )
+}
+
 /// Linked worktree containing `dir`, or `None` for the primary checkout, non-repositories,
 /// submodules, bare layouts and unreadable metadata. Reads a few small files, spawns nothing.
 pub fn resolve(dir: &Path) -> Option<Worktree> {
@@ -154,12 +212,7 @@ fn linked_from_file(root: &Path, dot_git: &Path) -> Option<Worktree> {
         return None;
     }
     let primary = common.parent()?.to_path_buf();
-    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
-    let branch = head
-        .lines()
-        .next()
-        .and_then(|l| l.strip_prefix("ref: refs/heads/"))
-        .map(|b| b.trim().to_owned());
+    let branch = head_branch(&gitdir)?;
     Some(Worktree {
         path: root.to_path_buf(),
         primary,
@@ -1262,9 +1315,81 @@ pub fn park_blockers(st: &WorktreeStatus) -> Vec<String> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_checkout_pair(repo: &Path) -> PathBuf {
+    std::fs::create_dir(repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "base"],
+        &["worktree", "add", "-q", "-b", "topic", "tree"],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(repo)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+    }
+    repo.join("tree")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn checkout_of_distinguishes_worktrees_from_other_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::platform::strip_verbatim(tmp.path().canonicalize().unwrap());
+        let home = root.join("home");
+        let tree = test_checkout_pair(&home);
+        let subdir = tree.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let other = root.join("other");
+        test_checkout_pair(&other);
+
+        let primary = checkout_of(&home).unwrap();
+        assert_eq!(primary.root, home);
+        assert_eq!(primary.primary, home);
+        assert_eq!(primary.branch.as_deref(), Some("main"));
+        let linked = checkout_of(&subdir).unwrap();
+        assert_eq!(linked.root, tree);
+        assert_eq!(linked.primary, home);
+        assert_eq!(linked.branch.as_deref(), Some("topic"));
+        assert_eq!(sibling_checkout(&home, &subdir), Some(linked));
+        assert_eq!(sibling_checkout(&subdir, &home), Some(primary));
+        assert!(sibling_checkout(&tree, &subdir).is_none());
+        assert!(sibling_checkout(&home, &other).is_none());
+
+        #[cfg(unix)]
+        {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&subdir, &alias).unwrap();
+            assert!(sibling_checkout(&tree, &alias).is_none());
+            assert_eq!(sibling_checkout(&home, &alias).unwrap().root, tree);
+        }
+
+        let detached = Command::new("git")
+            .current_dir(&tree)
+            .args(["switch", "-q", "--detach"])
+            .output()
+            .unwrap();
+        assert!(detached.status.success(), "{:?}", detached.stderr);
+        assert_eq!(checkout_of(&tree).unwrap().branch, None);
+
+        std::fs::remove_dir_all(&tree).unwrap();
+        // A missing path nested in a repo must not be mistaken for the enclosing checkout.
+        assert!(checkout_of(&subdir).is_none());
+        assert!(sibling_checkout(&home, &tree).is_none());
+    }
 
     #[test]
     fn branch_deletion_is_conditional_on_the_verified_tip() {

@@ -178,7 +178,7 @@ impl Engine {
                 }
                 Some(child.opener.key.clone())
             });
-        self.finish_agent_tool(request, ok, text);
+        self.finish_agent_tool(request, ok, text, None);
         if let Some(opener) = opener {
             self.release_idle_child_attachment(&opener);
         }

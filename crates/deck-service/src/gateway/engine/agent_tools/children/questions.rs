@@ -935,7 +935,7 @@ impl Engine {
                 } else {
                     (true, GONE.to_owned())
                 };
-                self.finish_agent_tool(request, ok, text);
+                self.finish_agent_tool(request, ok, text, None);
             }
         }
         self.step_question_answers(now);
@@ -1003,8 +1003,8 @@ impl Engine {
             })();
             self.agent_tools.children.answers.insert(request, answer);
             match result {
-                Ok(Some(text)) => self.finish_agent_tool(request, true, text),
-                Err(error) => self.finish_agent_tool(request, false, error),
+                Ok(Some(text)) => self.finish_agent_tool(request, true, text, None),
+                Err(error) => self.finish_agent_tool(request, false, error, None),
                 Ok(None) => {}
             }
         }

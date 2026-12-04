@@ -1,11 +1,13 @@
 //! Session-bound extension tools. Requests are ephemeral and never replayed on restart.
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use deck_core::ctl::{CtlCommand, ToolEvent, ToolRequest};
+use deck_core::worktree::{checkout_of, sibling_checkout};
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use super::{Engine, Fin};
 use crate::controller::SessionTarget;
@@ -79,6 +81,13 @@ struct ReviewArgs {
     summary: Option<String>,
     paths: Option<Vec<String>>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FollowWorktreeArgs {
+    path: Option<PathBuf>,
+}
+
 impl AgentTools {
     fn delivery_awaiting_ack(&self, target: &SessionTarget) -> bool {
         self.reply_acks.iter().any(|(pending, _)| pending == target)
@@ -176,6 +185,7 @@ impl Engine {
                 id,
                 false,
                 "OmpDeck request expired or the session ended".to_owned(),
+                None,
             );
         }
         for (target, event) in events {
@@ -230,6 +240,7 @@ impl Engine {
         id: u64,
         ok: bool,
         text: String,
+        details: Option<Map<String, Value>>,
     ) {
         if let Some(i) = self.sess.find(&target.key) {
             let m = &self.sess.managed[i];
@@ -241,7 +252,7 @@ impl Engine {
                         id,
                         ok,
                         text,
-                        details: None,
+                        details: details.map(Value::Object),
                     },
                 );
                 // Keep a tool-only issuer attached until the extension received its result.
@@ -252,7 +263,13 @@ impl Engine {
         }
     }
 
-    pub(super) fn finish_agent_tool(&mut self, request: u64, ok: bool, text: String) {
+    pub(super) fn finish_agent_tool(
+        &mut self,
+        request: u64,
+        ok: bool,
+        text: String,
+        details: Option<Map<String, Value>>,
+    ) {
         self.child_operation_finished(request);
         let Some(p) = self.agent_tools.pending.remove(&request) else {
             return;
@@ -260,7 +277,7 @@ impl Engine {
         if p.review.is_some() {
             self.to_guis(&ServerEvent::AgentReviewCancel { request });
         }
-        self.tool_result(&p.target, p.connection, p.tool_id, ok, text);
+        self.tool_result(&p.target, p.connection, p.tool_id, ok, text, details);
     }
 
     fn route_agent_tool(&mut self, target: SessionTarget, req: ToolRequest, now: Instant) {
@@ -284,6 +301,7 @@ impl Engine {
                 req.id,
                 false,
                 "The session changed".to_owned(),
+                None,
             );
             return;
         }
@@ -294,6 +312,7 @@ impl Engine {
                 req.id,
                 false,
                 "too many pending OmpDeck requests".to_owned(),
+                None,
             );
             return;
         }
@@ -307,6 +326,7 @@ impl Engine {
                     req.id,
                     false,
                     format!("Cannot identify OmpDeck request: {error}"),
+                    None,
                 );
                 return;
             }
@@ -340,7 +360,7 @@ impl Engine {
             match self.begin_owned_session_ref(request, &req.name, &req.args) {
                 Ok(true) => return,
                 Err(error) => {
-                    self.finish_agent_tool(request, false, error);
+                    self.finish_agent_tool(request, false, error, None);
                     return;
                 }
                 Ok(false) => {}
@@ -411,7 +431,19 @@ impl Engine {
                         self.apply_effects(effects);
                         "Posted"
                     };
-                    self.finish_agent_tool(request, true, text.to_owned());
+                    self.finish_agent_tool(request, true, text.to_owned(), None);
+                    None
+                }
+                "follow_worktree" => {
+                    if !self.cfg.agent_tools.follow_worktree {
+                        return Err(
+                            "Following a worktree is turned off in OmpDeck's settings".to_owned()
+                        );
+                    }
+                    let a: FollowWorktreeArgs =
+                        serde_json::from_value(req.args).map_err(|e| e.to_string())?;
+                    let (text, details) = resolve_follow_worktree(&cwd, a.path.as_deref())?;
+                    self.finish_agent_tool(request, true, text, Some(details));
                     None
                 }
                 "show_changes" => {
@@ -554,6 +586,7 @@ impl Engine {
                         request,
                         false,
                         "OmpDeck's window is not open".to_owned(),
+                        None,
                     );
                 } else if review {
                     self.send_agent_review(&mut event);
@@ -570,7 +603,7 @@ impl Engine {
                         .deadline = Some(now + Duration::from_secs(30));
                 }
             }
-            Err(text) => self.finish_agent_tool(request, false, text),
+            Err(text) => self.finish_agent_tool(request, false, text, None),
             Ok(None) => {}
         }
     }
@@ -605,12 +638,12 @@ impl Engine {
                 )),
                 Ok(None) => {}
                 Err(error) => {
-                    self.finish_agent_tool(request, false, error);
+                    self.finish_agent_tool(request, false, error, None);
                     return;
                 }
             }
         }
-        self.finish_agent_tool(request, ok, text);
+        self.finish_agent_tool(request, ok, text, None);
     }
 
     pub(super) fn agent_review_reply(
@@ -628,19 +661,32 @@ impl Engine {
         p.answering = true;
         match reply {
             ReviewReply::NoComments => {
-                self.finish_agent_tool(request, true, "The user had no comments".to_owned())
+                self.finish_agent_tool(request, true, "The user had no comments".to_owned(), None)
             }
             ReviewReply::Dismissed => self.finish_agent_tool(
                 request,
                 true,
                 "The user dismissed the review request".to_owned(),
+                None,
             ),
             ReviewReply::Comments { comments, general } => {
                 let target = p.target.clone();
                 let Some(i) = self.sess.find(&target.key) else {
                     return;
                 };
-                let root = self.sess.managed[i].current_cwd().to_path_buf();
+                let managed = &self.sess.managed[i];
+                let latest = self.status.latest();
+                let root = latest
+                    .as_deref()
+                    .filter(|s| {
+                        managed
+                            .ctl
+                            .session_path()
+                            .is_some_and(|path| s.session.as_deref() == Some(path))
+                    })
+                    .and_then(|s| s.git_follow.as_ref())
+                    .map_or_else(|| managed.current_cwd(), |follow| follow.dir.as_path())
+                    .to_path_buf();
                 self.spawn_worker("agent-review", move || Fin::AgentTool {
                     request,
                     result: super::mutate::build_review(&root, &comments, general.as_deref())
@@ -878,6 +924,65 @@ fn home_path(path: &std::path::Path) -> String {
     path.display().to_string()
 }
 
+fn resolve_follow_worktree(
+    home: &Path,
+    path: Option<&Path>,
+) -> Result<(String, Map<String, Value>), String> {
+    let home_checkout = checkout_of(home);
+    let home_root = home_checkout.as_ref().map_or(home, |c| c.root.as_path());
+    let show_home = || {
+        (
+            format!(
+                "OmpDeck shows this session's own folder {} again.",
+                home_path(home_root)
+            ),
+            Map::from_iter([("follow".to_owned(), Value::Null)]),
+        )
+    };
+    let Some(path) = path else {
+        return Ok(show_home());
+    };
+    if !path.is_absolute() {
+        return Err("path must be absolute".to_owned());
+    }
+    if let Some(checkout) = sibling_checkout(home, path) {
+        let head = checkout.branch.map_or_else(
+            || "detached HEAD".to_owned(),
+            |branch| format!("branch {branch}"),
+        );
+        let root = &checkout.root;
+        let follow = serde_json::to_value(root).map_err(|e| e.to_string())?;
+        return Ok((
+            format!(
+                "OmpDeck's git chip and Changes panel for this session now show {} ({head}). Display only: omp and your tools still run in {}; keep using `cd {} && …` and absolute paths there. Call ompdeck_follow_worktree without path to show {} again.",
+                home_path(root),
+                home_path(home),
+                root.display(),
+                home_path(home_root),
+            ),
+            Map::from_iter([("follow".to_owned(), follow)]),
+        ));
+    }
+    let checkout = checkout_of(path).ok_or_else(|| {
+        format!(
+            "{} is not an existing folder inside a git working tree OmpDeck can read (bare-repository, --separate-git-dir and symlinked .git layouts are not supported)",
+            path.display()
+        )
+    })?;
+    if home_checkout
+        .as_ref()
+        .is_some_and(|c| c.root == checkout.root)
+    {
+        Ok(show_home())
+    } else {
+        Err(format!(
+            "{} belongs to a different repository than this session ({})",
+            path.display(),
+            home_path(home_root),
+        ))
+    }
+}
+
 fn matches_session(
     current: &SessionTarget,
     root: Option<&std::path::Path>,
@@ -972,6 +1077,95 @@ mod tests {
         assert!(
             serde_json::from_value::<OpenArgs>(serde_json::json!({"forward_questions": "false"}),)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn follow_worktree_resolves_siblings_and_rejects_other_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let primary = tmp.path().join("primary");
+        let other = tmp.path().join("other");
+        let linked = tmp.path().join("linked");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", tmp.path().join("no-global-config"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-c",
+                    "user.name=Deck Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        for repo in [&primary, &other] {
+            std::fs::create_dir(repo).unwrap();
+            run_git(repo, &["init", "-q", "-b", "main"]);
+        }
+        run_git(&primary, &["commit", "-qm", "fixture", "--allow-empty"]);
+        run_git(
+            tmp.path(),
+            &[
+                "-C",
+                "primary",
+                "worktree",
+                "add",
+                "-qb",
+                "topic",
+                "../linked",
+            ],
+        );
+        let home = primary.join("subdir");
+        let destination = linked.join("subdir");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        let linked_root = deck_core::platform::strip_verbatim(linked.canonicalize().unwrap());
+        let home_root = deck_core::platform::strip_verbatim(primary.canonicalize().unwrap());
+        let (text, details) = resolve_follow_worktree(&home, Some(&destination)).unwrap();
+        assert_eq!(details["follow"], serde_json::json!(linked_root));
+        assert!(text.contains(&format!("{} (branch topic)", home_path(&linked_root))));
+        assert!(text.contains(&format!("tools still run in {}", home_path(&home))));
+        run_git(&linked, &["checkout", "--detach"]);
+        let (text, _) = resolve_follow_worktree(&home, Some(&linked)).unwrap();
+        assert!(text.contains("(detached HEAD)"));
+        for path in [None, Some(primary.as_path())] {
+            let (text, details) = resolve_follow_worktree(&home, path).unwrap();
+            assert_eq!(details["follow"], Value::Null);
+            assert_eq!(
+                text,
+                format!(
+                    "OmpDeck shows this session's own folder {} again.",
+                    home_path(&home_root),
+                )
+            );
+        }
+        assert_eq!(
+            resolve_follow_worktree(&home, Some(&other)).unwrap_err(),
+            format!(
+                "{} belongs to a different repository than this session ({})",
+                other.display(),
+                home_path(&home_root),
+            )
+        );
+        let missing = linked.join("absent");
+        assert_eq!(
+            resolve_follow_worktree(&home, Some(&missing)).unwrap_err(),
+            format!(
+                "{} is not an existing folder inside a git working tree OmpDeck can read (bare-repository, --separate-git-dir and symlinked .git layouts are not supported)",
+                missing.display()
+            )
+        );
+        assert_eq!(
+            resolve_follow_worktree(&home, Some(Path::new("../linked"))).unwrap_err(),
+            "path must be absolute"
         );
     }
 }

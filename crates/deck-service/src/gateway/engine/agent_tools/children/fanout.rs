@@ -274,7 +274,7 @@ impl Engine {
         });
         if let Err(error) = result {
             self.agent_tools.fan_out.groups.remove(&id);
-            self.finish_agent_tool(request, false, error);
+            self.finish_agent_tool(request, false, error, None);
         }
         self.waker.now();
     }
@@ -600,7 +600,7 @@ impl Engine {
                             .into(),
                     );
                     group.returned = true;
-                    self.finish_agent_tool(group.request, opened > 0, lines.join("\n"));
+                    self.finish_agent_tool(group.request, opened > 0, lines.join("\n"), None);
                     if opened == 0 {
                         continue;
                     }

@@ -381,6 +381,9 @@ pub struct SettingsInput<'a> {
     pub agent_tools: &'a AgentTools,
     /// Checkpoint the repo before agent edits (`AppConfig.checkpoints`).
     pub checkpoints: bool,
+    /// The git chip follows the worktree the agent's commands run in
+    /// (`AppConfig.follow_agent_worktree`).
+    pub follow_agent_worktree: bool,
     pub omp_found: bool,
     pub omp_version: Option<&'a str>,
     pub check_updates: bool,
@@ -423,6 +426,8 @@ pub enum SettingsAction {
     AgentTools(AgentTools),
     /// "Checkpoint the repo before agent edits" (`AppConfig.checkpoints`).
     Checkpoints(bool),
+    /// "Follow the worktree the agent's commands run in" (`AppConfig.follow_agent_worktree`).
+    FollowAgentWorktree(bool),
     SetCheckUpdates(bool),
     CheckUpdates,
     /// Load (or reload) omp's settings catalog on a worker.
@@ -1557,18 +1562,15 @@ fn general_cards(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<Setti
         );
     });
 
-    agent_tools_card(ui, input.agent_tools, input.checkpoints, actions);
+    agent_tools_card(ui, input, actions);
 
     mobile_card(ui, input, actions);
 }
 
-/// The OmpDeck tools omp agents may call; read when a session starts.
-fn agent_tools_card(
-    ui: &mut Ui,
-    tools: &AgentTools,
-    checkpoints: bool,
-    actions: &mut Vec<SettingsAction>,
-) {
+/// The OmpDeck tools omp agents may call (read when a session starts), then the settings around
+/// agents that apply at once.
+fn agent_tools_card(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<SettingsAction>) {
+    let tools = input.agent_tools;
     let pal = Palette::of_ui(ui);
     card(ui, "Agent tools", |ui| {
         ui.label(
@@ -1580,7 +1582,7 @@ fn agent_tools_card(
         );
         ui.add_space(10.0);
         type Field = fn(&mut AgentTools) -> &mut bool;
-        let rows: [(&str, &str, Field); 13] = [
+        let rows: [(&str, &str, Field); 14] = [
             (
                 "Open sessions",
                 "Lets the agent start a parallel omp session in a new tab or split, optionally with a prompt",
@@ -1646,6 +1648,11 @@ fn agent_tools_card(
                 "Lets one session's agent start turns in another by sending it a message (never touches its composer). Off also keeps OmpDeck's sessions out of omp's own messaging between omp instances (task.crossInstance)",
                 |t| &mut t.message_session,
             ),
+            (
+                "Let agents choose which worktree the git chip shows",
+                "ompdeck_follow_worktree: the agent names the worktree it works in; the git chip and Changes panel show it. Display only — the session stays in its folder.",
+                |t| &mut t.follow_worktree,
+            ),
         ];
         for (i, (title, sub, field)) in rows.into_iter().enumerate() {
             if i > 0 {
@@ -1659,13 +1666,29 @@ fn agent_tools_card(
                 }
             });
         }
+        // Not tools: settings around agent work, separated from the launch-bound tool rows.
+        ui.add_space(10.0);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        crate::card::header_rule(ui, r.left(), r.right(), r.center().y, Color32::TRANSPARENT);
+        ui.add_space(10.0);
+        setting_row(
+            ui,
+            "Follow the worktree the agent's commands run in",
+            "When the agent's latest \"cd <dir> && …\" commands run in another worktree of the session's repository, the git chip and Changes panel show that worktree. An agent's explicit choice wins.",
+            |ui| {
+                let mut on = input.follow_agent_worktree;
+                if toggle(ui, &mut on).changed() {
+                    actions.push(SettingsAction::FollowAgentWorktree(on));
+                }
+            },
+        );
         ui.add_space(4.0);
         setting_row(
             ui,
             "Checkpoint the repo before agent edits",
             "Snapshot the working tree before each turn's first edit, so the Changes panel can roll back to it",
             |ui| {
-                let mut on = checkpoints;
+                let mut on = input.checkpoints;
                 if toggle(ui, &mut on).changed() {
                     actions.push(SettingsAction::Checkpoints(on));
                 }

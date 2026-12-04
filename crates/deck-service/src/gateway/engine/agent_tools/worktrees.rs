@@ -82,7 +82,7 @@ impl Engine {
         }
         let (path, branch, base) = match result {
             Ok(created) => created,
-            Err(error) => return self.finish_agent_tool(request, false, error),
+            Err(error) => return self.finish_agent_tool(request, false, error, None),
         };
         let ServerEvent::AgentOpenSession { cwd, .. } = &mut event else {
             unreachable!("open event");
@@ -103,7 +103,12 @@ impl Engine {
                 .expect("current request")
                 .deadline = Some(Instant::now() + Duration::from_secs(30));
         } else {
-            self.finish_agent_tool(request, false, "OmpDeck's window is not open".to_owned());
+            self.finish_agent_tool(
+                request,
+                false,
+                "OmpDeck's window is not open".to_owned(),
+                None,
+            );
         }
     }
 }

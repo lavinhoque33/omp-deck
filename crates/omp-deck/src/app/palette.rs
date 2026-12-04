@@ -210,13 +210,8 @@ impl App {
                 .and_then(|g| g.worktree.clone())
         });
         from_group.or_else(|| {
-            let git = self.bar_view.git.as_ref()?;
             term.filter(|t| t.role == TabRole::Session)?;
-            Some(deck_core::worktree::Worktree {
-                path: cwd,
-                primary: git.worktree_of.clone()?,
-                branch: Some(git.branch.clone()).filter(|b| !b.is_empty()),
-            })
+            snapshot_worktree(&self.bar_view, cwd)
         })
     }
 
@@ -1596,9 +1591,59 @@ fn cap(s: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The linked worktree the git status snapshot reports for `cwd`. `None` while the bar follows
+/// the agent into another worktree: its git describes that tree, which Finish / Remove must
+/// never act on.
+fn snapshot_worktree(
+    bar: &crate::statusbar::BarView,
+    cwd: PathBuf,
+) -> Option<deck_core::worktree::Worktree> {
+    if bar.git_follow.is_some() {
+        return None;
+    }
+    let git = bar.git.as_ref()?;
+    Some(deck_core::worktree::Worktree {
+        path: cwd,
+        primary: git.worktree_of.clone()?,
+        branch: Some(git.branch.clone()).filter(|b| !b.is_empty()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::cap;
+    use super::{cap, snapshot_worktree};
+    use crate::model_picker::ModelsCache;
+    use crate::statusbar::BarView;
+    use deck_core::status::{GitFollow, GitFollowSource, GitInfo, SessionStatus};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    fn bar(follow: Option<GitFollow>) -> BarView {
+        let mut v = BarView::default();
+        let st = Arc::new(SessionStatus {
+            cwd: "/wt".into(),
+            git: Some(GitInfo {
+                branch: "feat".into(),
+                worktree_of: Some("/repo".into()),
+                ..GitInfo::default()
+            }),
+            git_follow: follow,
+            ..SessionStatus::default()
+        });
+        v.update(Some(&st), Path::new("/wt"), &ModelsCache::default());
+        v
+    }
+
+    #[test]
+    fn finish_never_targets_a_merely_followed_worktree() {
+        let own = snapshot_worktree(&bar(None), PathBuf::from("/wt")).map(|w| w.primary);
+        assert_eq!(own, Some(PathBuf::from("/repo")));
+        let followed = bar(Some(GitFollow {
+            dir: "/tmp/other".into(),
+            source: GitFollowSource::Tool,
+        }));
+        assert!(snapshot_worktree(&followed, PathBuf::from("/wt")).is_none());
+    }
 
     #[test]
     fn cap_uppercases_the_first_letter_only() {

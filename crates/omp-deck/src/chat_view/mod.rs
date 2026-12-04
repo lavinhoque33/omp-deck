@@ -369,8 +369,10 @@ impl<'a> ChatView<'a> {
             // omp's keys; elsewhere the keys belong to the field that has them. A press that
             // moved the keys ends it either way (one in the composer starts a new selection).
             let mut idle = None;
-            let sel = if moved.is_none() && snap.composer().is_some_and(|c| snap.holds_keys(&c.id))
-            {
+            let composer = snap
+                .composer()
+                .filter(|c| moved.is_none() && snap.holds_keys(&c.id));
+            let sel = if composer.is_some() {
                 &mut loc.sel
             } else {
                 &mut idle
@@ -382,6 +384,11 @@ impl<'a> ChatView<'a> {
                 snap.can_edit,
                 loc.tsel.has_selection(),
                 &mut loc.swallowed,
+                composer.map(|c| select::Composer {
+                    node: &c.id,
+                    text: c.text(),
+                    editable: snap.can_edit && !c.flag("readonly"),
+                }),
             );
             for e in &plan.send {
                 if let Err(r) = term.send_tsp(e) {

@@ -43,7 +43,7 @@ use deck_core::inventory::{InventoryEntry, StatsCache};
 use deck_core::omp::{Omp, UpdateStatus};
 use deck_core::selfupdate::{Applied, InstallKind, Release};
 use deck_core::sessions::{SessionWatcher, SessionsRoot};
-use deck_core::status::StatusWatcher;
+use deck_core::status::{GitFollowPolicy, StatusWatcher};
 use deck_core::usage::UsageSnapshot;
 use deck_term::{Clipboard, InputMeta};
 
@@ -567,6 +567,10 @@ impl Engine {
             let w = wake.clone();
             StatusWatcher::spawn(root.agent_dir(), move || w())
         };
+        status.set_follow_policy(GitFollowPolicy {
+            tool: cfg.agent_tools.follow_worktree,
+            commands: cfg.follow_agent_worktree,
+        });
         {
             let w = wake.clone();
             settings.on_change(move || w());
@@ -769,8 +773,8 @@ impl Engine {
             Fin::Checkpoints(update) => self.on_checkpoint_update(update),
             Fin::CrossSession(update) => self.on_cross_session_update(update),
             Fin::AgentTool { request, result } => match result {
-                Ok(text) => self.finish_agent_tool(request, true, text),
-                Err(text) => self.finish_agent_tool(request, false, text),
+                Ok(text) => self.finish_agent_tool(request, true, text, None),
+                Err(text) => self.finish_agent_tool(request, false, text, None),
             },
             Fin::AgentFanoutValidated {
                 request,
@@ -1378,6 +1382,10 @@ impl Engine {
         }
         let old = std::mem::replace(&mut self.cfg, snap.config);
         self.published.settings_rev = Some(snap.revision);
+        self.status.set_follow_policy(GitFollowPolicy {
+            tool: self.cfg.agent_tools.follow_worktree,
+            commands: self.cfg.follow_agent_worktree,
+        });
         if old.theme != self.cfg.theme || old.style != self.cfg.style {
             self.sess
                 .set_theme(super::terminal_theme(self.cfg.theme, self.cfg.style));

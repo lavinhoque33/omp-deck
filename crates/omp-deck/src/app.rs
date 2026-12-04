@@ -2305,6 +2305,7 @@ impl App {
             native_decorations: self.cfg.native_decorations,
             agent_tools: &self.cfg.agent_tools,
             checkpoints: self.cfg.checkpoints,
+            follow_agent_worktree: self.cfg.follow_agent_worktree,
             omp_found: self.omp_found(),
             omp_version: self.update.version.as_deref(),
             check_updates: self.cfg.check_updates,
@@ -2382,6 +2383,10 @@ impl App {
                 }
                 SettingsAction::Checkpoints(v) => {
                     self.cfg.checkpoints = v;
+                    self.dirty = true;
+                }
+                SettingsAction::FollowAgentWorktree(v) => {
+                    self.cfg.follow_agent_worktree = v;
                     self.dirty = true;
                 }
                 SettingsAction::SetCheckUpdates(v) => {

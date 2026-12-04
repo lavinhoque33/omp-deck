@@ -1167,7 +1167,7 @@ impl Engine {
                     Ok(())
                 })();
                 if let Err(error) = outcome {
-                    self.finish_agent_tool(request, false, error);
+                    self.finish_agent_tool(request, false, error, None);
                     if let Some(key) = child_key {
                         self.release_idle_child_attachment(&key);
                     }
@@ -1560,7 +1560,7 @@ impl Engine {
                             .get(&handle)
                             .map(|child| child.key.clone());
                         if let Err(error) = self.start_child_action(request, handle, action, now) {
-                            self.finish_agent_tool(request, false, error);
+                            self.finish_agent_tool(request, false, error, None);
                             if let Some(key) = child_key {
                                 self.release_idle_child_attachment(&key);
                             }
@@ -1692,7 +1692,7 @@ impl Engine {
             }
             self.agent_tools.operations.insert(request, operation);
             if let Some((ok, text)) = result {
-                self.finish_agent_tool(request, ok, text);
+                self.finish_agent_tool(request, ok, text, None);
             }
         }
         self.step_background_waits(now);

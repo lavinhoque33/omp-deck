@@ -4,7 +4,8 @@
 //! breadcrumb that tells which jsonl a pane's omp is on, `git status`, and `gh pr view`. The
 //! UI only reads [`StatusWatcher::latest`]; every blocking call happens on worker threads.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use memchr::{memchr, memmem};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 
 mod turn;
 pub use turn::{TurnScan, TurnWatch};
@@ -24,6 +25,7 @@ pub use turn::{TurnScan, TurnWatch};
 use crate::agents::tail;
 use crate::mux::Mux;
 use crate::platform::{self, FileId};
+use crate::worktree::{Checkout, checkout_of};
 
 // ---------------------------------------------------------------------------------------------
 // Breadcrumb
@@ -126,10 +128,11 @@ fn breadcrumb_trusted(
 const CHUNK: usize = 4 * 1024 * 1024;
 /// Title slot (line 0) is 256 bytes including the newline; look at a little more.
 const SLOT_PEEK: usize = 1024;
-/// Only the beginning of a `message` line is searched for the assistant role marker.
+/// Only the beginning of a `message` line is searched for role and tool name markers.
 const ROLE_PEEK: usize = 1024;
 /// Cap of [`SessionStats::last_assistant_text`].
 const MAX_ASSISTANT_TEXT: usize = 256 * 1024;
+const FOLLOW_COMMAND_LIMIT: usize = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SessionStats {
@@ -258,6 +261,29 @@ struct Titles {
     entry: Option<String>,
 }
 
+#[derive(Default)]
+struct FollowSignals {
+    commands: VecDeque<PathBuf>,
+    tool: Option<ExplicitFollow>,
+}
+
+impl FollowSignals {
+    fn record_command(&mut self, cwd: &Path) {
+        if self.commands.back().is_some_and(|last| last == cwd) {
+            return;
+        }
+        if self.commands.len() == FOLLOW_COMMAND_LIMIT {
+            self.commands.pop_front();
+        }
+        self.commands.push_back(cwd.to_path_buf());
+    }
+}
+
+enum ExplicitFollow {
+    Dir(PathBuf),
+    Own,
+}
+
 pub struct SessionStatsReader {
     path: PathBuf,
     file_id: Option<FileId>,
@@ -266,6 +292,7 @@ pub struct SessionStatsReader {
     /// A `model_change` was applied: from then on only further changes set `stats.model`.
     model_from_change: bool,
     titles: Titles,
+    follow: FollowSignals,
 }
 
 impl SessionStatsReader {
@@ -277,6 +304,7 @@ impl SessionStatsReader {
             stats: SessionStats::default(),
             model_from_change: false,
             titles: Titles::default(),
+            follow: FollowSignals::default(),
         }
     }
 
@@ -304,6 +332,7 @@ impl SessionStatsReader {
             self.stats = SessionStats::default();
             self.model_from_change = false;
             self.titles = Titles::default();
+            self.follow = FollowSignals::default();
             self.parsed_to = 0;
             self.file_id = Some(id);
         }
@@ -390,10 +419,13 @@ impl SessionStatsReader {
         let applied = match &rest[..end] {
             b"message" => {
                 let head = &line[..line.len().min(ROLE_PEEK)];
-                if memmem::find(head, br#""role":"assistant""#).is_none() {
+                if memmem::find(head, br#""role":"assistant""#).is_some() {
+                    Some(self.apply_assistant(line))
+                } else if memmem::find(head, br#""role":"toolResult""#).is_some() {
+                    self.apply_follow_result(head, line)
+                } else {
                     return false;
                 }
-                Some(self.apply_assistant(line))
             }
             b"model_usage" => {
                 parse::<UsageEntry>(line).map(|e| self.add_usage(e.usage.as_ref(), true))
@@ -436,6 +468,28 @@ impl SessionStatsReader {
             );
             false
         })
+    }
+
+    fn apply_follow_result(&mut self, head: &[u8], line: &[u8]) -> Option<bool> {
+        if memmem::find(head, br#""toolName":"bash""#).is_some() {
+            let msg = parse::<FollowResultEntry<BashFollowDetails<'_>>>(line)?.message;
+            if msg.tool_name == FollowTool::Bash
+                && let Some(details) = msg.details
+                && let Some(cwd) = details.cwd.as_deref()
+            {
+                self.follow.record_command(Path::new(cwd));
+            }
+        } else if memmem::find(head, br#""toolName":"ompdeck_follow_worktree""#).is_some() {
+            let msg = parse::<FollowResultEntry<ToolFollowDetails>>(line)?.message;
+            if msg.tool_name == FollowTool::FollowWorktree
+                && msg.is_error == Some(false)
+                && let Some(follow) = msg.details.and_then(|d| d.follow)
+            {
+                self.follow.tool = Some(follow);
+            }
+        }
+        // Following only affects git; callers using the stats reader see no change.
+        Some(false)
     }
 
     /// Adds one `usage` record; `side` = a `model_usage` entry rather than an assistant reply.
@@ -654,6 +708,57 @@ fn lenient_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D:
 
 fn lenient_cost<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<UsageCost>, D::Error> {
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
+}
+
+#[derive(Deserialize)]
+struct FollowResultEntry<D> {
+    message: FollowResult<D>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FollowResult<D> {
+    #[serde(rename = "role")]
+    _role: ToolResultRole,
+    tool_name: FollowTool,
+    #[serde(rename = "content")]
+    _content: Option<IgnoredAny>,
+    details: Option<D>,
+    is_error: Option<bool>,
+}
+
+#[derive(Deserialize)]
+enum ToolResultRole {
+    #[serde(rename = "toolResult")]
+    ToolResult,
+}
+
+#[derive(Deserialize, PartialEq)]
+enum FollowTool {
+    #[serde(rename = "bash")]
+    Bash,
+    #[serde(rename = "ompdeck_follow_worktree")]
+    FollowWorktree,
+}
+
+#[derive(Deserialize)]
+struct BashFollowDetails<'a> {
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct ToolFollowDetails {
+    #[serde(default, deserialize_with = "explicit_follow")]
+    follow: Option<ExplicitFollow>,
+}
+
+fn explicit_follow<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ExplicitFollow>, D::Error> {
+    // Only called when the key exists: null explicitly chooses the session's own folder.
+    Option::<PathBuf>::deserialize(d)
+        .map(|dir| Some(dir.map_or(ExplicitFollow::Own, ExplicitFollow::Dir)))
 }
 
 #[derive(Deserialize)]
@@ -1006,6 +1111,95 @@ fn parse_pr_view(stdout: &[u8]) -> Option<PrInfo> {
 const JSONL_INTERVAL: Duration = Duration::from_secs(1);
 const GIT_INTERVAL: Duration = Duration::from_secs(3);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GitFollowPolicy {
+    pub tool: bool,
+    pub commands: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GitFollowSource {
+    Tool,
+    Commands,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFollow {
+    /// Root of the working tree shown by the git chip.
+    pub dir: PathBuf,
+    pub source: GitFollowSource,
+}
+
+enum CheckoutRelation {
+    Home,
+    Sibling(PathBuf),
+}
+
+fn decide_git_follow(
+    policy: GitFollowPolicy,
+    signals: &FollowSignals,
+    cwd: &Path,
+    mut resolve: impl FnMut(&Path, &Path) -> Option<CheckoutRelation>,
+) -> Option<GitFollow> {
+    if policy.tool {
+        match &signals.tool {
+            Some(ExplicitFollow::Own) => return None,
+            Some(ExplicitFollow::Dir(dir)) => {
+                if let Some(CheckoutRelation::Sibling(root)) = resolve(cwd, dir) {
+                    return Some(GitFollow {
+                        dir: root,
+                        source: GitFollowSource::Tool,
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+    if policy.commands {
+        for dir in signals.commands.iter().rev() {
+            let relative;
+            let dir = if dir.is_absolute() {
+                dir.as_path()
+            } else {
+                relative = cwd.join(dir);
+                &relative
+            };
+            match resolve(cwd, dir) {
+                Some(CheckoutRelation::Home) => return None,
+                Some(CheckoutRelation::Sibling(root)) => {
+                    return Some(GitFollow {
+                        dir: root,
+                        source: GitFollowSource::Commands,
+                    });
+                }
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+fn checkout_relation(
+    cache: &mut HashMap<PathBuf, Option<Checkout>>,
+    home: &Path,
+    dir: &Path,
+) -> Option<CheckoutRelation> {
+    for path in [home, dir] {
+        if !cache.contains_key(path) {
+            cache.insert(path.to_path_buf(), checkout_of(path));
+        }
+    }
+    let home = cache.get(home)?.as_ref()?;
+    let checkout = cache.get(dir)?.as_ref()?;
+    if checkout.primary != home.primary {
+        None
+    } else if checkout.root == home.root {
+        Some(CheckoutRelation::Home)
+    } else {
+        Some(CheckoutRelation::Sibling(checkout.root.clone()))
+    }
+}
+
 /// What the watcher follows: the ACTIVE tab only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatusTarget {
@@ -1025,12 +1219,16 @@ pub struct SessionStatus {
     pub cwd: PathBuf,
     pub stats: SessionStats,
     pub git: Option<GitInfo>,
+    #[serde(default)]
+    pub git_follow: Option<GitFollow>,
 }
 
 type PrKey = (PathBuf, String);
 
+#[derive(Default)]
 struct Control {
     target: Option<StatusTarget>,
+    follow_policy: GitFollowPolicy,
     /// Bumped on every target change; ticks started under an older value publish nothing.
     generation: u64,
     force: bool,
@@ -1038,6 +1236,7 @@ struct Control {
     pr_done: Vec<(PrKey, Option<PrInfo>)>,
 }
 
+#[derive(Default)]
 struct Shared {
     control: Mutex<Control>,
     wake: Condvar,
@@ -1061,18 +1260,7 @@ impl StatusWatcher {
     /// branch) when `gh` exists and the branch is neither detached nor the default branch (failures
     /// cached as no PR); `on_update` runs after each changed snapshot.
     pub fn spawn(agent_dir: PathBuf, on_update: impl Fn() + Send + 'static) -> StatusWatcher {
-        let shared = Arc::new(Shared {
-            control: Mutex::new(Control {
-                target: None,
-                generation: 0,
-                force: false,
-                stop: false,
-                pr_done: Vec::new(),
-            }),
-            wake: Condvar::new(),
-            latest: Mutex::new(None),
-            cancel: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::default());
         let mut worker = Worker::new(Arc::clone(&shared), agent_dir, Box::new(on_update));
         let handle = std::thread::Builder::new()
             .name("deck-status".into())
@@ -1098,6 +1286,18 @@ impl StatusWatcher {
         ctl.generation += 1;
         ctl.force = true;
         *lock(&self.shared.latest) = None;
+        drop(ctl);
+        self.shared.wake.notify_all();
+    }
+
+    /// Changes which signals can redirect git, without dropping the current snapshot or reader.
+    pub fn set_follow_policy(&self, policy: GitFollowPolicy) {
+        let mut ctl = lock(&self.shared.control);
+        if ctl.follow_policy == policy {
+            return;
+        }
+        ctl.follow_policy = policy;
+        ctl.force = true;
         drop(ctl);
         self.shared.wake.notify_all();
     }
@@ -1138,6 +1338,8 @@ struct Worker {
     fresh: bool,
     cwd: PathBuf,
     git: Option<GitInfo>,
+    git_follow: Option<GitFollow>,
+    checkout_cache: HashMap<PathBuf, Option<Checkout>>,
     git_cwd: Option<PathBuf>,
     last_git: Option<Instant>,
     pr_cache: HashMap<PrKey, Option<PrInfo>>,
@@ -1160,6 +1362,8 @@ impl Worker {
             fresh: false,
             cwd: PathBuf::new(),
             git: None,
+            git_follow: None,
+            checkout_cache: HashMap::new(),
             git_cwd: None,
             last_git: None,
             pr_cache: HashMap::new(),
@@ -1172,6 +1376,7 @@ impl Worker {
         let mut next_tick = Instant::now();
         loop {
             let force;
+            let policy;
             {
                 let shared = Arc::clone(&self.shared);
                 let mut ctl = lock(&shared.control);
@@ -1198,6 +1403,7 @@ impl Worker {
                     };
                 }
                 force = std::mem::take(&mut ctl.force);
+                policy = ctl.follow_policy;
                 for (key, pr) in ctl.pr_done.drain(..) {
                     self.pr_pending.remove(&key);
                     self.pr_cache.insert(key, pr);
@@ -1209,7 +1415,7 @@ impl Worker {
                 }
             }
             if self.target.is_some() {
-                self.tick(force);
+                self.tick(force, policy);
             }
             next_tick = Instant::now() + JSONL_INTERVAL;
         }
@@ -1222,26 +1428,50 @@ impl Worker {
         self.session = None;
         self.fresh = false;
         self.git = None;
+        self.git_follow = None;
+        self.checkout_cache.clear();
         self.git_cwd = None;
         self.last_git = None;
         self.published = None;
     }
 
-    fn tick(&mut self, force: bool) {
+    fn tick(&mut self, force: bool, policy: GitFollowPolicy) {
         self.refresh_session();
-        let due = force
-            || self.last_git.is_none_or(|t| t.elapsed() >= GIT_INTERVAL)
-            || self.git_cwd.as_deref() != Some(self.cwd.as_path());
+        let due = force || self.last_git.is_none_or(|t| t.elapsed() >= GIT_INTERVAL);
         if due {
-            if self.git.is_some() {
-                // Show fresh jsonl data without waiting for a slow git.
-                self.publish();
+            self.checkout_cache.clear();
+        }
+        self.refresh_follow(policy);
+        let folder_changed = self.git_cwd.as_deref() != Some(self.git_dir());
+        if due || folder_changed {
+            if !due {
+                // A follow change also triggers a git refresh; revalidate before using the folder.
+                self.checkout_cache.clear();
+                self.refresh_follow(policy);
             }
-            self.git = git_info_cancellable(&self.cwd, Some(&self.shared.cancel));
-            self.git_cwd = Some(self.cwd.clone());
+            if self.git.is_some() && self.git_cwd.as_deref() == Some(self.git_dir()) {
+                // Show fresh jsonl data without pairing old git data with a different folder.
+                self.publish(policy);
+            }
+            self.git = git_info_cancellable(self.git_dir(), Some(&self.shared.cancel));
+            self.git_cwd = Some(self.git_dir().to_path_buf());
             self.last_git = Some(Instant::now());
         }
-        self.publish();
+        self.publish(policy);
+    }
+
+    fn refresh_follow(&mut self, policy: GitFollowPolicy) {
+        self.git_follow = self.reader.as_ref().and_then(|reader| {
+            decide_git_follow(policy, &reader.follow, &self.cwd, |home, dir| {
+                checkout_relation(&mut self.checkout_cache, home, dir)
+            })
+        });
+    }
+
+    fn git_dir(&self) -> &Path {
+        self.git_follow
+            .as_ref()
+            .map_or(&self.cwd, |follow| &follow.dir)
     }
 
     /// Resolves session file + cwd (breadcrumb wins) and refreshes the jsonl stats.
@@ -1296,13 +1526,13 @@ impl Worker {
 
     /// Builds the snapshot (attaching the cached PR; starting a lookup when missing) and publishes
     /// it if it differs from the last one.
-    fn publish(&mut self) {
+    fn publish(&mut self, policy: GitFollowPolicy) {
         let mut git = self.git.clone();
         if let Some(g) = &mut git
             && g.branch != "detached"
             && self.gh
         {
-            let key = (self.cwd.clone(), g.branch.clone());
+            let key = (self.git_dir().to_path_buf(), g.branch.clone());
             match self.pr_cache.get(&key) {
                 Some(pr) => g.pr = pr.clone(),
                 None => {
@@ -1318,6 +1548,7 @@ impl Worker {
             cwd: self.cwd.clone(),
             stats: self.stats.clone(),
             git,
+            git_follow: self.git_follow.clone(),
         };
         if self.published.as_deref() == Some(&status) {
             return;
@@ -1325,7 +1556,7 @@ impl Worker {
         let status = Arc::new(status);
         {
             let ctl = lock(&self.shared.control);
-            if ctl.stop || ctl.generation != self.generation {
+            if ctl.stop || ctl.generation != self.generation || ctl.follow_policy != policy {
                 return;
             }
             *lock(&self.shared.latest) = Some(Arc::clone(&status));
@@ -1415,6 +1646,226 @@ mod tests {
             .unwrap()
             .write_all(bytes)
             .unwrap();
+    }
+
+    fn follow_result(tool: &str, details: serde_json::Value, is_error: bool, text: &str) -> String {
+        format!(
+            r#"{{"type":"message","message":{{"role":"toolResult","toolName":"{tool}","content":[{{"type":"text","text":"{text}"}}],"details":{details},"isError":{is_error}}}}}"#
+        )
+    }
+
+    #[test]
+    fn follow_signals_fold_results_without_changing_stats_and_reset_on_truncation() {
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.jsonl");
+        let tool = "ompdeck_follow_worktree";
+        let large = follow_result(
+            "bash",
+            json!({"cwd": "service-dir", "service": {}}),
+            true,
+            &"x".repeat(CHUNK + 32),
+        );
+        write_lines(
+            &path,
+            &[
+                &large,
+                &follow_result("bash", json!({}), false, ""),
+                &follow_result("grep", json!({"cwd": "not-a-bash-cwd"}), false, ""),
+                &follow_result(tool, json!({"follow": "first"}), false, ""),
+                &follow_result(tool, json!({"follow": "denied"}), true, ""),
+                &follow_result(tool, json!({}), false, ""),
+            ],
+        );
+        let mut reader = SessionStatsReader::new(path.clone());
+        assert!(!reader.refresh().unwrap());
+        assert_eq!(reader.stats(), &SessionStats::default());
+        assert_eq!(reader.follow.commands, [PathBuf::from("service-dir")]);
+        assert!(
+            matches!(&reader.follow.tool, Some(ExplicitFollow::Dir(p)) if p == Path::new("first"))
+        );
+
+        let mut more = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        for i in 0..34 {
+            let line = follow_result("bash", json!({"cwd": format!("run-{i}")}), false, "");
+            writeln!(more, "{line}\n{line}").unwrap();
+        }
+        writeln!(
+            more,
+            "{}",
+            follow_result(tool, json!({"follow": null}), false, "")
+        )
+        .unwrap();
+        drop(more);
+        assert!(!reader.refresh().unwrap());
+        assert_eq!(
+            reader.follow.commands,
+            (2..34)
+                .map(|i| PathBuf::from(format!("run-{i}")))
+                .collect::<Vec<_>>()
+        );
+        assert!(matches!(reader.follow.tool, Some(ExplicitFollow::Own)));
+
+        fs::write(&path, "{\"type\":\"session\"}\n").unwrap();
+        assert!(!reader.refresh().unwrap());
+        assert!(reader.follow.commands.is_empty());
+        assert!(reader.follow.tool.is_none());
+    }
+
+    #[test]
+    fn git_follow_decision_respects_precedence_and_latest_related_command() {
+        let base = Path::new(if cfg!(windows) {
+            r"C:\sandbox"
+        } else {
+            "/sandbox"
+        });
+        let home = base.join("home/app");
+        let old = base.join("old");
+        let new = base.join("new");
+        let to_new = Path::new("../../new/subdir");
+        let resolve = |cwd: &Path, dir: &Path| {
+            assert_eq!(cwd, home);
+            if dir == home {
+                Some(CheckoutRelation::Home)
+            } else if dir == old {
+                Some(CheckoutRelation::Sibling(old.clone()))
+            } else if dir == home.join(to_new) {
+                Some(CheckoutRelation::Sibling(new.clone()))
+            } else {
+                None
+            }
+        };
+        let both = GitFollowPolicy {
+            tool: true,
+            commands: true,
+        };
+        let commands = GitFollowPolicy {
+            commands: true,
+            ..GitFollowPolicy::default()
+        };
+        let mut signals = FollowSignals {
+            commands: [
+                old.clone(),
+                to_new.into(),
+                base.join("unrelated-repo"),
+                base.join("not-a-repo"),
+            ]
+            .into(),
+            tool: Some(ExplicitFollow::Dir(old.clone())),
+        };
+        assert_eq!(
+            decide_git_follow(both, &signals, &home, resolve),
+            Some(GitFollow {
+                dir: old.clone(),
+                source: GitFollowSource::Tool
+            }),
+        );
+        signals.tool = Some(ExplicitFollow::Own);
+        assert_eq!(decide_git_follow(both, &signals, &home, resolve), None);
+        let newest = Some(GitFollow {
+            dir: new.clone(),
+            source: GitFollowSource::Commands,
+        });
+        assert_eq!(
+            decide_git_follow(commands, &signals, &home, resolve),
+            newest
+        );
+        signals.tool = Some(ExplicitFollow::Dir(base.join("removed")));
+        assert_eq!(decide_git_follow(both, &signals, &home, resolve), newest);
+        assert_eq!(
+            decide_git_follow(GitFollowPolicy::default(), &signals, &home, |_, _| {
+                panic!("disabled policy must not resolve any paths")
+            }),
+            None,
+        );
+        signals.record_command(&home);
+        assert_eq!(decide_git_follow(both, &signals, &home, resolve), None);
+    }
+
+    #[test]
+    fn git_follow_tick_uses_worktree_for_git_and_pr_but_keeps_session_cwd() {
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::platform::strip_verbatim(tmp.path().canonicalize().unwrap());
+        let home = root.join("home");
+        let tree = crate::worktree::test_checkout_pair(&home);
+        let cwd = home.join("app");
+        fs::create_dir(&cwd).unwrap();
+        let session = root.join("session.jsonl");
+        let worktree_command = follow_result("bash", json!({"cwd": tree}), false, "");
+        write_lines(&session, &[&worktree_command]);
+
+        let watcher = StatusWatcher {
+            shared: Arc::new(Shared::default()),
+            handle: None,
+        };
+        let mut worker = Worker::new(Arc::clone(&watcher.shared), root, Box::new(|| {}));
+        worker.target = Some(StatusTarget {
+            mux: None,
+            session: Some(session.clone()),
+            cwd: cwd.clone(),
+        });
+        // Seed the PR cache so the test exercises the real key with no gh process or network.
+        worker.gh = true;
+        worker.pr_cache.insert((cwd.clone(), "main".into()), None);
+        let pr = PrInfo {
+            number: 42,
+            url: "https://example.com/pull/42".into(),
+        };
+        worker
+            .pr_cache
+            .insert((tree.clone(), "topic".into()), Some(pr.clone()));
+        worker.tick(false, GitFollowPolicy::default());
+        let before = watcher.latest().unwrap();
+        assert_eq!(before.git.as_ref().unwrap().branch, "main");
+        assert!(before.git_follow.is_none());
+
+        let policy = GitFollowPolicy {
+            commands: true,
+            ..GitFollowPolicy::default()
+        };
+        watcher.set_follow_policy(policy);
+        assert!(Arc::ptr_eq(&before, &watcher.latest().unwrap()));
+        assert!(std::mem::take(&mut lock(&watcher.shared.control).force));
+        watcher.set_follow_policy(policy);
+        let force = std::mem::take(&mut lock(&watcher.shared.control).force);
+        assert!(!force);
+        worker.tick(true, policy);
+        let followed = watcher.latest().unwrap();
+        assert_eq!(followed.cwd, cwd);
+        assert_eq!(
+            followed.git_follow,
+            Some(GitFollow {
+                dir: tree.clone(),
+                source: GitFollowSource::Commands
+            })
+        );
+        let git = followed.git.as_ref().unwrap();
+        assert_eq!(git.branch, "topic");
+        assert_eq!(git.worktree_of.as_deref(), Some(home.as_path()));
+        assert_eq!(git.pr.as_ref(), Some(&pr));
+
+        let back_home = follow_result("bash", json!({"cwd": cwd}), false, "");
+        append(&session, format!("{back_home}\n").as_bytes());
+        worker.tick(false, policy);
+        let back = watcher.latest().unwrap();
+        assert!(back.git_follow.is_none());
+        assert_eq!(back.git.as_ref().unwrap().branch, "main");
+
+        append(&session, format!("{worktree_command}\n").as_bytes());
+        worker.tick(false, policy);
+        assert_eq!(
+            watcher.latest().unwrap().git.as_ref().unwrap().branch,
+            "topic"
+        );
+        fs::remove_dir_all(&tree).unwrap();
+        worker.last_git = Instant::now().checked_sub(GIT_INTERVAL);
+        worker.tick(false, policy);
+        let removed = watcher.latest().unwrap();
+        assert!(removed.git_follow.is_none());
+        assert_eq!(removed.git.as_ref().unwrap().branch, "main");
     }
 
     fn assistant_line(

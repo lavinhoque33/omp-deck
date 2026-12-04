@@ -299,6 +299,8 @@ settings! {
     ParkedBranches(parked_branches: Vec<ParkedBranch>) = Device,
     Notify(notify: NotifyConfig) = Shared,
     AgentTools(agent_tools: AgentTools) = Shared,
+    FollowAgentWorktree(follow_agent_worktree: bool) = Shared,
+    Checkpoints(checkpoints: bool) = Shared,
     CheckAppUpdates(check_app_updates: bool) = Shared,
     SkippedAppVersion(skipped_app_version: Option<String>) = Shared,
     PaletteRecent(palette_recent: Vec<String>) = Device,
@@ -800,6 +802,43 @@ mod tests {
             .expect("an unrelated edit merges");
         assert_eq!(merged.config.session_view, SessionView::Terminal);
         assert_eq!(merged.config.font_size, 19.0);
+    }
+
+    #[test]
+    fn every_scalar_config_field_is_an_editable_setting() {
+        // A field missing from `settings!` is silently dropped by every edit (the Settings toggle
+        // seems to work, then reverts). Flip each bool/number field through JSON and require an edit.
+        let base = AppConfig::default();
+        let serde_json::Value::Object(fields) = serde_json::to_value(&base).expect("config JSON")
+        else {
+            panic!("config serializes as an object");
+        };
+        let mut checked = 0;
+        for (key, value) in &fields {
+            let flipped = match value {
+                serde_json::Value::Bool(b) => serde_json::Value::Bool(!b),
+                serde_json::Value::Number(n) => match n.as_u64() {
+                    Some(u) => serde_json::json!(u + 1),
+                    None => serde_json::json!(n.as_f64().unwrap_or(0.0) + 1.0),
+                },
+                _ => continue,
+            };
+            let mut edited = fields.clone();
+            edited.insert(key.clone(), flipped);
+            let edited: AppConfig = serde_json::from_value(serde_json::Value::Object(edited))
+                .unwrap_or_else(|e| panic!("{key}: {e}"));
+            if edited == base {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                !Edit::between(Arc::new(base.clone()), &edited)
+                    .changes
+                    .is_empty(),
+                "{key} is not a setting: add it to settings!"
+            );
+        }
+        assert!(checked > 10, "only {checked} scalar fields checked");
     }
 
     #[test]

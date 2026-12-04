@@ -253,7 +253,7 @@ impl Engine {
         if let Some(request) = request {
             self.finish_agent_tool(request, true, format!(
                 "Finish started: {title} was asked to commit and merge {branch} into {base}. OmpDeck removes the worktree once it is clean and merged; the outcome arrives as a message."
-            ));
+            ), None);
         }
     }
 
@@ -303,7 +303,7 @@ impl Engine {
             Err(error) => format!("Worktree finish failed: {error}"),
         };
         if let Some(request) = finish.request.take() {
-            self.finish_agent_tool(request, false, text);
+            self.finish_agent_tool(request, false, text, None);
             self.forget_child_finish(key);
         } else {
             finish.messages.push_back(text);
@@ -329,7 +329,7 @@ impl Engine {
                     Ok(started) => key = started,
                     Err(error) => {
                         self.forget_child_finish(&key);
-                        self.finish_agent_tool(request, false, error);
+                        self.finish_agent_tool(request, false, error, None);
                         continue;
                     }
                 }

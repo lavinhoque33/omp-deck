@@ -16,7 +16,7 @@ use deck_service::gateway::protocol::{
     Topic, TopicValue, WorktreeFlow,
 };
 use serde_json::{Value, json};
-use support::device::{GATEWAY, OMP_CONFIG, STEP, Sandbox, run, wait_for};
+use support::device::{GATEWAY, OMP_CONFIG, STEP, Sandbox, edit_settings, run, wait_for};
 use support::fake_model::{self as fm, FakeModel, Reply};
 
 const TURN: Duration = Duration::from_secs(90);
@@ -131,6 +131,11 @@ fn exercise_notify_list_review_and_require_a_window() {
     let cli = GatewayClient::start(opts);
     wait_for("CLI gateway link", STEP, || {
         matches!(cli.link(), Link::Up(_)).then_some(())
+    });
+    // Show changes and Request review are off by default; tool schemas are fixed at launch.
+    edit_settings(&cli, |c| {
+        c.agent_tools.show_changes = true;
+        c.agent_tools.request_review = true;
     });
     let show = launch(&cli, &sb, "show", "SHOW-MARK open changes");
     let text = result(&model, "SHOW-MARK");
@@ -1915,6 +1920,8 @@ fn exercise_fan_out_merge_queue_and_checkpoints() {
     wait_for("orchestration GUI link", STEP, || {
         matches!(gui.link(), Link::Up(_)).then_some(())
     });
+    // Checkpoints are off by default.
+    edit_settings(&gui, |c| c.checkpoints = true);
     gui.subscribe(Topic::Orchestration);
     gui.subscribe(Topic::Worktrees(primary.clone()));
     let opener = launch(&gui, &sb, "fan-parent", "FAN-PARENT-OPEN");
@@ -2508,31 +2515,10 @@ fn cross_session_script(req: &Value) -> Reply {
 }
 
 fn cross_session_settings(client: &GatewayClient, watch: bool, message: bool) {
-    let Answer::Topic(value) = client
-        .query(Query::Topic(Topic::Settings))
-        .wait(STEP)
-        .expect("cross-session settings response")
-        .expect("cross-session settings query")
-    else {
-        panic!("cross-session settings response");
-    };
-    let TopicValue::Settings(settings) = *value else {
-        panic!("cross-session settings topic");
-    };
-    let base = settings.config;
-    let mut edited = (*base).clone();
-    edited.agent_tools.watch_session = watch;
-    edited.agent_tools.message_session = message;
-    let done = run(
-        client,
-        Mutation::Settings(deck_service::settings::Edit::between(base, &edited)),
-    )
-    .expect("commit current cross-session tool toggles");
-    let Done::Settings(settings) = done else {
-        panic!("cross-session settings mutation: {done:?}");
-    };
-    assert_eq!(settings.config.agent_tools.watch_session, watch);
-    assert_eq!(settings.config.agent_tools.message_session, message);
+    edit_settings(client, |c| {
+        c.agent_tools.watch_session = watch;
+        c.agent_tools.message_session = message;
+    });
 }
 
 fn cross_session_ref(file: &Path) -> String {
@@ -2605,8 +2591,8 @@ fn exercise_unrelated_session_watch_and_messages() {
     });
     let defaults = deck_core::config::AgentTools::default();
     assert!(defaults.watch_session);
-    assert!(!defaults.message_session);
-    // Native schemas are fixed at launch. Enable messaging before either independent process starts.
+    assert!(defaults.message_session);
+    // Native schemas are fixed at launch. Commit both toggles before either independent process starts.
     cross_session_settings(&gui, true, true);
     gui.subscribe(Topic::Orchestration);
     let a = launch(&gui, &sb, "cross-a", "CROSS-A-OPEN");
