@@ -196,6 +196,29 @@ fn kill_removes_session_and_process_tree() {
 }
 
 #[test]
+fn a_session_restarts_while_its_killed_daemon_is_still_shutting_down() {
+    // A restart from the app is kill, then start of the same name. The killed daemon stops
+    // answering at once but lives on until its clients got `Exited` (up to its shutdown grace):
+    // here an observer that stops reading keeps it there. The new daemon must start anyway.
+    let ns = TestNs::new();
+    let flood = spec(
+        "rs",
+        "/bin/sh",
+        &["-c", "yes flood | head -c 1000000; sleep 1000"],
+    );
+    deck_host::start(&ns.0, &flood, 80, 24).unwrap();
+    let stuck = raw_observer(&ns, "rs");
+    std::thread::sleep(Duration::from_millis(800));
+    let old = ns.0.info("rs").unwrap().daemon_pid;
+    ns.0.kill("rs").unwrap();
+    assert!(pid_alive(old), "the killed daemon is still shutting down");
+    deck_host::start(&ns.0, &shell("rs"), 80, 24).expect("the restart starts");
+    assert_ne!(ns.0.info("rs").unwrap().daemon_pid, old);
+    drop(stuck);
+    ns.0.kill("rs").unwrap();
+}
+
+#[test]
 fn attached_kill_reports_exit() {
     let ns = TestNs::new();
     let mut c = Client::create(&ns, &shell("ak"), 80, 24);

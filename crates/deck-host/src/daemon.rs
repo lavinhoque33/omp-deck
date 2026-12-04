@@ -142,7 +142,7 @@ fn start(
             request.spec.name
         )));
     }
-    let listener = Arc::new(Listener::bind(endpoint)?);
+    let listener = Arc::new(bind(endpoint)?);
     let size = PtySize {
         cols: request.cols.max(2),
         rows: request.rows.max(1),
@@ -256,6 +256,24 @@ fn start(
         finish(&s, code);
     })?;
     Ok((shared, listener))
+}
+
+/// Binds the session's endpoint. A predecessor of the same name that is shutting down no longer
+/// answers (its endpoint is gone the moment it starts to finish) but holds the instance until
+/// its last clients got `Exited` and it exits; a restart (kill, then start) lands in that gap,
+/// so it is waited out. A predecessor that still answers is alive: refused at once.
+fn bind(endpoint: &crate::transport::Endpoint) -> Result<Listener> {
+    let deadline = Instant::now() + SHUTDOWN_GRACE + Duration::from_millis(500);
+    loop {
+        match Listener::bind(endpoint) {
+            Err(Error::AlreadyRunning(_))
+                if Instant::now() < deadline && crate::transport::connect(endpoint).is_err() =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Byte-budgeted queue of writes to the PTY, drained by the PTY writer thread. Bytes count
@@ -1570,5 +1588,50 @@ mod tests {
                 b: 128
             }
         );
+    }
+
+    fn test_namespace() -> Namespace {
+        let mut nonce = [0; 4];
+        getrandom::fill(&mut nonce).unwrap();
+        Namespace::new(&format!(
+            "omp-deck-test-{}-{:08x}",
+            std::process::id(),
+            u32::from_ne_bytes(nonce)
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_restart_waits_for_the_killed_predecessor_to_let_go() {
+        // The predecessor has stopped answering (as in `finish`) but still holds the instance
+        // while its clients get `Exited`: the new daemon binds once it is gone.
+        let ns = test_namespace();
+        let endpoint = ns.endpoint("restart").unwrap();
+        let old = Listener::bind(&endpoint).unwrap();
+        old.remove();
+        let exit = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(old);
+        });
+        let new = bind(&endpoint).expect("binds after the predecessor exits");
+        exit.join().unwrap();
+        new.remove();
+        drop(new);
+        #[cfg(unix)]
+        std::fs::remove_dir_all(ns.dir()).unwrap();
+    }
+
+    #[test]
+    fn a_live_session_of_the_same_name_is_refused_at_once() {
+        let ns = test_namespace();
+        let endpoint = ns.endpoint("live").unwrap();
+        let live = Listener::bind(&endpoint).unwrap();
+        let at = Instant::now();
+        assert!(matches!(bind(&endpoint), Err(Error::AlreadyRunning(_))));
+        assert!(at.elapsed() < Duration::from_secs(1));
+        live.remove();
+        drop(live);
+        #[cfg(unix)]
+        std::fs::remove_dir_all(ns.dir()).unwrap();
     }
 }
