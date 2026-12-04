@@ -158,7 +158,7 @@ pub fn show(ui: &mut Ui, st: &State, out: &mut Vec<ChangesAction>) {
     }
     if view.items.is_empty() {
         let sub = if st.disabled {
-            "Checkpoints are off (Settings → General → Agent tools). Sessions started after turning them on snapshot the repo before each turn's first edit."
+            "Checkpoints are off (Settings → Agent tools). Sessions started after turning them on snapshot the repo before each turn's first edit."
         } else {
             "Before the agent's first edit of each turn, OmpDeck snapshots the repo here; roll back to any of them."
         };

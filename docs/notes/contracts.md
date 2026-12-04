@@ -5754,11 +5754,11 @@ project-keyed; out of scope).
 - Status bar: `BarView` keeps `git_follow`; the git chip's hover card adds a row `▸ SHOWING  <~dir>` with a badge
   "set by agent" (Tool) / "from agent's commands" (Commands) and a row `▸ OMP RUNS IN  <~cwd>`. Chip content
   otherwise unchanged (the worktree icon already follows `worktree_of`).
-- Settings → General → Agent tools: tool row "Let agents choose which worktree the git chip shows" (off) with a
-  one-line explanation (display only; the session stays in its folder); below the tool rows, separated (not a tool,
-  applies at once): "Follow the worktree the agent's commands run in" (off) — "When the agent's latest `cd <dir> && …`
-  commands run in another worktree of the session's repository, the git chip and Changes panel show that worktree.
-  An agent's explicit choice wins." (`SettingsInput`/`SettingsAction` gain the field; app applies to `cfg` + dirty.)
+- Settings → Agent tools (own OmpDeck subpage since 2026-12-04, no longer part of General): tool row "Let agents
+  choose which worktree the git chip shows" (off), tagged `ompdeck_follow_worktree` like every tool row; under it, as
+  an indented child on a rail elbow tagged "fallback · not a tool" (applies at once, works with the tool off):
+  "Guess it from the agent's commands" (off). Checkpoints sit in their own card below the Tools card.
+  (`SettingsInput`/`SettingsAction` gain the field; app applies to `cfg` + dirty.)
 
 ## Agent tool defaults + composer Ctrl+A (user, 2026-12-04)
 

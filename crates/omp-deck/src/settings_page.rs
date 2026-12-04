@@ -13,7 +13,7 @@ use crate::icons::{
     ICON_KEYBOARD, ICON_LIST_CHECKS, ICON_LIST_TREE, ICON_MOON, ICON_NEWSPAPER, ICON_PALETTE,
     ICON_REFRESH_CW, ICON_SEARCH, ICON_SEARCH_X, ICON_SETTINGS, ICON_SETTINGS_2,
     ICON_SLIDERS_HORIZONTAL, ICON_SPARKLES, ICON_SUN, ICON_TERMINAL, ICON_TRIANGLE_ALERT,
-    ICON_WRENCH,
+    ICON_WORKFLOW, ICON_WRENCH,
 };
 use crate::icons::{ICON_FILE_PEN_LINE, ICON_PUZZLE};
 use crate::mobile_view::{self, MobileAction, MobileInput};
@@ -71,15 +71,17 @@ pub enum OmpDeckPage {
     General,
     Appearance,
     Notifications,
+    AgentTools,
     Updates,
     Backup,
 }
 
 impl OmpDeckPage {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Appearance,
         Self::Notifications,
+        Self::AgentTools,
         Self::Updates,
         Self::Backup,
     ];
@@ -89,6 +91,7 @@ impl OmpDeckPage {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Notifications => "Notifications",
+            Self::AgentTools => "Agent tools",
             Self::Updates => "Updates",
             Self::Backup => "Backup",
         }
@@ -100,6 +103,7 @@ impl OmpDeckPage {
             Self::General => "general",
             Self::Appearance => "appearance",
             Self::Notifications => "notifications",
+            Self::AgentTools => "agent-tools",
             Self::Updates => "updates",
             Self::Backup => "backup",
         }
@@ -112,6 +116,9 @@ impl OmpDeckPage {
                 "App and terminal font size, theme, style, UI font and density of this app"
             }
             Self::Notifications => "What the bell and desktop pop-ups tell you about your sessions",
+            Self::AgentTools => {
+                "What the agents of OmpDeck's sessions can call, and what OmpDeck does around their work"
+            }
             Self::Updates => "Keep OmpDeck and omp up to date",
             Self::Backup => "Back up your omp configuration to Google Drive or your own server",
         }
@@ -122,6 +129,7 @@ impl OmpDeckPage {
             Self::General => ICON_SLIDERS_HORIZONTAL,
             Self::Appearance => ICON_PALETTE,
             Self::Notifications => ICON_BELL,
+            Self::AgentTools => ICON_WORKFLOW,
             Self::Updates => ICON_CIRCLE_ARROW_UP,
             Self::Backup => ICON_CLOUD_UPLOAD,
         }
@@ -377,7 +385,7 @@ pub struct SettingsInput<'a> {
     pub separated_panels: bool,
     pub ui_font: UiFont,
     pub native_decorations: bool,
-    /// Which OmpDeck tools omp agents get (Settings → General → Agent tools).
+    /// Which OmpDeck tools omp agents get (Settings → Agent tools).
     pub agent_tools: &'a AgentTools,
     /// Checkpoint the repo before agent edits (`AppConfig.checkpoints`).
     pub checkpoints: bool,
@@ -426,7 +434,7 @@ pub enum SettingsAction {
     AgentTools(AgentTools),
     /// "Checkpoint the repo before agent edits" (`AppConfig.checkpoints`).
     Checkpoints(bool),
-    /// "Follow the worktree the agent's commands run in" (`AppConfig.follow_agent_worktree`).
+    /// "Guess it from the agent's commands" (`AppConfig.follow_agent_worktree`).
     FollowAgentWorktree(bool),
     SetCheckUpdates(bool),
     CheckUpdates,
@@ -1253,6 +1261,7 @@ fn ompdeck_page(
     ui.add_space(16.0);
     match page {
         OmpDeckPage::General => general_cards(ui, input, actions),
+        OmpDeckPage::AgentTools => agent_tools_cards(ui, input, actions),
         OmpDeckPage::Appearance => appearance_cards(ui, input, actions),
         OmpDeckPage::Notifications => actions.extend(
             notify_view::card_ui(ui, &input.notify)
@@ -1562,17 +1571,16 @@ fn general_cards(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<Setti
         );
     });
 
-    agent_tools_card(ui, input, actions);
-
     mobile_card(ui, input, actions);
 }
 
-/// The OmpDeck tools omp agents may call (read when a session starts), then the settings around
-/// agents that apply at once.
-fn agent_tools_card(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<SettingsAction>) {
+/// The OmpDeck tools omp agents may call (read when a session starts). Each row names its tool;
+/// the worktree guess hangs off the tool it stands in for. Checkpoints get their own card: like
+/// the guess, they are no tool and carry no tool tag.
+fn agent_tools_cards(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<SettingsAction>) {
     let tools = input.agent_tools;
     let pal = Palette::of_ui(ui);
-    card(ui, "Agent tools", |ui| {
+    card(ui, "Tools", |ui| {
         ui.label(
             RichText::new(
                 "Tools the main agent of a session OmpDeck started can call. Applies to sessions started or restarted afterwards.",
@@ -1582,83 +1590,98 @@ fn agent_tools_card(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<Se
         );
         ui.add_space(10.0);
         type Field = fn(&mut AgentTools) -> &mut bool;
-        let rows: [(&str, &str, Field); 14] = [
+        let rows: [(&str, &str, &str, Field); 14] = [
             (
                 "Open sessions",
+                "open_session",
                 "Lets the agent start a parallel omp session in a new tab or split, optionally with a prompt",
                 |t| &mut t.open_session,
             ),
             (
                 "Notifications",
+                "notify",
                 "Lets the agent post a message to the bell (and a desktop pop-up) when it needs you",
                 |t| &mut t.notify,
             ),
             (
                 "Show changes",
+                "show_changes",
                 "Lets the agent open the Changes panel on its session, optionally at one file",
                 |t| &mut t.show_changes,
             ),
             (
                 "Request review",
+                "request_review",
                 "Lets the agent ask you to review its changes in the Changes panel and wait for your comments",
                 |t| &mut t.request_review,
             ),
             (
                 "List sessions",
+                "sessions",
                 "Lets the agent see the open sessions: title, folder, status, model, last reply and the short ref other tools take",
                 |t| &mut t.sessions,
             ),
             (
                 "Send prompts to sessions it opened",
+                "send_prompt",
                 "Lets the agent send follow-up prompts to parallel sessions it started",
                 |t| &mut t.send_prompt,
             ),
             (
                 "Wait for a session's reply",
+                "wait_session",
                 "Lets the agent wait for a parallel session's turn and read its final reply",
                 |t| &mut t.wait_session,
             ),
             (
                 "Answer questions of sessions it opened",
+                "answer_question",
                 "Lets the agent answer questions and approve-once/deny prompts of sessions it opened, when you ask it to",
                 |t| &mut t.answer_question,
             ),
             (
                 "Finish worktrees of sessions it opened",
+                "finish_worktree",
                 "Lets the agent ask a session it opened in a worktree to commit and merge, then remove the worktree",
                 |t| &mut t.finish_worktree,
             ),
             (
                 "Sessions it opened can report back",
+                "report",
                 "Lets sessions opened by the agent send it progress, blocked or done reports",
                 |t| &mut t.report,
             ),
             (
                 "Let agents fan out parallel sessions",
+                "fan_out",
                 "Lets the agent start up to 8 parallel sessions at once (each in its own worktree by default) and collect their results",
                 |t| &mut t.fan_out,
             ),
             (
                 "Let agents watch any session",
+                "watch_session",
                 "Lets the agent wait for any session's turn to end and read its reply; read-only, it never types into or changes that session",
                 |t| &mut t.watch_session,
             ),
             (
                 "Let sessions message each other",
+                "message_session",
                 "Lets one session's agent start turns in another by sending it a message (never touches its composer). Off also keeps OmpDeck's sessions out of omp's own messaging between omp instances (task.crossInstance)",
                 |t| &mut t.message_session,
             ),
             (
                 "Let agents choose which worktree the git chip shows",
-                "ompdeck_follow_worktree: the agent names the worktree it works in; the git chip and Changes panel show it. Display only — the session stays in its folder.",
+                "follow_worktree",
+                "The agent names the worktree it works in; the git chip and Changes panel show it. Display only — the session stays in its folder.",
                 |t| &mut t.follow_worktree,
             ),
         ];
-        for (i, (title, sub, field)) in rows.into_iter().enumerate() {
+        for (i, (title, tool, sub, field)) in rows.into_iter().enumerate() {
             if i > 0 {
                 ui.add_space(4.0);
             }
-            setting_row(ui, title, sub, |ui| {
+            let tag = Tag::Tool(tool);
+            tagged_row(ui, title, tag, sub, |ui| {
                 let mut next = tools.clone();
                 let on = field(&mut next);
                 if toggle(ui, on).changed() {
@@ -1666,23 +1689,37 @@ fn agent_tools_card(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<Se
                 }
             });
         }
-        // Not tools: settings around agent work, separated from the launch-bound tool rows.
-        ui.add_space(10.0);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-        crate::card::header_rule(ui, r.left(), r.right(), r.center().y, Color32::TRANSPARENT);
-        ui.add_space(10.0);
-        setting_row(
-            ui,
-            "Follow the worktree the agent's commands run in",
-            "When the agent's latest \"cd <dir> && …\" commands run in another worktree of the session's repository, the git chip and Changes panel show that worktree. An agent's explicit choice wins.",
-            |ui| {
-                let mut on = input.follow_agent_worktree;
-                if toggle(ui, &mut on).changed() {
-                    actions.push(SettingsAction::FollowAgentWorktree(on));
-                }
-            },
-        );
-        ui.add_space(4.0);
+        // OmpDeck's own guess, standing in for the tool above while the agent has named nothing:
+        // a branch off that row (the sidebar's rail elbow), tagged as a fallback, not a tool.
+        let top = ui.cursor().top();
+        let title_y = ui
+            .scope(|ui| {
+                // The elbow below is the only rail, not egui's indent line down the whole row.
+                ui.visuals_mut().indent_has_left_vline = false;
+                ui.indent("follow-agent-worktree", |ui| {
+                    tagged_row(
+                        ui,
+                        "Guess it from the agent's commands",
+                        Tag::Fallback,
+                        "No tool: when the agent's latest \"cd <dir> && …\" commands run in another worktree of the repository, OmpDeck shows that worktree until the agent names one. Works with the tool off; applies at once.",
+                        |ui| {
+                            let mut on = input.follow_agent_worktree;
+                            if toggle(ui, &mut on).changed() {
+                                actions.push(SettingsAction::FollowAgentWorktree(on));
+                            }
+                        },
+                    )
+                })
+                .inner
+            })
+            .inner;
+        let x = ui.min_rect().left() + 6.0;
+        let rail = Stroke::new(1.0, pal.accent.gamma_multiply(0.8));
+        let p = ui.painter();
+        p.line_segment([pos2(x, top - 2.0), pos2(x, title_y)], rail);
+        p.line_segment([pos2(x, title_y), pos2(x + 9.0, title_y)], rail);
+    });
+    card(ui, "Checkpoints", |ui| {
         setting_row(
             ui,
             "Checkpoint the repo before agent edits",
@@ -1695,6 +1732,71 @@ fn agent_tools_card(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<Se
             },
         );
     });
+}
+
+/// What a [`tagged_row`]'s title carries: the tool the agent calls, or the mark of OmpDeck's own
+/// fallback for one.
+#[derive(Clone, Copy)]
+enum Tag<'a> {
+    Tool(&'a str),
+    Fallback,
+}
+
+/// [`setting_row`] with a tag after the title: a tool's name in the accent (what the agent sees),
+/// or an outlined "fallback" in the weak tone. Returns the vertical centre of the title line.
+fn tagged_row(
+    ui: &mut Ui,
+    title: &str,
+    tag: Tag<'_>,
+    sub: &str,
+    right: impl FnOnce(&mut Ui),
+) -> f32 {
+    let pal = Palette::of_ui(ui);
+    let mut title_y = ui.cursor().top();
+    Sides::new()
+        .shrink_left()
+        .height(theme::dens(40.0, 44.0))
+        .show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let line = ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let t = ui.label(RichText::new(title).color(pal.text_strong));
+                        let (text, ink, fill, line) = match tag {
+                            Tag::Tool(tool) => (
+                                format!("ompdeck_{tool}"),
+                                pal.accent,
+                                pal.accent.gamma_multiply(0.10),
+                                pal.accent.gamma_multiply(0.35),
+                            ),
+                            Tag::Fallback => (
+                                "fallback · not a tool".to_owned(),
+                                pal.weak,
+                                Color32::TRANSPARENT,
+                                pal.stroke,
+                            ),
+                        };
+                        Frame::NONE
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, line))
+                            .corner_radius(theme::ui_rad(4))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(text).font(FontId::monospace(10.5)).color(ink),
+                                );
+                            });
+                        t.rect.center().y
+                    });
+                    title_y = line.inner;
+                    ui.label(RichText::new(sub).small().color(pal.weak));
+                });
+            },
+            right,
+        );
+    title_y
 }
 
 /// What the Mobile access card shows: the gateway's own record of its lifetime mode.
