@@ -74,7 +74,8 @@ pub enum Adopted {
     Nothing,
     /// The check this window asked for finished.
     Checked(Checked),
-    /// The install this window started is in place: restart into it.
+    /// The installed version is in place and this window runs an older copy of it (its own
+    /// install, or one a phone or another window started): restart into it.
     Applied(Applied),
 }
 
@@ -94,6 +95,8 @@ pub struct AppUpdateTracker {
     pub kind: Option<InstallKind>,
     /// The gateway's last check time, for [`AppUpdateTracker::ask`].
     last_checked: Option<u64>,
+    /// The installed file this window runs from ([`own_executable`]); `None` when unknown.
+    pub own_exe: Option<PathBuf>,
 }
 
 impl AppUpdateTracker {
@@ -135,8 +138,8 @@ impl AppUpdateTracker {
             }
             UpdatePhase::Applied(applied) => {
                 self.settle(v);
-                if self.installing {
-                    self.installing = false;
+                let ours = std::mem::take(&mut self.installing);
+                if self.phase != Phase::Restarting && (ours || self.runs_older_copy(v, applied)) {
                     self.phase = Phase::Restarting;
                     Adopted::Applied(applied.clone())
                 } else {
@@ -197,6 +200,21 @@ impl AppUpdateTracker {
         self.check = state;
     }
 
+    /// Another client installed a version newer than this build over the very file this window
+    /// runs from: this window is now outdated and restarts too. A development build, or a window
+    /// of another installation, keeps running.
+    fn runs_older_copy(&self, v: &AppUpdateView, applied: &Applied) -> bool {
+        let newer = v
+            .applied_version
+            .as_deref()
+            .is_some_and(|version| selfupdate::is_newer(version, CURRENT));
+        newer
+            && self.own_exe.as_ref().is_some_and(|own| {
+                *own == applied.executable
+                    || applied.executable.canonicalize().is_ok_and(|p| p == *own)
+            })
+    }
+
     /// The newer release, if one is known (skipped or not).
     pub fn available(&self) -> Option<&Release> {
         match &self.settled {
@@ -210,6 +228,15 @@ impl AppUpdateTracker {
         self.available()
             .filter(|r| skipped != Some(r.version.as_str()))
     }
+}
+
+/// The installed file this window runs from (the AppImage file under AppImage), resolved at
+/// startup before an install can replace it.
+pub fn own_executable() -> Option<PathBuf> {
+    let exe = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())?;
+    Some(exe.canonicalize().unwrap_or(exe))
 }
 
 /// One-line status for Settings.
@@ -612,6 +639,7 @@ mod tests {
             asset: None,
             checked_unix_ms: checked,
             phase,
+            applied_version: None,
         }
     }
 
@@ -733,14 +761,52 @@ mod tests {
     }
 
     #[test]
-    fn another_clients_install_is_not_this_windows_to_restart() {
-        let mut t = AppUpdateTracker::default();
+    fn another_clients_install_restarts_a_window_of_that_installation() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = dir.path().join("omp-deck");
+        std::fs::write(&exe, b"").expect("installed file");
         let applied = Applied {
-            executable: PathBuf::from("/opt/omp-deck"),
+            executable: exe.clone(),
+        };
+        let applied_view = |version: &str| AppUpdateView {
+            applied_version: Some(version.to_owned()),
+            ..view(None, Some(1), UpdatePhase::Applied(applied.clone()))
+        };
+
+        // A window of this installation, older than what was installed: restarts once.
+        let mut t = AppUpdateTracker {
+            own_exe: Some(exe.canonicalize().expect("canonical")),
+            ..AppUpdateTracker::default()
+        };
+        assert_eq!(
+            t.adopt(&applied_view("999.0.0")),
+            Adopted::Applied(applied.clone())
+        );
+        assert_eq!(t.phase, Phase::Restarting);
+        assert_eq!(t.adopt(&applied_view("999.0.0")), Adopted::Nothing);
+
+        // Already that version (the successor meeting the old owner): no restart loop.
+        let mut t = AppUpdateTracker {
+            own_exe: Some(exe.clone()),
+            ..AppUpdateTracker::default()
+        };
+        assert_eq!(t.adopt(&applied_view(CURRENT)), Adopted::Nothing);
+        assert_eq!(t.phase, Phase::Idle);
+
+        // A window running from elsewhere (a development build) keeps running.
+        let mut t = AppUpdateTracker {
+            own_exe: Some(dir.path().join("target/debug/omp-deck")),
+            ..AppUpdateTracker::default()
+        };
+        assert_eq!(t.adopt(&applied_view("999.0.0")), Adopted::Nothing);
+
+        // An owner that does not report the installed version restarts nobody else.
+        let mut t = AppUpdateTracker {
+            own_exe: Some(exe),
+            ..AppUpdateTracker::default()
         };
         let out = t.adopt(&view(None, Some(1), UpdatePhase::Applied(applied)));
         assert_eq!(out, Adopted::Nothing);
-        assert_eq!(t.phase, Phase::Idle);
     }
 
     #[test]

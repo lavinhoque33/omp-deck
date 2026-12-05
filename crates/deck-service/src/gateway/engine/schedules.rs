@@ -33,6 +33,14 @@ const BACKUP_FIRST: Duration = Duration::from_secs(45);
 /// First automatic project pass after the destination was set up (or turning it on).
 const PROJECT_FIRST: Duration = Duration::from_secs(2 * 60);
 
+/// A verified download: its private directory, the file and the release it holds.
+#[derive(Clone)]
+pub(crate) struct Staged {
+    pub(crate) dir: PathBuf,
+    pub(crate) file: PathBuf,
+    pub(crate) version: String,
+}
+
 /// What the destinations' local records say (read on a worker).
 pub(crate) struct Accounts {
     /// Signed in to Google: the email and the last backup from this machine.
@@ -55,8 +63,10 @@ pub(super) struct Schedules {
     app_checked: Option<u64>,
     next_app: Instant,
     phase: UpdatePhase,
-    /// The verified download: its private directory and the file.
-    downloaded: Option<(PathBuf, PathBuf)>,
+    /// The verified download.
+    downloaded: Option<Staged>,
+    /// The release the last successful install put on disk.
+    applied_version: Option<String>,
     downloading: bool,
     applying: bool,
     // omp
@@ -98,6 +108,7 @@ impl Schedules {
             next_app: now + CHECK_FIRST,
             phase: UpdatePhase::Idle,
             downloaded: None,
+            applied_version: None,
             downloading: false,
             applying: false,
             omp_version: None,
@@ -177,6 +188,7 @@ impl Schedules {
             asset: self.asset.clone(),
             checked_unix_ms: self.app_checked,
             phase: self.phase.clone(),
+            applied_version: self.applied_version.clone(),
         }
     }
 
@@ -255,6 +267,18 @@ impl Schedules {
                         .to_owned(),
                 );
             }
+            Some(release)
+                if self
+                    .applied_version
+                    .as_ref()
+                    .is_some_and(|v| !selfupdate::is_newer(&release.version, v)) =>
+            {
+                return refused(
+                    "this release is already installed; the gateway restarts on it once no session \
+                     is busy"
+                        .to_owned(),
+                );
+            }
             Some(_) => {}
         }
         if self.asset.is_none() {
@@ -307,7 +331,7 @@ impl Schedules {
             return None;
         }
         let kind = self.install.clone()?;
-        let (dir, file) = self.downloaded.clone()?;
+        let Staged { dir, file, .. } = self.downloaded.clone()?;
         self.applying = true;
         Some((kind, file, dir))
     }
@@ -688,8 +712,8 @@ impl Engine {
                 s.downloading = false;
                 match r {
                     Ok(d) => {
-                        if let Some((old, _)) = s.downloaded.replace(d) {
-                            let _ = std::fs::remove_dir_all(old);
+                        if let Some(old) = s.downloaded.replace(d) {
+                            let _ = std::fs::remove_dir_all(old.dir);
                         }
                         s.phase = UpdatePhase::Idle;
                     }
@@ -706,10 +730,13 @@ impl Engine {
                 match r {
                     Ok(applied) => {
                         // The worker removed the installed download.
-                        s.downloaded = None;
+                        s.applied_version = s.downloaded.take().map(|staged| staged.version);
                         s.latest = None;
                         s.asset = None;
                         s.phase = UpdatePhase::Applied(applied);
+                        // The installed version takes over once nothing runs any more; the grace
+                        // lets every client see the outcome first (a desktop restarts into it).
+                        self.update_retire = Some(now + super::RETIRE_GRACE);
                     }
                     Err(phase) => s.phase = phase,
                 }

@@ -74,6 +74,9 @@ const START_GRACE: Duration = Duration::from_secs(30);
 /// How long an on-demand owner lingers after its last client left (a GUI restarting into an
 /// update reconnects within it).
 const LINGER: Duration = Duration::from_secs(10);
+/// After an in-place install the owner hands over no sooner than this: every client (a phone's
+/// outcome, a desktop's restart into the new version) sees the result first.
+const RETIRE_GRACE: Duration = Duration::from_secs(3);
 /// How often the OS registration is re-read while Background is requested.
 const REGISTRATION_EVERY: Duration = Duration::from_secs(60);
 /// Refusal of a request key (journal lookup, job cancel, mutation) of another client.
@@ -241,7 +244,7 @@ pub(crate) enum Sched {
     Usage(Result<UsageSnapshot, String>),
     AppDetected(InstallKind),
     AppChecked(Result<Release, String>),
-    AppDownloaded(Result<(PathBuf, PathBuf), String>),
+    AppDownloaded(Result<schedules::Staged, String>),
     /// The failure is the resulting phase (manual install needed, or failed).
     AppApplied(Result<Applied, super::protocol::UpdatePhase>),
     OmpFound(Option<Omp>),
@@ -488,6 +491,9 @@ pub(crate) struct Engine {
 
     barrier: Option<MaintenanceMarker>,
     exit_requested: bool,
+    /// An in-place install put a newer version on disk: from this instant the owner exits once
+    /// no work is left, and the supervisor or a desktop client starts the installed version.
+    update_retire: Option<Instant>,
     stopping: bool,
     linger_until: Instant,
     /// Earliest deadline a controller or model observation asked for.
@@ -634,6 +640,7 @@ impl Engine {
             bookmarks: bookmarks::Bookmarks::default(),
             barrier: None,
             exit_requested: false,
+            update_retire: None,
             stopping: false,
             linger_until: now + START_GRACE,
             soon: None,
@@ -1200,6 +1207,10 @@ impl Engine {
     fn should_exit(&mut self, now: Instant) -> bool {
         let exit = if self.exit_requested {
             self.idle_work() && self.journal.running() == 0
+        } else if self.update_retire.is_some_and(|at| now >= at) && self.idle_work() {
+            // Checked and acted on in one step: no handshake is ever refused in between.
+            log::info!("a newer OmpDeck is installed and nothing runs: handing over to it");
+            true
         } else {
             self.mode() != GatewayMode::Background
                 && !self.has_clients()

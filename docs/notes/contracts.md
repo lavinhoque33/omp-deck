@@ -2790,6 +2790,16 @@ toast delivery from the gateway.
   catalog loads on every `Link::Up`. Tests `a_drained_older_owner_is_replaced_before_the_link_comes_up`,
   `a_busy_older_owner_is_kept_and_never_told_to_exit`. Verified: real 0.15.3 owner → dev client: one `Up 0.16.0` at
   128 ms, no `Up` to 0.15.3, old process gone.
+- **Owner hand-over after an in-place install (0.36.5).** An apply requested by a phone (or by any client that does not
+  restart itself) replaced the files and nothing restarted the owner: the supervisor restarted on its new binary and
+  re-adopted the old owner, and no newer GUI connected. Now a successful `Mutation::AppUpdateApply` records the staged
+  release as `AppUpdateView.applied_version` (serde default) and arms `update_retire` (3 s grace so every client sees
+  `Applied`); the owner exits in the same loop step it finds `idle_work()` (no barrier, so no handshake is refused in
+  between), and the supervisor (Background) or a GUI's autostart launches the installed version. Busy sessions defer the
+  hand-over until they are idle. A GUI restarts into the install when it started it, or when `applied_version` is newer
+  than its own version and the replaced file is the one it runs from (`own_executable`, `$APPIMAGE` under AppImage),
+  so a development build or another installation keeps running and a successor never loops. The phone stops offering a
+  release that is already installed (download refused, device `latest` filtered against `applied_version`).
 - **GUI client.** `omp-deck` owns no controller/settings/notification/worker state: `gw.rs` (`Gw` facade, jobs as typed
   requests), `activate.rs` (`--activate <ticket>`), frontend terminals via `deck_term::Frontend`. Tab close sends
   `Mutation::Close` (view detach); kill is explicit. Drive login cancel is typed `GatewayError::Cancelled` in the protocol;

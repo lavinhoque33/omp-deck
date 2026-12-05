@@ -24,8 +24,10 @@ pub(super) struct AppUpdateUi {
 
 impl AppUpdateUi {
     pub(super) fn new() -> AppUpdateUi {
+        let mut tracker = AppUpdateTracker::default();
+        tracker.own_exe = au::own_executable();
         AppUpdateUi {
-            tracker: AppUpdateTracker::default(),
+            tracker,
             revision: 0,
             download: None,
             close_after: false,

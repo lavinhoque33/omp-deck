@@ -934,11 +934,14 @@ pub(super) fn apply_allowed(install: &deck_core::selfupdate::InstallKind) -> boo
 pub(super) fn app_update(v: &protocol::AppUpdateView, canon: &Canon) -> api::AppUpdateView {
     use deck_core::selfupdate::InstallKind as K;
     use protocol::UpdatePhase as P;
-    // Phones update the gateway, while desktop clients compare their own executable version.
-    let latest = v
-        .latest
-        .as_ref()
-        .filter(|release| deck_core::selfupdate::is_newer(&release.version, &v.current));
+    // Phones update the gateway, while desktop clients compare their own executable version. A
+    // release already installed (the owner hands over to it soon) is not offered again.
+    let latest = v.latest.as_ref().filter(|release| {
+        deck_core::selfupdate::is_newer(&release.version, &v.current)
+            && v.applied_version
+                .as_ref()
+                .is_none_or(|applied| deck_core::selfupdate::is_newer(&release.version, applied))
+    });
     api::AppUpdateView {
         install: match &v.install {
             K::UserDir { .. } => api::InstallKind::UserDir,
@@ -979,7 +982,14 @@ mod tests {
     fn phone_update_offers_compare_against_the_gateway() {
         use deck_core::selfupdate::{InstallKind, Release};
 
-        for (version, offered) in [("0.99.0", false), ("1.0.0", false), ("1.1.0", true)] {
+        // A release already installed (the owner has not handed over yet) is not offered again.
+        for (version, applied, offered) in [
+            ("0.99.0", None, false),
+            ("1.0.0", None, false),
+            ("1.1.0", None, true),
+            ("1.1.0", Some("1.1.0"), false),
+            ("1.2.0", Some("1.1.0"), true),
+        ] {
             let view = protocol::AppUpdateView {
                 install: InstallKind::WindowsDir {
                     dir: "install".into(),
@@ -993,6 +1003,7 @@ mod tests {
                 asset: Some("release.zip".to_owned()),
                 checked_unix_ms: Some(1),
                 phase: protocol::UpdatePhase::Idle,
+                applied_version: applied.map(str::to_owned),
             };
             let shown = app_update(&view, &Canon::default());
             assert_eq!(shown.latest.as_deref(), offered.then_some(version));

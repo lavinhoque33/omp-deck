@@ -1513,7 +1513,13 @@ impl Engine {
                     true,
                     Post::AppView,
                     move |_, cancel, progress| {
-                        let r = download(&release, &asset, cancel, progress);
+                        let r = download(&release, &asset, cancel, progress).map(|(dir, file)| {
+                            super::schedules::Staged {
+                                dir,
+                                file,
+                                version: release.version.clone(),
+                            }
+                        });
                         let out = r
                             .as_ref()
                             .map(|_| Done::Unit)

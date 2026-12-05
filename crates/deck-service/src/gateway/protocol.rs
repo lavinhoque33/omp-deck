@@ -969,7 +969,8 @@ pub enum UpdatePhase {
         done: u64,
         total: Option<u64>,
     },
-    /// Installed; the client restarts into it after flushing.
+    /// Installed; the client restarts into it after flushing, and the owner hands over to it once
+    /// no work is left (`AppUpdateView::applied_version`).
     Applied(Applied),
     /// Could not be installed automatically (e.g. a package without pkexec): the user runs
     /// `command`. The download is kept.
@@ -989,6 +990,11 @@ pub struct AppUpdateView {
     pub asset: Option<String>,
     pub checked_unix_ms: Option<u64>,
     pub phase: UpdatePhase,
+    /// The version the last successful install of this owner put on disk (`None` until one
+    /// ran): newer than `current` until the owner hands over to it. A desktop running an older
+    /// version than this restarts into it, whoever started the install.
+    #[serde(default)]
+    pub applied_version: Option<String>,
 }
 
 /// Where backups go and how that destination stands. Secrets (Google tokens, the server's

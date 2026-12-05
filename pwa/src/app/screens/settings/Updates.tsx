@@ -130,7 +130,16 @@ function UpdatesBody(): ReactNode {
         <KeyValues
           rows={[
             ['Installed', <span className="chip">{app?.current ?? '—'}</span>],
-            ['Latest', <span className={`chip ${appNewer ? 'accent' : 'ok'}`}>{app?.latest ?? '—'}</span>],
+            [
+              'Latest',
+              appNewer ? (
+                <span className="chip accent">{app?.latest}</span>
+              ) : app?.checked_unix_ms != null ? (
+                <span className="chip ok">up to date</span>
+              ) : (
+                '—'
+              ),
+            ],
             ['Checked', app?.checked_unix_ms != null ? `${age(app.checked_unix_ms, now)} ago` : 'never'],
             app?.asset != null ? ['Asset', <span className="mono">{app.asset}</span>] : null,
             app?.page_url != null
@@ -174,7 +183,10 @@ function UpdatesBody(): ReactNode {
             </button>
           )}
         </div>
-        <p className="muted small note">Applying replaces the desktop gateway; this phone reconnects by itself.</p>
+        <p className="muted small note">
+          Applying installs it on the desktop. The desktop gateway switches to it as soon as no session is mid-turn, and an
+          open OmpDeck window restarts into it with its tabs; this phone reconnects by itself.
+        </p>
       </Card>
 
       {confirm !== null && (
@@ -222,7 +234,9 @@ function AppPhase({ phase }: { phase: api.UpdatePhase }): ReactNode {
     case 'applied':
       return (
         <div className="banner" role="status">
-          <span className="grow">Applied. The desktop restarts OmpDeck; this phone reconnects.</span>
+          <span className="grow">
+            Installed. The desktop gateway switches to it once no session is mid-turn; this phone reconnects by itself.
+          </span>
         </div>
       );
     case 'needs_manual':
