@@ -282,6 +282,14 @@
 	min-width: 0;
 }
 
+.tv-args {
+	gap: 6px;
+}
+
+.tv-args > .tv-out-title {
+	padding-bottom: 0;
+}
+
 .tv-pre {
 	margin: 0;
 	padding: 7px 9px;

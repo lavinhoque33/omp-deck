@@ -23,6 +23,7 @@ import { lspRenderer } from "./tools/lsp";
 import { recallRenderer } from "./tools/memory-recall";
 import { reflectRenderer } from "./tools/memory-reflect";
 import { retainRenderer } from "./tools/memory-retain";
+import { ompdeckRenderers } from "./tools/ompdeck";
 import { readRenderer } from "./tools/read";
 import { reportToolIssueRenderer } from "./tools/report-tool-issue";
 import { resolveRenderer } from "./tools/resolve";
@@ -70,6 +71,7 @@ const RENDERERS: Record<string, ToolRenderer> = {
 	web_search: webSearchRenderer,
 	write: writeRenderer,
 	yield: yieldRenderer,
+	...ompdeckRenderers,
 };
 
 export function resolveToolRenderer(name: string): ToolRenderer {
