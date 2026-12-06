@@ -33,6 +33,8 @@ serve options:
                                 (repeatable; needs --trust-forwarded-for)
   --web-dir <dir>               the phone app to serve (default: <binary dir>/web, then
                                 /usr/share/omp-deck-relay/web; neither: no app)
+  --update-dir <dir>            enable remote updates; relay-writable host updater directory
+                                (default: off)
   --max-connections <n>         connections in total, pending TLS/HTTP included (default 1024)
   --max-connections-per-ip <n>  per client address, IPv6 per /64 (default 32)
   --max-devices-per-room <n>    (default 16)
@@ -59,6 +61,7 @@ struct Args {
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     web_dir: Option<PathBuf>,
+    update_dir: Option<PathBuf>,
     trust_forwarded_for: bool,
     trusted_proxies: Vec<ProxyRange>,
     /// `serve` limit overrides, applied in order.
@@ -108,6 +111,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--tls-cert" => a.tls_cert = Some(PathBuf::from(value("--tls-cert")?)),
             "--tls-key" => a.tls_key = Some(PathBuf::from(value("--tls-key")?)),
             "--web-dir" => a.web_dir = Some(PathBuf::from(value("--web-dir")?)),
+            "--update-dir" => a.update_dir = Some(PathBuf::from(value("--update-dir")?)),
             "--trust-forwarded-for" => a.trust_forwarded_for = true,
             "--trusted-proxy" => {
                 a.trusted_proxies.push(
@@ -185,6 +189,7 @@ fn only(a: &Args, serve: bool, label: bool, positional: usize) -> anyhow::Result
         || a.tls_cert.is_some()
         || a.tls_key.is_some()
         || a.web_dir.is_some()
+        || a.update_dir.is_some()
         || a.trust_forwarded_for
         || !a.trusted_proxies.is_empty()
         || !a.limits.is_empty();
@@ -314,6 +319,7 @@ fn serve(a: &Args, state_dir: PathBuf) -> anyhow::Result<()> {
     config.trusted_proxies = a.trusted_proxies.clone();
     apply_limits(&mut config, &a.limits);
     config.web_dir = a.web_dir.clone().or_else(default_web_dir);
+    config.update_dir.clone_from(&a.update_dir);
     config.tls = match (&a.tls_cert, &a.tls_key) {
         (Some(cert), Some(key)) => Some(deck_relay::load_tls(cert, key)?),
         (None, None) => None,

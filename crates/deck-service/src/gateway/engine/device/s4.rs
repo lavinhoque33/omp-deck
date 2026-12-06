@@ -908,15 +908,8 @@ impl Engine {
                 .into()
             });
         }
-        if !matches!(self.sched.app_view().phase, protocol::UpdatePhase::Checking) {
-            self.sched.begin_app_check();
-            self.dirty.app = true;
-            self.spawn_worker("app-update-check", move || {
-                crate::gateway::engine::Sched::AppChecked(
-                    deck_core::selfupdate::latest().map_err(|e| e.to_string()),
-                )
-                .into()
-            });
+        if !self.sched.app_checking() {
+            self.spawn_app_check();
         }
     }
 
@@ -1633,14 +1626,20 @@ impl Engine {
                     truncated,
                 })
             }
-            Feed::Updates {} => serde_json::to_vec(&api::Event::Feed {
-                feed: feed.clone(),
-                value: FeedValue::Updates {
-                    omp: views::omp_update(&self.sched.omp_view(), canon),
-                    app: views::app_update(&self.sched.app_view(), canon),
-                },
-            })
-            .ok(),
+            Feed::Updates {} => {
+                let app = self.sched.app_view();
+                serde_json::to_vec(&api::Event::Feed {
+                    feed: feed.clone(),
+                    value: FeedValue::Updates {
+                        omp: views::omp_update(&self.sched.omp_view(), canon),
+                        app: views::app_update(&app, canon),
+                        relay: app
+                            .relay
+                            .map(|relay| Box::new(views::relay_update(relay, canon))),
+                    },
+                })
+                .ok()
+            }
             Feed::Device {} => {
                 let d = self
                     .mobile
@@ -2056,13 +2055,18 @@ impl Engine {
             })),
             Op::AppUpdate { step } => match step {
                 api::AppUpdateStep::Download => Mutation::AppUpdateDownload,
-                api::AppUpdateStep::Apply => {
-                    if !views::apply_allowed(&self.sched.app_view().install) {
+                step => {
+                    if !self.sched.install_kind().is_some_and(views::apply_allowed) {
                         return Err(bad("install this update at the desktop"));
                     }
-                    Mutation::AppUpdateApply
+                    if step == api::AppUpdateStep::Install {
+                        Mutation::AppUpdateInstall
+                    } else {
+                        Mutation::AppUpdateApply
+                    }
                 }
             },
+            Op::RelayUpdate {} => Mutation::RelayUpdate,
             Op::BackupConnect {} => Mutation::BackupConnectOnDesktop,
             Op::BackupDelete { ids } => Mutation::DeleteBackups(
                 bulk(&ids)?

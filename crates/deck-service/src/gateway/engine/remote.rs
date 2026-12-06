@@ -23,7 +23,7 @@ use deck_remote::relay::{self, Hash, MAX_TOKENS, PeerId, close};
 
 use super::{Engine, Fin, Msg};
 use crate::gateway::protocol::{
-    Done, GatewayError, MobileView, Mutation, RelayLink, RelayView, SecretText,
+    Done, GatewayError, MobileView, Mutation, RelayConnectionView, RelayLink, SecretText,
 };
 use crate::gateway::remote::config::{self, RelayConfig};
 use crate::gateway::remote::epoch::{self, Epochs};
@@ -216,6 +216,10 @@ impl Mobile {
         parts.registry.get(id).map(|d| d.permissions)
     }
 
+    pub(super) fn relay(&self) -> Option<&RelayConfig> {
+        self.relay.as_ref()
+    }
+
     /// The paired devices (`None`: mobile access is unavailable).
     pub(super) fn registry(&self) -> Option<&Registry> {
         self.parts.as_ref().ok().map(|p| &p.registry)
@@ -282,7 +286,7 @@ impl Mobile {
         let parts = self.parts.as_ref().ok();
         let online = |id: &str| self.peers.values().any(|p| p.device.as_deref() == Some(id));
         MobileView {
-            relay: self.relay.as_ref().map(|r| RelayView {
+            relay: self.relay.as_ref().map(|r| RelayConnectionView {
                 url: r.url.as_str().to_owned(),
                 room_id: relay::room_id(&r.room_key.room),
             }),
@@ -744,12 +748,14 @@ impl Engine {
                     relay::room_id(&cfg.room_key.room)
                 );
                 self.mobile.relay = Some(cfg);
+                self.reset_relay_update();
                 self.restart_mobile_link();
                 Ok(Done::Unit)
             }
             Mutation::RelayClear => {
                 RelayConfig::clear(&self.mobile.dir.join(config::FILE)).map_err(failed)?;
                 self.mobile.relay = None;
+                self.reset_relay_update();
                 self.sync_mobile_link();
                 log::info!("mobile access: relay cleared");
                 Ok(Done::Unit)

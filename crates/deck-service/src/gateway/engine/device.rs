@@ -1073,6 +1073,7 @@ impl Engine {
             api::FEATURE_PROGRESS.to_owned(),
             api::FEATURE_TREE_NAV.to_owned(),
             api::FEATURE_FORM_CARDS.to_owned(),
+            api::FEATURE_UPDATES_V2.to_owned(),
         ];
         if self.notify.push.android_configured() {
             // Only with a valid FCM service account: a phone must not offer a registration the

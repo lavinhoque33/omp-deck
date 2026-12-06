@@ -96,8 +96,14 @@ export function hasS4(welcome: api.Welcome | null): boolean {
   return welcome !== null && welcome.features.includes(api.FEATURE_S4);
 }
 
+/** Whether the gateway supports one-step app installs and relay updates. */
+export function hasUpdatesV2(welcome: api.Welcome | null): boolean {
+  return welcome?.features.includes(api.FEATURE_UPDATES_V2) === true;
+}
+
 function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
   if (!hasS4(welcome) && isS4Op(op)) return false;
+  if ((op.op === 'relay_update' || (op.op === 'app_update' && op.step === 'install')) && !hasUpdatesV2(welcome)) return false;
   if (op.op === 'answer_ui' && (op.value.type === 'decline' || (op.value.type === 'form' && (op.value.cards?.length ?? 0) > 0))) {
     return welcome?.features.includes(api.FEATURE_FORM) === true && welcome.features.includes(api.FEATURE_FORM_CARDS);
   }

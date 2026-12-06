@@ -82,15 +82,16 @@ jobs:
         with:
           bun-version: 1.4.2
 
-      - name: Relay archive (relay binary + phone app)
+      - name: Relay archive (relay binary, phone app and host updater)
         run: |
           (cd pwa && bun install --frozen-lockfile && bun audit && bun run build)
           stage="omp-deck-relay-${VERSION}-x86_64-linux"
           mkdir -p "dist/$stage"
           install -m 0755 target/release/omp-deck-relay "dist/$stage/"
+          install -m 0755 packaging/relay/omp-deck-relay-update "dist/$stage/"
           cp -r pwa/dist "dist/$stage/web"
-          cp packaging/relay/omp-deck-relay.service docs/relay.md LICENSE-MIT LICENSE-APACHE \
-            pwa/THIRD_PARTY_LICENSES "dist/$stage/"
+          cp packaging/relay/omp-deck-relay.service packaging/relay/omp-deck-relay-update.{path,service,env.example} \
+            docs/relay.md LICENSE-MIT LICENSE-APACHE pwa/THIRD_PARTY_LICENSES "dist/$stage/"
           tar -C dist --owner=0 --group=0 --sort=name -czf "dist/$stage.tar.gz" "$stage"
           rm -rf "dist/$stage"
 

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use super::deferred::{ResumePlan, resume_plan};
 use super::lane::NOT_CANCELLABLE;
+use super::relay_update;
+use super::schedules::{Staged, check_app};
 use super::sessions::{LaunchJob, Owner};
 use super::{Engine, Fin, JobState, Msg, Sched, Sink, lock};
 use crate::controller::{
@@ -465,8 +467,11 @@ impl Engine {
             Mutation::UsageRefresh | Mutation::UsageResetSpend { .. } if self.omp.is_none() => {
                 refused("omp was not found")
             }
-            Mutation::AppUpdateDownload => self.sched.download_refusal(),
+            Mutation::AppUpdateDownload | Mutation::AppUpdateInstall => {
+                self.sched.download_refusal()
+            }
             Mutation::AppUpdateApply => self.sched.apply_refusal(),
+            Mutation::RelayUpdate => self.sched.relay.refusal(self.sched.release_version()),
             // Only the client's own jobs; another client's keys are refused before any lookup.
             Mutation::CancelJob(k) if k.client != key.client => {
                 Some(GatewayError::Refused(super::FOREIGN_KEY.to_owned()))
@@ -523,6 +528,30 @@ impl Engine {
             + Send
             + 'static,
     {
+        self.job_worker(
+            key,
+            label,
+            lane,
+            cancellable,
+            post,
+            move |key, ctx, cancel, progress| Fin::Mutation {
+                key,
+                result: f(ctx, cancel, progress).map(Box::new),
+            },
+        );
+    }
+
+    fn job_worker(
+        &mut self,
+        key: RequestKey,
+        label: &'static str,
+        lane: Option<LaneClaim>,
+        cancellable: bool,
+        post: Post,
+        f: impl FnOnce(RequestKey, &JobCtx, &AtomicBool, &(dyn Fn(Progress) + Sync)) -> Fin
+        + Send
+        + 'static,
+    ) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Some(claim) = lane {
             let origin = self.lane_origin(&key.client);
@@ -555,11 +584,7 @@ impl Engine {
         let tx = self.tx.clone();
         self.spawn_worker(label, move || {
             let reporter = Reporter::new(tx, Some(key.clone()));
-            let result = f(&ctx, &cancel, &|p| reporter.report(p));
-            Fin::Mutation {
-                key,
-                result: result.map(Box::new),
-            }
+            f(key, &ctx, &cancel, &|p| reporter.report(p))
         });
     }
 
@@ -673,6 +698,77 @@ impl Engine {
             &key.client.clone(),
             &ServerEvent::Progress { key, progress },
         );
+    }
+
+    /// The same journaled job switches from a cancellable download to a non-cancellable apply.
+    pub(super) fn continue_app_install(&mut self, key: RequestKey, result: Result<Staged, String>) {
+        let cancelled = self
+            .jobs
+            .get_mut(&key)
+            .and_then(|job| job.cancel.take())
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+        if cancelled {
+            if let Ok(staged) = result {
+                let _ = std::fs::remove_dir_all(staged.dir);
+            }
+            self.on_schedule_fin(Sched::AppDownloaded(Err(
+                deck_core::selfupdate::UpdateError::Cancelled.to_string(),
+            )));
+            self.job_failed(key, GatewayError::Cancelled);
+            return;
+        }
+        match result {
+            Ok(staged) => {
+                if let Some((kind, file, dir)) = self.sched.install_plan(staged) {
+                    self.dirty.gateway = true;
+                    self.dirty.app = true;
+                    self.spawn_app_apply(key, kind, file, dir);
+                } else {
+                    self.job_failed(
+                        key,
+                        GatewayError::Failed(
+                            "the downloaded update is no longer available".to_owned(),
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                self.on_schedule_fin(Sched::AppDownloaded(Err(error.clone())));
+                self.job_failed(key, GatewayError::Failed(error));
+            }
+        }
+    }
+
+    fn spawn_app_apply(
+        &self,
+        key: RequestKey,
+        kind: deck_core::selfupdate::InstallKind,
+        file: PathBuf,
+        dir: PathBuf,
+    ) {
+        let tx = self.tx.clone();
+        self.spawn_worker("app-update-apply", move || {
+            let result = deck_core::selfupdate::apply(&kind, &file);
+            // A failed apply (including a manual command naming the file) keeps the download.
+            if result.is_ok() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            let outcome = result
+                .as_ref()
+                .map(|_| Box::new(Done::Unit))
+                .map_err(|err| GatewayError::Failed(err.to_string()));
+            let phase = result.map_err(|err| match err {
+                deck_core::selfupdate::UpdateError::NeedsManual { command } => {
+                    UpdatePhase::NeedsManual { command }
+                }
+                err => UpdatePhase::Failed(err.to_string()),
+            });
+            send(&tx, Sched::AppApplied(phase).into());
+            Fin::Mutation {
+                key,
+                result: outcome,
+            }
+        });
     }
 
     // ---- backup lane ----------------------------------------------------------------------
@@ -1476,8 +1572,7 @@ impl Engine {
                 self.inline_result(key, ok, "that restore is gone");
             }
             Mutation::AppUpdateCheck => {
-                self.sched.begin_app_check();
-                self.dirty.app = true;
+                let probe = self.start_app_check();
                 self.accepted(conn, id, &key);
                 let tx = self.tx.clone();
                 self.job(
@@ -1487,45 +1582,49 @@ impl Engine {
                     false,
                     Post::AppView,
                     move |_, _, _| {
-                        let r = deck_core::selfupdate::latest().map_err(|e| e.to_string());
-                        let out = r
-                            .as_ref()
-                            .map(|_| Done::Unit)
-                            .map_err(|e| GatewayError::Failed(e.clone()));
-                        send(&tx, Sched::AppChecked(r).into());
+                        let fin = check_app(probe);
+                        let out = match &fin {
+                            Sched::AppChecked {
+                                app: Err(error), ..
+                            } => Err(GatewayError::Failed(error.clone())),
+                            _ => Ok(Done::Unit),
+                        };
+                        send(&tx, fin.into());
                         out
                     },
                 );
             }
-            Mutation::AppUpdateDownload => {
+            op @ (Mutation::AppUpdateDownload | Mutation::AppUpdateInstall) => {
                 let Some((release, asset)) = self.sched.download_plan() else {
                     // Validated before admission; nothing ran in between.
                     return self.vanished(conn, id, key);
                 };
+                let install = matches!(op, Mutation::AppUpdateInstall);
                 self.sched.begin_download();
                 self.dirty.app = true;
                 self.accepted(conn, id, &key);
                 let tx = self.tx.clone();
-                self.job(
+                self.job_worker(
                     key,
-                    "app-update-download",
+                    op.label(),
                     None,
                     true,
                     Post::AppView,
-                    move |_, cancel, progress| {
-                        let r = download(&release, &asset, cancel, progress).map(|(dir, file)| {
-                            super::schedules::Staged {
-                                dir,
-                                file,
-                                version: release.version.clone(),
+                    move |key, _, cancel, progress| {
+                        let result = download(release, &asset, cancel, progress);
+                        if install {
+                            Sched::AppInstallDownloaded { key, result }.into()
+                        } else {
+                            let outcome = result
+                                .as_ref()
+                                .map(|_| Box::new(Done::Unit))
+                                .map_err(|error| GatewayError::Failed(error.clone()));
+                            send(&tx, Sched::AppDownloaded(result).into());
+                            Fin::Mutation {
+                                key,
+                                result: outcome,
                             }
-                        });
-                        let out = r
-                            .as_ref()
-                            .map(|_| Done::Unit)
-                            .map_err(|e| GatewayError::Failed(e.clone()));
-                        send(&tx, Sched::AppDownloaded(r).into());
-                        out
+                        }
                     },
                 );
             }
@@ -1534,32 +1633,34 @@ impl Engine {
                     return self.vanished(conn, id, key);
                 };
                 self.accepted(conn, id, &key);
+                self.dirty.app = true;
+                self.track(&key, "app-update-apply", Post::AppView);
+                self.spawn_app_apply(key, kind, file, dir);
+            }
+            Mutation::RelayUpdate => {
+                let Some(config) = self.mobile.relay().cloned() else {
+                    return self.vanished(conn, id, key);
+                };
+                let Some(generation) = self.sched.relay.begin_request() else {
+                    return self.vanished(conn, id, key);
+                };
+                self.dirty.app = true;
+                self.accepted(conn, id, &key);
                 let tx = self.tx.clone();
                 self.job(
                     key,
-                    "app-update-apply",
+                    "relay-update",
                     None,
                     false,
                     Post::AppView,
                     move |_, _, _| {
-                        let r = deck_core::selfupdate::apply(&kind, &file);
-                        // Installed: the download is spent. A failure (a manual command names the
-                        // file) keeps it.
-                        if r.is_ok() {
-                            let _ = std::fs::remove_dir_all(&dir);
-                        }
-                        let out = r
+                        let result = relay_update::request(&config);
+                        let outcome = result
                             .as_ref()
                             .map(|_| Done::Unit)
-                            .map_err(|e| GatewayError::Failed(e.to_string()));
-                        let phase = r.map_err(|e| match e {
-                            deck_core::selfupdate::UpdateError::NeedsManual { command } => {
-                                UpdatePhase::NeedsManual { command }
-                            }
-                            e => UpdatePhase::Failed(e.to_string()),
-                        });
-                        send(&tx, Sched::AppApplied(phase).into());
-                        out
+                            .map_err(|error| GatewayError::Failed(error.clone()));
+                        send(&tx, Sched::RelayRequested { generation, result }.into());
+                        outcome
                     },
                 );
             }
@@ -2139,11 +2240,11 @@ pub(super) fn fetch_usage(ctx: &JobCtx) -> Result<deck_core::usage::UsageSnapsho
 
 /// Worker: downloads and verifies the release asset into a private temporary directory.
 fn download(
-    release: &deck_core::selfupdate::Release,
+    release: deck_core::selfupdate::Release,
     asset: &str,
     cancel: &AtomicBool,
     progress: &(dyn Fn(Progress) + Sync),
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<Staged, String> {
     let dir = std::env::temp_dir().join(format!(
         "omp-deck-update-{}-{}",
         std::process::id(),
@@ -2151,7 +2252,7 @@ fn download(
     ));
     crate::gateway::private_dir(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let result = deck_core::selfupdate::download(
-        release,
+        &release,
         asset,
         &dir,
         &|done, total| {
@@ -2164,7 +2265,11 @@ fn download(
         cancel,
     );
     match result {
-        Ok(file) => Ok((dir, file)),
+        Ok(file) => Ok(Staged {
+            dir,
+            file,
+            version: release.version,
+        }),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&dir);
             Err(e.to_string())

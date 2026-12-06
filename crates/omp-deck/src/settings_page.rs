@@ -1864,7 +1864,13 @@ fn supervision_text(s: &Supervision) -> StatusText {
 
 /// One status line: the label keeps its natural width, the headline sits right-aligned in what
 /// remains (truncated, full text on hover) and the detail wraps in the card under the row.
-fn status_row(ui: &mut Ui, pal: &Palette, title: &str, headline: &str, detail: Option<&str>) {
+pub(crate) fn status_row(
+    ui: &mut Ui,
+    pal: &Palette,
+    title: &str,
+    headline: &str,
+    detail: Option<&str>,
+) {
     ui.horizontal(|ui| {
         ui.add(egui::Label::new(RichText::new(title).color(pal.text_strong)).extend());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

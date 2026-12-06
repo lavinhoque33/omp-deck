@@ -14,7 +14,7 @@ relay, and the relay holds no key that decrypts it.
 |---|---|
 | room ids and relay-assigned peer ids | prompts, transcripts, terminal output, files, commands |
 | connection times, client IP addresses, message sizes and timing | device or gateway keys, the pairing PSK |
-| room secrets and admission tokens (the invite's one-use pairing token included) in each connection's hello, held only in memory; SHA-256 hashes of them | — (secrets and tokens are never stored or logged) |
+| room secrets and admission tokens (the invite's one-use pairing token included) in each connection's hello, and the room key in an update request's bearer header, held only in memory; SHA-256 hashes of the secrets and tokens | — (secrets, keys and tokens are never stored or logged) |
 
 Logs contain room ids, peer ids, close codes and addresses; never secrets, tokens, token hashes or
 payload bytes. The wire libraries' own logging (`tungstenite`, `tokio_tungstenite`, `rustls`,
@@ -40,6 +40,7 @@ omp-deck-relay-<version>-x86_64-linux/
   omp-deck-relay        (omp-deck-relay.exe on Windows)
   web/                  the built phone app: index.html, sw.js, manifest.webmanifest, assets/…
   omp-deck-relay.service, relay.md, licences
+  omp-deck-relay-update, omp-deck-relay-update.{path,service,env.example}
 ```
 
 Each release ships `omp-deck-relay-<version>-x86_64-linux.tar.gz` (with a `.sha256`) in this layout. Copy the binary
@@ -105,8 +106,8 @@ its WebSocket connects back to the same origin. The relay serves it next to its 
   Symlinks are followed only within the directory: one that leads outside it stops startup.
 - **Paths.** `/` serves `index.html`; every other path serves the file of that name or answers 404.
   There is no SPA fallback, `/v1/*` never serves files (the relay protocol's namespace), and
-  `/v1/gateway`, `/v1/device` and `/healthz` always win. Only `GET` and `HEAD` are served; other
-  methods on a file answer 405.
+  `/v1/gateway`, `/v1/device`, `/healthz`, `/status` and `/update` always win. Only `GET` and `HEAD`
+  are served on a file; other methods on a file answer 405.
 - **Compression.** A `name.br` or `name.gz` next to `name` is sent instead of it (with
   `Content-Encoding`) when the request's `Accept-Encoding` allows it, brotli first; every file
   response carries `Vary: Accept-Encoding`. The siblings themselves are not served as files.
@@ -161,6 +162,8 @@ Phones only connect over `wss://`, so the relay needs a certificate. Two ways:
    needs `CAP_NET_BIND_SERVICE` (see the comment in the systemd unit).
 
 `GET /healthz` answers `200 ok` for load balancers and uptime checks.
+`GET /status` is also public and reports the running relay version and whether remote updates are
+enabled. It never reports room credentials.
 
 OmpDeck's gateway connects to the relay itself (rustls) and trusts the public web PKI roots it ships
 with (webpki-roots), not the operating system's certificate store: use a certificate from a public CA
@@ -191,8 +194,9 @@ together with the relay URL (`wss://relay.example.com`): **Settings → General 
 (Mobile access must be on). The card then shows the link state; **Pair a device** opens a QR code for the
 phone. A lost key cannot be recovered: remove the room and enroll a new one.
 
-The running relay picks up a new room at the first gateway hello for it (within about a second) and
-removed rooms within 30 s.
+The running relay picks up a new room at its first gateway hello or update request (within about
+a second) and removed rooms within 30 s.
+The same room key authenticates requests to remotely update the relay, if the operator enabled it.
 
 ```sh
 omp-deck-relay list --state-dir /var/lib/omp-deck-relay            # id, created (UTC), label
@@ -211,7 +215,7 @@ everything. Defaults:
 | Limit | Default | Flag | When exceeded |
 |---|---|---|---|
 | connections in total (WebSockets plus sockets still in the TLS handshake or HTTP request) | 1024 | `--max-connections` | socket closed right after accept |
-| connections per client address (IPv4-mapped IPv6 counts as IPv4; IPv6 per /64) | 32 | `--max-connections-per-ip` | socket closed right after accept; through a trusted proxy (the socket peer is the proxy) HTTP 429 before the upgrade instead |
+| connections per client address (IPv4-mapped IPv6 counts as IPv4; IPv6 per /64) | 32 | `--max-connections-per-ip` | socket closed right after accept; through a trusted proxy (the socket peer is the proxy) HTTP 429 on upgrades and update requests instead |
 | concurrent connections per device token | 2 | — | close 4029 (a half-open connection keeps its slot until the 75 s idle timeout) |
 | device admissions per token | 2/s, burst 4 | — | close 4029 before the gateway hears of it (checked before the room rate, so one token holder cannot use up the room's admissions) |
 | device admissions per room | 10/s, burst 20 | `--device-admissions-per-sec` (burst 2×) | close 4029 before the gateway hears of it |
@@ -231,7 +235,8 @@ everything. Defaults:
 | first message (hello) | 10 s | — | close 4001 |
 
 Other flags: `--trust-forwarded-for`, `--trusted-proxy`, `--device-admissions-per-sec`, `--tls-cert`/`--tls-key`,
-`--web-dir` ([Serving the phone app](#serving-the-phone-app)).
+`--web-dir` ([Serving the phone app](#serving-the-phone-app)), `--update-dir`
+([Remote updates](#remote-updates)).
 Logging: `RUST_LOG` (default `info`;
 `debug` adds per-connection detail). A client that vanishes without a WebSocket close (process exit,
 network loss) is logged as `connection lost`, not as a protocol violation. Behind
@@ -259,11 +264,109 @@ Replace the binary and its `web/` directory together (or rebuild the image) and 
 read at startup only. SIGTERM/SIGINT (Ctrl+C on Windows) closes
 every connection with code 1001 and exits within 5 s; gateways and devices reconnect on their own with
 backoff. Admission tokens live only in memory: each gateway re-registers its set right after
-reconnecting, so a restart needs no migration. `rooms.json` is the only persistent state.
+reconnecting, so a restart needs no migration. The persistent room state is `rooms.json`.
 
 The relay protocol (`/v1/gateway`, `/v1/device`) is frozen: an incompatible change ships as new
 `/v2/*` paths served next to `/v1`, so a newer desktop or phone keeps working with an older relay and
 the reverse.
+
+### Remote updates
+
+**Off by default.** You can allow **Update relay & restart** on the desktop and phone by adding
+`--update-dir` and installing the host updater. **Any enrolled room can request an update**, even if
+its gateway is offline. On a paired phone the action requires Manage permission. A request can only
+install the latest official release: callers cannot supply a version, URL or command. Only enable
+this on relays where you trust every room to trigger a restart. Keep the updater and its
+configuration writable only by the operator.
+
+The gateway uses `POST /update` with `Authorization: Bearer <room key>` (the full
+`ompdeck-relay-v1:…` key printed by `enroll`) and no body. Each relay accepts one new request per
+minute; a repeat while a request is pending does not enqueue another update.
+
+On a Linux x86-64 host, install `curl`, `jq`, `flock` (util-linux), GNU coreutils and `tar`. From the
+unpacked relay release:
+
+```sh
+sudo install -m 0755 omp-deck-relay-update /usr/local/bin/
+sudo install -m 0644 omp-deck-relay-update.path omp-deck-relay-update.service /etc/systemd/system/
+sudo install -m 0644 omp-deck-relay-update.env.example /etc/default/omp-deck-relay-update
+```
+
+Set up **one** of the layouts below. The relay must be able to write to `UPDATE_DIR`. On the host,
+the directory must be on the same filesystem as its parent, which must be writable only by the
+operator. The installer stages status files there for atomic publication. Keep `BASE_URL` at its
+default (the official GitHub repository) in production.
+
+#### systemd layout
+
+Install the binary at `/usr/local/bin/omp-deck-relay` and the app at
+`/usr/share/omp-deck-relay/web`, or set `RELAY_BIN` and `WEB_DIR` in the updater config to match your
+installation. Set `LAYOUT=systemd` and leave `UPDATE_DIR=/var/lib/omp-deck-relay-update` in
+`/etc/default/omp-deck-relay-update`. With the supplied relay unit, add a drop-in using
+`sudo systemctl edit omp-deck-relay`:
+
+```ini
+[Service]
+StateDirectory=omp-deck-relay-update
+ExecStart=
+ExecStart=/usr/local/bin/omp-deck-relay serve --listen 127.0.0.1:8080 --trust-forwarded-for --state-dir /var/lib/omp-deck-relay --update-dir /var/lib/omp-deck-relay-update
+```
+
+Keep any other relay flags you already use. The `StateDirectory=` addition lets systemd create
+the writable update directory for the relay's dynamic user; it does not replace the original
+room state directory. Restart the relay to apply the drop-in.
+
+#### Docker Compose layout
+
+Use a host directory such as `/srv/omp-deck-relay` containing your `compose.yaml`, Dockerfile and
+the unpacked release renamed to `release/`. The Compose build must use the binary and web files
+from `release/` (e.g. `COPY release/omp-deck-relay /usr/local/bin/omp-deck-relay` and
+`COPY release/web /usr/share/omp-deck-relay/web` in the Dockerfile). Keep the Compose file and Dockerfile
+outside `release/` and writable only by the operator.
+Exclude `release.previous`, `release.update.*` and `update/` from the Docker build context with
+`.dockerignore`.
+
+```sh
+sudo install -d -m 0700 -o 10001 -g 10001 /srv/omp-deck-relay/update
+```
+
+Add `/srv/omp-deck-relay/update:/var/lib/omp-deck-relay-update` to the relay's Compose
+`volumes` and append `--update-dir /var/lib/omp-deck-relay-update` to its `serve` arguments. Keep the
+room state volume separate. The bind mount is owned by the relay user (UID 10001); never mount the
+Docker socket or the release directory into the relay. In `/etc/default/omp-deck-relay-update`, set:
+
+```sh
+LAYOUT=compose
+COMPOSE_DIR=/srv/omp-deck-relay
+UPDATE_DIR=/srv/omp-deck-relay/update
+```
+
+Run `sudo systemctl edit omp-deck-relay-update.path` and point the path unit to the **host** path:
+
+```ini
+[Path]
+PathExists=
+PathExists=/srv/omp-deck-relay/update/request.json
+```
+
+Rebuild and restart the relay with `docker compose up -d --build` from the Compose directory.
+
+#### Enable and monitor
+
+Once the relay starts with `--update-dir`, enable the watcher on the host:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now omp-deck-relay-update.path
+journalctl -u omp-deck-relay-update.service
+```
+
+The updater verifies the release archive against its published SHA-256 checksum before replacing
+anything. It retains one previous copy (`release.previous` for Compose; `.previous` beside the
+binary and web directory for systemd), restores it on a failed restart, and prunes dangling Docker
+images in the Compose layout. Gateways and phones reconnect after the relay restarts. To turn the
+feature off, remove `--update-dir`, restart the relay, and disable the path unit with
+`sudo systemctl disable --now omp-deck-relay-update.path`.
 
 ## Backup
 

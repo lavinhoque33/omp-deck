@@ -995,6 +995,44 @@ pub struct AppUpdateView {
     /// version than this restarts into it, whoever started the install.
     #[serde(default)]
     pub applied_version: Option<String>,
+    /// The install step runs (after the download, until `Applied`/`NeedsManual`/`Failed`); the
+    /// phase meanwhile keeps the last download progress.
+    #[serde(default)]
+    pub installing: bool,
+    #[serde(default)]
+    pub relay: Option<RelayView>,
+}
+
+/// A configured relay's update information. No room credentials are carried here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayView {
+    pub url: String,
+    pub version: Option<String>,
+    /// The latest known release, only when it is newer than `version`.
+    pub latest: Option<String>,
+    pub remote_update: bool,
+    pub update: Option<RelayUpdateStatus>,
+    pub checked_unix_ms: Option<u64>,
+    pub error: Option<String>,
+    pub requesting: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayUpdateState {
+    Idle,
+    Requested,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayUpdateStatus {
+    pub state: RelayUpdateState,
+    pub version: Option<String>,
+    pub message: Option<String>,
+    pub at_unix_ms: u64,
 }
 
 /// Where backups go and how that destination stands. Secrets (Google tokens, the server's
@@ -1075,7 +1113,7 @@ pub enum LaneOrigin {
 /// (room secret, admission tokens, PSK or invite).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileView {
-    pub relay: Option<RelayView>,
+    pub relay: Option<RelayConnectionView>,
     pub link: RelayLink,
     /// The gateway's static key fingerprint (empty when its key is unavailable).
     pub fingerprint: String,
@@ -1085,7 +1123,7 @@ pub struct MobileView {
 
 /// The configured relay: its base URL and printable room id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayView {
+pub struct RelayConnectionView {
     pub url: String,
     pub room_id: String,
 }
@@ -1515,6 +1553,8 @@ pub enum Mutation {
     AppUpdateCheck,
     AppUpdateDownload,
     AppUpdateApply,
+    AppUpdateInstall,
+    RelayUpdate,
     InboxOpen(SessionTarget),
     InboxDismiss(SessionTarget),
     InboxClear,
@@ -1855,6 +1895,8 @@ impl Mutation {
             Mutation::AppUpdateCheck => "app-update-check",
             Mutation::AppUpdateDownload => "app-update-download",
             Mutation::AppUpdateApply => "app-update-apply",
+            Mutation::AppUpdateInstall => "app-update-install",
+            Mutation::RelayUpdate => "relay-update",
             Mutation::InboxOpen(_) => "inbox-open",
             Mutation::InboxDismiss(_) => "inbox-dismiss",
             Mutation::InboxClear => "inbox-clear",

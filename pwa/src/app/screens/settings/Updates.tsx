@@ -1,15 +1,17 @@
-// Updates: omp's version with check and the update jobs (omp, plugins, release channel), which run
-// in a session the phone opens as a terminal; OmpDeck's own update (check, download, apply where
-// the install allows it from a phone).
+// Updates: omp jobs open in a terminal; OmpDeck installs and restarts in one action (with
+// download/apply sequencing for older gateways). Relay updates restart the relay host and
+// connected phones and desktops reconnect automatically.
 
 import { type ReactNode, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
+import { hasUpdatesV2 } from '../../client.ts';
 import { useNav } from '../../nav.ts';
 import { age, perform, succeeded } from '../../ui/format.ts';
-import { useClient, useFeed, useNow, useOnline } from '../../ui/hooks.ts';
+import { useClient, useClientState, useFeed, useNow, useOnline } from '../../ui/hooks.ts';
 import { Card, KeyValues, NeedsS4, Sheet } from '../../ui/kit.tsx';
 import { Bar, ReadOnlyNote, SectionScreen, ask, useControl, useManage } from './common.tsx';
 import { bytes } from './logic.ts';
+import { installAppUpdate, appUpdateBusy } from './updates-logic.ts';
 
 export function UpdatesSection(): ReactNode {
   return (
@@ -62,6 +64,11 @@ function UpdatesBody(): ReactNode {
   const [running, setRunning] = useState<api.UpdateKind | null>(null);
   const [confirm, setConfirm] = useState<(typeof RUNS)[number] | null>(null);
   const [appBusy, setAppBusy] = useState<api.AppUpdateStep | null>(null);
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [confirmRelay, setConfirmRelay] = useState(false);
+  const updatesV2 = useClientState((state) => hasUpdatesV2(state.welcome));
+  const relay = feed?.relay;
+  const relayUpdating = relayBusy || relay?.state.state === 'requested' || relay?.state.state === 'running';
   const omp = feed?.omp ?? null;
   const app = feed?.app ?? null;
   const ompNewer = omp?.latest != null && omp.current != null && omp.latest !== omp.current;
@@ -77,10 +84,24 @@ function UpdatesBody(): ReactNode {
     const result = view?.outcome?.state === 'done' ? view.outcome.result : null;
     if (succeeded(view) && result?.type === 'session') nav.push({ kind: 'terminal', liveKey: result.live.key, title: entry.label });
   };
-  const appStep = async (step: api.AppUpdateStep) => {
-    setAppBusy(step);
-    await perform(client, { op: 'app_update', step }, step === 'download' ? 'Download OmpDeck update' : 'Apply OmpDeck update');
-    setAppBusy(null);
+  const updateApp = async () => {
+    if (app === null) return;
+    setAppBusy('install');
+    try {
+      await installAppUpdate(updatesV2, app.apply_allowed, async (step) =>
+        succeeded(await perform(client, { op: 'app_update', step }, 'Update OmpDeck')));
+    } finally {
+      setAppBusy(null);
+    }
+  };
+  const updateRelay = async () => {
+    setConfirmRelay(false);
+    setRelayBusy(true);
+    try {
+      await perform(client, { op: 'relay_update' }, 'Update relay');
+    } finally {
+      setRelayBusy(false);
+    }
   };
 
   return (
@@ -132,7 +153,9 @@ function UpdatesBody(): ReactNode {
             ['Installed', <span className="chip">{app?.current ?? '—'}</span>],
             [
               'Latest',
-              appNewer ? (
+              app?.installed != null ? (
+                <span className="chip ok">{app.installed} installed</span>
+              ) : appNewer ? (
                 <span className="chip accent">{app?.latest}</span>
               ) : app?.checked_unix_ms != null ? (
                 <span className="chip ok">up to date</span>
@@ -152,7 +175,13 @@ function UpdatesBody(): ReactNode {
               : null,
           ]}
         />
-        {app !== null && <AppPhase phase={app.phase} />}
+        {app?.installed != null ? (
+          <div className="banner" role="status">
+            <span className="grow">
+              OmpDeck {app.installed} is installed. The desktop switches to it once no session is mid-turn; this phone reconnects by itself.
+            </span>
+          </div>
+        ) : app !== null && <AppPhase phase={app.phase} />}
         {app !== null && !app.apply_allowed && (
           <div className="banner warn" role="note">
             <span className="grow">
@@ -166,42 +195,71 @@ function UpdatesBody(): ReactNode {
           </button>
           <button
             type="button"
-            className="button"
-            disabled={!manage || !appNewer || appBusy !== null || app?.phase.state === 'downloading'}
-            onClick={() => void appStep('download')}
+            className="button primary"
+            disabled={!manage || !appNewer || appBusy !== null || appUpdateBusy(app)}
+            onClick={() => void updateApp()}
           >
-            {appBusy === 'download' ? 'Starting…' : '⤓ Download'}
+            {appBusy !== null && <span className="busy" />} Update &amp; restart
           </button>
-          {app?.apply_allowed === true && (
-            <button
-              type="button"
-              className="button primary"
-              disabled={!manage || appBusy !== null || !appNewer}
-              onClick={() => void appStep('apply')}
-            >
-              {appBusy === 'apply' ? 'Applying…' : 'Apply & restart'}
-            </button>
-          )}
         </div>
         <p className="muted small note">
-          Applying installs it on the desktop. The desktop gateway switches to it as soon as no session is mid-turn, and an
-          open OmpDeck window restarts into it with its tabs; this phone reconnects by itself.
+          Downloads and installs OmpDeck on the desktop. Once no session is mid-turn, the gateway switches versions
+          and an open OmpDeck window restarts with its tabs. This phone reconnects by itself.
         </p>
       </Card>
+
+      {relay != null && (
+        <Card title="Relay">
+          <KeyValues rows={[
+            ['Version', <span className="chip">{relay.version ?? '—'}</span>],
+            ['Latest', <span className={`chip ${relay.latest !== null ? 'accent' : 'ok'}`}>{relay.latest ?? 'up to date'}</span>],
+            ['Checked', relay.checked_unix_ms !== null ? `${age(relay.checked_unix_ms, now)} ago` : 'never'],
+          ]} />
+          {relayUpdating && (
+            <div className="banner" role="status">
+              <span className="grow">Updating the relay… phones and desktops reconnect by themselves</span>
+            </div>
+          )}
+          {relay.state.state === 'done' && relay.installed !== null && (
+            <div className="banner" role="status"><span className="grow">Relay {relay.installed} installed</span></div>
+          )}
+          {relay.state.state === 'failed' && (
+            <div className="banner danger" role="alert"><span className="grow">{relay.state.message}</span></div>
+          )}
+          {relay.error !== null && <p className="field-error">{relay.error}</p>}
+          <div className="buttons">
+            <button type="button" className="button" disabled={!control || checking} onClick={check}>↻ Check</button>
+            {relay.remote_update && relay.latest !== null && (
+              <button type="button" className="button primary" disabled={!manage || !updatesV2 || relayUpdating} onClick={() => setConfirmRelay(true)}>
+                Update relay &amp; restart
+              </button>
+            )}
+          </div>
+          {!relay.remote_update && (
+            <p className="muted small note">Remote update is off on this relay. The relay operator enables it with --update-dir (docs/relay.md).</p>
+          )}
+        </Card>
+      )}
+
+      {confirmRelay && (
+        <Sheet title="Update relay & restart" icon="⤒" onClose={() => setConfirmRelay(false)}>
+          <p>The relay restarts to install the update. Every connected phone and desktop disconnects briefly and reconnects by itself in a few seconds.</p>
+          <div className="buttons pair spaced">
+            <button type="button" className="button" onClick={() => setConfirmRelay(false)}>Cancel</button>
+            <button type="button" className="button primary" disabled={!manage || relayUpdating} onClick={() => void updateRelay()}>Update relay &amp; restart</button>
+          </div>
+        </Sheet>
+      )}
 
       {confirm !== null && (
         <Sheet title={confirm.label} icon="⤒" onClose={() => setConfirm(null)}>
           <p>{confirm.detail}. The job runs on the desktop in a new terminal session, which opens on this phone.</p>
-          <KeyValues
-            rows={[
-              ['Installed omp', omp?.current ?? '—'],
-              ['Running sessions', 'keep the old version until restarted'],
-            ]}
-          />
+          <KeyValues rows={[
+            ['Installed omp', omp?.current ?? '—'],
+            ['Running sessions', 'keep the old version until restarted'],
+          ]} />
           <div className="buttons pair spaced">
-            <button type="button" className="button" onClick={() => setConfirm(null)}>
-              Cancel
-            </button>
+            <button type="button" className="button" onClick={() => setConfirm(null)}>Cancel</button>
             <button type="button" className="button primary" onClick={() => void run(confirm)}>
               Run
             </button>

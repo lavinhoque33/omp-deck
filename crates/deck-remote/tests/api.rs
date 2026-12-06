@@ -7,7 +7,8 @@
 //! `tests/vectors/api-models.json`, and live progress in `api_progress` against
 //! `tests/vectors/api-progress.json`. Tree navigation is in `api_treenav` against
 //! `tests/vectors/api-treenav.json`, and form cards and decline are in `api_form_cards` against
-//! `tests/vectors/api-form-cards.json`; variant coverage spans all API vector files.
+//! `tests/vectors/api-form-cards.json`. Relay and one-step installs are in `api_updates` against
+//! `tests/vectors/api-updates.json`; variant coverage spans all API vector files.
 //!
 //! Rewrite after an intentional protocol change:
 //! `OMPDECK_WRITE_VECTORS=1 cargo test -p deck-remote --test api`
@@ -24,6 +25,7 @@ mod api_models;
 mod api_progress;
 mod api_s4;
 mod api_treenav;
+mod api_updates;
 use api_form as form;
 use api_models as models;
 use api_progress as progress;
@@ -1907,6 +1909,7 @@ fn unknown_tags_and_enum_values_anywhere_in_an_op_are_unsupported() {
         .chain(s4::requests())
         .chain(form::requests())
         .chain(api_form_cards::requests())
+        .chain(api_updates::requests())
     {
         let value = serde_json::to_value(&request).unwrap();
         let mut paths = Vec::new();
@@ -2003,7 +2006,7 @@ plain!(TreeFilter: Conversation, Default, All, Labeled);
 plain!(Split: None, Right, Down);
 plain!(ContinueWhere: Worktree, Main, SwitchBack);
 plain!(UpdateKind: Omp, Plugins, Stable, Canary);
-plain!(AppUpdateStep: Download, Apply);
+plain!(AppUpdateStep: Download, Apply, Install);
 plain!(ConflictResolution: Keep, Overwrite, Both);
 plain!(UiKind: Select, Confirm, Input, Editor, Ask, Approve, Form);
 plain!(SpanStyle: Code, Strong, Em);
@@ -2110,6 +2113,14 @@ variants!(UpdatePhase, Some("state"), {
     UpdatePhase::Applied {} => UpdatePhase::Applied {},
     UpdatePhase::NeedsManual {} => UpdatePhase::NeedsManual {},
     UpdatePhase::Failed { .. } => UpdatePhase::Failed { message: String::new() },
+});
+
+variants!(RelayUpdateState, Some("state"), {
+    RelayUpdateState::Idle {} => RelayUpdateState::Idle {},
+    RelayUpdateState::Requested {} => RelayUpdateState::Requested {},
+    RelayUpdateState::Running {} => RelayUpdateState::Running {},
+    RelayUpdateState::Done {} => RelayUpdateState::Done {},
+    RelayUpdateState::Failed { .. } => RelayUpdateState::Failed { message: String::new() },
 });
 
 variants!(SettingKind, Some("type"), {
@@ -2362,6 +2373,7 @@ variants!(Op, Some("op"), {
     Op::AppUpdate { .. } => Op::AppUpdate {
         step: AppUpdateStep::Download,
     },
+    Op::RelayUpdate {} => Op::RelayUpdate {},
     Op::BackupConnect {} => Op::BackupConnect {},
     Op::BackupDelete { .. } => Op::BackupDelete { ids: vec![] },
     Op::BackupRestorePrepare { .. } => Op::BackupRestorePrepare { id: e() },
@@ -3027,9 +3039,12 @@ impl Seen {
                 self.add(interval)
             }
             FeedValue::Sync { interval, .. } => self.add(interval),
-            FeedValue::Updates { app, .. } => {
+            FeedValue::Updates { app, relay, .. } => {
                 self.add(&app.install);
                 self.add(&app.phase);
+                if let Some(relay) = relay {
+                    self.add(&relay.state);
+                }
             }
             FeedValue::Device { mode, .. } => self.add(mode),
             _ => {}
@@ -3080,6 +3095,8 @@ fn the_vectors_cover_every_variant() {
         serde_json::from_str(&std::fs::read_to_string(progress::PATH).unwrap()).unwrap();
     let treenav_file: Value =
         serde_json::from_str(&std::fs::read_to_string(api_treenav::PATH).unwrap()).unwrap();
+    let updates_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(api_updates::PATH).unwrap()).unwrap();
     let mut seen = Seen::default();
     for m in file["messages"]
         .as_array()
@@ -3092,6 +3109,7 @@ fn the_vectors_cover_every_variant() {
         .chain(models_file["messages"].as_array().unwrap())
         .chain(progress_file["messages"].as_array().unwrap())
         .chain(treenav_file["messages"].as_array().unwrap())
+        .chain(updates_file["messages"].as_array().unwrap())
     {
         let text = m["json"].as_str().unwrap();
         match m["type"].as_str().unwrap() {
@@ -3156,6 +3174,7 @@ fn the_vectors_cover_every_variant() {
     seen.covered::<GatewayMode>();
     seen.covered::<TreeNodeKind>();
     seen.covered::<UpdatePhase>();
+    seen.covered::<RelayUpdateState>();
     seen.covered::<SettingKind>();
     seen.covered::<RestorePlanView>();
     seen.covered::<BackupKind>();
@@ -3164,6 +3183,7 @@ fn the_vectors_cover_every_variant() {
         .chain(s4::requests())
         .chain(form::requests())
         .chain(api_form_cards::requests())
+        .chain(api_updates::requests())
     {
         assert_eq!(serde_json::to_value(&r.op).unwrap()["op"], r.op.name());
     }

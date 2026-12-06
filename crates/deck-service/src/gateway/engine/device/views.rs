@@ -936,10 +936,13 @@ pub(super) fn app_update(v: &protocol::AppUpdateView, canon: &Canon) -> api::App
     use protocol::UpdatePhase as P;
     // Phones update the gateway, while desktop clients compare their own executable version. A
     // release already installed (the owner hands over to it soon) is not offered again.
+    let installed = v
+        .applied_version
+        .as_ref()
+        .filter(|version| deck_core::selfupdate::is_newer(version, &v.current));
     let latest = v.latest.as_ref().filter(|release| {
         deck_core::selfupdate::is_newer(&release.version, &v.current)
-            && v.applied_version
-                .as_ref()
+            && installed
                 .is_none_or(|applied| deck_core::selfupdate::is_newer(&release.version, applied))
     });
     api::AppUpdateView {
@@ -971,6 +974,46 @@ pub(super) fn app_update(v: &protocol::AppUpdateView, canon: &Canon) -> api::App
                 message: canon.scrub(m),
             },
         },
+        installed: installed.cloned(),
+    }
+}
+
+pub(super) fn relay_update(v: protocol::RelayView, canon: &Canon) -> api::RelayUpdateView {
+    use protocol::RelayUpdateState as State;
+    let (state, installed) = if v.requesting {
+        (api::RelayUpdateState::Requested {}, None)
+    } else {
+        match v.update.as_ref().map(|u| u.state) {
+            None | Some(State::Idle) => (api::RelayUpdateState::Idle {}, None),
+            Some(State::Requested) => (api::RelayUpdateState::Requested {}, None),
+            Some(State::Running) => (api::RelayUpdateState::Running {}, None),
+            Some(State::Done) => (
+                api::RelayUpdateState::Done {},
+                v.update.and_then(|u| u.version),
+            ),
+            Some(State::Failed) => (
+                api::RelayUpdateState::Failed {
+                    message: v
+                        .update
+                        .as_ref()
+                        .and_then(|u| u.message.as_deref())
+                        .map_or_else(
+                            || "The relay updater failed.".to_owned(),
+                            |message| canon.scrub(message),
+                        ),
+                },
+                None,
+            ),
+        }
+    };
+    api::RelayUpdateView {
+        version: v.version,
+        latest: v.latest,
+        remote_update: v.remote_update,
+        state,
+        installed,
+        checked_unix_ms: v.checked_unix_ms,
+        error: v.error.as_deref().map(|error| canon.scrub(error)),
     }
 }
 
@@ -986,6 +1029,7 @@ mod tests {
         for (version, applied, offered) in [
             ("0.99.0", None, false),
             ("1.0.0", None, false),
+            ("1.1.0", Some("1.0.0"), true),
             ("1.1.0", None, true),
             ("1.1.0", Some("1.1.0"), false),
             ("1.2.0", Some("1.1.0"), true),
@@ -1004,15 +1048,49 @@ mod tests {
                 checked_unix_ms: Some(1),
                 phase: protocol::UpdatePhase::Idle,
                 applied_version: applied.map(str::to_owned),
+                installing: false,
+                relay: None,
             };
             let shown = app_update(&view, &Canon::default());
             assert_eq!(shown.latest.as_deref(), offered.then_some(version));
             assert_eq!(shown.asset.as_deref(), offered.then_some("release.zip"));
             assert_eq!(
+                shown.installed.as_deref(),
+                applied.filter(|v| *v != "1.0.0")
+            );
+            assert_eq!(
                 shown.page_url.as_deref(),
                 offered.then_some("https://example.invalid/release")
             );
         }
+    }
+
+    #[test]
+    fn phone_relay_update_shows_new_request_before_the_previous_install() {
+        let mut relay = protocol::RelayView {
+            url: "wss://relay.example".to_owned(),
+            version: Some("1.1.0".to_owned()),
+            latest: Some("1.2.0".to_owned()),
+            remote_update: true,
+            requesting: true,
+            checked_unix_ms: Some(2),
+            error: None,
+            update: Some(protocol::RelayUpdateStatus {
+                state: protocol::RelayUpdateState::Done,
+                version: Some("1.1.0".to_owned()),
+                message: None,
+                at_unix_ms: 1,
+            }),
+        };
+        let canon = Canon::default();
+        let new = relay_update(relay.clone(), &canon);
+        assert_eq!(new.state, api::RelayUpdateState::Requested {});
+        assert_eq!(new.installed, None);
+        relay.requesting = false;
+        let completed = relay_update(relay, &canon);
+        assert_eq!(completed.state, api::RelayUpdateState::Done {});
+        assert_eq!(completed.installed.as_deref(), Some("1.1.0"));
+        assert_eq!(completed.latest.as_deref(), Some("1.2.0"));
     }
 
     #[test]

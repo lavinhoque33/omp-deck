@@ -1,0 +1,225 @@
+#!/bin/sh
+# Run on the relay host, not inside the relay container. Configuration is set by the operator.
+umask 022
+export LC_ALL=C
+
+UPDATE_DIR=${UPDATE_DIR:-/var/lib/omp-deck-relay-update}
+LAYOUT=${LAYOUT:-systemd}
+COMPOSE_DIR=${COMPOSE_DIR:-/srv/omp-deck-relay}
+RELAY_BIN=${RELAY_BIN:-/usr/local/bin/omp-deck-relay}
+WEB_DIR=${WEB_DIR:-/usr/share/omp-deck-relay/web}
+BASE_URL=${BASE_URL:-https://github.com/lavinhoque33/omp-deck}
+base=${BASE_URL%/}
+
+if [ -z "${LOCK_FILE:-}" ]; then
+    install -d -m 0700 /run/omp-deck-relay-update || exit 1
+    LOCK_FILE=/run/omp-deck-relay-update/lock
+fi
+exec 9>>"$LOCK_FILE"
+flock -x 9 || exit 1
+
+# Pin the directory in the working directory, including across a relay restart. Stage status
+# files in its operator-controlled parent (same filesystem), never in the relay-writable directory.
+cd -- "$UPDATE_DIR" || exit 1
+[ -e request.json ] || [ -L request.json ] || exit 0
+status_parent=$(realpath -e ..) || exit 1
+if [ "$(stat -c %d .)" != "$(stat -c %d "$status_parent")" ]; then
+    printf '%s\n' 'The update directory and its parent must be on the same filesystem.' >&2
+    exit 1
+fi
+
+current=
+work=
+stage1=
+stage2=
+swapping=no
+restart_attempted=no
+keep_stages=no
+
+write_status() (
+    tmp=$(mktemp "$status_parent/.omp-deck-relay-status.XXXXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' 0
+    at=$(date +%s%3N) || exit 1
+    jq -cn --arg state "$1" --arg version "$2" --arg message "$3" --argjson at "$at" '
+        {state:$state, version:($version | select(length > 0) // null),
+         message:($message | select(length > 0) // null), at_unix_ms:$at}
+    ' > "$tmp" && chmod 0644 "$tmp" && mv -fT -- "$tmp" status.json
+)
+
+cleanup() {
+    [ -z "$work" ] || rm -rf -- "$work"
+    if [ "$keep_stages" = no ]; then
+        [ -z "$stage1" ] || rm -rf -- "$stage1"
+        [ -z "$stage2" ] || rm -rf -- "$stage2"
+    fi
+}
+
+restart_relay() {
+    case "$LAYOUT" in
+        compose) (cd -- "$COMPOSE_DIR" && docker compose up -d --build) ;;
+        systemd) systemctl restart omp-deck-relay ;;
+    esac
+}
+
+# Each staging directory is next to its live path: every rename stays on the same filesystem.
+# Keep the older backup in staging until the new service has restarted successfully.
+swap() (
+    if [ -e "$1.previous" ] || [ -L "$1.previous" ]; then
+        mv -T -- "$1.previous" "$2/older" || exit 1
+    fi
+    mv -T -- "$1" "$2/current" && mv -T -- "$2/next" "$1" &&
+        mv -T -- "$2/current" "$1.previous"
+)
+
+rollback() (
+    # If next is gone, it became live. Move it aside and recover the original live copy,
+    # either from current (an interrupted swap) or from .previous (a completed swap).
+    if [ ! -e "$2/next" ]; then
+        mv -T -- "$1" "$2/next" || exit 1
+        if [ ! -e "$2/current" ]; then
+            mv -T -- "$1.previous" "$2/current" || exit 1
+        fi
+    fi
+    if [ -e "$2/current" ]; then
+        mv -T -- "$2/current" "$1" || exit 1
+    fi
+    if [ -e "$2/older" ] || [ -L "$2/older" ]; then
+        mv -T -- "$2/older" "$1.previous" || exit 1
+    fi
+)
+
+consume_request() {
+    # Keep the last acceptance timestamp through the relay restart. Never follow a symlink.
+    if [ -f request.json ] && [ ! -L request.json ]; then
+        mv -fT -- request.json .last-request.json
+    else
+        rm -f -- request.json
+    fi
+}
+
+fail() {
+    trap '' HUP INT TERM
+    message=$1
+    if [ "$swapping" = yes ]; then
+        restored=yes
+        rollback "$target1" "$stage1" || restored=no
+        if [ -n "$stage2" ]; then
+            rollback "$WEB_DIR" "$stage2" || restored=no
+        fi
+        if [ "$restored" = no ]; then
+            keep_stages=yes
+            message="$message; rollback failed (saved files were kept)"
+        elif [ "$restart_attempted" = yes ] && ! restart_relay; then
+            message="$message; restored the previous release but could not restart it"
+        fi
+    fi
+    printf '%s\n' "$message" >&2
+    write_status failed "$current" "$message" || printf '%s\n' 'Could not write status.json.' >&2
+    consume_request
+    exit 1
+}
+
+trap cleanup 0
+trap 'fail "Relay update interrupted"' HUP INT TERM
+
+finish() {
+    write_status done "$1" "$2" || fail 'Could not publish the update result'
+    consume_request || fail 'Could not remove the update request'
+}
+
+# The relay (and not the HTTP caller) supplies current. Only the version is read. Treat this file
+# as untrusted: read a bounded regular file and never use its contents as a command or a path.
+[ -f request.json ] && [ ! -L request.json ] || fail 'Invalid relay update request'
+request=$(dd if=request.json iflag=nofollow,nonblock,fullblock bs=4097 count=1 status=none) ||
+    fail 'Could not read the relay update request'
+[ "${#request}" -le 4096 ] || fail 'Invalid relay update request'
+current=$(printf '%s' "$request" | jq -ers 'select(length == 1) | .[0].current | strings | select(length <= 128)') ||
+    fail 'The relay update request has no current version'
+write_status running '' '' || fail 'Could not publish the update status'
+
+protocols='=https'
+case "$base" in
+    http://*) protocols='=https,http' ;;
+esac
+redirect=$(curl -q -fsS --proto "$protocols" --connect-timeout 10 --max-time 20 \
+    --output /dev/null --write-out '%{redirect_url}' "$base/releases/latest") ||
+    fail 'Could not find the latest official relay release'
+case "$redirect" in
+    "$base"/releases/tag/v*) tag=${redirect#"$base/releases/tag/"} ;;
+    *) fail 'The latest release did not redirect to a version tag' ;;
+esac
+latest=${tag#v}
+
+# SemVer precedence, including numeric prerelease identifiers and ignored build metadata.
+# Compare decimal parts by length and then text to avoid floating-point or shell integer limits.
+newer=$(jq -ner --arg latest "$latest" --arg current "$current" '
+    def number_key: [length, .];
+    def precedence:
+        select(length <= 128)
+        | capture("\\A(?<core>(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2})(?:-(?<pre>[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?\\z")
+        | [(.core | split(".") | map(number_key)),
+           (if .pre == null then [1] else [0, (.pre | split(".") |
+              map(if test("^[0-9]+$") then [0, number_key] else [1, .] end))] end)];
+    ($latest | precedence) as $l | ($current | precedence) as $c |
+    if $l > $c then "yes" else "no" end
+') || fail 'Invalid current or latest relay version'
+if [ "$newer" = no ]; then
+    finish "$current" 'already up to date'
+    exit 0
+fi
+
+case "$LAYOUT" in
+    compose)
+        target1=$COMPOSE_DIR/release
+        [ -d "$target1" ] || fail 'The Compose release directory was not found'
+        ;;
+    systemd)
+        target1=$RELAY_BIN
+        [ -f "$RELAY_BIN" ] && [ -d "$WEB_DIR" ] || fail 'The installed relay binary or web directory was not found'
+        ;;
+    *) fail 'LAYOUT must be compose or systemd' ;;
+esac
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/omp-deck-relay-update.XXXXXXXX") || fail 'Could not create download directory'
+release=omp-deck-relay-$latest-x86_64-linux
+archive=$release.tar.gz
+asset_url=$base/releases/download/$tag/$archive
+curl -q -fsSL --proto "$protocols" --proto-redir "$protocols" --connect-timeout 10 --max-time 300 \
+    --output "$work/$archive" "$asset_url" || fail 'Could not download the relay release'
+curl -q -fsSL --proto "$protocols" --proto-redir "$protocols" --connect-timeout 10 --max-time 30 \
+    --max-filesize 4096 --output "$work/$archive.sha256" "$asset_url.sha256" || fail 'Could not download the relay checksum'
+read -r hash _ < "$work/$archive.sha256" || fail 'Could not read the relay checksum'
+case "$hash" in
+    ''|*[!0-9a-fA-F]*) fail 'Invalid relay checksum' ;;
+esac
+[ "${#hash}" -eq 64 ] || fail 'Invalid relay checksum'
+(cd -- "$work" && printf '%s  %s\n' "$hash" "$archive" | sha256sum --strict --check --status) ||
+    fail 'Relay release checksum did not match'
+tar --extract --gzip --no-same-owner --no-same-permissions --file "$work/$archive" --directory "$work" -- "$release" ||
+    fail 'Could not unpack the relay release'
+rm -f -- "$work/$archive" "$work/$archive.sha256"
+[ -f "$work/$release/omp-deck-relay" ] && [ -f "$work/$release/web/index.html" ] || fail 'Relay release is incomplete'
+
+stage1=$(mktemp -d "$target1.update.XXXXXXXX") || fail 'Could not stage the relay release'
+case "$LAYOUT" in
+    compose)
+        mv -T -- "$work/$release" "$stage1/next" || fail 'Could not stage the Compose release'
+        ;;
+    systemd)
+        stage2=$(mktemp -d "$WEB_DIR.update.XXXXXXXX") || fail 'Could not stage the relay web directory'
+        install -m 0755 "$work/$release/omp-deck-relay" "$stage1/next" &&
+            cp -R -- "$work/$release/web" "$stage2/next" || fail 'Could not stage the relay binary and web directory'
+        ;;
+esac
+
+swapping=yes
+swap "$target1" "$stage1" || fail 'Could not replace the relay installation'
+if [ -n "$stage2" ]; then
+    swap "$WEB_DIR" "$stage2" || fail 'Could not replace the relay web directory'
+fi
+restart_attempted=yes
+restart_relay || fail 'Could not restart the updated relay'
+if [ "$LAYOUT" = compose ]; then
+    docker image prune -f || fail 'Could not prune dangling images'
+fi
+finish "$latest" ''

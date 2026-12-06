@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for an OmpDeck relay update request
+
+[Path]
+# Match UPDATE_DIR in /etc/default/omp-deck-relay-update. For Compose, override this path.
+PathExists=/var/lib/omp-deck-relay-update/request.json
+
+[Install]
+WantedBy=multi-user.target

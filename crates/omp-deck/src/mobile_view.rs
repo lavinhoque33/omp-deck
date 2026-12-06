@@ -620,7 +620,7 @@ fn device_menu(resp: &Response, d: &DeviceView, actions: &mut Vec<MobileAction>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_service::gateway::protocol::RelayView;
+    use deck_service::gateway::protocol::RelayConnectionView;
 
     fn device(online: bool, last_seen_ms: u64) -> DeviceView {
         DeviceView {
@@ -638,7 +638,7 @@ mod tests {
 
     fn view(link: RelayLink) -> MobileView {
         MobileView {
-            relay: Some(RelayView {
+            relay: Some(RelayConnectionView {
                 url: "wss://r.example".into(),
                 room_id: "room".into(),
             }),
