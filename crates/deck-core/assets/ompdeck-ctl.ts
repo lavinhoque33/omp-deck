@@ -42,10 +42,12 @@ let navigationInFlight = false;
 
 function withoutAttachmentMarkers(text: string, images: number): string {
   if (images === 0) return text;
-  // omp expands native chips into this text when submitting, then collapses the markers
-  // back to chips on restore. Strip only markers backed by an attachment in this prompt.
+  // omp up to 19.4.1 expands native chips into this text when submitting (`[Image #1] text`),
+  // then collapses the markers back to chips on restore. Strip only markers backed by an
+  // attachment in this prompt. Newer omp stores the attachments without a marker but keeps the
+  // space after the leading chip: drop that one space too.
   return text.replace(/\[(?:Image|Video) #([1-9]\d*)(?:,[^\]\n]*)?\](?: attachment:\/\/\1(?!\d))? ?/g,
-    (marker, index: string) => Number(index) <= images ? "" : marker);
+    (marker, index: string) => Number(index) <= images ? "" : marker).replace(/^ /, "");
 }
 const TOOL_NAMES: ToolName[] = ["open_session", "notify", "show_changes", "request_review", "sessions", "send_prompt", "wait_session", "answer_question", "finish_worktree", "report", "fan_out", "watch_session", "message_session", "follow_worktree"];
 const toolProcess = globalThis as typeof globalThis & { __ompdeckTools?: string[] };

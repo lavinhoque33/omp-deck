@@ -421,10 +421,8 @@ fn navigate_takes_a_prompt_and_its_images_without_clobbering_existing_text() {
             if !text.contains(native_prompt) {
                 return None;
             }
-            assert!(
-                text.starts_with("[Image #1"),
-                "expected the native marker in {text:?}"
-            );
+            // omp ≤ 19.4.1 stores the chip expanded as a leading `[Image #1]` marker, newer omp
+            // without it; either way the prompt carries the image as one part of its own.
             assert_eq!(content.iter().filter(|p| p["type"] == "image").count(), 1);
             user["id"].as_str().map(str::to_owned)
         },

@@ -2,9 +2,10 @@
 //!
 //! - tmux is the primary backend (`Auto`), and a chat launch still lands on the session host,
 //!   whose session spec carries `tsp: true` (read back through the host's `info` and `tsp_peek`);
-//! - a restart into the terminal view keeps the tab (same session key), the session file and the
-//!   label, and runs a plain (non-TSP) terminal session on the backend the session was on;
-//! - a restart into the chat view moves a tmux terminal session to the host, on the same file.
+//! - a restart relaunches like a kill + resume (the ordinary backend choice for its view): into
+//!   the terminal view it lands on the primary backend (tmux) as a plain terminal session, so the
+//!   session key names that backend, on the same file and label;
+//! - a restart into the chat view moves a tmux terminal session (back) to the host, on the same file.
 //!
 //! Private HOME/XDG tree under a unique `omp-deck-test-*` namespace (host and tmux socket
 //! included); the real omp store and the real `omp-deck` tmux server are never touched. Skipped
@@ -147,6 +148,18 @@ fn sessions_on(client: &GatewayClient, file: &Path) -> usize {
         .count()
 }
 
+/// Waits until the namespace's tmux server has the session `name`: the launch answer does not
+/// wait for the backend session, and a restart must find it to end it.
+fn tmux_has(sb: &Sandbox, name: &str) {
+    wait_for("the tmux session", START, || {
+        std::process::Command::new("tmux")
+            .args(["-L", &sb.ns, "has-session", "-t", name])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    });
+}
+
 fn session_target(done: Done, view: SessionView) -> deck_service::controller::SessionTarget {
     match done {
         Done::Session(target, got) => {
@@ -219,8 +232,9 @@ fn a_chat_launch_runs_on_the_host_and_a_restart_switches_the_view_in_place() {
     let (label, path) = (info.label.clone(), info.session_path.clone());
     assert_eq!(path.as_deref(), Some(file.as_path()));
 
-    // (b) Restart into the terminal view: same tab (session key), same file and label. The
-    // session stays on the host (the backend it runs on) as a plain terminal session.
+    // (b) Restart into the terminal view: a relaunch like a kill + resume takes the ordinary
+    // choice for a terminal view, the primary backend (tmux). Another backend session, so another
+    // key, on the same file and label; the host keeps no TSP session for it.
     let t2 = session_target(
         run(
             &client,
@@ -232,7 +246,7 @@ fn a_chat_launch_runs_on_the_host_and_a_restart_switches_the_view_in_place() {
         .expect("restart into the terminal"),
         SessionView::Terminal,
     );
-    assert_eq!(t2.key, target.key, "the tab keeps its session identity");
+    assert_eq!(t2.key, SessionKey::tmux(&sb.ns, "omp-chat-a"));
     assert!(
         t2.generation > target.generation,
         "a new generation: the view is replaced"
@@ -242,13 +256,9 @@ fn a_chat_launch_runs_on_the_host_and_a_restart_switches_the_view_in_place() {
     assert_eq!(info.view, SessionView::Terminal);
     assert_eq!(info.label, label);
     assert_eq!(info.session_path, path);
-    let (kind, name) = backend(&info);
-    assert_eq!(kind, MuxKind::Host);
-    assert!(
-        !host_info(&ns, &name).tsp,
-        "no TSP session behind a terminal view"
-    );
+    assert_eq!(backend(&info), (MuxKind::Tmux, "omp-chat-a".to_owned()));
     assert!(deck_host::tsp_peek(&ns, &name).is_err());
+    tmux_has(&sb, "omp-chat-a");
 
     // (c) And back into the chat view: the host again, with the same session file.
     let t3 = session_target(
@@ -307,14 +317,7 @@ fn a_chat_launch_runs_on_the_host_and_a_restart_switches_the_view_in_place() {
     let info = running(&client, &target);
     assert_eq!(info.view, SessionView::Terminal);
     assert_eq!(backend(&info), (MuxKind::Tmux, "omp-chat-b".to_owned()));
-    // The launch answer does not wait for the backend session: restart only once tmux has it.
-    wait_for("the tmux session", START, || {
-        std::process::Command::new("tmux")
-            .args(["-L", &sb.ns, "has-session", "-t", "omp-chat-b"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-    });
+    tmux_has(&sb, "omp-chat-b");
     let moved = session_target(
         run(
             &client,

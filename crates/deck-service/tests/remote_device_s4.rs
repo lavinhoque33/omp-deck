@@ -142,6 +142,7 @@ fn slice4_device_ops_through_the_relay() {
             api::FEATURE_PROGRESS.to_owned(),
             api::FEATURE_TREE_NAV.to_owned(),
             api::FEATURE_FORM_CARDS.to_owned(),
+            api::FEATURE_UPDATES_V2.to_owned(),
         ]
     );
     assert!(!a.welcome.push_key.is_empty(), "no push key in the welcome");
