@@ -5802,3 +5802,61 @@ older-width) heights; an item above the reader measured for the first time moved
 - Tests: `a_height_correction_above_the_reader_does_not_move_their_line` (from the issue; also asserts the very frame
   of the growth), `a_reader_scrolled_up_stays_there_when_a_reply_streams_in` (from the issue),
   `wheeling_up_after_a_resize_moves_the_text_steadily` (stale heights after a width change).
+
+## Relay version + remote update; one-step OmpDeck update from the phone (user, 2026-12-05)
+
+User decisions: the phone's OmpDeck card gets one **Update & restart** button (no separate Download/Apply); after an
+install it says the installed version is waiting for the hand-over instead of "up to date". The relay's version, an
+update check and **Update relay & restart** are shown on the desktop (Settings → OmpDeck → Updates) and the phone.
+Mechanism (user-picked "option 2"): the relay never replaces itself; it only records a request, and a **host updater**
+(systemd path unit + script shipped with the relay archive) installs the latest official release and restarts it.
+Older release copies are not accumulated: the updater keeps exactly one previous copy for rollback and prunes dangling
+images. Authorization (user-picked): off unless the relay operator enables it; then any enrolled room may request it;
+from a phone it needs Manage.
+
+### Relay (`crates/deck-relay`, `packaging/relay/`, `docs/relay.md`, relay archive in `release.yml`)
+- `serve --update-dir <DIR>`: enables remote update; `DIR` must be writable by the relay user. Absent → disabled.
+- `GET /status` (public, `Cache-Control: no-store`, JSON): `{"version":"<CARGO_PKG_VERSION>","remote_update":bool,
+  "update":null|{"state":"idle|requested|running|done|failed","version":string|null,"message":string|null,
+  "at_unix_ms":u64}}`. `update` comes from `<DIR>/status.json` (written by the host updater; size-capped, strings
+  length-capped, unknown/invalid → ignored); a pending `<DIR>/request.json` with no `running` status reads `requested`.
+- `POST /update`: authenticated with the gateway's room credentials (same key material the gateway uses in its relay
+  `Hello`; `Authorization: Bearer <room key>`; constant-time hash compare as for the WebSocket). Disabled → 403
+  `{"error":"remote update is off on this relay"}`; bad credentials → 401; more than one accepted request per 60 s →
+  429. Accepted → atomically writes `<DIR>/request.json` `{"requested_at_unix_ms":…,"room":"<room id>",
+  "current":"<relay version>"}` (mode 0644) and answers 202 `{"state":"requested"}`; an already pending request also
+  answers 202. The client never names a version: the updater resolves the latest release itself.
+- Host updater `packaging/relay/omp-deck-relay-update` (POSIX sh) + `omp-deck-relay-update.path`
+  (`PathExists=<dir>/request.json`) + `omp-deck-relay-update.service` (oneshot), config in
+  `/etc/default/omp-deck-relay-update` (`UPDATE_DIR`, `LAYOUT=compose|systemd`, `COMPOSE_DIR`, `BASE_URL` default
+  `https://github.com/lavinhoque33/omp-deck`). Under `flock`: status `running`; latest version from the
+  `<base>/releases/latest` redirect; not newer than `current` → status `done` "already up to date"; else download
+  `omp-deck-relay-<v>-x86_64-linux.tar.gz` + `.sha256`, verify, install keeping exactly one previous copy
+  (`compose`: `release` → `release.previous` (older previous removed), unpack, `docker compose up -d --build`,
+  `docker image prune -f`; `systemd`: binary + web dir with one `.previous`, `systemctl restart omp-deck-relay`),
+  failure restores the previous copy and writes `failed` + message; archives removed; request removed; status `done`
+  with the installed version. status.json written atomically, mode 0644.
+
+### Gateway + device api (`crates/deck-remote`, `crates/deck-service`, `pwa/src/remote` mirror)
+- `protocol::AppUpdateView.relay: Option<RelayView>` (serde default): `RelayView { url, version: Option<String>,
+  latest: Option<String> /* newer than version only */, remote_update: bool, update: Option<RelayUpdateStatus>,
+  checked_unix_ms: Option<u64>, error: Option<String>, requesting: bool }`. Fetched from `https://<relay host>/status`
+  (wss→https, ws→http) on the app-update schedule (with every app check, manual or scheduled) when a relay is
+  configured; after a request, polled every 5 s for ≤ 3 min until the version changes or the state is done/failed.
+- `Mutation::RelayUpdate` (journaled job): refused without a relay, when `remote_update` is off or no newer release
+  is known; POSTs `/update`; outcome `Done::AppUpdate(view)`.
+- `Mutation::AppUpdateInstall`: download + verify + apply as one job (refusals as download/apply); the desktop's
+  "Update and restart" uses it too (clean cutover from its client-side download→apply chaining; cancel = cancel job).
+- Device api feature `updates_v2` (`FEATURE_UPDATES_V2`, advertised by the gateway): `AppUpdateStep::Install`
+  (Manage, journaled → `AppUpdateInstall`); `api::AppUpdateView.installed: Option<String>` (the applied version while
+  it is newer than `current`; serde default, skipped when none); `Feed::Updates` payload gets
+  `relay: Option<RelayUpdateView>` (`version`, `latest` (newer only), `remote_update`, `state` tag
+  idle/requested/running/done/failed{message}, `installed: Option<String>`, `checked_unix_ms`, `error`);
+  `Op::RelayUpdate {}` (Manage, journaled → `Mutation::RelayUpdate`). New vectors file `api-updates.json`; `api-v1.json`
+  and `api-s4.json` byte-identical; `wire_freeze.rs` gains only the additive pin of `api-updates.json`.
+
+### Clients
+- Desktop Settings → Updates: Relay card (url, version, latest, checked, state, "Update relay & restart" when enabled
+  and newer, else a note naming `--update-dir` and docs/relay.md).
+- Phone Updates: OmpDeck card with one "Update & restart" (`install`) when the gateway has `updates_v2` (older gateways:
+  download then apply in sequence); "<v> installed — switching when idle" while `installed` is set; Relay card as above.

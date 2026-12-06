@@ -19,6 +19,7 @@ mod lane;
 mod model_route;
 mod mutate;
 mod notify;
+mod relay_update;
 mod remote;
 mod schedules;
 mod session_ops;
@@ -243,10 +244,22 @@ pub(crate) enum Fin {
 pub(crate) enum Sched {
     Usage(Result<UsageSnapshot, String>),
     AppDetected(InstallKind),
-    AppChecked(Result<Release, String>),
+    AppChecked {
+        app: Result<Release, String>,
+        relay: Option<relay_update::Checked>,
+    },
     AppDownloaded(Result<schedules::Staged, String>),
+    AppInstallDownloaded {
+        key: RequestKey,
+        result: Result<schedules::Staged, String>,
+    },
     /// The failure is the resulting phase (manual install needed, or failed).
     AppApplied(Result<Applied, super::protocol::UpdatePhase>),
+    RelayChecked(relay_update::Checked),
+    RelayRequested {
+        generation: u64,
+        result: Result<(), String>,
+    },
     OmpFound(Option<Omp>),
     OmpVersion(Result<String, String>),
     OmpChecked(Result<UpdateStatus, String>),

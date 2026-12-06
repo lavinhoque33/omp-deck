@@ -39,6 +39,10 @@ const PINNED: &[(&str, &str)] = &[
         "580ec7b03331355f8a16c690239ec5fd2213aea3099fe67dfc03f916f26af188",
     ),
     (
+        "api-updates.json",
+        "ab4cebb3b0409b68d1dd9e919a08f5a1121bdb4e1c51c09a9990a6e7d8d85a3e",
+    ),
+    (
         "api-v1.json",
         "461095267dd7e0ae605be1cc57c1b91bfd2d8e1cf7af9615b59578773e5c0197",
     ),

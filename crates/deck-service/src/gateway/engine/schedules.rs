@@ -15,6 +15,7 @@ use deck_core::usage::UsageSnapshot;
 
 use super::lane::{BackupLane, Cancelled};
 use super::mutate::Reporter;
+use super::relay_update::{Probe, RelayUpdates};
 use super::{Engine, Sched};
 use crate::gateway::GATEWAY_VERSION;
 use crate::gateway::protocol::{
@@ -34,7 +35,6 @@ const BACKUP_FIRST: Duration = Duration::from_secs(45);
 const PROJECT_FIRST: Duration = Duration::from_secs(2 * 60);
 
 /// A verified download: its private directory, the file and the release it holds.
-#[derive(Clone)]
 pub(crate) struct Staged {
     pub(crate) dir: PathBuf,
     pub(crate) file: PathBuf,
@@ -69,6 +69,7 @@ pub(super) struct Schedules {
     applied_version: Option<String>,
     downloading: bool,
     applying: bool,
+    pub(super) relay: RelayUpdates,
     // omp
     omp_version: Option<String>,
     omp_status: Option<Result<UpdateStatus, String>>,
@@ -111,6 +112,7 @@ impl Schedules {
             applied_version: None,
             downloading: false,
             applying: false,
+            relay: RelayUpdates::default(),
             omp_version: None,
             omp_status: None,
             omp_checked: None,
@@ -189,7 +191,21 @@ impl Schedules {
             checked_unix_ms: self.app_checked,
             phase: self.phase.clone(),
             applied_version: self.applied_version.clone(),
+            installing: self.applying,
+            relay: self.relay.view(self.release_version()),
         }
+    }
+
+    pub(super) fn release_version(&self) -> Option<&str> {
+        self.latest.as_ref().map(|release| release.version.as_str())
+    }
+
+    pub(super) fn install_kind(&self) -> Option<&InstallKind> {
+        self.install.as_ref()
+    }
+
+    pub(super) fn app_checking(&self) -> bool {
+        matches!(self.phase, UpdatePhase::Checking)
     }
 
     pub(super) fn omp_view(&self) -> OmpUpdateView {
@@ -325,15 +341,30 @@ impl Schedules {
         }
     }
 
+    fn stage_download(&mut self, staged: Staged) {
+        if let Some(old) = self.downloaded.replace(staged) {
+            let _ = std::fs::remove_dir_all(old.dir);
+        }
+    }
+
+    pub(super) fn install_plan(
+        &mut self,
+        staged: Staged,
+    ) -> Option<(InstallKind, PathBuf, PathBuf)> {
+        self.downloading = false;
+        self.stage_download(staged);
+        self.apply_plan()
+    }
+
     /// The install kind, the downloaded file and its directory; marks the update applying.
     pub(super) fn apply_plan(&mut self) -> Option<(InstallKind, PathBuf, PathBuf)> {
         if self.apply_refusal().is_some() {
             return None;
         }
         let kind = self.install.clone()?;
-        let Staged { dir, file, .. } = self.downloaded.clone()?;
+        let staged = self.downloaded.as_ref()?;
         self.applying = true;
-        Some((kind, file, dir))
+        Some((kind, staged.file.clone(), staged.dir.clone()))
     }
 }
 
@@ -367,6 +398,28 @@ fn parts_of(row: &deck_core::config::SyncRow) -> Parts {
 }
 
 impl Engine {
+    pub(super) fn start_app_check(&mut self) -> Option<Probe> {
+        self.sched.begin_app_check();
+        self.dirty.app = true;
+        self.mobile
+            .relay()
+            .map(|config| self.sched.relay.probe(config.url.clone()))
+    }
+
+    pub(super) fn spawn_app_check(&mut self) {
+        let probe = self.start_app_check();
+        self.spawn_worker("app-check", move || check_app(probe).into());
+    }
+
+    pub(super) fn reset_relay_update(&mut self) {
+        let url = self.mobile.relay().map(|relay| &relay.url);
+        if url.is_some() {
+            self.sched.next_app = self.sched.next_app.min(Instant::now() + CHECK_FIRST);
+        }
+        self.sched.relay.reset(url);
+        self.dirty.app = true;
+    }
+
     pub(super) fn backup_view(&self) -> BackupView {
         let s = &self.sched;
         let destination = self.cfg.backup_destination;
@@ -399,6 +452,7 @@ impl Engine {
     }
 
     pub(super) fn start_schedules(&mut self) {
+        self.reset_relay_update();
         self.spawn_worker("app-detect", || {
             selfupdate::sweep_leftovers();
             Sched::AppDetected(selfupdate::detect()).into()
@@ -452,6 +506,12 @@ impl Engine {
 
     pub(super) fn step_schedules(&mut self, now: Instant) {
         self.track_intervals(now);
+        if self.barrier.is_none()
+            && !self.stopping
+            && let Some(next) = self.step_relay_update(now)
+        {
+            self.wake_within(next.saturating_duration_since(now));
+        }
         // An on-demand owner about to exit and a draining one start nothing new.
         if !self.background_wanted() || self.barrier.is_some() || self.stopping {
             return;
@@ -475,18 +535,14 @@ impl Engine {
         }
         // App update check.
         if self.cfg.check_app_updates
-            && self.sched.updatable().is_ok()
-            && !matches!(self.sched.phase, UpdatePhase::Checking)
+            && (self.sched.updatable().is_ok() || self.mobile.relay().is_some())
+            && !self.sched.app_checking()
             && !self.sched.downloading
             && !self.sched.applying
         {
             if now >= self.sched.next_app {
                 self.sched.next_app = now + CHECK_EVERY;
-                self.sched.begin_app_check();
-                self.dirty.app = true;
-                self.spawn_worker("app-check", || {
-                    Sched::AppChecked(selfupdate::latest().map_err(|e| e.to_string())).into()
-                });
+                self.spawn_app_check();
             } else {
                 next.push(self.sched.next_app);
             }
@@ -700,21 +756,32 @@ impl Engine {
                 self.dirty.usage = true;
             }
             Sched::AppDetected(kind) => {
+                self.sched.asset = self
+                    .sched
+                    .release_version()
+                    .and_then(|version| selfupdate::asset_for(&kind, version));
                 self.sched.install = Some(kind);
                 self.dirty.app = true;
             }
-            Sched::AppChecked(r) => {
-                self.sched.finish_app_check(r);
+            Sched::AppChecked { app, relay } => {
+                self.sched.finish_app_check(app);
+                if let Some(relay) = relay {
+                    self.sched.relay.checked(relay, now);
+                }
                 self.dirty.app = true;
+            }
+            Sched::RelayChecked(result) => {
+                self.dirty.app |= self.sched.relay.checked(result, now);
+            }
+            Sched::RelayRequested { generation, result } => {
+                self.dirty.app |= self.sched.relay.finish_request(generation, result, now);
             }
             Sched::AppDownloaded(r) => {
                 let s = &mut self.sched;
                 s.downloading = false;
                 match r {
-                    Ok(d) => {
-                        if let Some(old) = s.downloaded.replace(d) {
-                            let _ = std::fs::remove_dir_all(old.dir);
-                        }
+                    Ok(staged) => {
+                        s.stage_download(staged);
                         s.phase = UpdatePhase::Idle;
                     }
                     Err(e) if e == selfupdate::UpdateError::Cancelled.to_string() => {
@@ -724,6 +791,7 @@ impl Engine {
                 }
                 self.dirty.app = true;
             }
+            Sched::AppInstallDownloaded { key, result } => self.continue_app_install(key, result),
             Sched::AppApplied(r) => {
                 let s = &mut self.sched;
                 s.applying = false;
@@ -731,8 +799,6 @@ impl Engine {
                     Ok(applied) => {
                         // The worker removed the installed download.
                         s.applied_version = s.downloaded.take().map(|staged| staged.version);
-                        s.latest = None;
-                        s.asset = None;
                         s.phase = UpdatePhase::Applied(applied);
                         // The installed version takes over once nothing runs any more; the grace
                         // lets every client see the outcome first (a desktop restarts into it).
@@ -864,6 +930,13 @@ impl Engine {
     fn release_auto_lane(&mut self) {
         self.backup_lane.release(None);
         self.dirty.backup = true;
+    }
+}
+
+pub(super) fn check_app(probe: Option<Probe>) -> Sched {
+    Sched::AppChecked {
+        app: selfupdate::latest().map_err(|e| e.to_string()),
+        relay: probe.map(Probe::check),
     }
 }
 

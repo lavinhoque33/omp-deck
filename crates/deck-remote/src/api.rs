@@ -189,6 +189,8 @@ pub const FEATURE_FORM_CARDS: &str = "form_cards";
 pub const FEATURE_PROGRESS: &str = "progress";
 /// Tree paging around the active leaf and structured `navigate` outcomes.
 pub const FEATURE_TREE_NAV: &str = "tree_nav";
+/// One-step OmpDeck installs and relay updates.
+pub const FEATURE_UPDATES_V2: &str = "updates_v2";
 /// Fields of a [`UiFormView`] at most.
 pub const MAX_FORM_FIELDS: usize = 40;
 /// Cards of a [`UiFormView`] at most.
@@ -952,18 +954,20 @@ impl UpdateKind {
     pub const NAMES: &'static [&'static str] = &["omp", "plugins", "stable", "canary"];
 }
 
-/// [`Op::AppUpdate`]: OmpDeck's own update. `apply` is refused for installs that need the
-/// desktop (package installs, [`AppUpdateView::apply_allowed`]).
+/// [`Op::AppUpdate`]: OmpDeck's own update. `apply` and `install` are refused for installs
+/// that need the desktop (package installs, [`AppUpdateView::apply_allowed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppUpdateStep {
     Download,
     Apply,
+    /// Download, verify and apply in one job ([`FEATURE_UPDATES_V2`]).
+    Install,
 }
 
 impl AppUpdateStep {
     /// Every value.
-    pub const NAMES: &'static [&'static str] = &["download", "apply"];
+    pub const NAMES: &'static [&'static str] = &["download", "apply", "install"];
 }
 
 /// Which parts of a project are synced or restored.
@@ -1444,6 +1448,8 @@ pub enum Op {
     AppUpdate {
         step: AppUpdateStep,
     },
+    /// Ask the configured relay's host updater to install the latest release ([`FEATURE_UPDATES_V2`]).
+    RelayUpdate {},
     /// Sets up or signs in to the active destination on the desktop (Google sign-in in the
     /// desktop browser); refused `needs desktop` without a desktop session and for a backup
     /// server, which is set up in the desktop app.
@@ -1586,6 +1592,7 @@ impl Op {
         "omp_reset",
         "update_run",
         "app_update",
+        "relay_update",
         "backup_connect",
         "backup_delete",
         "backup_restore_prepare",
@@ -1678,6 +1685,7 @@ impl Op {
             Op::OmpReset { .. } => "omp_reset",
             Op::UpdateRun { .. } => "update_run",
             Op::AppUpdate { .. } => "app_update",
+            Op::RelayUpdate {} => "relay_update",
             Op::BackupConnect {} => "backup_connect",
             Op::BackupDelete { .. } => "backup_delete",
             Op::BackupRestorePrepare { .. } => "backup_restore_prepare",
@@ -1776,6 +1784,7 @@ impl Op {
             | Op::OmpReset { .. }
             | Op::UpdateRun { .. }
             | Op::AppUpdate { .. }
+            | Op::RelayUpdate {}
             | Op::BackupConnect {}
             | Op::BackupDelete { .. }
             | Op::BackupRestorePrepare { .. }
@@ -2075,6 +2084,8 @@ pub enum FeedValue {
     Updates {
         omp: OmpUpdateView,
         app: AppUpdateView,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<Box<RelayUpdateView>>,
     },
     /// This device as the gateway sees it.
     Device {
@@ -3238,7 +3249,7 @@ pub enum UpdatePhase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppUpdateView {
     pub install: InstallKind,
-    /// [`AppUpdateStep::Apply`] is allowed from a device (in-place installs).
+    /// Applying the update is allowed from a device (in-place installs).
     pub apply_allowed: bool,
     pub current: String,
     /// A newer release.
@@ -3247,6 +3258,32 @@ pub struct AppUpdateView {
     pub asset: Option<String>,
     pub checked_unix_ms: Option<u64>,
     pub phase: UpdatePhase,
+    /// Installed on disk, but the running gateway has not handed over to it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<String>,
+}
+
+/// Relay update progress reported by its host updater.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RelayUpdateState {
+    Idle {},
+    Requested {},
+    Running {},
+    Done {},
+    Failed { message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayUpdateView {
+    pub version: Option<String>,
+    /// The latest known release, only when it is newer than `version`.
+    pub latest: Option<String>,
+    pub remote_update: bool,
+    pub state: RelayUpdateState,
+    pub installed: Option<String>,
+    pub checked_unix_ms: Option<u64>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1156,7 +1156,9 @@ pub fn updates(phase: UpdatePhase) -> FeedValue {
             asset: Some(s("omp-deck-linux-x86_64.tar.gz")),
             checked_unix_ms: Some(AT),
             phase,
+            installed: None,
         },
+        relay: None,
     }
 }
 
@@ -1336,13 +1338,14 @@ fn feeds() -> Vec<(&'static str, Event)> {
         truncated: false,
     };
     let app = |install: InstallKind, phase: UpdatePhase| match updates(phase) {
-        FeedValue::Updates { omp, app } => FeedValue::Updates {
+        FeedValue::Updates { omp, app, relay } => FeedValue::Updates {
             omp,
             app: AppUpdateView {
                 install,
                 apply_allowed: false,
                 ..app
             },
+            relay,
         },
         other => other,
     };

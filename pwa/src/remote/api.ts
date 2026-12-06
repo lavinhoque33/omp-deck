@@ -67,6 +67,8 @@ export const FEATURE_FORM_CARDS = 'form_cards';
 export const FEATURE_PROGRESS = 'progress';
 /** Tree paging around the active leaf and structured `navigate` outcomes. */
 export const FEATURE_TREE_NAV = 'tree_nav';
+/** One-step OmpDeck installs and relay updates. */
+export const FEATURE_UPDATES_V2 = 'updates_v2';
 /** `moved.editor_text` is cut by the gateway to at most this many bytes at a character boundary. */
 export const MAX_MOVED_TEXT = 64 * 1024;
 /**
@@ -178,7 +180,7 @@ export type TreeFilter = 'conversation' | 'default' | 'all' | 'labeled';
 export type Split = 'none' | 'right' | 'down';
 export type ContinueWhere = 'worktree' | 'main' | 'switch_back';
 export type UpdateKind = 'omp' | 'plugins' | 'stable' | 'canary';
-export type AppUpdateStep = 'download' | 'apply';
+export type AppUpdateStep = 'download' | 'apply' | 'install';
 export type ConflictResolution = 'keep' | 'overwrite' | 'both';
 
 /** One `review` comment: lines `start..=end` of a repo-relative changed file. */
@@ -358,6 +360,7 @@ export type Op =
   | { op: 'omp_reset'; key: string }
   | { op: 'update_run'; kind: UpdateKind }
   | { op: 'app_update'; step: AppUpdateStep }
+  | { op: 'relay_update' }
   | { op: 'backup_connect' }
   | { op: 'backup_delete'; ids: string[] }
   | { op: 'backup_restore_prepare'; id: string }
@@ -459,6 +462,7 @@ const OP_CLASS: { readonly [K in OpName]: Class } = {
   omp_reset: 'manage',
   update_run: 'manage',
   app_update: 'manage',
+  relay_update: 'manage',
   backup_connect: 'manage',
   backup_delete: 'manage',
   backup_restore_prepare: 'manage',
@@ -1046,7 +1050,7 @@ export type FeedValue =
       error: string | null;
     }
   | { feed: 'sync'; rows: SyncRowView[]; interval: SyncInterval; busy: string | null; truncated: boolean }
-  | { feed: 'updates'; omp: OmpUpdateView; app: AppUpdateView }
+  | { feed: 'updates'; omp: OmpUpdateView; app: AppUpdateView; relay?: RelayUpdateView }
   | {
       feed: 'device';
       name: string;
@@ -1255,6 +1259,24 @@ export interface AppUpdateView {
   asset: string | null;
   checked_unix_ms: number | null;
   phase: UpdatePhase;
+  installed?: string;
+}
+
+export type RelayUpdateState =
+  | { state: 'idle' }
+  | { state: 'requested' }
+  | { state: 'running' }
+  | { state: 'done' }
+  | { state: 'failed'; message: string };
+
+export interface RelayUpdateView {
+  version: string | null;
+  latest: string | null;
+  remote_update: boolean;
+  state: RelayUpdateState;
+  installed: string | null;
+  checked_unix_ms: number | null;
+  error: string | null;
 }
 
 export interface PushStateView {
@@ -2038,6 +2060,22 @@ const appUpdateView = struct<AppUpdateView>({
     needs_manual: {},
     failed: { message: str },
   }),
+  installed: optional(str),
+});
+const relayUpdateView = struct<RelayUpdateView>({
+  version: nullable(str),
+  latest: nullable(str),
+  remote_update: bool,
+  state: tagged<RelayUpdateState, 'state'>('state', {
+    idle: {},
+    requested: {},
+    running: {},
+    done: {},
+    failed: { message: str },
+  }),
+  installed: nullable(str),
+  checked_unix_ms: nullable(u64),
+  error: nullable(str),
 });
 const pushStateView = struct<PushStateView>({ subscribed: bool, prefs: pushPrefs, since_unix_ms: nullable(u64), android_config: optional(str) });
 const gatewayMode = oneOf<GatewayMode>(['off', 'while_open', 'background']);
@@ -2328,7 +2366,7 @@ const feedValue = tagged<FeedValue, 'feed'>('feed', {
     error: nullable(str),
   },
   sync: { rows: list(syncRowView), interval: syncInterval, busy: nullable(str), truncated: bool },
-  updates: { omp: ompUpdateView, app: appUpdateView },
+  updates: { omp: ompUpdateView, app: appUpdateView, relay: optional(relayUpdateView) },
   device: { name: str, permissions, push: pushStateView, gateway_version: str, mode: gatewayMode },
 });
 
@@ -2592,7 +2630,8 @@ const opV = tagged<Op, 'op'>('op', {
   omp_set: { key: str, value: jsonValue },
   omp_reset: { key: str },
   update_run: { kind: oneOf<UpdateKind>(['omp', 'plugins', 'stable', 'canary']) },
-  app_update: { step: oneOf<AppUpdateStep>(['download', 'apply']) },
+  app_update: { step: oneOf<AppUpdateStep>(['download', 'apply', 'install']) },
+  relay_update: {},
   backup_connect: {},
   backup_delete: { ids: files },
   backup_restore_prepare: { id: str },
