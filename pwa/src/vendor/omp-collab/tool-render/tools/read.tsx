@@ -1,4 +1,5 @@
 // Vendored from oh-my-pi packages/collab-web/src/tool-render/tools/read.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
+// Local change: plain-text and markdown reads soft-wrap (`ResultText` default) instead of scrolling sideways.
 /** `read` — file/URL/archive reads: path + selector summary, highlighted content, image thumbnails. */
 import type { ReactNode } from "react";
 import { Badge, Badges, Kv, KvGrid, PathText, ResultImages, ResultText } from "../parts";
@@ -96,7 +97,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 			)}
 			<Badges items={[conflictBadge, elidedBadge, truncatedBadge]} />
 			<ResultImages result={result} />
-			<ResultText result={result} maxLines={12} lang={languageFromPath(path)} variant="code" />
+			<ResultText result={result} maxLines={12} lang={languageFromPath(path)} />
 		</>
 	);
 }

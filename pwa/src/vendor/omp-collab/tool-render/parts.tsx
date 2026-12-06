@@ -1,4 +1,5 @@
 // Vendored from oh-my-pi packages/collab-web/src/tool-render/parts.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
+// Local change: `ResultText` soft-wraps markdown results (`isProseLang`) instead of scrolling them sideways.
 /**
  * Shared UI primitives for tool renderers. Every renderer composes these
  * instead of inventing new CSS — see tool-render.css for the `tv-` classes.
@@ -6,7 +7,7 @@
 import type { ReactNode } from "react";
 import { useMemo, useState } from "react";
 import type { ToolRenderHost, ToolResultImage, ToolResultLike } from "./types";
-import { getHljs, replaceTabs, resultImagesOf, resultTextOf, shortenPath, stripAnsi } from "./util";
+import { getHljs, isProseLang, replaceTabs, resultImagesOf, resultTextOf, shortenPath, stripAnsi } from "./util";
 
 export type Tone = "accent" | "ok" | "err" | "warn";
 
@@ -173,7 +174,7 @@ export function ResultText({
 			maxLines={maxLines}
 			lang={result?.isError ? null : lang}
 			error={result?.isError === true}
-			variant={variant ?? (lang ? "code" : "plain")}
+			variant={variant ?? (isProseLang(lang) ? "plain" : "code")}
 			title={title}
 		/>
 	);

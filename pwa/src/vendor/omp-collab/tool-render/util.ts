@@ -1,4 +1,5 @@
 // Vendored from oh-my-pi packages/collab-web/src/tool-render/util.ts @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
+// Local change: `isProseLang` (plain text and markdown soft-wrap instead of scrolling sideways).
 /**
  * Pure helpers shared by tool renderers. Host-agnostic; no DOM beyond
  * `globalThis` feature probes, no host package imports.
@@ -143,6 +144,11 @@ export function languageFromPath(filePath: string): string | null {
 	if (/^dockerfile$/i.test(base)) return "dockerfile";
 	const ext = base.split(".").pop()?.toLowerCase() ?? "";
 	return EXT_TO_LANG[ext] ?? null;
+}
+
+/** Plain text (no highlight language) and markdown are prose: shown soft-wrapped, never scrolling sideways. */
+export function isProseLang(lang: string | null | undefined): boolean {
+	return !lang || lang === "markdown";
 }
 
 /** Joined text blocks of a tool result ("" when absent). */

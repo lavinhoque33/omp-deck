@@ -1,9 +1,11 @@
 // Vendored from oh-my-pi packages/collab-web/src/tool-render/tools/write.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
+// Local change: internal-URL targets (`agent://id?progress`, `out://`, `local://…`) render as their recipient
+// plus soft-wrapped text; plain text and markdown files soft-wrap too, only code scrolls inside its block.
 /** `write` — file create/overwrite: content preview plus write confirmation. */
 import type { ReactNode } from "react";
-import { Badge, Badges, CodeBlock, InvalidArg, Note, Output, PathText, ResultText } from "../parts";
+import { Badge, Badges, InvalidArg, Note, Output, PathText, ResultText } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
-import { detailsRecord, isRecord, languageFromPath, str } from "../util";
+import { detailsRecord, isProseLang, isRecord, languageFromPath, normalizeWs, str, truncate } from "../util";
 
 /** Subset of the write tool's `details` payload the web renderer surfaces. */
 interface WriteDiagnostics {
@@ -25,19 +27,71 @@ function diagnosticsOf(details: Record<string, unknown> | null): WriteDiagnostic
 	return { server: str(d.server) ?? undefined, messages, summary, errored: d.errored === true };
 }
 
+/** Where a write goes: a file on disk, or an omp internal URL (`scheme://rest?flags`). */
+interface Target {
+	/** Path or URL without its query. */
+	path: string;
+	/** Lowercased URL scheme; null for a plain file path. */
+	scheme: string | null;
+	/** Query parameters as written (`progress`, `k=v`). */
+	flags: string[];
+	/** Recipient of a message write (`agent://<id>`, `out://`); null when the target stores content. */
+	recipient: string | null;
+	/** highlight.js language of the stored content. */
+	lang: string | null;
+}
+
+const URL_RE = /^([a-z][a-z0-9+.-]*):\/\/([^?#]*)(?:\?([^#]*))?/i;
+
+function targetOf(path: string): Target {
+	const m = URL_RE.exec(path);
+	if (!m) return { path, scheme: null, flags: [], recipient: null, lang: languageFromPath(path) };
+	const scheme = m[1]!.toLowerCase();
+	const rest = m[2]!;
+	let recipient: string | null = null;
+	if (scheme === "agent") recipient = rest || "agent";
+	else if (scheme === "out") recipient = "user";
+	return {
+		path: `${scheme}://${rest}`,
+		scheme,
+		flags: m[3] ? m[3].split("&").filter(flag => flag !== "") : [],
+		recipient,
+		lang: recipient === null ? languageFromPath(rest) : null,
+	};
+}
+
 function Summary({ args }: ToolRenderProps): ReactNode {
 	const path = str(args.file_path ?? args.path);
 	const content = str(args.content);
+	if (path === null) return <InvalidArg what="path" />;
+	const target = targetOf(path);
 	const lines = content ? content.split("\n").length : 0;
 	return (
 		<>
-			{path === null ? <InvalidArg what="path" /> : <PathText path={path} />}
-			{lines > 1 && (
-				<>
-					{" "}
-					<Badge>{lines} lines</Badge>
-				</>
+			{target.recipient !== null ? (
+				<Badge tone="accent">→ {target.recipient}</Badge>
+			) : (
+				<PathText path={target.path} />
 			)}
+			{target.flags.map(flag => (
+				<span key={flag}>
+					{" "}
+					<Badge>{flag}</Badge>
+				</span>
+			))}
+			{target.recipient !== null
+				? content && (
+						<>
+							{" "}
+							<span className="tv-muted">{truncate(normalizeWs(content), 96)}</span>
+						</>
+					)
+				: lines > 1 && (
+						<>
+							{" "}
+							<Badge>{lines} lines</Badge>
+						</>
+					)}
 		</>
 	);
 }
@@ -45,12 +99,16 @@ function Summary({ args }: ToolRenderProps): ReactNode {
 function Body({ args, result }: ToolRenderProps): ReactNode {
 	const path = str(args.file_path ?? args.path);
 	const content = str(args.content);
+	const target = path === null ? null : targetOf(path);
 	const details = detailsRecord(result);
 	const diagnostics = diagnosticsOf(details);
+	const lang = target?.lang ?? null;
 	return (
 		<>
 			<Badges
 				items={[
+					target?.recipient != null && `to ${target.recipient}`,
+					...(target?.flags ?? []),
 					details?.madeExecutable === true && <Badge tone="ok">made executable</Badge>,
 					diagnostics?.summary && (
 						<Badge tone={diagnostics.errored ? "err" : "warn"}>
@@ -64,8 +122,12 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 				<Note tone="err">
 					<InvalidArg what="content" /> — expected string
 				</Note>
+			) : target?.recipient != null ? (
+				content && <Output text={content} maxLines={24} title="message" />
 			) : (
-				content && <CodeBlock code={content} lang={path ? languageFromPath(path) : null} maxLines={12} />
+				content && (
+					<Output text={content} lang={lang} variant={isProseLang(lang) ? "plain" : "code"} maxLines={12} />
+				)
 			)}
 			<ResultText result={result} maxLines={4} />
 			{diagnostics && diagnostics.messages.length > 0 && (
