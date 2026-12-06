@@ -902,8 +902,20 @@ textarea.input {
   overflow-wrap: anywhere;
   min-width: 0;
 }
-.notice-irc-text {
-  white-space: pre-wrap;
+/* Agent messages are amber-outlined, like the desktop's IRC cards. */
+.notice-card.irc {
+  border-color: var(--warn-border);
+}
+/* A block (not the chip's flex box) so a long sender name ends in an ellipsis. */
+.irc-route {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.irc-note {
+  margin-top: 6px;
 }
 .notice.error {
   color: var(--danger-text);

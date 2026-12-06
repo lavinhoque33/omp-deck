@@ -12,7 +12,7 @@ import { highlightReady, loadHighlight, onHighlightReady } from '../highlight.ts
 import type { TranscriptEntry } from '../transcript/adapter.ts';
 import { age, tokens } from '../ui/format.ts';
 import { type ImageSource, ImageStrip } from './conversation/Images.tsx';
-import { NoticeCard } from './conversation/Notice.tsx';
+import { IrcCard, NoticeCard } from './conversation/Notice.tsx';
 
 /** Bumps once highlight.js is installed so code blocks render again, highlighted. */
 function useHighlightEpoch(): number {
@@ -137,16 +137,7 @@ const Entry = memo(function Entry({
     case 'notice':
       return <NoticeCard kind={entry.noticeKind} text={entry.text} />;
     case 'irc':
-      return (
-        <div className="notice">
-          <span className="chip accent">
-            {entry.from ?? 'agent'}
-            {entry.agent !== null ? ` → ${entry.agent}` : ''}
-          </span>{' '}
-          <span className="notice-irc-text">{entry.text}</span>
-          {entry.note !== null && <div className="muted small">{entry.note}</div>}
-        </div>
-      );
+      return <IrcCard from={entry.from} agent={entry.agent} text={entry.text} note={entry.note} />;
     case 'compaction':
       return (
         <details className="notice">
