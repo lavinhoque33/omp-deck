@@ -9,6 +9,7 @@ pub mod rooms;
 mod server;
 mod tls;
 mod transport;
+mod update;
 mod web;
 
 use std::path::PathBuf;

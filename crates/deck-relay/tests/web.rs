@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -171,6 +172,240 @@ impl Conn {
             Err(_) => panic!("socket still open after {WAIT:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn relay_status_and_update_when_disabled() {
+    let relay = Relay::start(None, |_| {}).await;
+    let response = relay.get("/status").await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+    assert_eq!(response.header("content-type"), Some("application/json"));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+        serde_json::json!({"version":env!("CARGO_PKG_VERSION"), "remote_update":false, "update":null})
+    );
+    let response = relay.conn().await.request("POST", "/update", &[]).await;
+    assert_eq!(response.status, 403);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+        serde_json::json!({"error":"remote update is off on this relay"})
+    );
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn relay_status_reports_valid_host_state_and_pending_requests_only() {
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Relay::start(None, |config| config.update_dir = Some(dir.path().into())).await;
+    let status = || async {
+        let response = relay.get("/status").await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("cache-control"), Some("no-store"));
+        let value = serde_json::from_slice::<Value>(&response.body).unwrap();
+        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(value["remote_update"], true);
+        value["update"].clone()
+    };
+    assert_eq!(status().await, Value::Null);
+
+    let file = dir.path().join("status.json");
+    let done =
+        json!({"state":"done", "version":"1.2.3", "message":"already up to date", "at_unix_ms":42});
+    std::fs::write(&file, done.to_string()).unwrap();
+    assert_eq!(status().await, done);
+    for invalid in [
+        "not json".to_owned(),
+        json!({"state":"mystery", "at_unix_ms":42}).to_string(),
+        json!({"state":"done", "at_unix_ms":-42}).to_string(),
+        json!({"state":"done", "at_unix_ms":42, "version":"a".repeat(1024)}).to_string(),
+        json!({"state":"failed", "at_unix_ms":42, "message":"a".repeat(1024)}).to_string(),
+        format!("{done}{}", " ".repeat(8192)),
+    ] {
+        std::fs::write(&file, invalid).unwrap();
+        assert_eq!(status().await, Value::Null);
+    }
+
+    let request = dir.path().join("request.json");
+    std::fs::write(&request, br#"{"requested_at_unix_ms":71}"#).unwrap();
+    let requested = json!({"state":"requested", "version":null, "message":null, "at_unix_ms":71});
+    assert_eq!(
+        status().await,
+        requested,
+        "an invalid status does not mask the request"
+    );
+    std::fs::write(&file, done.to_string()).unwrap();
+    assert_eq!(
+        status().await,
+        requested,
+        "the prior result does not mask the request"
+    );
+
+    let running = json!({"state":"running", "version":null, "message":null, "at_unix_ms":77});
+    std::fs::write(&file, running.to_string()).unwrap();
+    assert_eq!(
+        status().await,
+        running,
+        "the updater holds the request while running"
+    );
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn relay_update_requires_the_room_secret_and_queues_at_most_one_request() {
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Relay::start(None, |config| config.update_dir = Some(dir.path().into())).await;
+    let mut client = relay.conn().await;
+    let response = client.request("POST", "/update", &[]).await;
+    assert_eq!(response.status, 401);
+    let mut wrong = relay.key.clone();
+    wrong.secret[0] ^= 1;
+    let bad = format!("Bearer {}", wrong.encode());
+    let response = client
+        .request("POST", "/update", &[("Authorization", &bad)])
+        .await;
+    assert_eq!(response.status, 401);
+    let request = dir.path().join("request.json");
+    assert!(!request.exists());
+
+    let auth = format!("Bearer {}", relay.key.encode());
+    let headers = [("Authorization", auth.as_str())];
+    let response = client.request("POST", "/update", &headers).await;
+    assert_eq!(response.status, 202);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response.body).unwrap(),
+        json!({"state":"requested"})
+    );
+    let contents = std::fs::read(&request).unwrap();
+    let document = serde_json::from_slice::<Value>(&contents).unwrap();
+    assert_eq!(
+        document,
+        json!({
+            "room": deck_remote::relay::room_id(&relay.key.room),
+            "current": env!("CARGO_PKG_VERSION"),
+            "requested_at_unix_ms": document["requested_at_unix_ms"].as_u64().unwrap()
+        })
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            request.metadata().unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+    assert_eq!(
+        client.request("POST", "/update", &headers).await.status,
+        202
+    );
+    assert_eq!(std::fs::read(&request).unwrap(), contents);
+    assert_eq!(
+        client
+            .request("POST", "/update", &[("Authorization", &bad)])
+            .await
+            .status,
+        401
+    );
+
+    std::fs::remove_file(&request).unwrap();
+    assert_eq!(
+        client.request("POST", "/update", &headers).await.status,
+        429
+    );
+    assert!(!request.exists());
+    drop(client);
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn relay_update_cooldown_survives_host_updater_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || Relay::start(None, |config| config.update_dir = Some(dir.path().into()));
+    let request = |relay: &Relay| format!("Bearer {}", relay.key.encode());
+
+    let old = start().await;
+    let response = old
+        .conn()
+        .await
+        .request("POST", "/update", &[("Authorization", &request(&old))])
+        .await;
+    assert_eq!(response.status, 202);
+    old.stop().await;
+
+    let new = start().await;
+    // The host updater consumes the request after the new relay has started.
+    std::fs::rename(
+        dir.path().join("request.json"),
+        dir.path().join(".last-request.json"),
+    )
+    .unwrap();
+    let response = new
+        .conn()
+        .await
+        .request("POST", "/update", &[("Authorization", &request(&new))])
+        .await;
+    assert_eq!(response.status, 429);
+
+    // An old record must not permanently block updates on a restarted relay.
+    std::fs::write(
+        dir.path().join(".last-request.json"),
+        br#"{"requested_at_unix_ms":1}"#,
+    )
+    .unwrap();
+    let response = new
+        .conn()
+        .await
+        .request("POST", "/update", &[("Authorization", &request(&new))])
+        .await;
+    assert_eq!(response.status, 202);
+    new.stop().await;
+}
+
+#[tokio::test]
+async fn relay_update_routes_share_the_forwarded_ip_limit_with_websockets() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Relay::start(None, |config| {
+        config.update_dir = Some(dir.path().into());
+        config.trust_forwarded_for = true;
+        config.max_connections_per_ip = 1;
+    })
+    .await;
+
+    let mut ws_request = format!("ws://{}{GATEWAY_PATH}", relay.addr)
+        .into_client_request()
+        .unwrap();
+    ws_request
+        .headers_mut()
+        .insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(ws_request).await.unwrap();
+
+    let mut client = relay.conn().await;
+    let auth = format!("Bearer {}", relay.key.encode());
+    let same = ("x-forwarded-for", "198.51.100.1, 203.0.113.9");
+    let response = client.request("GET", "/status", &[same]).await;
+    assert_eq!(response.status, 429);
+    let response = client
+        .request("POST", "/update", &[("Authorization", &auth), same])
+        .await;
+    assert_eq!(response.status, 429);
+    let response = client
+        .request(
+            "POST",
+            "/update",
+            &[
+                ("Authorization", &auth),
+                ("x-forwarded-for", "203.0.113.10"),
+            ],
+        )
+        .await;
+    assert_eq!(response.status, 202);
+    drop(ws);
+    drop(client);
+    relay.stop().await;
 }
 
 fn assert_security_headers(r: &Resp) {

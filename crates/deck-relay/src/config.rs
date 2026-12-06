@@ -52,8 +52,8 @@ pub struct Config {
     pub ping_interval: Duration,
     /// A connection with no inbound traffic (pongs included) for this long is closed.
     pub idle_timeout: Duration,
-    /// `rooms.json` is re-read this often, and on a gateway hello for a room it does not list (at
-    /// most once per second).
+    /// `rooms.json` is re-read this often, and when a gateway hello or update request names an
+    /// unknown room (at most once per second).
     pub rooms_reload_interval: Duration,
     /// Time a closing connection gets to flush its queue and close frame and to answer it.
     pub close_timeout: Duration,
@@ -74,6 +74,8 @@ pub struct Config {
     pub max_requests_per_connection: u32,
     /// The phone app's files (`--web-dir`), read into memory at startup; `None` serves no app.
     pub web_dir: Option<PathBuf>,
+    /// Directory shared with the host updater (`--update-dir`); `None` disables remote updates.
+    pub update_dir: Option<PathBuf>,
     pub max_devices_per_room: usize,
     /// Device admissions per room (each queues an `Open`, and later a `Closed`, on the gateway):
     /// over this rate, device hellos get `RATE_LIMITED` before anything is queued.
@@ -84,7 +86,7 @@ pub struct Config {
     /// Concurrent device connections per admission token (overlap while a device reconnects).
     pub max_connections_per_token: usize,
     /// Per client address (IPv6: per /64): the socket peer, checked at accept; for a trusted
-    /// proxy's connections the forwarded address, checked at the WebSocket upgrade.
+    /// proxy's connections the forwarded address, checked on upgrades and update requests.
     pub max_connections_per_ip: usize,
     /// Open TCP connections in total, checked at accept: WebSockets and sockets still in the TLS
     /// handshake or HTTP request alike.
@@ -122,6 +124,7 @@ impl Config {
             write_stall_timeout: Duration::from_secs(30),
             max_requests_per_connection: 100,
             web_dir: None,
+            update_dir: None,
             max_devices_per_room: 16,
             device_admissions: AdmissionRate::DEVICE,
             token_admissions: AdmissionRate::TOKEN,

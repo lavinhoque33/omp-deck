@@ -13,12 +13,12 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse as _, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use deck_remote::relay::{
     self, DEVICE_PATH, FromRelay, GATEWAY_PATH, HEALTH_PATH, HELLO_OK, Hash, Hello, PeerId, Room,
-    Secret, ToRelay, Token, close,
+    RoomKey, Secret, ToRelay, Token, close,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -31,15 +31,20 @@ use crate::config::{GATEWAY_DATA_SHARE, TOKEN_DATA_SHARE, canonical};
 use crate::conn::{Busy, Charge, Conn, Next, RateLimiter};
 use crate::tls::TlsListener;
 use crate::transport::{HttpLimits, Limits, PeerAddr, Plain, Slot, track};
+use crate::update;
 use crate::web::WebApp;
 use crate::{Config, RelayError, rooms};
 
-/// Gateway hellos for rooms the relay does not know reload `rooms.json` at most this often.
+/// Gateway hellos and update requests for unknown rooms reload `rooms.json` at most this often.
 const HELLO_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Runs the relay on `listener` until `shutdown` resolves, then closes every WebSocket with
 /// `GOING_AWAY` and returns within [`Config::shutdown_timeout`].
-pub async fn serve<F>(config: Config, listener: TcpListener, shutdown: F) -> Result<(), RelayError>
+pub async fn serve<F>(
+    mut config: Config,
+    listener: TcpListener,
+    shutdown: F,
+) -> Result<(), RelayError>
 where
     F: Future<Output = ()> + Send,
 {
@@ -47,6 +52,11 @@ where
     let tls = config.tls.clone();
     let handshake_timeout = config.tls_handshake_timeout;
     let http = HttpLimits::of(&config);
+    let updater = config
+        .update_dir
+        .take()
+        .map(update::Updater::new)
+        .transpose()?;
     let web = match &config.web_dir {
         Some(dir) => {
             let web = WebApp::load(dir, tls.is_some())?;
@@ -63,12 +73,14 @@ where
             None
         }
     };
-    let relay = Arc::new(Relay::new(config));
+    let relay = Arc::new(Relay::new(config, updater));
     let limits = relay.limits.clone();
     let mut router = Router::new()
         .route(GATEWAY_PATH, get(gateway_ws))
         .route(DEVICE_PATH, get(device_ws))
-        .route(HEALTH_PATH, get(|| async { "ok" }));
+        .route(HEALTH_PATH, get(|| async { "ok" }))
+        .route("/status", get(relay_status))
+        .route("/update", post(request_update));
     if let Some(web) = web {
         router = router.fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
             let web = web.clone();
@@ -182,6 +194,7 @@ struct Relay {
     /// Serializes `rooms.json` reloads; holds when the last one started (hello-triggered reloads
     /// are debounced to [`HELLO_RELOAD_INTERVAL`]).
     reload_gate: tokio::sync::Mutex<Option<Instant>>,
+    updater: Option<Arc<update::Updater>>,
 }
 
 struct Device {
@@ -300,7 +313,7 @@ impl LiveRoom {
 }
 
 impl Relay {
-    fn new(config: Config) -> Relay {
+    fn new(config: Config, updater: Option<Arc<update::Updater>>) -> Relay {
         let rooms = match rooms::read_table(&config.state_dir) {
             Ok(t) => t,
             Err(e) => {
@@ -319,6 +332,7 @@ impl Relay {
             shutting_down: AtomicBool::new(false),
             idle: Notify::new(),
             reload_gate: tokio::sync::Mutex::new(None),
+            updater,
         }
     }
 
@@ -334,9 +348,9 @@ impl Relay {
         self.reload_locked(&mut last).await;
     }
 
-    /// Before admitting a gateway for `room`: reloads `rooms.json` if `room` is not enrolled as
-    /// far as the relay knows, at most once per [`HELLO_RELOAD_INTERVAL`]. Hellos that arrive
-    /// while a reload waits share it, so a burst of unknown rooms costs one read per interval.
+    /// Before authenticating `room`: reloads `rooms.json` if `room` is not enrolled as far as
+    /// the relay knows, at most once per [`HELLO_RELOAD_INTERVAL`]. Requests that arrive while
+    /// a reload waits share it, so a burst of unknown rooms costs one read per interval.
     async fn refresh_for(&self, room: &Room) {
         if lock(&self.rooms).contains_key(room) {
             return;
@@ -396,8 +410,7 @@ impl Relay {
         epoch: u64,
     ) -> Result<(), u16> {
         let rooms = lock(&self.rooms);
-        let stored = rooms.get(&room).ok_or(close::UNAUTHORIZED)?;
-        if !bool::from(relay::hash(secret).ct_eq(stored)) {
+        if !room_authenticated(&rooms, &room, secret) {
             return Err(close::UNAUTHORIZED);
         }
         let mut live = lock(&self.live);
@@ -632,6 +645,87 @@ impl Relay {
     }
 }
 
+fn room_authenticated(rooms: &HashMap<Room, Hash>, room: &Room, secret: &Secret) -> bool {
+    rooms
+        .get(room)
+        .is_some_and(|stored| bool::from(relay::hash(secret).ct_eq(stored)))
+}
+
+async fn relay_status(
+    State(relay): State<Arc<Relay>>,
+    ConnectInfo(peer): ConnectInfo<PeerAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let status = if let Some(updater) = &relay.updater {
+        let Some(_slot) = update_client_slot(&relay, &peer, &headers) else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        let updater = updater.clone();
+        match tokio::task::spawn_blocking(move || updater.read()).await {
+            Ok(status) => status,
+            Err(err) => {
+                log::error!("reading relay update status: {err}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+    } else {
+        None
+    };
+    update::status_response(relay.updater.is_some(), status)
+}
+
+async fn request_update(
+    State(relay): State<Arc<Relay>>,
+    ConnectInfo(peer): ConnectInfo<PeerAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(updater) = &relay.updater else {
+        return update::disabled();
+    };
+    let Some(_slot) = update_client_slot(&relay, &peer, &headers) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let unauthorized = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response()
+    };
+    let Some(key) = bearer_room_key(&headers) else {
+        return unauthorized();
+    };
+    relay.refresh_for(&key.room).await;
+    if !room_authenticated(&lock(&relay.rooms), &key.room, &key.secret) {
+        return unauthorized();
+    }
+    let updater = updater.clone();
+    match tokio::task::spawn_blocking(move || updater.request(&key.room)).await {
+        Ok(response) => response,
+        Err(err) => {
+            log::error!("recording relay update request: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+fn bearer_room_key(headers: &HeaderMap) -> Option<RoomKey> {
+    let (scheme, key) = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    RoomKey::parse(key).ok()
+}
+
+fn update_client_slot(relay: &Relay, peer: &PeerAddr, headers: &HeaderMap) -> Option<Option<Slot>> {
+    let ip = client_ip(&relay.config, peer.addr, headers);
+    relay.limits.proxied_client(peer.addr.ip(), ip)
+}
+
 /// The address the per-IP limits key on and logs show: the socket peer, or for a trusted proxy's
 /// connection (`--trust-forwarded-for`, loopback or `--trusted-proxy`) the last `X-Forwarded-For`
 /// hop (the one the proxy appended). IPv4-mapped IPv6 is shown as IPv4.
@@ -679,7 +773,7 @@ fn upgrade(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let ip = client_ip(&relay.config, peer.addr, headers);
-    let Some(slot) = relay.limits.upgrade(peer.addr.ip(), ip) else {
+    let Some(slot) = relay.limits.proxied_client(peer.addr.ip(), ip) else {
         log::warn!(
             "refusing {} connection from {ip}: too many connections",
             role.name()

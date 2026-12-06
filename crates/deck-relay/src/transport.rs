@@ -33,7 +33,7 @@ pub(crate) struct Limits {
     max_total: usize,
     max_per_ip: usize,
     /// With `--trust-forwarded-for`: the proxies (besides loopback) whose connections take their
-    /// per-IP slot at the upgrade, for the forwarded address ([`Limits::upgrade`]). Every other
+    /// per-IP slot at the request, for the forwarded address ([`Limits::proxied_client`]). Every other
     /// connection is keyed on its socket peer at accept.
     proxies: Option<Vec<ProxyRange>>,
     counts: Mutex<Counts>,
@@ -82,10 +82,10 @@ impl Limits {
         self.reserve(true, ip)
     }
 
-    /// At the WebSocket upgrade of a connection from `peer` for `client` (the forwarded address,
-    /// or `peer`): the per-IP slot of a trusted proxy's client (`None`: over the cap). Other
-    /// connections are covered by their accept slot.
-    pub fn upgrade(self: &Arc<Self>, peer: IpAddr, client: IpAddr) -> Option<Option<Slot>> {
+    /// For an HTTP request from `peer` for `client` (the forwarded address, or `peer`): the
+    /// per-IP slot of a trusted proxy's client (`None`: over the cap). Other connections are
+    /// already covered by their accept slot.
+    pub fn proxied_client(self: &Arc<Self>, peer: IpAddr, client: IpAddr) -> Option<Option<Slot>> {
         if !self.proxied(peer) {
             return Some(None);
         }
@@ -580,13 +580,19 @@ mod tests {
         let _b = limits.accept(ip("127.0.0.1")).unwrap();
         let _c = limits.accept(ip("10.88.0.1")).unwrap();
         let _d = limits.accept(ip("::ffff:10.88.0.1")).unwrap();
-        let _f = limits.upgrade(ip("10.88.0.1"), ip("203.0.113.1")).unwrap();
-        assert!(limits.upgrade(ip("127.0.0.1"), ip("203.0.113.1")).is_none());
+        let _f = limits
+            .proxied_client(ip("10.88.0.1"), ip("203.0.113.1"))
+            .unwrap();
+        assert!(
+            limits
+                .proxied_client(ip("127.0.0.1"), ip("203.0.113.1"))
+                .is_none()
+        );
         // Anyone else is keyed on the socket address at accept, whatever header it sends.
         let direct = limits.accept(ip("198.51.100.7")).unwrap();
         assert!(limits.accept(ip("::ffff:198.51.100.7")).is_none());
         assert!(matches!(
-            limits.upgrade(ip("198.51.100.7"), ip("203.0.113.9")),
+            limits.proxied_client(ip("198.51.100.7"), ip("203.0.113.9")),
             Some(None)
         ));
         drop(direct);
