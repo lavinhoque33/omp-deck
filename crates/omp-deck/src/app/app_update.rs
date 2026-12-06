@@ -1,6 +1,7 @@
 //! App-side glue for OmpDeck self-update. The gateway detects the install kind, checks for
 //! releases on its schedule, downloads and installs; this window asks for checks and installs,
 //! shows the state the gateway publishes and restarts into the new version once it is in place.
+//! It also shows the configured relay's version and asks the gateway to have it updated.
 
 use deck_core::selfupdate::{Applied, InstallKind};
 use deck_service::controller::RequestKey;
@@ -16,8 +17,10 @@ pub(super) struct AppUpdateUi {
     pub(super) tracker: AppUpdateTracker,
     /// The gateway revision of the update topic last adopted.
     revision: u64,
-    /// The download this window started (cancelled with it).
-    download: Option<RequestKey>,
+    /// The install job this window started (cancelled with it while it downloads).
+    install: Option<RequestKey>,
+    /// This window's relay update request is on its way to the gateway.
+    relay_request: bool,
     /// The window was asked to close while the install ran; close once it reports.
     close_after: bool,
 }
@@ -29,7 +32,8 @@ impl AppUpdateUi {
         AppUpdateUi {
             tracker,
             revision: 0,
-            download: None,
+            install: None,
+            relay_request: false,
             close_after: false,
         }
     }
@@ -118,8 +122,8 @@ impl App {
         }
     }
 
-    /// "Update and restart": the gateway downloads, verifies and installs; this window restarts
-    /// into the new version once it is in place.
+    /// "Update and restart": the gateway downloads, verifies and installs as one job; this window
+    /// restarts into the new version once it is in place.
     pub(super) fn start_app_update(&mut self) {
         if self.app_update_blocked().is_some() {
             return;
@@ -132,19 +136,68 @@ impl App {
         };
         let key = self
             .gw
-            .mutate(Mutation::AppUpdateDownload, |app, result| match result {
-                Ok(_) => {
-                    app.app_update.download = None;
-                    app.app_update.tracker.phase = Phase::Applying;
-                    app.gw.mutate(Mutation::AppUpdateApply, |app, result| {
-                        if let Err(e) = result {
-                            app.on_app_update_failed(e);
-                        }
-                    });
-                }
-                Err(e) => app_download_failed(app, e),
+            .mutate(Mutation::AppUpdateInstall, |app, result| match result {
+                Ok(_) => app.app_update.install = None,
+                Err(e) => app_install_failed(app, e),
             });
-        self.app_update.download = Some(key);
+        self.app_update.install = Some(key);
+    }
+
+    /// "Check now" on the relay card: the app check refreshes the relay too. Unlike the OmpDeck
+    /// check it also runs for builds that cannot update themselves.
+    fn check_relay_manually(&mut self) {
+        if self.app_update.tracker.is_checking() {
+            return;
+        }
+        self.gw.mutate(Mutation::AppUpdateCheck, |app, result| {
+            if let Err(e) = result {
+                app.toasts
+                    .error(&app.ctx, format!("Relay update check failed: {e}"));
+            }
+        });
+    }
+
+    /// Why "Update relay & restart" cannot start right now (`None` = [`App::start_relay_update`]
+    /// works).
+    pub(super) fn relay_update_blocked(&self) -> Option<&'static str> {
+        let Some(r) = &self.app_update.tracker.relay else {
+            return Some("No relay is configured");
+        };
+        if !self.gw.is_up() {
+            return Some("The gateway is not connected");
+        }
+        if !r.remote_update {
+            return Some("Remote update is off on this relay");
+        }
+        if self.app_update.relay_request || au::relay_busy(r) {
+            return Some("A relay update is already running");
+        }
+        if r.latest.is_none() {
+            return Some("No newer relay version is known; check for updates first");
+        }
+        None
+    }
+
+    /// "Update relay & restart": the gateway asks the relay host to install the latest release.
+    pub(super) fn start_relay_update(&mut self) {
+        if self.relay_update_blocked().is_some() {
+            return;
+        }
+        self.app_update.relay_request = true;
+        self.gw.mutate(Mutation::RelayUpdate, |app, result| {
+            app.app_update.relay_request = false;
+            match result {
+                Ok(_) => app.toasts.info(
+                    &app.ctx,
+                    "Relay update requested: the relay restarts and phones reconnect by themselves",
+                ),
+                Err(e) => {
+                    log::warn!("relay update failed: {e}");
+                    app.toasts
+                        .error(&app.ctx, format!("Relay update failed: {e}"));
+                }
+            }
+        });
     }
 
     fn on_app_update_failed(&mut self, text: String) {
@@ -210,7 +263,7 @@ impl App {
     }
 
     fn cancel_app_download(&mut self) {
-        if let Some(key) = self.app_update.download.clone() {
+        if let Some(key) = self.app_update.install.clone() {
             self.gw.cancel(key, |_, r| {
                 if let Err(e) = r {
                     log::debug!("the update download was not cancelled: {e}");
@@ -242,6 +295,8 @@ impl App {
             SettingsAction::CheckNow => self.check_app_update_manually(),
             SettingsAction::Install => self.start_app_update(),
             SettingsAction::Cancel => self.cancel_app_download(),
+            SettingsAction::CheckRelay => self.check_relay_manually(),
+            SettingsAction::UpdateRelay => self.start_relay_update(),
         }
     }
 
@@ -257,9 +312,9 @@ impl App {
     }
 }
 
-/// A download that did not finish: cancelled by the user, or failed.
-fn app_download_failed(app: &mut App, e: String) {
-    app.app_update.download = None;
+/// The install job did not finish: cancelled by the user while it downloaded, or failed.
+fn app_install_failed(app: &mut App, e: String) {
+    app.app_update.install = None;
     if e == "cancelled" {
         let t = &mut app.app_update.tracker;
         t.installing = false;
@@ -272,7 +327,7 @@ fn app_download_failed(app: &mut App, e: String) {
 
 impl AppUpdateUi {
     /// The Settings card input, borrowing only this state (the page also borrows other `App` fields).
-    pub(super) fn card(&self, check: bool) -> SettingsCard<'_> {
+    pub(super) fn card(&self, check: bool, now_ms: u64) -> SettingsCard<'_> {
         let t = &self.tracker;
         SettingsCard {
             check,
@@ -280,6 +335,9 @@ impl AppUpdateUi {
             available: t.available(),
             phase: &t.phase,
             kind: t.kind.as_ref(),
+            relay: t.relay.as_ref(),
+            relay_request: self.relay_request,
+            now_ms,
         }
     }
 }

@@ -2317,7 +2317,9 @@ impl App {
             },
             backup: account.clone(),
             sync: self.sync_page(&account, &rows),
-            app_update: self.app_update.card(self.cfg.check_app_updates),
+            app_update: self
+                .app_update
+                .card(self.cfg.check_app_updates, mobile::now_ms()),
             notify: NotifyInput {
                 cfg: &self.cfg.notify,
             },

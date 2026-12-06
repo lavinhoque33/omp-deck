@@ -1076,6 +1076,15 @@ impl App {
             ICON_CIRCLE_ARROW_UP,
             self.app_update_blocked(),
         );
+        if self.app_update.tracker.relay.is_some() {
+            add(
+                "relay.update",
+                "Relay: Update and restart",
+                None,
+                ICON_CIRCLE_ARROW_UP,
+                self.relay_update_blocked(),
+            );
+        }
 
         // Notifications.
         let n = &cfg.notify;
@@ -1547,6 +1556,7 @@ impl App {
             "omp.models" => self.reload_models(),
             "app.check_update" => self.check_app_update_manually(),
             "app.start_update" => self.start_app_update(),
+            "relay.update" => self.start_relay_update(),
             "notify.panel" => self.open_inbox_panel(),
             "needs_you.open" => self.open_needs_you(),
             "notify.toggle" => {

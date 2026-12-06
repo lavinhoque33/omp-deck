@@ -1,13 +1,16 @@
 //! OmpDeck self-update: the window's picture of the gateway's update state, the install phase,
-//! the title-bar pill + popover and the Settings card. Pure state and painting; the gateway
-//! checks, downloads and installs (`app/app_update.rs` sends the requests).
+//! the title-bar pill + popover and the Settings cards (OmpDeck and the relay). Pure state and
+//! painting; the gateway checks, downloads and installs (`app/app_update.rs` sends the requests).
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, UNIX_EPOCH};
 
 use deck_core::selfupdate::{self, Applied, InstallKind, Release};
-use deck_service::gateway::protocol::{AppUpdateView, UpdatePhase};
+use deck_service::gateway::protocol::{
+    AppUpdateView, RelayUpdateState, RelayUpdateStatus, RelayView, UpdatePhase,
+};
 use egui::{Color32, ProgressBar, RichText, Ui};
 
 use crate::icons::{
@@ -88,7 +91,7 @@ pub struct AppUpdateTracker {
     /// `checked_unix_ms`.
     awaiting: Option<Option<u64>>,
     pub phase: Phase,
-    /// This window runs the install (download, then apply): the gateway's download/apply phases
+    /// This window runs the install job (download, verify, apply): the gateway's install phases
     /// belong to it.
     pub installing: bool,
     /// How this copy was installed; `None` until the gateway reported.
@@ -97,6 +100,8 @@ pub struct AppUpdateTracker {
     last_checked: Option<u64>,
     /// The installed file this window runs from ([`own_executable`]); `None` when unknown.
     pub own_exe: Option<PathBuf>,
+    /// The configured relay as the gateway last reported it (`None` without a relay).
+    pub relay: Option<RelayView>,
 }
 
 impl AppUpdateTracker {
@@ -122,6 +127,7 @@ impl AppUpdateTracker {
     /// Takes the gateway's view.
     pub fn adopt(&mut self, v: &AppUpdateView) -> Adopted {
         self.kind = Some(v.install.clone());
+        self.relay.clone_from(&v.relay);
         match &v.phase {
             UpdatePhase::Checking => {
                 self.check = CheckState::Checking;
@@ -129,9 +135,13 @@ impl AppUpdateTracker {
             }
             UpdatePhase::Downloading { done, total } => {
                 if self.installing {
-                    self.phase = Phase::Downloading {
-                        done: *done,
-                        total: *total,
+                    self.phase = if v.installing {
+                        Phase::Applying
+                    } else {
+                        Phase::Downloading {
+                            done: *done,
+                            total: *total,
+                        }
                     };
                 }
                 Adopted::Nothing
@@ -518,6 +528,11 @@ pub struct SettingsCard<'a> {
     pub available: Option<&'a Release>,
     pub phase: &'a Phase,
     pub kind: Option<&'a InstallKind>,
+    /// The configured relay (`None` hides the relay card).
+    pub relay: Option<&'a RelayView>,
+    /// This window's relay update request is on its way to the gateway.
+    pub relay_request: bool,
+    pub now_ms: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -526,6 +541,9 @@ pub enum SettingsAction {
     CheckNow,
     Install,
     Cancel,
+    /// Refresh the relay's version (the app check refreshes it).
+    CheckRelay,
+    UpdateRelay,
 }
 
 /// The status text under the version in Settings.
@@ -616,7 +634,136 @@ pub fn settings_card(ui: &mut Ui, c: &SettingsCard<'_>) -> Vec<SettingsAction> {
             );
         }
     });
+    if let Some(relay) = c.relay {
+        relay_card(ui, relay, c, &mut out);
+    }
     out
+}
+
+/// The relay asked to update is installing it (a second request must not start).
+pub fn relay_busy(r: &RelayView) -> bool {
+    r.requesting
+        || r.update.as_ref().is_some_and(|u| {
+            matches!(
+                u.state,
+                RelayUpdateState::Requested | RelayUpdateState::Running
+            )
+        })
+}
+
+/// "just now", "5m ago" or "never".
+fn checked_text(checked_unix_ms: Option<u64>, now_ms: u64) -> String {
+    let Some(at) = checked_unix_ms else {
+        return "never".to_owned();
+    };
+    let time = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+    match crate::sidebar::format_age(time(now_ms), time(at)).as_str() {
+        "now" => "just now".to_owned(),
+        age => format!("{age} ago"),
+    }
+}
+
+/// The relay update's state line: headline and, for a failure, the message. `None` while idle.
+fn relay_state_text(u: &RelayUpdateStatus) -> Option<(String, Option<&str>)> {
+    let text = match u.state {
+        RelayUpdateState::Idle => return None,
+        RelayUpdateState::Requested => "Requested, waiting for the relay host".to_owned(),
+        RelayUpdateState::Running => match &u.version {
+            Some(v) => format!("Installing {v} on the relay host…"),
+            None => "Installing on the relay host…".to_owned(),
+        },
+        RelayUpdateState::Done => match (&u.version, &u.message) {
+            (Some(v), _) => format!("Done: {v} installed"),
+            (None, Some(m)) => format!("Done: {m}"),
+            (None, None) => "Done".to_owned(),
+        },
+        RelayUpdateState::Failed => return Some(("Failed".to_owned(), u.message.as_deref())),
+    };
+    Some((text, None))
+}
+
+/// "Relay" card under the OmpDeck card: the relay's version and its remote update.
+fn relay_card(ui: &mut Ui, r: &RelayView, c: &SettingsCard<'_>, out: &mut Vec<SettingsAction>) {
+    let pal = Palette::of_ui(ui);
+    let row = crate::settings_page::status_row;
+    card(ui, "Relay", |ui| {
+        row(ui, pal, "Relay", &r.url, None);
+        row(
+            ui,
+            pal,
+            "Version",
+            r.version.as_deref().unwrap_or("unknown"),
+            None,
+        );
+        let latest = match (&r.latest, &r.version) {
+            (Some(v), _) => v.as_str(),
+            (None, Some(_)) => "up to date",
+            (None, None) => "unknown",
+        };
+        row(ui, pal, "Latest", latest, None);
+        row(
+            ui,
+            pal,
+            "Checked",
+            &checked_text(r.checked_unix_ms, c.now_ms),
+            None,
+        );
+        if let Some((text, failure)) = r.update.as_ref().and_then(relay_state_text) {
+            row(ui, pal, "Update", &text, None);
+            if let Some(m) = failure {
+                ui.add(egui::Label::new(RichText::new(m).small().color(pal.danger)).wrap());
+                ui.add_space(4.0);
+            }
+        }
+        if let Some(e) = &r.error {
+            ui.add(egui::Label::new(RichText::new(e).small().color(pal.danger)).wrap());
+            ui.add_space(4.0);
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if relay_busy(r) || c.relay_request {
+                ui.add(Spin::new(18.0, pal.accent_b));
+                ui.label(RichText::new("Updating the relay…").color(pal.weak));
+            } else if r.remote_update
+                && let Some(latest) = &r.latest
+                && DraftButton::new("Update relay & restart")
+                    .kind(DraftKind::Primary)
+                    .icon(ICON_CIRCLE_ARROW_UP)
+                    .show(ui)
+                    .on_hover_text(format!(
+                        "Installs relay {latest} on the relay host and restarts it. Phones and \
+                         desktops reconnect by themselves after a few seconds."
+                    ))
+                    .clicked()
+            {
+                out.push(SettingsAction::UpdateRelay);
+            }
+            if matches!(c.state, CheckState::Checking) {
+                ui.add(Spin::new(18.0, pal.accent_b));
+            } else if DraftButton::new("Check now")
+                .icon(ICON_REFRESH_CW)
+                .min_width(104.0)
+                .show(ui)
+                .clicked()
+            {
+                out.push(SettingsAction::CheckRelay);
+            }
+        });
+        if !r.remote_update && r.version.is_some() {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Remote update is off on this relay. Enable it on the relay host with \
+                         `omp-deck-relay serve --update-dir <DIR>` and its updater (see docs/relay.md).",
+                    )
+                    .small()
+                    .color(pal.weak),
+                )
+                .wrap(),
+            );
+        }
+    });
 }
 
 #[cfg(test)]
@@ -640,6 +787,8 @@ mod tests {
             checked_unix_ms: checked,
             phase,
             applied_version: None,
+            installing: false,
+            relay: None,
         }
     }
 
@@ -747,6 +896,22 @@ mod tests {
                 total: Some(4)
             }
         );
+        t.adopt(&AppUpdateView {
+            installing: true,
+            ..view(
+                Some(newer()),
+                Some(1),
+                UpdatePhase::Downloading {
+                    done: 4,
+                    total: Some(4),
+                },
+            )
+        });
+        assert_eq!(
+            t.phase,
+            Phase::Applying,
+            "the gateway's install step shows as installing"
+        );
         let applied = Applied {
             executable: PathBuf::from("/opt/omp-deck"),
         };
@@ -758,6 +923,112 @@ mod tests {
         assert_eq!(out, Adopted::Applied(applied));
         assert_eq!(t.phase, Phase::Restarting);
         assert!(!t.installing);
+    }
+
+    #[test]
+    fn another_clients_download_does_not_move_this_windows_phase() {
+        let mut t = AppUpdateTracker::default();
+        t.adopt(&view(
+            Some(newer()),
+            Some(1),
+            UpdatePhase::Downloading {
+                done: 4,
+                total: Some(4),
+            },
+        ));
+        assert_eq!(t.phase, Phase::Idle);
+    }
+
+    fn relay(update: Option<RelayUpdateStatus>) -> RelayView {
+        RelayView {
+            url: "wss://relay.example.test".into(),
+            version: Some("1.0.0".into()),
+            latest: Some("1.1.0".into()),
+            remote_update: true,
+            update,
+            checked_unix_ms: Some(1),
+            error: None,
+            requesting: false,
+        }
+    }
+
+    fn relay_status(state: RelayUpdateState, message: Option<&str>) -> RelayUpdateStatus {
+        RelayUpdateStatus {
+            state,
+            version: None,
+            message: message.map(str::to_owned),
+            at_unix_ms: 1,
+        }
+    }
+
+    #[test]
+    fn the_relay_follows_every_view() {
+        let mut t = AppUpdateTracker::default();
+        t.adopt(&AppUpdateView {
+            relay: Some(relay(None)),
+            ..idle(None, Some(1))
+        });
+        assert_eq!(
+            t.relay.as_ref().and_then(|r| r.latest.as_deref()),
+            Some("1.1.0")
+        );
+        t.adopt(&idle(None, Some(2)));
+        assert!(t.relay.is_none(), "a removed relay hides the card");
+    }
+
+    #[test]
+    fn a_requested_or_running_relay_update_blocks_another() {
+        assert!(!relay_busy(&relay(None)));
+        assert!(relay_busy(&RelayView {
+            requesting: true,
+            ..relay(None)
+        }));
+        for (state, busy) in [
+            (RelayUpdateState::Idle, false),
+            (RelayUpdateState::Requested, true),
+            (RelayUpdateState::Running, true),
+            (RelayUpdateState::Done, false),
+            (RelayUpdateState::Failed, false),
+        ] {
+            assert_eq!(
+                relay_busy(&relay(Some(relay_status(state, None)))),
+                busy,
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_relay_state_line_names_the_version_or_the_failure() {
+        let done = RelayUpdateStatus {
+            version: Some("1.1.0".into()),
+            ..relay_status(RelayUpdateState::Done, Some("ignored"))
+        };
+        assert_eq!(
+            relay_state_text(&done),
+            Some(("Done: 1.1.0 installed".to_owned(), None))
+        );
+        let current = relay_status(RelayUpdateState::Done, Some("already up to date"));
+        assert_eq!(
+            relay_state_text(&current).map(|(t, _)| t),
+            Some("Done: already up to date".to_owned())
+        );
+        let failed = relay_status(RelayUpdateState::Failed, Some("checksum mismatch"));
+        assert_eq!(
+            relay_state_text(&failed),
+            Some(("Failed".to_owned(), Some("checksum mismatch")))
+        );
+        assert_eq!(
+            relay_state_text(&relay_status(RelayUpdateState::Idle, None)),
+            None
+        );
+    }
+
+    #[test]
+    fn relay_check_age_is_relative() {
+        assert_eq!(checked_text(None, 10_000), "never");
+        assert_eq!(checked_text(Some(9_000), 10_000), "just now");
+        assert_eq!(checked_text(Some(0), 300_000), "5m ago");
     }
 
     #[test]
@@ -829,6 +1100,9 @@ mod tests {
                 available: None,
                 phase: &Phase::Idle,
                 kind: Some(kind),
+                relay: None,
+                relay_request: false,
+                now_ms: 0,
             })
         };
         let dev = card(&InstallKind::Dev, &CheckState::Unknown);
