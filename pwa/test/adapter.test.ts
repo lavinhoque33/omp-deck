@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { adaptTranscript, salvageArgs, subagentIds } from '../src/app/transcript/adapter.ts';
+import { adaptTranscript, outReply, salvageArgs, subagentIds } from '../src/app/transcript/adapter.ts';
 import type { api } from '../src/remote/index.ts';
 
 const user = (text: string, at = 1000): api.Item => ({ type: 'user', text, from_agent: false, at_unix_ms: at });
@@ -140,5 +140,23 @@ describe('subagentIds', () => {
       call('b', 'bash', '{"command":"ls"}'),
     ];
     expect(subagentIds(items)).toEqual(['RelayTests', 'SecurityReview', 'Docs']);
+  });
+});
+
+describe('outReply', () => {
+  const write = (args: Record<string, unknown>) => ({ type: 'toolCall' as const, id: 'w', name: 'write', arguments: args });
+  const done = (isError: boolean) => ({ role: 'toolResult' as const, toolCallId: 'w', toolName: 'write', content: [], isError, timestamp: 0 });
+
+  test('a write to out:// is a reply, also before its result arrives', () => {
+    expect(outReply(write({ path: 'out://', content: '## Answer' }), done(false))).toBe('## Answer');
+    expect(outReply(write({ path: 'OUT://', content: 'early' }), undefined)).toBe('early');
+  });
+
+  test('a refused reply, other targets and other tools keep their tool card', () => {
+    expect(outReply(write({ path: 'out://', content: 'x' }), done(true))).toBeNull();
+    expect(outReply(write({ path: 'agent://Worker', content: 'x' }), done(false))).toBeNull();
+    expect(outReply(write({ path: 'notes/out.md', content: 'x' }), done(false))).toBeNull();
+    expect(outReply(write({ path: 'out://', content: '  ' }), done(false))).toBeNull();
+    expect(outReply({ ...write({ path: 'out://', content: 'x' }), name: 'edit' }, done(false))).toBeNull();
   });
 });

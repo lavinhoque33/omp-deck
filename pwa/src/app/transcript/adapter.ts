@@ -320,3 +320,15 @@ export function subagentIds(items: readonly api.Item[]): string[] {
   }
   return ids;
 }
+
+/**
+ * The Markdown of a mid-turn reply: omp shows a `write` to `out://` "like a response without
+ * ending its turn", so the transcript draws it as an answer, not a tool card. Null for any other
+ * call and for a reply omp refused (an error result: the tool card says why).
+ */
+export function outReply(call: ToolCallContent, result: ToolResultMessage | undefined): string | null {
+  if (call.name !== 'write' || result?.isError === true) return null;
+  const { path, content } = call.arguments;
+  if (typeof path !== 'string' || !/^out:\/\//i.test(path)) return null;
+  return typeof content === 'string' && content.trim() !== '' ? content : null;
+}

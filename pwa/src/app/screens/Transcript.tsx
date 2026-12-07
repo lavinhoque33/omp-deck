@@ -9,7 +9,7 @@ import { ToolView } from '../../vendor/omp-collab/tool-render/index.ts';
 import { Markdown } from '../../vendor/omp-collab/transcript/Markdown.tsx';
 import '../../vendor/omp-collab/transcript/transcript.css';
 import { highlightReady, loadHighlight, onHighlightReady } from '../highlight.ts';
-import type { TranscriptEntry } from '../transcript/adapter.ts';
+import { type TranscriptEntry, outReply } from '../transcript/adapter.ts';
 import { age, tokens } from '../ui/format.ts';
 import { type ImageSource, ImageStrip } from './conversation/Images.tsx';
 import { IrcCard, NoticeCard } from './conversation/Notice.tsx';
@@ -104,6 +104,14 @@ const Entry = memo(function Entry({
                 );
               case 'toolCall': {
                 const result = entry.results.get(block.id);
+                const reply = outReply(block, result);
+                if (reply !== null) {
+                  return (
+                    <div className="answer" key={index}>
+                      <Markdown text={reply} />
+                    </div>
+                  );
+                }
                 const info = entry.calls.get(block.id);
                 return (
                   <div key={index}>
