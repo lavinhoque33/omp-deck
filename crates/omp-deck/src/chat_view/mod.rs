@@ -4531,6 +4531,91 @@ mod tests {
         assert_eq!(acts_for(&h.typed(b"btw-expand"), "btw-1"), ["btw-expand"]);
     }
 
+    /// A BTW thread with a follow-up: the note's (`omp.btw.note.turn`, the first question in its
+    /// head) or omp's history sheet's (`omp.btw.turn`, meta line, answer, and a turn's "Not
+    /// resumed" text, which omp gives the role `omp.btw.note` too).
+    fn btw_thread_ops(sheet: bool) -> serde_json::Value {
+        if !sheet {
+            let mut ops = btw_note_ops(false);
+            ops.as_array_mut().expect("ops").push(serde_json::json!(
+                ["add", "btw-1/turn-1", "btw-1", null, {"id": "btw-1/turn-1", "k": "col", "p": {
+                    "role": "omp.btw.note.turn", "gap": "sm"}, "c": [
+                    {"id": "btw-1/f", "k": "md", "p": {"role": "omp.btw.followup",
+                        "text": "Does it lose writes?"}},
+                    {"id": "btw-1/a2", "k": "md", "p": {"text": "No, only the log."}}]}]));
+            return ops;
+        }
+        let turn = |i: u32, role: &str, q: &str, meta: &str, a: &str| {
+            serde_json::json!({"id": format!("t{i}"), "k": "col", "p": {"role": "omp.btw.turn"},
+                "c": [
+                    {"id": format!("t{i}/q"), "k": "md", "p": {"role": role, "text": q}},
+                    {"id": format!("t{i}/m"), "k": "text", "p": {"role": "omp.btw.meta",
+                        "spans": [{"t": meta}]}},
+                    {"id": format!("t{i}/a"), "k": "col", "p": {"role": "omp.btw.answer"},
+                        "c": [{"id": format!("t{i}/a/md"), "k": "md", "p": {"text": a}}]}]})
+        };
+        let mut second = turn(
+            1,
+            "omp.btw.followup",
+            "Does it lose writes?",
+            "Follow-up · 12:01",
+            "No, only the log.",
+        );
+        second["c"]
+            .as_array_mut()
+            .expect("children")
+            .push(serde_json::json!(
+            {"id": "t1/nr", "k": "text", "p": {"role": "omp.btw.note",
+                "spans": [{"s": "muted", "t": "Not resumed in this view."}]}}));
+        serde_json::json!([["add", "th", "main", null, {"id": "th", "k": "col",
+            "p": {"role": "omp.btw.thread"}, "c": [
+                turn(0, "omp.btw.question", "Is the setAll bug older?", "12:00",
+                    "Yes, it predates the batch logging."),
+                second]}]])
+    }
+
+    /// Every question of a BTW thread, in the note and in the history sheet, starts on a "Q" row,
+    /// and a follow-up stands apart from the answer before it instead of running on from it.
+    #[test]
+    fn btw_follow_ups_are_set_apart_with_their_own_question_mark() {
+        for sheet in [false, true] {
+            let mut h = Harness::with_frames("btw-thread", &[btw_thread_ops(sheet)]);
+            h.focus();
+            show_until(&mut h, "No, only the log.");
+            let out = h.settle();
+            let marks = text_at(&out, "Q");
+            assert_eq!(marks.len(), 2, "sheet={sheet}: a Q per question");
+            let shown = galleys(&out);
+            let at = |want: &str| {
+                shown
+                    .iter()
+                    .find(|(_, _, t)| t == want)
+                    .map(|(p, s, _)| (*p, *s))
+                    .unwrap_or_else(|| panic!("sheet={sheet}: {want:?} is painted"))
+            };
+            let (answer, size) = at("Yes, it predates the batch logging.");
+            let (follow_up, _) = at("Does it lose writes?");
+            let gap = follow_up.y - (answer.y + size.y);
+            assert!(
+                gap >= 14.0,
+                "sheet={sheet}: the follow-up runs on from the answer ({gap} px)"
+            );
+            assert!(
+                marks
+                    .iter()
+                    .any(|m| m.x < follow_up.x && m.y >= answer.y + size.y),
+                "sheet={sheet}: the follow-up has its Q mark: {marks:?}"
+            );
+            if sheet {
+                at("Not resumed in this view.");
+                assert!(
+                    centre_of(&out, "BTW").is_none(),
+                    "a turn's text with the note's role is not drawn as a note"
+                );
+            }
+        }
+    }
+
     /// A text field beside the composer (as an ask card's), added to `main`.
     fn side_field() -> serde_json::Value {
         serde_json::json!(["add", "side-field", "main", null,

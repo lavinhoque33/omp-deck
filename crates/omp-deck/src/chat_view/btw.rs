@@ -3,7 +3,9 @@
 //! It is drawn as a block of its own, told apart at a glance from the conversation and from every
 //! style's chrome: a hue no style uses for its accents ([`hue`]), a solid rail down its left edge,
 //! a tinted header with a `BTW` tag, and the entries of omp's note menu as buttons (the same
-//! entries fill its right-click menu).
+//! entries fill its right-click menu). Every question, the first and each follow-up, in the note
+//! and in omp's BTW history sheet (`omp.btw.turn`), starts on a "Q" row; a follow-up turn is set
+//! off from the answer before it by a rule, so a thread never reads as one wall of text.
 
 use egui::ecolor::Hsva;
 use egui::{
@@ -31,9 +33,25 @@ const BTN: f32 = 24.0;
 /// Draws the BTW roles; `false` for any other node.
 pub fn role_node(cx: &Cx, ui: &mut Ui, n: &SNode) -> bool {
     match n.role() {
-        "omp.btw.note" => note(cx, ui, n, false),
+        // omp also gives a sheet turn's "Not resumed in this view." text this role.
+        "omp.btw.note" if n.kind == "col" => note(cx, ui, n, false),
         "omp.btw.note.active" => note(cx, ui, n, true),
         "omp.btw.note.folded" => folded(cx, ui, n),
+        "omp.btw.note.turn" | "omp.btw.turn" if n.kind == "col" => turn(cx, ui, n),
+        "omp.btw.question" | "omp.btw.followup" if n.kind == "md" => {
+            question(cx, ui, n, &Look::new(cx.ink, false));
+        }
+        // A sheet turn's time and state: one small dim line, apart from the answer under it.
+        "omp.btw.meta" if n.kind == "text" => {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(super::text::node_plain(n))
+                        .font(cx.ink.label(11.5))
+                        .color(cx.ink.dim()),
+                )
+                .truncate(),
+            );
+        }
         _ => return false,
     }
     true
@@ -178,19 +196,8 @@ fn note(cx: &Cx, ui: &mut Ui, n: &SNode, active: bool) {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             if let Some(q) = question {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    q_mark(ui, &look);
-                    ui.vertical(|ui| node(cx, ui, q));
-                });
-                let (rule, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
-                ui.painter().add(deco::gradient_rule_shape(
-                    pos2(rule.left(), rule.center().y),
-                    pos2(rule.right(), rule.center().y),
-                    1.0,
-                    &[(0.0, look.edge), (1.0, look.edge.gamma_multiply(0.0))],
-                ));
+                self::question(cx, ui, q, &look);
+                rule(ui, &look);
             }
             for c in cx.snap.kids(n) {
                 if c.role() != "omp.btw.note.head" {
@@ -206,6 +213,44 @@ fn note(cx: &Cx, ui: &mut Ui, n: &SNode, active: bool) {
     if clicked && let Some(act) = n.click() {
         cx.click(n, act);
     }
+}
+
+/// One question and answer of a thread. A follow-up turn (it holds `omp.btw.followup`) is set off
+/// from the answer before it by space and a rule; its question then gets the "Q" row.
+fn turn(cx: &Cx, ui: &mut Ui, n: &SNode) {
+    let follow_up = cx.snap.kids(n).any(|c| c.role() == "omp.btw.followup");
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        if follow_up {
+            ui.add_space(8.0);
+            rule(ui, &Look::new(cx.ink, false));
+            ui.add_space(2.0);
+        }
+        for c in cx.snap.kids(n) {
+            node(cx, ui, c);
+        }
+    });
+}
+
+/// A question (an `md` node): the "Q" mark, then its text (its own selection scope, as `node`
+/// gives every node; drawn as `md` here, so a follow-up does not come back to [`role_node`]).
+fn question(cx: &Cx, ui: &mut Ui, q: &SNode, look: &Look) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        q_mark(ui, look);
+        ui.vertical(|ui| cx.in_node(q.ord, || super::md::show(cx, ui, q)));
+    });
+}
+
+/// The hue hairline fading out to the right, between a question and the turns around it.
+fn rule(ui: &mut Ui, look: &Look) {
+    let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
+    ui.painter().add(deco::gradient_rule_shape(
+        pos2(rule.left(), rule.center().y),
+        pos2(rule.right(), rule.center().y),
+        1.0,
+        &[(0.0, look.edge), (1.0, look.edge.gamma_multiply(0.0))],
+    ));
 }
 
 /// A folded note: one tinted line (chevron, tag, topic, spinner) that opens on a click.
