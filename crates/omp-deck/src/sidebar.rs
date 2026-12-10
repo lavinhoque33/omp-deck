@@ -510,9 +510,21 @@ pub struct SidebarCache {
     running: running::RunningCache,
 }
 
-/// Extra height of a session row carrying a branch chip (the chip sits on a second line).
+/// Extra height of a session row carrying a branch chip (the chip sits on a second line). It
+/// holds the chip (`CHIP_SIZE` text, 16 px) between the title line and the box's bottom edge
+/// (`CHIP_INSET`); test `branch_chip_sits_inside_its_row_box_below_the_title`.
 fn chip_line_h() -> f32 {
-    theme::dens(12.0, 14.0)
+    theme::dens(18.0, 16.0)
+}
+
+/// Text size of the branch chip on a session row's second line.
+const CHIP_SIZE: f32 = 9.0;
+/// Gap between the branch chip and the bottom edge of its row box.
+const CHIP_INSET: f32 = 3.0;
+
+/// The branch chip's vertical centre in a two-line row's box (`LedgerGeom::row_box`).
+fn chip_center_y(pill: &Rect) -> f32 {
+    pill.bottom() - CHIP_INSET - badge::Badge::height_for(CHIP_SIZE) / 2.0
 }
 
 fn row_h() -> f32 {
@@ -2184,9 +2196,8 @@ fn session_row(
             }
         }
         if let Some(chip) = &row.chip {
-            let badge = chip.badge(p, pal, 9.0, pill.width() - 16.0);
-            let l2y = pill.top() + 1.0 + row_h() + chip_line_h() / 2.0;
-            badge.paint_at(p, text_left, l2y);
+            let badge = chip.badge(p, pal, CHIP_SIZE, pill.width() - 16.0);
+            badge.paint_at(p, text_left, chip_center_y(&pill));
         }
     }
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -3247,6 +3258,45 @@ mod tests {
     fn age_future_mtime_is_now() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         assert_eq!(format_age(now, now + Duration::from_secs(50)), "now");
+    }
+
+    /// A session row with a branch chip: the chip lies inside the row's box (clear of its
+    /// bottom edge) and below the title line, in either density and with every UI font.
+    #[test]
+    fn branch_chip_sits_inside_its_row_box_below_the_title() {
+        use deck_core::config::{Density, UiFont, UiStyle};
+        for density in [Density::Compact, Density::Comfortable] {
+            for font in UiFont::ALL {
+                let ctx = egui::Context::default();
+                crate::ui_fonts::install(&ctx, crate::ui_fonts::UiFonts::none());
+                for style in [UiStyle::Blueprint, UiStyle::Neutral] {
+                    theme::apply(&ctx, style, density, font, true);
+                    ctx.run_ui(egui::RawInput::default(), |_| {})
+                        .textures_delta
+                        .clear();
+                    let title_h = ctx.fonts_mut(|f| f.row_height(&theme::font(12.0)));
+                    let row =
+                        Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, row_h() + chip_line_h()));
+                    let geom =
+                        LedgerGeom::of(&Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 30.0)));
+                    let pill = geom.row_box(&row);
+                    let title_bottom = geom.stub_y(&row, true) + title_h / 2.0;
+                    let half = badge::Badge::height_for(CHIP_SIZE) / 2.0;
+                    let (chip_top, chip_bottom) =
+                        (chip_center_y(&pill) - half, chip_center_y(&pill) + half);
+                    let at = format!("{density:?} {font:?} {style:?}");
+                    assert!(
+                        chip_bottom <= pill.bottom() - 2.0,
+                        "{at}: the chip crosses the box's bottom edge ({chip_bottom} > {})",
+                        pill.bottom()
+                    );
+                    assert!(
+                        chip_top >= title_bottom,
+                        "{at}: the chip runs into the title ({chip_top} < {title_bottom})"
+                    );
+                }
+            }
+        }
     }
 
     fn entry(id: &str, title: Option<&str>, prompt: Option<&str>) -> SessionEntry {

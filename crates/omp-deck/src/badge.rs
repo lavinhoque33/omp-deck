@@ -85,8 +85,13 @@ impl Badge {
             parts,
             tint,
             w: w.ceil(),
-            h: (size + 7.0).round(),
+            h: Badge::height_for(size),
         }
+    }
+
+    /// The height of a badge whose text is `size`.
+    pub fn height_for(size: f32) -> f32 {
+        (size + 7.0).round()
     }
 
     /// One text run in the badge's own tint.
