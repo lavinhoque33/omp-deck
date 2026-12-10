@@ -9,7 +9,7 @@ import { feedKey } from '../client.ts';
 import { useNav } from '../nav.ts';
 import { age, perform, shortModel, statusLabel, succeeded } from '../ui/format.ts';
 import { useCan, useClient, useClientState, useFeed, useNow } from '../ui/hooks.ts';
-import { ConfirmSheet, ConnectionPill, Empty, InstallHint, NativeUpdateBanner, Sheet, StaleBanner, UpdateBanner, useS4 } from '../ui/kit.tsx';
+import { BookmarkMark, ConfirmSheet, ConnectionPill, Empty, InstallHint, NativeUpdateBanner, Sheet, StaleBanner, UpdateBanner, useS4 } from '../ui/kit.tsx';
 import { ProgressCount } from '../ui/progress.tsx';
 import { doneResult } from './fleet/common.ts';
 import { type WorktreeLink, nestWorktrees, plural, runningRows } from './fleet/logic.ts';
@@ -33,6 +33,7 @@ interface RowActions {
   session: string;
   title: string;
   display: string;
+  bookmarked: boolean;
 }
 
 /** Worktree → repository links learnt so far (project ids are stable per desktop). */
@@ -327,6 +328,7 @@ export function SessionsScreen({ standalone }: { standalone: boolean }): ReactNo
           session={rowActions.session}
           title={rowActions.title}
           display={rowActions.display}
+          bookmarked={rowActions.bookmarked}
           onClose={() => setRowActions(null)}
         />
       )}
@@ -418,7 +420,7 @@ function RunningSection({
               >
                 <Indicator live={row.live} processActivity={row.activity ?? 'unknown'} />
                 <span className="copy">
-                  <b>{row.title}</b>
+                  <b>{row.live?.bookmarked === true && <BookmarkMark />}{row.title}</b>
                   <small>{row.live === null ? `Running · ${row.session === null ? 'Process details' : 'Open session'}` : `${shortModel(row.live.model)} · ${statusLabel(row.live)}`}</small>
                   <small className="running-project">{row.display}</small>
                 </span>
@@ -426,7 +428,7 @@ function RunningSection({
               </button>
               {row.session !== null && (
                 <button type="button" className="row-btn more-btn" aria-label={`Actions for ${row.title}`} onClick={() => {
-                  if (row.session !== null) onActions({ session: row.session, title: row.title, display: row.display });
+                  if (row.session !== null) onActions({ session: row.session, title: row.title, display: row.display, bookmarked: row.live?.bookmarked === true });
                 }}>
                   ⋯
                 </button>
@@ -537,7 +539,7 @@ function ProjectGroup({
                   >
                     {selecting ? <span className="check">{isSelected ? '✓' : ''}</span> : <Indicator live={running} />}
                     <span className="copy">
-                      <b>{title}</b>
+                      <b>{session.bookmarked === true && <BookmarkMark />}{title}</b>
                       <small>
                         {running === null ? (session.first_prompt ?? 'Not running') : `${shortModel(running.model)} · ${statusLabel(running)}`}
                       </small>
@@ -549,7 +551,7 @@ function ProjectGroup({
                       type="button"
                       className="row-btn more-btn"
                       aria-label={`Actions for ${title}`}
-                      onClick={() => onActions({ session: session.id, title, display: project.display })}
+                      onClick={() => onActions({ session: session.id, title, display: project.display, bookmarked: session.bookmarked === true })}
                     >
                       ⋯
                     </button>

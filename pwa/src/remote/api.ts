@@ -69,6 +69,8 @@ export const FEATURE_PROGRESS = 'progress';
 export const FEATURE_TREE_NAV = 'tree_nav';
 /** One-step OmpDeck installs and relay updates. */
 export const FEATURE_UPDATES_V2 = 'updates_v2';
+/** Bookmarks (omp session pins): `bookmarked` flags on sessions, inventory and live entries, and `set_bookmark`. */
+export const FEATURE_BOOKMARKS = 'bookmarks';
 /** `moved.editor_text` is cut by the gateway to at most this many bytes at a character boundary. */
 export const MAX_MOVED_TEXT = 64 * 1024;
 /**
@@ -374,7 +376,9 @@ export type Op =
   | { op: 'sync_restore_apply'; handle: number; conflicts: ConflictChoice[]; excluded?: string[] }
   // additive v1 (no feature gate): shared model-picker preferences, desired state not a toggle
   | { op: 'model_favorite'; selector: string; favorite: boolean }
-  | { op: 'model_provider'; provider?: string | null };
+  | { op: 'model_provider'; provider?: string | null }
+  // feature `bookmarks`: an omp session pin, desired state not a toggle
+  | { op: 'set_bookmark'; session: string; bookmarked: boolean };
 
 export type OpName = Op['op'];
 
@@ -476,6 +480,7 @@ const OP_CLASS: { readonly [K in OpName]: Class } = {
   sync_restore_apply: 'manage',
   model_favorite: 'control',
   model_provider: 'control',
+  set_bookmark: 'control',
 };
 
 /** Every op tag, in Rust `Op::NAMES` order. */
@@ -654,6 +659,8 @@ export interface SessionSummary {
   modified_unix_ms: number;
   /** Slice 4, absent when false: no title and no user prompt. */
   stub?: boolean;
+  /** Feature `bookmarks`, absent when false: the session is bookmarked (it leads the page). */
+  bookmarked?: boolean;
 }
 
 /** A project without its sessions (see the `sessions` feed). */
@@ -728,6 +735,8 @@ export interface LiveSession {
   pending_ui?: UiRequestView[];
   /** Feature `progress`, absent when there are no tasks or current goal. */
   progress?: ProgressView | null;
+  /** Feature `bookmarks`, absent when false: the session it holds is bookmarked. */
+  bookmarked?: boolean;
 }
 
 export type TodoStatus = 'pending' | 'in_progress' | 'completed' | 'abandoned' | 'blocked' | 'unknown';
@@ -1114,6 +1123,8 @@ export interface InventoryView {
   cwd_exists: boolean;
   running: boolean;
   stats: InventoryStats | null;
+  /** Feature `bookmarks`, absent when false: bookmarked (bookmarked entries lead a page). */
+  bookmarked?: boolean;
 }
 
 export interface ContextCategory {
@@ -1943,6 +1954,7 @@ const inventoryView = struct<InventoryView>({
       last_activity_unix_ms: nullable(u64),
     }),
   ),
+  bookmarked: optional(bool),
 });
 const contextView = struct<ContextView>({
   model: nullable(str),
@@ -2197,6 +2209,7 @@ const sessionSummary = struct<SessionSummary>({
   first_prompt: nullable(str),
   modified_unix_ms: u64,
   stub: optional(bool),
+  bookmarked: optional(bool),
 });
 const project = struct<Project>({
   id: str,
@@ -2253,6 +2266,7 @@ const liveSession = struct<LiveSession>({
   requests: list(ownRequest),
   pending_ui: optional(list(uiRequestView)),
   progress: optional(nullable(progressView)),
+  bookmarked: optional(bool),
 });
 const inboxKind = tagged<InboxKind, 'type'>('type', {
   finished: {},
@@ -2645,6 +2659,7 @@ const opV = tagged<Op, 'op'>('op', {
   sync_restore_apply: { handle: u64, conflicts: list(conflictChoice), excluded: optional(files) },
   model_favorite: { selector: str, favorite: bool },
   model_provider: { provider: nullable(str) },
+  set_bookmark: { session: str, bookmarked: bool },
 });
 const requestV = struct<Request>({ id: u64, seq: nullable(u64), op: opV });
 

@@ -31,6 +31,7 @@ export const DEVICE_FEATURES: readonly string[] = [
   api.FEATURE_PROGRESS,
   api.FEATURE_TREE_NAV,
   api.FEATURE_FORM_CARDS,
+  api.FEATURE_BOOKMARKS,
 ];
 
 /** Feeds of protocol v1; every other feed needs a gateway announcing `s4`. */
@@ -78,6 +79,7 @@ const V1_OPS: Partial<Record<api.OpName, true>> = {
   delete_untracked: true,
   model_favorite: true,
   model_provider: true,
+  set_bookmark: true,
 };
 
 /** Whether `feed` is a slice-4 feed. */
@@ -101,8 +103,14 @@ export function hasUpdatesV2(welcome: api.Welcome | null): boolean {
   return welcome?.features.includes(api.FEATURE_UPDATES_V2) === true;
 }
 
+/** Whether the gateway shows and sets bookmarks (omp session pins). */
+export function hasBookmarks(welcome: api.Welcome | null): boolean {
+  return welcome?.features.includes(api.FEATURE_BOOKMARKS) === true;
+}
+
 function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
   if (!hasS4(welcome) && isS4Op(op)) return false;
+  if (op.op === 'set_bookmark' && !hasBookmarks(welcome)) return false;
   if ((op.op === 'relay_update' || (op.op === 'app_update' && op.step === 'install')) && !hasUpdatesV2(welcome)) return false;
   if (op.op === 'answer_ui' && (op.value.type === 'decline' || (op.value.type === 'form' && (op.value.cards?.length ?? 0) > 0))) {
     return welcome?.features.includes(api.FEATURE_FORM) === true && welcome.features.includes(api.FEATURE_FORM_CARDS);

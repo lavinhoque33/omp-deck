@@ -1,13 +1,13 @@
 // The per-session actions sheet (Sessions rows, the session manager's detail sheet): open, open
-// or close on the desktop (with split), session tree, resume/restart/stop/kill (this session
-// only), rename, copy/move to another project, delete. Destructive steps confirm with what goes.
+// or close on the desktop (with split), session tree, bookmark, resume/restart/stop/kill (this
+// session only), rename, copy/move to another project, delete. Destructive steps confirm with what goes.
 
 import { type ReactNode, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
 import { useNav } from '../../nav.ts';
 import { perform, shortModel, statusLabel, succeeded } from '../../ui/format.ts';
 import { useCan, useClient, useFeed, useLiveFor } from '../../ui/hooks.ts';
-import { ConfirmSheet, Sheet, useS4 } from '../../ui/kit.tsx';
+import { BookmarkMark, ConfirmSheet, Sheet, useBookmarks, useS4 } from '../../ui/kit.tsx';
 import { doneResult } from './common.ts';
 import { bytes, entryMessages, entrySize, plural } from './logic.ts';
 import '../../../styles/fleet.css';
@@ -25,6 +25,7 @@ export function SessionActionsSheet({
   title,
   display,
   entry = null,
+  bookmarked = entry?.bookmarked === true,
   onClose,
 }: {
   session: string;
@@ -33,12 +34,15 @@ export function SessionActionsSheet({
   display: string;
   /** Inventory figures, when known (sizes in the delete confirmation). */
   entry?: api.InventoryView | null;
+  /** The session is bookmarked (an omp pin), as its row showed it. */
+  bookmarked?: boolean;
   onClose: () => void;
 }): ReactNode {
   const client = useClient();
   const nav = useNav();
   const can = useCan();
   const s4 = useS4();
+  const bookmarks = useBookmarks();
   const live = useLiveFor(session);
   const [mode, setMode] = useState<Mode>('menu');
   const [busy, setBusy] = useState(false);
@@ -129,6 +133,7 @@ export function SessionActionsSheet({
 
   const renameOp: api.Op | null = live === null ? null : { op: 'action', live: live.live, action: { type: 'rename', name: name.trim() } };
   const deskOp: api.Op = { op: 'open_on_desktop', session, split };
+  const bookmarkOp: api.Op = { op: 'set_bookmark', session, bookmarked: !bookmarked };
   return (
     <Sheet title={title} icon="⋯" onClose={onClose}>
       <div className="badges sheet-badges">
@@ -140,6 +145,11 @@ export function SessionActionsSheet({
             <span className="chip">{shortModel(live.model)}</span>
             {live.desktop_controlled && <span className="chip">desktop control</span>}
           </>
+        )}
+        {bookmarked && (
+          <span className="chip warn">
+            <BookmarkMark decorative /> bookmarked
+          </span>
         )}
         <span className="chip mono">{display}</span>
       </div>
@@ -212,6 +222,16 @@ export function SessionActionsSheet({
               }}
             >
               ⑂ Session tree <span className="hint">fork · go here</span>
+            </button>
+          )}
+          {bookmarks && (
+            <button
+              type="button"
+              className="button"
+              disabled={busy || !can(bookmarkOp)}
+              onClick={() => void act(bookmarkOp, `${bookmarked ? 'Remove the bookmark of' : 'Bookmark'} “${title}”`, bookmarked ? 'Bookmark removed.' : 'Bookmarked.')}
+            >
+              <BookmarkMark outline={!bookmarked} decorative /> {bookmarked ? 'Remove bookmark' : 'Bookmark'} <span className="hint">{bookmarked ? 'unpin' : 'listed first'}</span>
             </button>
           )}
           {live === null || live.status.state === 'exited' ? (

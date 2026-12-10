@@ -65,6 +65,8 @@ export class SmokeGateway {
   /** Shared model-picker preferences (the desktop's favorites, in starring order, and provider filter). */
   modelFavorites: string[] = [];
   modelProvider: string | null = null;
+  /** Bookmarked (omp-pinned) session ids. */
+  readonly bookmarks = new Set<string>();
   readonly pendingUi = new Map<string, api.UiRequestView | null>(fx.LIVE.map((spec) => [spec.session, spec.ui]));
   readonly activity = new Map<string, fx.LiveSpec['state']>(fx.LIVE.map((spec) => [spec.session, spec.state]));
   readonly extraItems = new Map<string, api.Item[]>();
@@ -122,7 +124,7 @@ export class SmokeGateway {
         max_feeds: api.MAX_FEEDS,
       },
       features: this.opts.s4
-        ? [api.FEATURE_S4, api.FEATURE_FORM, api.FEATURE_PROGRESS, ...(this.treeNav ? [api.FEATURE_TREE_NAV] : [])]
+        ? [api.FEATURE_S4, api.FEATURE_FORM, api.FEATURE_PROGRESS, api.FEATURE_BOOKMARKS, ...(this.treeNav ? [api.FEATURE_TREE_NAV] : [])]
         : [],
     };
     if (this.opts.s4 && this.opts.pushKey !== null) welcome.push_key = this.opts.pushKey;
@@ -151,7 +153,8 @@ export class SmokeGateway {
     return [...fx.LIVE, ...this.forks.values()]
       .filter((spec) => !this.deleted.has(spec.session) && (spec.state !== 'exited' || !this.forks.has(spec.session)))
       .map((spec) => this.liveOverrides.get(spec.session)
-        ?? fx.liveSession({ ...spec, ui: this.pendingUi.get(spec.session) ?? null, state: this.activity.get(spec.session) ?? spec.state }));
+        ?? fx.liveSession({ ...spec, ui: this.pendingUi.get(spec.session) ?? null, state: this.activity.get(spec.session) ?? spec.state }))
+      .map((live) => (live.session !== null && this.bookmarks.has(live.session) ? { ...live, bookmarked: true } : live));
   }
 
   specByLive(live: api.LiveRef): fx.LiveSpec | undefined {
@@ -169,8 +172,12 @@ export class SmokeGateway {
       case 'projects':
         return { feed: 'projects', projects: fx.projects(now), truncated: false };
       case 'sessions': {
-        const value = fx.sessions(now, feed.project, feed.limit);
-        value.sessions = value.sessions.filter((s) => !this.deleted.has(s.id));
+        // Bookmarked sessions lead the page, as the gateway sends them.
+        const value = fx.sessions(now, feed.project, Number.MAX_SAFE_INTEGER);
+        const kept = value.sessions
+          .filter((s) => !this.deleted.has(s.id))
+          .map((s) => (this.bookmarks.has(s.id) ? { ...s, bookmarked: true } : s));
+        value.sessions = [...kept.filter((s) => s.bookmarked === true), ...kept.filter((s) => s.bookmarked !== true)].slice(0, feed.limit);
         return value;
       }
       case 'live':
@@ -199,7 +206,7 @@ export class SmokeGateway {
       }
       case 'inventory': {
         const value = fx.inventory(now, feed.project ?? null, feed.limit);
-        value.entries = value.entries.filter((e) => !this.deleted.has(e.id));
+        value.entries = value.entries.filter((e) => !this.deleted.has(e.id)).map((e) => (this.bookmarks.has(e.id) ? { ...e, bookmarked: true } : e));
         return value;
       }
       case 'context': {
@@ -664,6 +671,11 @@ export class SmokeConnection {
         return unit;
       case 'model_provider':
         gw.modelProvider = op.provider ?? null;
+        return unit;
+      case 'set_bookmark':
+        if (op.bookmarked) gw.bookmarks.add(op.session);
+        else gw.bookmarks.delete(op.session);
+        gw.changed('sessions', 'live', 'inventory');
         return unit;
       default:
         return unit;

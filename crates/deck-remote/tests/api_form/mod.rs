@@ -304,6 +304,7 @@ pub(super) fn live_event(pending_ui: Vec<UiRequestView>) -> Event {
         views: 0,
         requests: vec![],
         progress: None,
+        bookmarked: false,
         pending_ui,
     };
     Event::Feed {

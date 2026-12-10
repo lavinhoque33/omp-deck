@@ -381,6 +381,17 @@ button.chip:active {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.bookmark-mark {
+  display: inline-block;
+  flex: none;
+  color: var(--warn);
+  vertical-align: -1px;
+  margin-right: 5px;
+}
+.chip .bookmark-mark,
+.button .bookmark-mark {
+  margin-right: 3px;
+}
 .session small {
   font-size: 10px;
   color: var(--muted);

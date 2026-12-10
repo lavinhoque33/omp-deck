@@ -8,7 +8,8 @@
 //! `tests/vectors/api-progress.json`. Tree navigation is in `api_treenav` against
 //! `tests/vectors/api-treenav.json`, and form cards and decline are in `api_form_cards` against
 //! `tests/vectors/api-form-cards.json`. Relay and one-step installs are in `api_updates` against
-//! `tests/vectors/api-updates.json`; variant coverage spans all API vector files.
+//! `tests/vectors/api-updates.json`, and bookmarks in `api_bookmarks` against
+//! `tests/vectors/api-bookmarks.json`; variant coverage spans all API vector files.
 //!
 //! Rewrite after an intentional protocol change:
 //! `OMPDECK_WRITE_VECTORS=1 cargo test -p deck-remote --test api`
@@ -19,6 +20,7 @@ use deck_remote::api::*;
 use serde_json::{Value, json};
 
 mod api_android;
+mod api_bookmarks;
 mod api_form;
 mod api_form_cards;
 mod api_models;
@@ -841,6 +843,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
         requests,
         pending_ui: vec![],
         progress: None,
+        bookmarked: false,
     };
     let item = |kind: InboxKind| InboxItem {
         live: live(),
@@ -884,6 +887,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
                         first_prompt: Some("Explain main".into()),
                         modified_unix_ms: 1_761_000_000_000,
                         stub: false,
+                        bookmarked: false,
                     }],
                     truncated: false,
                 },
@@ -1910,6 +1914,7 @@ fn unknown_tags_and_enum_values_anywhere_in_an_op_are_unsupported() {
         .chain(form::requests())
         .chain(api_form_cards::requests())
         .chain(api_updates::requests())
+        .chain(api_bookmarks::requests())
     {
         let value = serde_json::to_value(&request).unwrap();
         let mut paths = Vec::new();
@@ -2402,6 +2407,10 @@ variants!(Op, Some("op"), {
         favorite: true,
     },
     Op::ModelProvider { .. } => Op::ModelProvider { provider: None },
+    Op::SetBookmark { .. } => Op::SetBookmark {
+        session: e(),
+        bookmarked: true,
+    },
 });
 
 fn e() -> String {
@@ -3097,6 +3106,8 @@ fn the_vectors_cover_every_variant() {
         serde_json::from_str(&std::fs::read_to_string(api_treenav::PATH).unwrap()).unwrap();
     let updates_file: Value =
         serde_json::from_str(&std::fs::read_to_string(api_updates::PATH).unwrap()).unwrap();
+    let bookmarks_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(api_bookmarks::PATH).unwrap()).unwrap();
     let mut seen = Seen::default();
     for m in file["messages"]
         .as_array()
@@ -3110,6 +3121,7 @@ fn the_vectors_cover_every_variant() {
         .chain(progress_file["messages"].as_array().unwrap())
         .chain(treenav_file["messages"].as_array().unwrap())
         .chain(updates_file["messages"].as_array().unwrap())
+        .chain(bookmarks_file["messages"].as_array().unwrap())
     {
         let text = m["json"].as_str().unwrap();
         match m["type"].as_str().unwrap() {
@@ -3184,6 +3196,7 @@ fn the_vectors_cover_every_variant() {
         .chain(form::requests())
         .chain(api_form_cards::requests())
         .chain(api_updates::requests())
+        .chain(api_bookmarks::requests())
     {
         assert_eq!(serde_json::to_value(&r.op).unwrap()["op"], r.op.name());
     }

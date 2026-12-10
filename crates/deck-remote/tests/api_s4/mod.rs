@@ -1385,6 +1385,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
         requests: vec![],
         pending_ui: pending_ui(),
         progress: None,
+        bookmarked: false,
     };
     let mut out = vec![
         (
@@ -1414,6 +1415,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
                             first_prompt: None,
                             modified_unix_ms: AT,
                             stub: true,
+                            bookmarked: false,
                         },
                         SessionSummary {
                             id: SESSION.into(),
@@ -1421,6 +1423,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
                             first_prompt: Some(s("Fix it")),
                             modified_unix_ms: AT,
                             stub: false,
+                            bookmarked: false,
                         },
                     ],
                     truncated: false,
@@ -1546,6 +1549,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
                                 compactions: 1,
                                 last_activity_unix_ms: Some(AT),
                             }),
+                            bookmarked: false,
                         },
                         InventoryView {
                             id: s("01HZX3J6V0Q9"),
@@ -1564,6 +1568,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
                             cwd_exists: false,
                             running: false,
                             stats: None,
+                            bookmarked: false,
                         },
                     ],
                     truncated: true,

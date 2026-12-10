@@ -6,7 +6,7 @@ import { ACTION_LABEL, downloadFraction, updateOffer } from '../native-update.ts
 import { applyUpdate, cancelUpdate, updates } from '../update.ts';
 import { install, installHelp, promptInstall } from '../install.ts';
 import type { Tab } from '../nav.ts';
-import { hasS4 } from '../client.ts';
+import { hasBookmarks, hasS4 } from '../client.ts';
 import { useClient, useClientState, useDesktops, useDesktopsState, useNativeUpdate, useNow } from './hooks.ts';
 
 // ---- sheets ---------------------------------------------------------------------------------------
@@ -163,6 +163,30 @@ export function Switch({
 /** Whether the connected desktop speaks slice 4 (`Welcome.features` lists `s4`). */
 export function useS4(): boolean {
   return useClientState((state) => hasS4(state.welcome));
+}
+
+/** The desktop shows and sets bookmarks (omp session pins). */
+export function useBookmarks(): boolean {
+  return useClientState((state) => hasBookmarks(state.welcome));
+}
+
+/** A session bookmark (omp pin), the desktop's amber bookmark glyph; `decorative` inside a labelled control. */
+export function BookmarkMark({ outline = false, decorative = false }: { outline?: boolean; decorative?: boolean }): ReactNode {
+  return (
+    <svg
+      className="bookmark-mark"
+      width="11"
+      height="11"
+      viewBox="0 0 24 24"
+      fill={outline ? 'none' : 'currentColor'}
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinejoin="round"
+      {...(decorative ? { 'aria-hidden': true } : { role: 'img', 'aria-label': 'Bookmarked' })}
+    >
+      <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+    </svg>
+  );
 }
 
 /**

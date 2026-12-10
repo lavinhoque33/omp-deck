@@ -38,6 +38,10 @@
 //! Tree navigation is additive behind [`FEATURE_TREE_NAV`]: devices send `tree.at_leaf` only
 //! when the gateway advertises it, and receive [`DoneView::Moved`] only if they announced it.
 //! The `tree` reply's optional pagination fields need no gate. See `tests/vectors/api-treenav.json`.
+//! Bookmarks are additive behind [`FEATURE_BOOKMARKS`]: the gateway sets the `bookmarked` flags
+//! and puts bookmarked sessions first in a `sessions` page only for a device that announced it,
+//! which sends [`Op::SetBookmark`] only when the gateway lists it. See
+//! `tests/vectors/api-bookmarks.json`.
 //!
 //! A request that is well-formed JSON with a numeric `id` but names an op, feed, session
 //! action type, tagged request value or enum value this gateway does not know (for example
@@ -191,6 +195,9 @@ pub const FEATURE_PROGRESS: &str = "progress";
 pub const FEATURE_TREE_NAV: &str = "tree_nav";
 /// One-step OmpDeck installs and relay updates.
 pub const FEATURE_UPDATES_V2: &str = "updates_v2";
+/// Bookmarks (omp session pins): `bookmarked` on [`SessionSummary`], [`InventoryView`] and
+/// [`LiveSession`], bookmarked sessions first in a `sessions` page, and [`Op::SetBookmark`].
+pub const FEATURE_BOOKMARKS: &str = "bookmarks";
 /// Fields of a [`UiFormView`] at most.
 pub const MAX_FORM_FIELDS: usize = 40;
 /// Cards of a [`UiFormView`] at most.
@@ -1508,6 +1515,14 @@ pub enum Op {
     ModelProvider {
         provider: Option<String>,
     },
+    // ---- bookmarks (gated by [`FEATURE_BOOKMARKS`]) ----
+    /// Sets the explicit desired bookmark state of `session` (an omp session pin, written
+    /// through omp; idempotent, not a toggle). The result shows in the next `sessions`,
+    /// `inventory` and `live` feed values.
+    SetBookmark {
+        session: String,
+        bookmarked: bool,
+    },
 }
 
 fn model_pref_ok(text: &str) -> bool {
@@ -1606,6 +1621,7 @@ impl Op {
         "sync_restore_apply",
         "model_favorite",
         "model_provider",
+        "set_bookmark",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -1699,6 +1715,7 @@ impl Op {
             Op::SyncRestoreApply { .. } => "sync_restore_apply",
             Op::ModelFavorite { .. } => "model_favorite",
             Op::ModelProvider { .. } => "model_provider",
+            Op::SetBookmark { .. } => "set_bookmark",
         }
     }
 
@@ -1773,7 +1790,8 @@ impl Op {
             | Op::OpenOnDesktop { .. }
             | Op::CloseOnDesktop { .. }
             | Op::ModelFavorite { .. }
-            | Op::ModelProvider { .. } => Class::Control,
+            | Op::ModelProvider { .. }
+            | Op::SetBookmark { .. } => Class::Control,
             Op::DeleteSessions { .. }
             | Op::CopySession { .. }
             | Op::MoveSession { .. }
@@ -2121,6 +2139,10 @@ pub struct SessionSummary {
     /// omp left behind).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stub: bool,
+    /// [`FEATURE_BOOKMARKS`] (omitted when `false`): the session is bookmarked (an omp session
+    /// pin). Bookmarked sessions lead the page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bookmarked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2186,6 +2208,9 @@ pub struct LiveSession {
     /// Live todo/goal progress, sent only when the device announces `progress`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<ProgressView>,
+    /// [`FEATURE_BOOKMARKS`] (omitted when `false`): the session it holds is bookmarked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bookmarked: bool,
 }
 
 /// Bounded live todo/goal state. Text caps count Unicode scalar values, including the cut mark.
@@ -3021,6 +3046,10 @@ pub struct InventoryView {
     pub running: bool,
     /// `None` until read.
     pub stats: Option<InventoryStats>,
+    /// [`FEATURE_BOOKMARKS`] (omitted when `false`): the session is bookmarked. A page holds
+    /// the bookmarked sessions first (then the newest), so none falls off a short page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bookmarked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

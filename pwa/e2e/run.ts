@@ -616,6 +616,40 @@ try {
     });
   }
 
+  await scenario('bookmark a session: it leads its project, removing it restores the order', 'route=sessions', async (page) => {
+    const project = page.locator('section.project').filter({ hasText: 'Theme mockups round 3' }).first();
+    const titles = (): Promise<string[]> => project.locator('.session b').evaluateAll((rows) => rows.map((b) => b.textContent ?? ''));
+    await project.getByText('Theme mockups round 3', { exact: true }).waitFor();
+    if ((await titles())[0] === 'Theme mockups round 3') throw new Error('leads its project before the bookmark');
+    if ((await project.locator('.bookmark-mark').count()) !== 0) throw new Error('bookmarked before it was set');
+    await project.getByRole('button', { name: 'Actions for Theme mockups round 3' }).click();
+    await page.getByRole('button', { name: /^Bookmark\b/ }).click();
+    await project.locator('.session').first().locator('.bookmark-mark').waitFor();
+    if ((await titles())[0] !== 'Theme mockups round 3') throw new Error(`not leading its project: ${(await titles()).join(' | ')}`);
+    await page.screenshot({ path: join(OUT, 'bookmarks-sessions.png') });
+
+    await project.getByRole('button', { name: 'Actions for Theme mockups round 3' }).click();
+    await page.getByRole('button', { name: /^Remove bookmark\b/ }).waitFor();
+    await page.screenshot({ path: join(OUT, 'bookmarks-actions.png') });
+    await page.getByRole('button', { name: /^Remove bookmark\b/ }).click();
+    await project.locator('.bookmark-mark').first().waitFor({ state: 'detached' });
+    if ((await titles())[0] === 'Theme mockups round 3') throw new Error('still leads its project after the removal');
+  });
+
+  await scenario('session manager: bookmark from the detail sheet, Bookmarked filter', 'route=manager', async (page) => {
+    const cards = page.locator('.inv-card');
+    await cards.first().waitFor();
+    const all = await cards.count();
+    await cards.filter({ hasText: 'Theme mockups round 3' }).locator('.inv-title').click();
+    await page.getByRole('button', { name: 'Actions…' }).click();
+    await page.getByRole('button', { name: /^Bookmark\b/ }).click();
+    await page.getByRole('button', { name: 'Bookmarked' }).click();
+    await cards.filter({ hasText: 'Theme mockups round 3' }).locator('.bookmark-mark').waitFor();
+    const shown = await cards.count();
+    if (shown !== 1 || all <= 1) throw new Error(`Bookmarked filter shows ${shown} of ${all}`);
+    await page.screenshot({ path: join(OUT, 'bookmarks-manager.png') });
+  });
+
   await scenario('send a prompt and see the reply', 'route=sessions', async (page) => {
     await openSession(page, 'Refactor tmux launcher');
     await page.getByLabel('Message').fill('Please split launch.rs');

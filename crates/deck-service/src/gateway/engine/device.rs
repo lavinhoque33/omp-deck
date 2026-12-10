@@ -6,7 +6,7 @@
 //! their source topics change: bounded to one record, `~`-abbreviated, without absolute paths,
 //! ctl keys, other clients' request keys or secrets.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -187,6 +187,20 @@ impl DeviceConn {
         self.features.contains(api::FEATURE_TREE_NAV)
     }
 
+    /// The device shows bookmarks ([`api::FEATURE_BOOKMARKS`]).
+    pub(super) fn bookmarks(&self) -> bool {
+        self.features.contains(api::FEATURE_BOOKMARKS)
+    }
+
+    /// The feed shapes this device negotiated.
+    fn gates(&self) -> Gates {
+        Gates {
+            form: self.form_support(),
+            progress: self.progress(),
+            bookmarks: self.bookmarks(),
+        }
+    }
+
     /// `topic` has a new revision: the feeds projected from it are recomputed.
     pub(super) fn topic_changed(&mut self, topic: &Topic) {
         let mut follow = false;
@@ -339,10 +353,33 @@ fn projects(groups: &[ProjectGroup], canon: &Canon) -> Vec<api::Project> {
     list
 }
 
-/// A project's newest `limit` sessions, and how many it has.
-fn summaries(g: &ProjectGroup, limit: u32) -> (u32, Vec<api::SessionSummary>) {
+/// What a device's feed values may carry, by the features it announced.
+#[derive(Clone, Copy)]
+pub(super) struct Gates {
+    form: views::FormSupport,
+    progress: bool,
+    bookmarks: bool,
+}
+
+impl Gates {
+    /// A v1 device's shapes (no feature-gated additions).
+    pub(super) const NONE: Gates = Gates {
+        form: views::FormSupport::None,
+        progress: false,
+        bookmarks: false,
+    };
+}
+
+/// A project's newest `limit` sessions, and how many it has. With `pins` (a device that shows
+/// bookmarks) the bookmarked sessions lead the page, newest first among themselves.
+fn summaries(
+    g: &ProjectGroup,
+    limit: u32,
+    pins: Option<&HashSet<String>>,
+) -> (u32, Vec<api::SessionSummary>) {
+    let pinned = |s: &SessionEntry| pins.is_some_and(|p| p.contains(&s.id));
     let mut newest: Vec<&SessionEntry> = g.sessions.iter().collect();
-    newest.sort_by_key(|s| std::cmp::Reverse(s.modified));
+    newest.sort_by_key(|s| (std::cmp::Reverse(pinned(s)), std::cmp::Reverse(s.modified)));
     let list = newest
         .into_iter()
         .take(limit as usize)
@@ -355,6 +392,7 @@ fn summaries(g: &ProjectGroup, limit: u32) -> (u32, Vec<api::SessionSummary>) {
                 .map(|p| cut_chars(p, api::FIRST_PROMPT_CHARS)),
             modified_unix_ms: unix_ms(s.modified),
             stub: s.title.is_none() && s.first_prompt.is_none(),
+            bookmarked: pinned(s),
         })
         .collect();
     (count(g.sessions.len()), list)
@@ -719,6 +757,8 @@ fn live_session(
         requests: own_requests(info, device),
         // Filled from the session's control link ([`Engine::live_sessions`]).
         pending_ui: Vec::new(),
+        // Filled from the pins ([`Engine::live_sessions`]).
+        bookmarked: false,
     }
 }
 
@@ -1074,6 +1114,7 @@ impl Engine {
             api::FEATURE_TREE_NAV.to_owned(),
             api::FEATURE_FORM_CARDS.to_owned(),
             api::FEATURE_UPDATES_V2.to_owned(),
+            api::FEATURE_BOOKMARKS.to_owned(),
         ];
         if self.notify.push.android_configured() {
             // Only with a valid FCM service account: a phone must not offer a registration the
@@ -1206,6 +1247,13 @@ impl Engine {
         }
     }
 
+    /// A connected device shows bookmarks: omp's pins are worth reading.
+    pub(super) fn any_device_bookmarks(&self) -> bool {
+        self.conns
+            .values()
+            .any(|c| matches!(&c.sink, Sink::Device(d) if d.bookmarks()))
+    }
+
     fn owns(&self, conn: u64, view: u64) -> bool {
         self.views.get(&view).is_some_and(|v| v.owner == Some(conn))
     }
@@ -1242,8 +1290,7 @@ impl Engine {
             return;
         };
         let lowered = d.permissions.control && !perms.control;
-        let form = d.form_support();
-        let progress = d.progress();
+        let gates = d.gates();
         d.permissions = perms;
         let now = std::time::Instant::now();
         d.transfers.expire(now);
@@ -1273,7 +1320,7 @@ impl Engine {
         let interest = resubscribe.then(|| self.device_interest(&feeds));
         for (feed, st) in &mut feeds {
             if st.dirty {
-                self.refresh_feed(&device, form, progress, feed, st, &out);
+                self.refresh_feed(&device, gates, feed, st, &out);
             }
         }
         let mut resubscribed = false;
@@ -1376,13 +1423,8 @@ impl Engine {
         (subs, fleet)
     }
 
-    /// The live sessions as `device` sees them, gated by its form and progress features.
-    fn live_sessions(
-        &self,
-        device: &str,
-        form: views::FormSupport,
-        progress: bool,
-    ) -> Vec<api::LiveSession> {
+    /// The live sessions as `device` sees them, gated by its negotiated features.
+    pub(super) fn live_sessions(&self, device: &str, gates: Gates) -> Vec<api::LiveSession> {
         let groups = self.groups();
         self.controller_infos()
             .iter()
@@ -1397,15 +1439,19 @@ impl Engine {
                     &groups,
                     &self.devices.canon,
                     desktop,
-                    progress,
+                    gates.progress,
                 );
                 // Only an extension that hooks omp's dialogs lists them (else the terminal
                 // answers them).
                 if let Some(link) = m.live.as_ref().filter(|l| l.client.ui_hook())
                     && let Some(snap) = link.client.latest()
                 {
-                    s.pending_ui = views::pending_ui(&snap.pending_ui, form);
+                    s.pending_ui = views::pending_ui(&snap.pending_ui, gates.form);
                 }
+                s.bookmarked = gates.bookmarks
+                    && s.session
+                        .as_ref()
+                        .is_some_and(|id| self.bookmarks.pins.contains(id));
                 s
             })
             .collect()
@@ -1415,8 +1461,7 @@ impl Engine {
     fn refresh_feed(
         &self,
         device: &str,
-        form: views::FormSupport,
-        progress: bool,
+        gates: Gates,
         feed: &Feed,
         st: &mut FeedState,
         out: &DeviceOut,
@@ -1434,7 +1479,9 @@ impl Engine {
                 let (total, list) = groups
                     .iter()
                     .find(|g| project_id(&g.cwd) == *project)
-                    .map_or((0, Vec::new()), |g| summaries(g, *limit));
+                    .map_or((0, Vec::new()), |g| {
+                        summaries(g, *limit, gates.bookmarks.then_some(&self.bookmarks.pins))
+                    });
                 fit_feed(feed, &list, |sessions, truncated| FeedValue::Sessions {
                     project: project.clone(),
                     total,
@@ -1443,7 +1490,7 @@ impl Engine {
                 })
             }
             Feed::Live {} => {
-                let list = self.live_sessions(device, form, progress);
+                let list = self.live_sessions(device, gates);
                 fit_feed(feed, &list, |sessions, truncated| FeedValue::Live {
                     sessions,
                     truncated,
@@ -1532,7 +1579,7 @@ impl Engine {
                 };
                 changes_feed(&self.devices.canon, feed, &value)
             }
-            other => match self.s4_feed_value(device, other, st) {
+            other => match self.s4_feed_value(device, gates, other, st) {
                 Some(body) => body,
                 None => {
                     st.dirty = false;
@@ -2167,6 +2214,13 @@ impl Engine {
                 c.model_provider_filter = provider;
                 Mutation::Settings(crate::settings::Edit::between(snap.config.clone(), &c))
             }
+            Op::SetBookmark {
+                session,
+                bookmarked,
+            } => Mutation::SessionPin {
+                id: resolve_session(&groups, &session)?.id.clone(),
+                pinned: bookmarked,
+            },
             Op::Subscribe { .. }
             | Op::Unsubscribe { .. }
             | Op::Outcome { .. }
@@ -2534,7 +2588,7 @@ mod tests {
             project_id(Path::new("/srv/alpha")),
             "newest first"
         );
-        let (total, sessions) = summaries(&g[0], 1);
+        let (total, sessions) = summaries(&g[0], 1, None);
         assert_eq!(total, 2);
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "a2");
@@ -2545,6 +2599,20 @@ mod tests {
         let json = serde_json::to_string(&sessions).expect("json");
         assert!(!json.contains("/srv/"), "{json}");
         assert!(!json.contains(".jsonl"), "{json}");
+        assert!(!json.contains("bookmarked"), "{json}");
+        // A device that shows bookmarks gets the bookmarked session first, even when older.
+        let pins: HashSet<String> = ["a1".to_owned()].into();
+        let (_, sessions) = summaries(&g[0], 1, Some(&pins));
+        assert_eq!(sessions[0].id, "a1");
+        assert!(sessions[0].bookmarked);
+        let (_, sessions) = summaries(&g[0], 2, Some(&pins));
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|s| (&*s.id, s.bookmarked))
+                .collect::<Vec<_>>(),
+            [("a1", true), ("a2", false)]
+        );
     }
 
     #[test]

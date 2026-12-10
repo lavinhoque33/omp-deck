@@ -815,6 +815,17 @@ rules: vectors `api-treenav.json` (pinned in `wire_freeze.rs`), earlier vector f
 - **Test fixture:** the shared gateway sandbox uses a short temp root: `omp-<uuid>` host sockets of resumed sessions
   must fit the 107-byte unix socket path limit.
 
+## Bookmarks (feature `bookmarks`, 2026-12-10)
+
+Contract: `contracts.md` "Phone bookmarks". Additive under the freeze rules: vectors `api-bookmarks.json` (pinned in
+`wire_freeze.rs`), earlier vector files byte-identical.
+
+- **Wire:** `bookmarked` (omitted when `false`) on `SessionSummary`, `InventoryView` and `LiveSession` for devices
+  that announced `bookmarks`; their `sessions` and `inventory` pages lead with the bookmarked sessions.
+  `set_bookmark { session, bookmarked }` (Control, journaled, desired state) pins through omp.
+- **Phone:** amber bookmark glyph on project and Running rows, Bookmark / Remove bookmark in the session actions sheet,
+  a Bookmarked filter and card badge in the Session manager; all hidden when the gateway lacks the feature.
+
 ## Steps and gates
 
 | Step | Deliverable | Owner | Gate |

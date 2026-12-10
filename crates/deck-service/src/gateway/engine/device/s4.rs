@@ -267,6 +267,7 @@ pub(super) fn s4_op(op: &Op) -> bool {
             | Op::MoveSession { .. }
             | Op::ModelFavorite { .. }
             | Op::ModelProvider { .. }
+            | Op::SetBookmark { .. }
     )
 }
 
@@ -1239,7 +1240,7 @@ impl Engine {
     pub(super) fn step_s4_sources(&mut self, now: Instant) {
         let mut running = false;
         let mut sync = false;
-        let mut inventory: Vec<(Option<String>, u32)> = Vec::new();
+        let mut inventory: Vec<(Option<String>, u32, bool)> = Vec::new();
         for c in self.conns.values() {
             if let Sink::Device(d) = &c.sink {
                 for feed in d.feeds.keys() {
@@ -1247,7 +1248,7 @@ impl Engine {
                         Feed::Running {} => running = true,
                         Feed::Sync {} => sync = true,
                         Feed::Inventory { project, limit } => {
-                            inventory.push((project.clone(), *limit));
+                            inventory.push((project.clone(), *limit, d.bookmarks()));
                         }
                         _ => {}
                     }
@@ -1330,7 +1331,7 @@ impl Engine {
         });
     }
 
-    fn kick_stats(&mut self, feeds: &[(Option<String>, u32)]) {
+    fn kick_stats(&mut self, feeds: &[(Option<String>, u32, bool)]) {
         if self.devices.s4.stats_busy {
             return;
         }
@@ -1342,8 +1343,9 @@ impl Engine {
             if s.stats_asked.len() > STATS_ASKED {
                 s.stats_asked.clear();
             }
-            for (project, limit) in feeds {
-                for e in inventory_page(&entries, project.as_deref(), *limit).1 {
+            for (project, limit, bookmarks) in feeds {
+                let pins = bookmarks.then_some(&self.bookmarks.pins);
+                for e in inventory_page(&entries, project.as_deref(), *limit, pins).1 {
                     if want.len() >= STATS_BATCH {
                         break;
                     }
@@ -1407,6 +1409,7 @@ impl Engine {
     pub(super) fn s4_feed_value(
         &self,
         device: &str,
+        gates: super::Gates,
         feed: &Feed,
         st: &FeedState,
     ) -> Option<Option<Vec<u8>>> {
@@ -1424,7 +1427,8 @@ impl Engine {
             }
             Feed::Inventory { project, limit } => {
                 let entries = lock(&self.inventory_shared).clone();
-                let (total, page) = inventory_page(&entries, project.as_deref(), *limit);
+                let pins = gates.bookmarks.then_some(&self.bookmarks.pins);
+                let (total, page) = inventory_page(&entries, project.as_deref(), *limit, pins);
                 let running = self.running.latest();
                 let stats = lock(&self.stats);
                 let list: Vec<api::InventoryView> = page
@@ -1441,6 +1445,7 @@ impl Engine {
                                     .as_deref()
                                     .is_some_and(|r| r.holder(&e.path).is_some()),
                                 stats: stats.get(&e.path),
+                                bookmarked: pins.is_some_and(|p| p.contains(&e.id)),
                             },
                             canon,
                         )
@@ -1854,7 +1859,7 @@ impl Engine {
             } => {
                 let target = self.live_target(&live)?;
                 let project = self
-                    .live_sessions(&key.client, views::FormSupport::None, false)
+                    .live_sessions(&key.client, super::Gates::NONE)
                     .into_iter()
                     .find(|s| s.live.key == live.key)
                     .and_then(|s| s.project)
@@ -2343,18 +2348,25 @@ fn worktree_continue(
 }
 
 /// The inventory entries a feed lists: of `project` (all when `None`), newest first, at most
-/// `limit`; and how many there are.
+/// `limit`; and how many there are. With `pins` (a device that shows bookmarks) the bookmarked
+/// entries come first, so a short page never drops them.
 fn inventory_page<'a>(
     entries: &'a [deck_core::inventory::InventoryEntry],
     project: Option<&str>,
     limit: u32,
+    pins: Option<&HashSet<String>>,
 ) -> (u32, Vec<&'a deck_core::inventory::InventoryEntry>) {
     let mut list: Vec<&deck_core::inventory::InventoryEntry> = entries
         .iter()
         .filter(|e| project.is_none_or(|p| project_id(&e.cwd) == p))
         .collect();
     let total = count(list.len());
-    list.sort_by_key(|e| std::cmp::Reverse(e.modified));
+    list.sort_by_key(|e| {
+        (
+            std::cmp::Reverse(pins.is_some_and(|p| p.contains(&e.id))),
+            std::cmp::Reverse(e.modified),
+        )
+    });
     list.truncate(limit as usize);
     (total, list)
 }
@@ -2581,13 +2593,18 @@ mod tests {
             cwd_exists: true,
         };
         let list = vec![mk("a", "/p", 1), mk("b", "/p", 3), mk("c", "/q", 2)];
-        let (total, page) = inventory_page(&list, None, 2);
+        let (total, page) = inventory_page(&list, None, 2, None);
         assert_eq!(total, 3);
         let ids: Vec<&str> = page.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["b", "c"]);
         let p = project_id(Path::new("/q"));
-        let (total, page) = inventory_page(&list, Some(&p), 10);
+        let (total, page) = inventory_page(&list, Some(&p), 10, None);
         assert_eq!((total, page.len()), (1, 1));
+        // Bookmarked entries lead a page, so a short one never drops them.
+        let pins: HashSet<String> = ["a".to_owned()].into();
+        let (_, page) = inventory_page(&list, None, 2, Some(&pins));
+        let ids: Vec<&str> = page.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
     }
 
     fn server_account(

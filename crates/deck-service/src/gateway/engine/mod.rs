@@ -238,6 +238,8 @@ pub(crate) enum Fin {
     Worktree(Box<worktree::WtFin>),
     /// A tab's bookmark follow ([`bookmarks`]).
     BookmarkFollow(bookmarks::Followed),
+    /// omp's pins as read at a `(sessions generation, pin revision)` ([`bookmarks`]).
+    Pins((u64, u64), std::collections::HashSet<String>),
 }
 
 /// Results the schedules own ([`Engine::on_schedule_fin`]).
@@ -865,6 +867,7 @@ impl Engine {
             Fin::OpenUrl(url) => self.open_url(url),
             Fin::Device(f) => self.on_device_fin(*f),
             Fin::BookmarkFollow(result) => self.on_bookmark_follow(result),
+            Fin::Pins(generation, read) => self.on_pins(generation, read),
         }
     }
 
@@ -1444,6 +1447,7 @@ impl Engine {
             self.published.sessions_gen = Some(generation);
             self.changed(Topic::Sessions);
         }
+        self.step_pins(generation);
         let running = self.running.latest();
         let same_running = match (&self.published.running, &running) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),

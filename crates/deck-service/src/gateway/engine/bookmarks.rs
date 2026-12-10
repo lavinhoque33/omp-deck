@@ -5,8 +5,11 @@
 //! moves with it ([`deck_core::pins::followed_bookmark`]): the new id is pinned first, then the
 //! old one unpinned, both through omp, so a failure in between leaves both bookmarked, never none.
 //! Moves run one at a time in the order the tabs moved (a quick rewind + Undo applies in order).
+//!
+//! Devices that show bookmarks ([`deck_remote::api::FEATURE_BOOKMARKS`]) read them from a copy
+//! of omp's pins, read on a worker whenever the sessions store or the pin revision moves.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -15,7 +18,7 @@ use deck_core::omp::Omp;
 use deck_core::pins;
 use deck_core::sessions::{self, Lineage};
 
-use super::{Engine, Fin};
+use super::{Engine, Fin, Topic};
 
 /// How long the new file's header is waited for: omp's `/fork` names its file before writing it.
 const HEADER_WAIT: Duration = Duration::from_secs(3);
@@ -31,9 +34,42 @@ pub(super) struct Bookmarks {
     busy: bool,
     /// Counts the pin writes this gateway made (published as `SessionsView::pins_revision`).
     pub(super) revision: u64,
+    /// omp's pinned session ids as last read, for devices that show bookmarks.
+    pub(super) pins: HashSet<String>,
+    /// The `(sessions generation, revision)` [`Bookmarks::pins`] was read at.
+    pins_read: Option<(u64, u64)>,
+    pins_busy: bool,
 }
 
 impl Engine {
+    /// Reads omp's pins again when the sessions store or the pin revision moved since the last
+    /// read (`generation`), while a device shows bookmarks.
+    pub(super) fn step_pins(&mut self, generation: (u64, u64)) {
+        if !self.any_device_bookmarks() {
+            // The next device that shows bookmarks gets a fresh read.
+            self.bookmarks.pins_read = None;
+            return;
+        }
+        if self.bookmarks.pins_busy || self.bookmarks.pins_read == Some(generation) {
+            return;
+        }
+        self.bookmarks.pins_busy = true;
+        let agent_dir = self.root.agent_dir();
+        self.spawn_worker("pins", move || {
+            Fin::Pins(generation, pins::read(&agent_dir))
+        });
+    }
+
+    pub(super) fn on_pins(&mut self, generation: (u64, u64), read: HashSet<String>) {
+        self.bookmarks.pins_busy = false;
+        self.bookmarks.pins_read = Some(generation);
+        if read != self.bookmarks.pins {
+            self.bookmarks.pins = read;
+            // The device feeds holding bookmark flags follow `Sessions`.
+            self.changed(Topic::Sessions);
+        }
+    }
+
     /// A tab's omp moved from the session file `from` to `to`.
     pub(super) fn tab_followed(&mut self, from: PathBuf, to: PathBuf) {
         self.bookmarks.queue.push_back((from, to));

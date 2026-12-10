@@ -65,6 +65,7 @@ fn events() -> Vec<Event> {
                     }),
                     false,
                 )),
+                bookmarked: false,
             }],
             truncated: false,
         },

@@ -143,6 +143,7 @@ fn slice4_device_ops_through_the_relay() {
             api::FEATURE_TREE_NAV.to_owned(),
             api::FEATURE_FORM_CARDS.to_owned(),
             api::FEATURE_UPDATES_V2.to_owned(),
+            api::FEATURE_BOOKMARKS.to_owned(),
         ]
     );
     assert!(!a.welcome.push_key.is_empty(), "no push key in the welcome");
@@ -480,6 +481,115 @@ fn slice4_device_ops_through_the_relay() {
         a.poll(SLICE);
     }
     assert!(a.closed.is_some(), "the unpaired device stays connected");
+}
+
+/// The first session of every `sessions` feed value `d` gets, until one matches `want`.
+fn first_session(d: &mut Device, what: &str, want: (&str, bool)) -> String {
+    d.take(&mut [], what, STEP, |r| {
+        let Record::Event(body) = r else {
+            return None;
+        };
+        match event(r)? {
+            Event::Feed {
+                value: FeedValue::Sessions { sessions, .. },
+                ..
+            } => sessions
+                .first()
+                .filter(|s| (s.id.as_str(), s.bookmarked) == want)
+                .map(|_| String::from_utf8_lossy(body).into_owned()),
+            _ => None,
+        }
+    })
+}
+
+/// Bookmarks from the phone (feature `bookmarks`): `set_bookmark` pins through omp (the desktop's
+/// source), the `sessions` page of a bookmarks device puts the bookmarked session first with its
+/// flag, a device without the feature keeps newest-first and never sees a flag, and removing the
+/// bookmark restores the order.
+#[test]
+fn phone_bookmarks_pin_through_omp() {
+    if !support::isolated_device_test("phone_bookmarks_pin_through_omp") {
+        return;
+    }
+    if which(if cfg!(windows) { "omp.exe" } else { "omp" }).is_none() {
+        eprintln!("skipped: omp is not installed");
+        return;
+    }
+    let sb = Sandbox::new("rdb", OMP_CONFIG);
+    sb.report_failures();
+    sb.seed_session("bm-old");
+    sb.seed_session("bm-new");
+    std::fs::File::options()
+        .write(true)
+        .open(sb.profile.sessions_root.join("--proj--/bm-old.jsonl"))
+        .expect("old session")
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .expect("age the old session");
+    let relay = Relay::start(sb.root.join("relay"));
+    let client = sb.client();
+    wait_for("the gateway link", STEP, || {
+        matches!(client.link(), Link::Up(_)).then_some(())
+    });
+    run(
+        &client,
+        Mutation::RelaySet {
+            url: relay.url(),
+            room_key: SecretText::new(relay.key.encode()),
+        },
+    )
+    .expect("relay set");
+    wait_mobile(&client, "the relay link", |m| m.link == RelayLink::Up);
+    let control = Permissions {
+        control: true,
+        manage: false,
+    };
+    let phone = pair(&client, &relay, "Bookmark phone", control);
+    let plain = pair(&client, &relay, "Plain phone", control);
+    let feed = Feed::Sessions {
+        project: api::project_id(sb.proj().to_string_lossy().as_bytes()),
+        limit: 1,
+    };
+    let subscribe = |d: &mut Device| {
+        let r = d.call(&mut [], None, Op::Subscribe { feed: feed.clone() });
+        assert!(matches!(r, ReplyResult::Ok(Resp::Unit {})), "{r:?}");
+    };
+    let mut d = Device::connect_with(
+        &relay,
+        &phone,
+        "Bookmark phone",
+        &[api::FEATURE_S4, api::FEATURE_BOOKMARKS],
+    );
+    subscribe(&mut d);
+    first_session(&mut d, "newest first without bookmarks", ("bm-new", false));
+
+    let mut seq = d.welcome.next_seq;
+    let mut set = |d: &mut Device, bookmarked| {
+        let sent = seq;
+        seq += 1;
+        let op = Op::SetBookmark {
+            session: "bm-old".into(),
+            bookmarked,
+        };
+        assert!(!accepted(d.call(&mut [], Some(sent), op)));
+        assert_eq!(
+            done(d.outcome(&mut [], sent, STEP)),
+            DoneView::Unit {},
+            "set_bookmark {bookmarked}"
+        );
+    };
+    set(&mut d, true);
+    let pins = std::fs::read_to_string(sb.agent().join("session-pins.json")).expect("omp's pins");
+    assert!(pins.contains("\"bm-old\""), "pinned through omp: {pins}");
+    first_session(&mut d, "the bookmarked session first", ("bm-old", true));
+
+    // A device that did not announce `bookmarks`: newest first, no flag.
+    let mut p = Device::connect_with(&relay, &plain, "Plain phone", &[api::FEATURE_S4]);
+    subscribe(&mut p);
+    let raw = first_session(&mut p, "newest first for a plain device", ("bm-new", false));
+    assert!(!raw.contains("bookmarked"), "{raw}");
+
+    set(&mut d, false);
+    first_session(&mut d, "newest first again", ("bm-new", false));
 }
 
 #[cfg(unix)]

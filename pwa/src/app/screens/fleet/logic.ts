@@ -83,6 +83,7 @@ export interface InventoryFilter {
   stubsOnly: boolean;
   missingOnly: boolean;
   notRunningOnly: boolean;
+  bookmarkedOnly: boolean;
 }
 
 export const NO_FILTER: InventoryFilter = {
@@ -92,6 +93,7 @@ export const NO_FILTER: InventoryFilter = {
   stubsOnly: false,
   missingOnly: false,
   notRunningOnly: false,
+  bookmarkedOnly: false,
 };
 
 const DAY_MS = 86_400_000;
@@ -100,6 +102,7 @@ export function matchesFilter(entry: api.InventoryView, filter: InventoryFilter,
   if (filter.stubsOnly && !entry.stub) return false;
   if (filter.missingOnly && entry.cwd_exists) return false;
   if (filter.notRunningOnly && entry.running) return false;
+  if (filter.bookmarkedOnly && entry.bookmarked !== true) return false;
   if (filter.olderThanDays > 0 && now - entryActivity(entry) < filter.olderThanDays * DAY_MS) return false;
   if (filter.largerThan > 0 && entrySize(entry) <= filter.largerThan) return false;
   const needle = filter.text.trim().toLowerCase();
@@ -149,7 +152,8 @@ export function activeFilters(filter: InventoryFilter): number {
     (filter.largerThan > 0 ? 1 : 0) +
     (filter.stubsOnly ? 1 : 0) +
     (filter.missingOnly ? 1 : 0) +
-    (filter.notRunningOnly ? 1 : 0)
+    (filter.notRunningOnly ? 1 : 0) +
+    (filter.bookmarkedOnly ? 1 : 0)
   );
 }
 

@@ -5860,3 +5860,26 @@ from a phone it needs Manage.
   and newer, else a note naming `--update-dir` and docs/relay.md).
 - Phone Updates: OmpDeck card with one "Update & restart" (`install`) when the gateway has `updates_v2` (older gateways:
   download then apply in sequence); "<v> installed — switching when idle" while `installed` is set; Relay card as above.
+
+## Phone bookmarks (user, 2026-12-10)
+
+The phone shows and sets bookmarks (omp session pins, item 1/52) like the desktop. Additive under the freeze rules.
+
+- **Device api feature `bookmarks`** (`api::FEATURE_BOOKMARKS`, offered in every gateway welcome; the PWA announces it):
+  `bookmarked: bool` on `SessionSummary`, `InventoryView` and `LiveSession` (serde default, omitted when `false`), set
+  only for a device that announced the feature. For such a device a `sessions` page and an `inventory` page hold the
+  bookmarked sessions first (newest first among them), then the newest, so a short page never drops a bookmark;
+  other devices keep newest-first. `Op::SetBookmark { session, bookmarked }` (`set_bookmark`, Control, journaled,
+  desired state, not a toggle) → `Mutation::SessionPin` (written through omp; `Post::Pins` bumps `pins_revision`, so
+  the desktop sidebar, tabs and Session Manager follow). A device sends it only when the welcome lists `bookmarks`.
+  Vectors `api-bookmarks.json` (pinned in `wire_freeze.rs`); every earlier vector file byte-identical.
+- **Gateway:** `Bookmarks.pins` is a copy of omp's `session-pins.json`, read on a worker (`Fin::Pins`) whenever the
+  `(sessions generation, pins revision)` pair moves while a bookmarks device is connected (re-read for the next one
+  that connects); a changed set marks `Topic::Sessions`, which refreshes the device `projects`/`sessions`/`live`
+  feeds; inventory feeds read the same set.
+- **Phone:** amber bookmark glyph before the title on project rows and Running rows; actions sheet **Bookmark** /
+  **Remove bookmark** (plus a "bookmarked" chip); Session manager **Bookmarked** filter chip and card badge. Hidden
+  against a gateway without the feature.
+- **Gate:** `remote_device_s4.rs` `phone_bookmarks_pin_through_omp` (real omp: pin written, bookmarked session
+  first with its flag, a device without the feature unchanged, unpin restores the order); unit tests of the page
+  ordering (`summaries`, `inventory_page`); `pwa` `api-bookmarks-vectors.test.ts`.

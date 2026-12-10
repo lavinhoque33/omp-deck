@@ -1,6 +1,6 @@
 // Session manager (`inventory`): every session file, stubs included, as cards with size,
 // messages, tokens, cost, model, subagents, created and last activity. Filters (text, older
-// than, larger than, empty stubs, folder missing, not running) and sorting; multi-select with
+// than, larger than, empty stubs, folder missing, not running, bookmarked) and sorting; multi-select with
 // totals and bulk delete/copy/move/stop; a detail sheet with the full breakdown, parent and
 // forks, and the per-session actions. Running (RAM, kill) is one tap away.
 
@@ -9,7 +9,7 @@ import type { api } from '../../remote/index.ts';
 import { useNav } from '../nav.ts';
 import { age, dollars, perform, shortModel, succeeded, tokens } from '../ui/format.ts';
 import { useCan, useClient, useFeed, useNow } from '../ui/hooks.ts';
-import { ConfirmSheet, Empty, NeedsS4, Sheet, StaleBanner, useS4 } from '../ui/kit.tsx';
+import { BookmarkMark, ConfirmSheet, Empty, NeedsS4, Sheet, StaleBanner, useBookmarks, useS4 } from '../ui/kit.tsx';
 import {
   INVENTORY_SORTS,
   type InventoryFilter,
@@ -42,6 +42,7 @@ export function ManagerScreen(): ReactNode {
   const nav = useNav();
   const can = useCan();
   const s4 = useS4();
+  const bookmarks = useBookmarks();
   const now = useNow();
   const inventory = useFeed(s4 ? { feed: 'inventory', limit: LIMIT } : null, 'inventory');
   const liveFeed = useFeed({ feed: 'live' }, 'live');
@@ -150,6 +151,11 @@ export function ManagerScreen(): ReactNode {
             />
           </label>
           <div className="filter-row" role="group" aria-label="Filters">
+            {bookmarks && (
+              <button type="button" className="chip" aria-pressed={filter.bookmarkedOnly} onClick={() => setFilter({ ...filter, bookmarkedOnly: !filter.bookmarkedOnly })}>
+                <BookmarkMark decorative /> Bookmarked
+              </button>
+            )}
             <button type="button" className="chip" aria-pressed={filter.olderThanDays > 0} onClick={setOlder}>
               {filter.olderThanDays > 0 ? `Older than ${filter.olderThanDays}d` : 'Older than…'}
             </button>
@@ -320,6 +326,11 @@ export function ManagerScreen(): ReactNode {
 function Badges({ entry }: { entry: api.InventoryView }): ReactNode {
   return (
     <span className="badges">
+      {entry.bookmarked === true && (
+        <span className="chip warn">
+          <BookmarkMark decorative /> bookmarked
+        </span>
+      )}
       {entry.running && <span className="chip ok">● running</span>}
       {entry.stub && <span className="chip warn">empty stub</span>}
       {!entry.cwd_exists && <span className="chip danger">folder missing</span>}

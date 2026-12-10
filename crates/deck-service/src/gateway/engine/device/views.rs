@@ -626,6 +626,8 @@ pub(super) struct InventoryRow<'a> {
     pub parent: Option<String>,
     pub running: bool,
     pub stats: Option<&'a SessionStats>,
+    /// [`api::FEATURE_BOOKMARKS`] devices only.
+    pub bookmarked: bool,
 }
 
 pub(super) fn inventory(r: InventoryRow<'_>, canon: &Canon) -> api::InventoryView {
@@ -649,6 +651,7 @@ pub(super) fn inventory(r: InventoryRow<'_>, canon: &Canon) -> api::InventoryVie
         parent: r.parent,
         cwd_exists: e.cwd_exists,
         running: r.running,
+        bookmarked: r.bookmarked,
         stats: r.stats.map(|s| api::InventoryStats {
             user_messages: s.user_messages,
             assistant_turns: s.assistant_turns,
