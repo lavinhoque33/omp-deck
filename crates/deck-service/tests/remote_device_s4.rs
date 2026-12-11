@@ -592,6 +592,185 @@ fn phone_bookmarks_pin_through_omp() {
     first_session(&mut d, "newest first again", ("bm-new", false));
 }
 
+/// What a phone holds of a transcript after `value`: the PWA's merge (`client.ts` `#onFeed`).
+fn merge_transcript(held: &mut Option<(u64, Vec<String>)>, value: FeedValue) {
+    let FeedValue::Transcript {
+        start,
+        items,
+        reset,
+    } = value
+    else {
+        panic!("not a transcript value");
+    };
+    let items: Vec<String> = items
+        .into_iter()
+        .map(|item| match item {
+            api::Item::User { text, .. } => text,
+            other => panic!("unexpected transcript item {other:?}"),
+        })
+        .collect();
+    let Some((at, list)) = held.as_mut().filter(|_| !reset) else {
+        *held = Some((start, items));
+        return;
+    };
+    let end = start + items.len() as u64;
+    let have = *at + list.len() as u64;
+    if start < *at && (*at..=have).contains(&end) {
+        // Older items in front: the rest stays.
+        let keep = list.split_off((end - *at) as usize);
+        *held = Some((start, items.into_iter().chain(keep).collect()));
+    } else if start < *at || start > have {
+        *held = Some((start, items));
+    } else {
+        let keep = list.split_off(((end - *at) as usize).min(list.len()));
+        list.truncate((start - *at) as usize);
+        list.extend(items);
+        list.extend(keep);
+    }
+}
+
+/// A large session opens from its end: the phone gets the newest items of a transcript whose
+/// file is too big to index quickly, the older ones the tail asks for follow, a longer tail
+/// reaches the first item at position 0 ("nothing earlier"), and appends keep arriving.
+#[test]
+fn a_large_session_opens_from_its_end() {
+    use std::io::Write as _;
+    if !support::isolated_device_test("a_large_session_opens_from_its_end") {
+        return;
+    }
+    const PROMPTS: usize = 150;
+    let sb = Sandbox::new("rdt", OMP_CONFIG);
+    sb.report_failures();
+    sb.seed_session("tail-open");
+    let path = sb.profile.sessions_root.join("--proj--/tail-open.jsonl");
+    // omp's on-disk key order: the entry discriminator is read at the line start.
+    let prompt = |i: usize, parent: Option<String>| {
+        format!(
+            r#"{{"type":"message","id":"u{i}","parentId":{},"message":{{"role":"user","content":"prompt {i}"}}}}"#,
+            serde_json::json!(parent)
+        )
+    };
+    {
+        // Each prompt is followed by 64 KiB the transcript does not show (10 MiB in all), so
+        // the end of the file holds fewer prompts than the phone asks for.
+        let filler = "x".repeat(64 * 1024);
+        let mut file = std::io::BufWriter::new(
+            std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .expect("session file"),
+        );
+        for i in 0..PROMPTS {
+            let parent = i.checked_sub(1).map(|n| format!("f{n}"));
+            writeln!(file, "{}", prompt(i, parent)).expect("prompt");
+            writeln!(
+                file,
+                r#"{{"type":"custom","customType":"pad","id":"f{i}","parentId":"u{i}","data":"{filler}"}}"#
+            )
+            .expect("filler");
+        }
+        file.flush().expect("flush");
+    }
+    let relay = Relay::start(sb.root.join("relay"));
+    let client = sb.client();
+    wait_for("the gateway link", STEP, || {
+        matches!(client.link(), Link::Up(_)).then_some(())
+    });
+    run(
+        &client,
+        Mutation::RelaySet {
+            url: relay.url(),
+            room_key: SecretText::new(relay.key.encode()),
+        },
+    )
+    .expect("relay set");
+    wait_mobile(&client, "the relay link", |m| m.link == RelayLink::Up);
+    let control = Permissions {
+        control: true,
+        manage: false,
+    };
+    let phone = pair(&client, &relay, "Tail phone", control);
+    let mut d = Device::connect_with(&relay, &phone, "Tail phone", &[api::FEATURE_S4]);
+    let feed = |tail| Feed::Transcript {
+        session: "tail-open".into(),
+        agent: None,
+        tail,
+    };
+    // What the phone holds once `want` is met.
+    let follow = |d: &mut Device, held: &mut Option<(u64, Vec<String>)>, want: &[String]| {
+        let end = Instant::now() + STEP;
+        while held.as_ref().is_none_or(|(_, list)| list != want) {
+            assert!(
+                Instant::now() < end,
+                "the phone holds {:?}, not {} items ending in {:?}",
+                held.as_ref()
+                    .map(|(at, list)| (at, list.len(), list.last())),
+                want.len(),
+                want.last()
+            );
+            d.poll(SLICE);
+            while let Some(i) = d.records.iter().position(|r| {
+                matches!(
+                    event(r),
+                    Some(Event::Feed {
+                        value: FeedValue::Transcript { .. },
+                        ..
+                    })
+                )
+            }) {
+                let record = d.records.remove(i).expect("record");
+                if let Some(Event::Feed { value, .. }) = event(&record) {
+                    merge_transcript(held, value);
+                }
+            }
+        }
+    };
+    let names = |range: std::ops::Range<usize>| -> Vec<String> {
+        range.map(|i| format!("prompt {i}")).collect()
+    };
+    let subscribe = |d: &mut Device, tail| {
+        let r = d.call(&mut [], None, Op::Subscribe { feed: feed(tail) });
+        assert!(matches!(r, ReplyResult::Ok(Resp::Unit {})), "{r:?}");
+    };
+
+    // The gateway's first scan lists the session before it can be followed.
+    wait_for("the session scan", STEP, || {
+        match d.call(&mut [], None, Op::Subscribe { feed: feed(120) }) {
+            ReplyResult::Ok(Resp::Unit {}) => Some(()),
+            ReplyResult::Err(ApiError::NotFound { .. }) => None,
+            other => panic!("{other:?}"),
+        }
+    });
+    let mut held = None;
+    follow(&mut d, &mut held, &names(PROMPTS - 120..PROMPTS));
+    assert!(
+        held.as_ref().is_some_and(|(at, _)| *at > 0),
+        "earlier items exist: {:?}",
+        held.as_ref().map(|(at, _)| at)
+    );
+
+    // An append reaches the phone as one.
+    let last = prompt(PROMPTS, Some(format!("f{}", PROMPTS - 1)));
+    writeln!(
+        std::fs::File::options()
+            .append(true)
+            .open(&path)
+            .expect("session file"),
+        "{last}"
+    )
+    .expect("append");
+    follow(&mut d, &mut held, &names(PROMPTS - 120..PROMPTS + 1));
+
+    // "Load earlier": a longer tail is a subscription of its own, and here it reaches the
+    // first item.
+    let r = d.call(&mut [], None, Op::Unsubscribe { feed: feed(120) });
+    assert!(matches!(r, ReplyResult::Ok(Resp::Unit {})), "{r:?}");
+    subscribe(&mut d, 500);
+    let mut held = None;
+    follow(&mut d, &mut held, &names(0..PROMPTS + 1));
+    assert_eq!(held.map(|(at, _)| at), Some(0), "nothing earlier");
+}
+
 #[cfg(unix)]
 mod tree_nav {
     use super::*;

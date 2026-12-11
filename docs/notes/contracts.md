@@ -728,6 +728,8 @@ pub struct TranscriptWatcher { .. }
 impl TranscriptWatcher {
     pub fn spawn(path: PathBuf, on_update: impl Fn() + Send + 'static) -> TranscriptWatcher; // 500 ms tail
     pub fn latest(&self) -> Arc<Vec<TranscriptItem>>;  // full list so far (append-only growth)
+    // Windowed readers (the phone): `spawn_window` / `set_window` / `window()`, section
+    // "Phone conversations open from the end of the session file".
     pub fn revision(&self) -> u64;                     // bumps on change
 }   // Drop stops + joins.
 ```
@@ -5883,3 +5885,68 @@ The phone shows and sets bookmarks (omp session pins, item 1/52) like the deskto
 - **Gate:** `remote_device_s4.rs` `phone_bookmarks_pin_through_omp` (real omp: pin written, bookmarked session
   first with its flag, a device without the feature unchanged, unpin restores the order); unit tests of the page
   ordering (`summaries`, `inventory_page`); `pwa` `api-bookmarks-vectors.test.ts`.
+
+## Phone conversations open from the end of the session file (user, 2026-12-10)
+
+Problem (measured on this machine, release build, local relay): every phone open spawned a fresh transcript watcher
+that indexed the whole session file and then rendered **every** entry of the active path, to send the last 120
+items. Subscribe → first value: 0.2 s at 11 MiB, 1.2–1.7 s at 101 MiB, 2.8–3.3 s at 587 MiB, with up to +518 MiB of
+gateway RSS (a 315 MiB session, 49 175 items) while the phone had it open. Nothing was reused between opens.
+
+No device-protocol change (no new feature, op or field; every vector file byte-identical).
+
+### deck-core (`agents::transcript`)
+- **Window.** `TranscriptReader::set_window(items)` / `TranscriptWatcher::spawn_window(path, anchor, items, on_update)`
+  + `set_window(items)`: only the newest `items` items of the active path are rendered and kept (whole entries, so
+  slightly more; at least 16 entries per step). `usize::MAX` (the default; `spawn` / `spawn_anchored`) is the whole
+  path, as before. Raising the window reports the missing older items as `TranscriptUpdate::earlier` (never with
+  `reset`); lowering it drops nothing. A path change resets to the new path's newest items.
+  `TranscriptReader::at_start()`: the items reported so far begin at the path's first entry. The index (one compact
+  record per entry) is still built for the whole file.
+- **Tail preview.** For a windowed watcher on a file of at least 8 MiB the watcher first reads only the last 4 MiB
+  (then 32 MiB when that holds fewer than 24 items and the file is at least 64 MiB), indexes that region alone and
+  publishes the newest items it yields. It is refused (the file is indexed first, as before) when the region cannot
+  tell the active leaf: a pending anchor whose `tail` or `leaf` is not in the region, or a deciding entry whose
+  `activeLeafId` is not in it. After the full index the reader **adopts** the preview when its entries (by file
+  offset) are a consecutive run of the indexed path, and continues from it (appends, older items); otherwise the
+  next update is a `reset`.
+- **Positions.** `TranscriptWatcher::window() -> TranscriptWindow { epoch, first, items }` (read under one lock).
+  `first` is the position of `items[0]`, stable while `epoch` is: **`0` exactly when the items begin at the
+  transcript's first item**, otherwise a provisional `1 << 40` minus the older items read since (they cannot be
+  counted without rendering everything in front). When a window reaches the first item its positions are renumbered
+  from `0` and `epoch` bumps. `latest()` / `latest_with_epoch()` are unchanged for whole-transcript readers.
+
+### Gateway
+- `step_interest` gives each followed transcript the largest window any subscriber needs: a device feed's `tail`
+  (`DeviceConn::transcript_window`), `usize::MAX` for a local client (`Topic::Transcript`: the desktop's subagent
+  popup keeps the whole list).
+- Device feed (`engine/device.rs` `transcript_step`): the cursor is in watcher positions (`from..sent`). `start` on
+  the wire is that position, so **`start > 0` still means "older items exist"** and `start == 0` "nothing earlier".
+  When older items come in for a subscription that holds fewer than its `tail` (preview shorter than the tail), the
+  list is sent again from its new start with `reset: false`; an epoch change (path change, rewrite, renumbering) is
+  `reset: true`.
+
+### Phone (`client.ts` `#onFeed`)
+- A value that starts before the held list and reaches into it is put in front (the newer items stay); the next
+  part of a list being sent again keeps the items past it. A value that starts before the held list without
+  reaching it replaces it (an older PWA always replaces: it shows the list's older part for a moment, then the rest).
+
+### Measured (release build, this machine, the same real session files before and after)
+
+| Session file | Subscribe → first value before | after | Reader alone, whole transcript | reader, window 120 |
+|---|---|---|---|---|
+| 13 MiB (2 437 items) | 0.2 s | 50–76 ms | 0.20 s | 40 ms |
+| 101 MiB (17 459 items) | 1.2–1.7 s | 37–67 ms | 1.9 s | 0.16 s |
+| 315 MiB (49 175 items) | — | — | 4.5 s, RSS +497 MiB | 0.43 s, RSS +14 MiB |
+| 588 MiB (8 912 items) | 2.8–3.3 s | 52–65 ms | 3.9 s, RSS +149 MiB | 1.4 s, RSS +29 MiB |
+
+"Subscribe → first value" is a paired device through a local relay and the real gateway. The watcher's first
+publication through the preview takes 5–20 ms at every size. A tail of 500 on the 588 MiB file: first 146 items after
+43 ms, the other 354 after 2.2 s (the index of the whole file), put in front without a reset.
+
+### Gates
+`deck-core` `transcript_branches.rs` (window grows backwards, branch jump in a window, watcher positions),
+`transcript.rs` `preview_tests` (preview + adoption, short preview completed, refusals, wrong preview replaced,
+position rules); `deck-service` `device.rs` `transcript_step` tests, `remote_device_s4.rs`
+`a_large_session_opens_from_its_end` (10 MiB session through a real gateway + relay: newest 120, append, tail 500
+reaches position 0); `pwa` `client.test.ts` (older items in front).

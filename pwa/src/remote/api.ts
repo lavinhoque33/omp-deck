@@ -1030,7 +1030,11 @@ export type FeedValue =
   | { feed: 'live'; sessions: LiveSession[]; truncated: boolean }
   | { feed: 'inbox'; inbox: Inbox; truncated: boolean }
   | { feed: 'cards'; cards: Card[]; truncated: boolean }
-  /** Items `start..start + items.length`; `reset` = forget earlier items. */
+  /**
+   * Items at positions `start..start + items.length`; `reset` = forget earlier items. `start` is
+   * `0` exactly at the transcript's first item; a value without `reset` may start before the ones
+   * held (older items, which go in front).
+   */
   | { feed: 'transcript'; start: number; items: Item[]; reset: boolean }
   | { feed: 'changes'; changes: Changes | null; error: string | null; truncated: boolean }
   // slice 4

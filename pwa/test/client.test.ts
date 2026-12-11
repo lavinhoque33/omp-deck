@@ -522,6 +522,29 @@ describe('feeds', () => {
     expect(reset?.items).toEqual([user('new branch'), user('next prompt')]);
   });
 
+  test('older transcript items arriving in front keep the newer ones already shown', async () => {
+    const entry = await connected();
+    const feed: api.Feed = { feed: 'transcript', session: 's', agent: null, tail: 120 };
+    client.follow(feed);
+    const user = (text: string): api.Item => ({ type: 'user', text, from_agent: false, at_unix_ms: null });
+    const texts = () => [...client.getState().transcripts.values()][0]?.items.map((item) => (item.type === 'user' ? item.text : ''));
+    // The end of a large session first, then the list again from its older start, in two values.
+    event(entry, { type: 'feed', feed, value: { feed: 'transcript', start: 1000, items: [user('d'), user('e'), user('f')], reset: true } });
+    event(entry, { type: 'feed', feed, value: { feed: 'transcript', start: 997, items: [user('a'), user('b'), user('c'), user('d')], reset: false } });
+    expect(texts()).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    event(entry, { type: 'feed', feed, value: { feed: 'transcript', start: 1001, items: [user('e')], reset: false } });
+    expect(texts()).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    const state = [...client.getState().transcripts.values()][0];
+    expect(state?.start).toBe(997);
+    expect(state?.resets).toBe(0);
+    // An append still lands at the end.
+    event(entry, { type: 'feed', feed, value: { feed: 'transcript', start: 1003, items: [user('g')], reset: false } });
+    expect(texts()).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+    // Older items that do not reach the ones shown replace them (the rest follows).
+    event(entry, { type: 'feed', feed, value: { feed: 'transcript', start: 900, items: [user('x')], reset: false } });
+    expect(texts()).toEqual(['x']);
+  });
+
   test('drafts survive on their own generation and are pruned when the controller is reused', async () => {
     const entry = await connected();
     const feed = { feed: 'live' } as const;

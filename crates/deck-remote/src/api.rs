@@ -2023,8 +2023,11 @@ pub enum FeedValue {
         cards: Vec<Card>,
         truncated: bool,
     },
-    /// Items `start..start + items.len()` of the transcript; `reset` = forget earlier items
-    /// (first value, or the file was rewritten). Large tails arrive as several values.
+    /// Items at positions `start..start + items.len()` of the transcript; `reset` = forget
+    /// earlier items (first value, or the file was rewritten). Large tails arrive as several
+    /// values. `start` is `0` exactly at the transcript's first item (`start > 0`: older items
+    /// exist); other positions are only comparable within one subscription. A value without
+    /// `reset` may start before the ones sent so far: older items, which go in front.
     Transcript {
         start: u64,
         items: Vec<Item>,

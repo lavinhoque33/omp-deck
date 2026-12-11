@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use deck_core::agents::{AgentStatus, TranscriptItem};
+use deck_core::agents::{AgentStatus, TranscriptItem, TranscriptWindow};
 use deck_core::changes::{ChangedFile, Changes, DiffSide};
 use deck_core::fleet::{FleetSession, FleetTarget};
 use deck_core::omp::DeleteTarget;
@@ -128,9 +128,12 @@ struct FeedState {
     cursor: Option<Cursor>,
 }
 
+/// Positions are the watcher's ([`deck_core::agents::TranscriptWindow::first`]).
 struct Cursor {
-    /// Items `..sent` were sent.
-    sent: usize,
+    /// The oldest item sent: the device's `start`.
+    from: u64,
+    /// Items `from..sent` were sent.
+    sent: u64,
     /// Hash of item `sent - 1` (a rewritten file changes it).
     last: u64,
     epoch: u64,
@@ -190,6 +193,20 @@ impl DeviceConn {
     /// The device shows bookmarks ([`api::FEATURE_BOOKMARKS`]).
     pub(super) fn bookmarks(&self) -> bool {
         self.features.contains(api::FEATURE_BOOKMARKS)
+    }
+
+    /// How many of the newest items of the transcript `path` this device shows.
+    pub(super) fn transcript_window(&self, path: &Path) -> usize {
+        self.feeds
+            .iter()
+            .filter_map(|(feed, st)| match feed {
+                Feed::Transcript { tail, .. } if st.path.as_deref() == Some(path) => {
+                    Some(*tail as usize)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(usize::MAX)
     }
 
     /// The feed shapes this device negotiated.
@@ -991,6 +1008,56 @@ fn item_hash(t: &TranscriptItem) -> u64 {
     hash_of(&serde_json::to_vec(t).unwrap_or_default())
 }
 
+/// What the next transcript value of a subscription showing the newest `tail` items holds.
+#[derive(Debug, PartialEq, Eq)]
+enum TranscriptStep {
+    /// Nothing new.
+    Idle,
+    /// Items from `start` on; `from` is the oldest item the device then has.
+    Send { from: u64, start: u64, reset: bool },
+}
+
+fn transcript_step(cursor: Option<&Cursor>, w: &TranscriptWindow, tail: u32) -> TranscriptStep {
+    let end = w.first + w.items.len() as u64;
+    // The oldest item this subscription shows.
+    let oldest = end.saturating_sub(u64::from(tail)).max(w.first);
+    let cursor = cursor.filter(|c| c.epoch == w.epoch);
+    let continues = cursor.is_some_and(|c| {
+        c.sent > c.from
+            && c.sent > w.first
+            && c.sent <= end
+            // In bounds: `first < sent <= end`.
+            && item_hash(&w.items[(c.sent - 1 - w.first) as usize]) == c.last
+    });
+    match cursor {
+        Some(c) if continues && c.from <= oldest => {
+            if c.sent == end {
+                TranscriptStep::Idle
+            } else {
+                TranscriptStep::Send {
+                    from: c.from,
+                    start: c.sent,
+                    reset: false,
+                }
+            }
+        }
+        // Older items came in (the end of a large file is shown before the rest is read): the
+        // list goes out again from its new start, and the device keeps what it has past that.
+        Some(_) if continues => TranscriptStep::Send {
+            from: oldest,
+            start: oldest,
+            reset: false,
+        },
+        // Nothing was sent yet and there is still nothing: no new empty value.
+        Some(c) if c.sent == c.from && w.items.is_empty() => TranscriptStep::Idle,
+        _ => TranscriptStep::Send {
+            from: oldest,
+            start: oldest,
+            reset: true,
+        },
+    }
+}
+
 fn models<'a>(list: impl IntoIterator<Item = &'a deck_core::omp::ModelInfo>) -> Vec<api::Model> {
     list.into_iter()
         .map(|m| api::Model {
@@ -1599,36 +1666,29 @@ impl Engine {
     }
 
     /// The next transcript value: the last `tail` items after a (re)start, then appends, one
-    /// bounded chunk per value (the next one once the link took the previous one).
+    /// bounded chunk per value (the next one once the link took the previous one). Older items
+    /// that come in later (a large file's end is shown before the rest is read) restart the
+    /// list from its new start without `reset`.
     fn refresh_transcript(&self, feed: &Feed, tail: u32, st: &mut FeedState, out: &DeviceOut) {
         if out.feed_pending(feed) {
             return;
         }
-        let Some((epoch, items)) = st.path.as_deref().and_then(|p| self.transcript_of(p)) else {
+        let Some(w) = st.path.as_deref().and_then(|p| self.transcript_of(p)) else {
             return;
         };
-        let continues = st.cursor.as_ref().is_some_and(|c| {
-            c.epoch == epoch
-                && c.sent > 0
-                && c.sent <= items.len()
-                && item_hash(&items[c.sent - 1]) == c.last
-        });
-        let (start, reset) = match &st.cursor {
-            Some(c) if continues => (c.sent, false),
-            // Nothing was sent yet and there is still nothing: no new empty value.
-            Some(c) if c.epoch == epoch && c.sent == 0 && items.is_empty() => {
-                st.dirty = false;
-                return;
-            }
-            _ => (items.len().saturating_sub(tail as usize), true),
-        };
-        if !reset && start == items.len() {
+        let TranscriptStep::Send { from, start, reset } =
+            transcript_step(st.cursor.as_ref(), &w, tail)
+        else {
             st.dirty = false;
             return;
-        }
+        };
+        let (first, items) = (w.first, w.items.as_slice());
+        let end = first + items.len() as u64;
+        // In bounds for `first <= i < end`.
+        let at = |i: u64| &items[(i - first) as usize];
         let mut chunk = Vec::new();
         let mut bytes = 0;
-        for t in &items[start..] {
+        for t in &items[(start - first) as usize..] {
             let it = item(t);
             let n = serde_json::to_vec(&it).map_or(0, |b| b.len());
             if !chunk.is_empty() && bytes + n > api::MAX_TRANSCRIPT_BYTES {
@@ -1637,21 +1697,26 @@ impl Engine {
             bytes += n;
             chunk.push(it);
         }
-        let sent = start + chunk.len();
+        let sent = start + chunk.len() as u64;
         let body = serde_json::to_vec(&Event::Feed {
             feed: feed.clone(),
             value: FeedValue::Transcript {
-                start: start as u64,
+                start,
                 items: chunk,
                 reset,
             },
         });
         st.cursor = Some(Cursor {
+            from,
             sent,
-            last: sent.checked_sub(1).map_or(0, |i| item_hash(&items[i])),
-            epoch,
+            last: if sent > first {
+                item_hash(at(sent - 1))
+            } else {
+                0
+            },
+            epoch: w.epoch,
         });
-        st.dirty = sent < items.len();
+        st.dirty = sent < end;
         match body {
             Ok(body) => out.feed(feed, body),
             Err(e) => log::error!("device protocol: a transcript value did not encode: {e}"),
@@ -2404,6 +2469,136 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `count` items from position `first`, each naming its position.
+    fn window(epoch: u64, first: u64, count: u64) -> TranscriptWindow {
+        TranscriptWindow {
+            epoch,
+            first,
+            items: Arc::new(
+                (first..first + count)
+                    .map(|n| TranscriptItem::Notice {
+                        kind: "note".into(),
+                        text: n.to_string(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The cursor after the value `step` describes went out with `count` items.
+    fn sent(step: TranscriptStep, w: &TranscriptWindow, count: u64) -> Cursor {
+        let TranscriptStep::Send { from, start, .. } = step else {
+            panic!("nothing to send");
+        };
+        let sent = start + count;
+        Cursor {
+            from,
+            sent,
+            last: item_hash(&w.items[(sent - 1 - w.first) as usize]),
+            epoch: w.epoch,
+        }
+    }
+
+    #[test]
+    fn a_transcript_subscription_follows_a_window_that_grows_at_both_ends() {
+        const P: u64 = 1 << 40;
+        // The end of a large file first: 3 items, numbered provisionally.
+        let w = window(0, P, 3);
+        let step = transcript_step(None, &w, 5);
+        assert_eq!(
+            step,
+            TranscriptStep::Send {
+                from: P,
+                start: P,
+                reset: true
+            }
+        );
+        let cursor = sent(step, &w, 3);
+        assert_eq!(transcript_step(Some(&cursor), &w, 5), TranscriptStep::Idle);
+
+        // An append continues.
+        let w = window(0, P, 4);
+        let step = transcript_step(Some(&cursor), &w, 5);
+        assert_eq!(
+            step,
+            TranscriptStep::Send {
+                from: P,
+                start: P + 3,
+                reset: false
+            }
+        );
+        let cursor = sent(step, &w, 1);
+
+        // The file was indexed: older items in front. Only one more fits the tail of 5; the
+        // list restarts there without a reset.
+        let w = window(0, P - 4, 8);
+        let step = transcript_step(Some(&cursor), &w, 5);
+        assert_eq!(
+            step,
+            TranscriptStep::Send {
+                from: P - 1,
+                start: P - 1,
+                reset: false
+            }
+        );
+        // Sent in two values: the second continues the first.
+        let cursor = sent(step, &w, 2);
+        let step = transcript_step(Some(&cursor), &w, 5);
+        assert_eq!(
+            step,
+            TranscriptStep::Send {
+                from: P - 1,
+                start: P + 1,
+                reset: false
+            }
+        );
+        let cursor = sent(step, &w, 3);
+        assert_eq!(transcript_step(Some(&cursor), &w, 5), TranscriptStep::Idle);
+
+        // More appends move the tail forward; nothing is sent again.
+        let w = window(0, P - 4, 10);
+        assert_eq!(
+            transcript_step(Some(&cursor), &w, 5),
+            TranscriptStep::Send {
+                from: P - 1,
+                start: P + 4,
+                reset: false
+            }
+        );
+
+        // Renumbered (the whole transcript is known now) or replaced: a reset.
+        let w = window(1, 0, 10);
+        assert_eq!(
+            transcript_step(Some(&cursor), &w, 5),
+            TranscriptStep::Send {
+                from: 5,
+                start: 5,
+                reset: true
+            }
+        );
+    }
+
+    #[test]
+    fn an_empty_transcript_is_sent_once() {
+        let w = window(0, 0, 0);
+        let step = transcript_step(None, &w, 5);
+        assert_eq!(
+            step,
+            TranscriptStep::Send {
+                from: 0,
+                start: 0,
+                reset: true
+            }
+        );
+        let cursor = Cursor {
+            from: 0,
+            sent: 0,
+            last: 0,
+            epoch: 0,
+        };
+        assert_eq!(transcript_step(Some(&cursor), &w, 5), TranscriptStep::Idle);
+    }
 
     fn model(provider: &str, id: &str, cost: Option<f64>) -> deck_core::omp::ModelInfo {
         deck_core::omp::ModelInfo {

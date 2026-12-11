@@ -109,11 +109,26 @@ impl Engine {
         }
 
         // Active session and subagent transcripts. Only the former can have a live anchor.
+        // A device shows the newest items only, so only those are read for it; any other
+        // subscriber gets the whole transcript.
+        let mut windows: HashMap<PathBuf, usize> = HashMap::new();
+        for c in self.conns.values() {
+            for t in &c.subs {
+                let Topic::Transcript(path) = t else { continue };
+                let items = match &c.sink {
+                    super::Sink::Device(d) => d.transcript_window(path),
+                    super::Sink::Local(_) => usize::MAX,
+                };
+                let window = windows.entry(path.clone()).or_default();
+                *window = items.max(*window);
+            }
+        }
         self.interest
             .transcripts
-            .retain(|p, _| wanted.contains(&Topic::Transcript(p.clone())));
+            .retain(|p, _| windows.contains_key(p));
         for t in &wanted {
             let Topic::Transcript(path) = t else { continue };
+            let window = windows.get(path).copied().unwrap_or(usize::MAX);
             let follow = self
                 .interest
                 .transcripts
@@ -126,14 +141,16 @@ impl Engine {
                         .iter()
                         .find_map(|m| m.initial_leaf_anchor(path));
                     TranscriptFollow {
-                        watcher: TranscriptWatcher::spawn_anchored(
+                        watcher: TranscriptWatcher::spawn_window(
                             path.clone(),
                             anchor,
+                            window,
                             move || wake(),
                         ),
                         seen: u64::MAX,
                     }
                 });
+            follow.watcher.set_window(window);
             let rev = follow.watcher.revision();
             if rev != follow.seen {
                 follow.seen = rev;
@@ -312,13 +329,11 @@ impl Engine {
         self.interest.changes.get(root)?.value.as_ref()
     }
 
-    /// The coherent epoch and items of a followed transcript (`None`: not followed yet).
-    pub(super) fn transcript_of(
-        &self,
-        path: &Path,
-    ) -> Option<(u64, Arc<Vec<deck_core::agents::TranscriptItem>>)> {
+    /// The followed items of a transcript, with their position and epoch (`None`: not
+    /// followed yet).
+    pub(super) fn transcript_of(&self, path: &Path) -> Option<deck_core::agents::TranscriptWindow> {
         let watcher = &self.interest.transcripts.get(path)?.watcher;
-        (watcher.revision() != 0).then(|| watcher.latest_with_epoch())
+        (watcher.revision() != 0).then(|| watcher.window())
     }
 
     /// The fleet's latest snapshot, while followed.

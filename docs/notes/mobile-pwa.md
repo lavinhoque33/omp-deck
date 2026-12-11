@@ -826,6 +826,20 @@ Contract: `contracts.md` "Phone bookmarks". Additive under the freeze rules: vec
 - **Phone:** amber bookmark glyph on project and Running rows, Bookmark / Remove bookmark in the session actions sheet,
   a Bookmarked filter and card badge in the Session manager; all hidden when the gateway lacks the feature.
 
+## Conversations open from the end of the file (2026-12-10)
+
+Contract and measurements: `contracts.md` "Phone conversations open from the end of the session file". No protocol
+change.
+
+- **Why:** "Loading the conversation…" lasted 0.2–3 s per open because the gateway indexed the whole session file and
+  rendered the entire conversation to send its last 120 items (and held all of it while the phone was there).
+- **Gateway:** a device's transcript watcher renders only the newest `tail` items; for files of 8 MiB and more it
+  shows them from the last 4 MiB of the file first (7–16 ms) and indexes the rest behind that.
+- **Wire semantics kept:** `start == 0` exactly at the first item, so "Load earlier" shows as before; other positions
+  are provisional numbers. Older items that come in after the first value are sent as the list again from its new
+  start, without `reset`.
+- **Phone:** such a value is merged in front of the held items (`client.ts` `#onFeed`).
+
 ## Steps and gates
 
 | Step | Deliverable | Owner | Gate |

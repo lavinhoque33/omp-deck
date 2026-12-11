@@ -996,10 +996,16 @@ impl Anchors {
     }
 }
 
+/// What was rendered of the active path: its newest entries, back to `first`.
 #[derive(Clone, Copy)]
-struct ActivePath {
-    root: usize,
+struct Rendered {
+    /// The oldest rendered entry; `None` until an entry was rendered.
+    first: Option<usize>,
+    /// The next older entry of the path, not rendered yet; `None` at the path's first entry.
+    next: Option<usize>,
     leaf: usize,
+    /// Items the entries from `first` to `leaf` produced.
+    items: usize,
 }
 
 /// What a [`TranscriptReader::refresh`] found.
@@ -1009,19 +1015,69 @@ pub struct TranscriptUpdate {
     pub reset: bool,
     /// Items from the active path, or just its newly appended suffix when not resetting.
     pub items: Vec<TranscriptItem>,
+    /// Older items that go in front of the list: a reader with a window was asked for more
+    /// ([`TranscriptReader::set_window`]). Empty when resetting.
+    pub earlier: Vec<TranscriptItem>,
+}
+
+/// Entries a tail preview rendered (file offsets, oldest first) and the items they produced.
+struct Adopt {
+    offsets: Vec<u64>,
+    items: usize,
+}
+
+/// Reads the lines of journal entries from the open transcript.
+struct Spans {
+    file: File,
+    line: Vec<u8>,
+    pos: Option<u64>,
+}
+
+impl Spans {
+    fn map(&mut self, entry: &Entry, out: &mut Vec<TranscriptItem>) {
+        if entry.len == 0 {
+            return;
+        }
+        self.line.resize(entry.len, 0);
+        let read = if self.pos == Some(entry.offset) {
+            self.file.read_exact(&mut self.line)
+        } else {
+            self.file
+                .seek(SeekFrom::Start(entry.offset))
+                .and_then(|_| self.file.read_exact(&mut self.line))
+        };
+        match read {
+            Ok(()) => {
+                self.pos = Some(entry.offset + entry.len as u64);
+                map_line(&self.line, out);
+            }
+            Err(e) => {
+                self.pos = None;
+                log::debug!(
+                    "agents: cannot read transcript entry at {}: {e}",
+                    entry.offset
+                );
+            }
+        }
+    }
 }
 
 /// Synchronous incremental reader behind [`TranscriptWatcher`]. It indexes journal entries,
-/// waits for a partial line's newline, and renders only the active path (or its new suffix).
+/// waits for a partial line's newline, and renders only the active path (or its new suffix);
+/// with a window ([`TranscriptReader::set_window`]) only the path's newest items.
 pub struct TranscriptReader {
     tail: LineTail,
     journal: Journal,
     /// Number of entries when we last reached EOF, or `None` during initial indexing.
     seen_entries: Option<usize>,
     leaf: Option<usize>,
-    published: Option<ActivePath>,
+    published: Option<Rendered>,
     reset_pending: bool,
     anchors: Anchors,
+    /// Items to render from the end of the path; `usize::MAX`: the whole path.
+    want: usize,
+    /// A tail preview to continue from once the index is complete.
+    adopt: Option<Adopt>,
 }
 
 impl TranscriptReader {
@@ -1034,12 +1090,27 @@ impl TranscriptReader {
             published: None,
             reset_pending: false,
             anchors: Anchors::default(),
+            want: usize::MAX,
+            adopt: None,
         }
     }
 
     /// Queue the live leaf for the next refresh, once its tail has been read.
     pub fn anchor(&mut self, anchor: LeafAnchor) {
         self.anchors.set(anchor);
+    }
+
+    /// Render only the newest `items` items of the active path (at least; whole entries are
+    /// rendered). Raising it makes the next refresh report the missing older items as
+    /// [`TranscriptUpdate::earlier`]; lowering it does not drop anything. `usize::MAX` (the
+    /// default) renders the whole path.
+    pub fn set_window(&mut self, items: usize) {
+        self.want = items.max(1);
+    }
+
+    /// The items reported so far start at the first entry of the active path.
+    pub fn at_start(&self) -> bool {
+        self.published.is_none_or(|p| p.next.is_none())
     }
 
     pub fn refresh(&mut self) -> io::Result<TranscriptUpdate> {
@@ -1115,7 +1186,112 @@ impl TranscriptReader {
             self.seen_entries = Some(entries);
         }
         self.apply_anchor();
+        if let Some(adopt) = self.adopt.take()
+            && !self.adopt_preview(&adopt)
+        {
+            // The preview was not the end of the real path: what was shown is replaced.
+            self.reset_pending = true;
+        }
         self.render(file, cancelled)
+    }
+
+    /// Continue from a tail preview: its entries must be a consecutive run of the indexed path.
+    fn adopt_preview(&mut self, adopt: &Adopt) -> bool {
+        if self.published.is_some() {
+            return false;
+        }
+        let entries = &self.journal.entries;
+        let mut run: Option<(usize, usize)> = None;
+        for offset in &adopt.offsets {
+            // Entries are indexed in file order.
+            let Ok(i) = entries.binary_search_by_key(offset, |e| e.offset) else {
+                return false;
+            };
+            run = match run {
+                None => Some((i, i)),
+                Some((first, last)) if entries[i].parent == Some(last) => Some((first, i)),
+                Some(_) => return false,
+            };
+        }
+        let Some((first, leaf)) = run else {
+            return false;
+        };
+        self.published = Some(Rendered {
+            first: Some(first),
+            next: entries[first].parent,
+            leaf,
+            items: adopt.items,
+        });
+        true
+    }
+
+    /// A tail preview resolved every id it depends on inside the region it read.
+    fn preview_resolved(&self) -> bool {
+        let journal = &self.journal;
+        let from = match &self.anchors.latest {
+            Some(anchor) => {
+                // Still pending: the anchor's tail is not in the region.
+                if self.anchors.pending
+                    || anchor
+                        .leaf
+                        .as_ref()
+                        .is_some_and(|id| !journal.ids.contains_key(id.as_str()))
+                {
+                    return false;
+                }
+                match &anchor.tail {
+                    Some(tail) => match journal.ids.get(tail.as_str()) {
+                        Some(&index) => index + 1,
+                        None => return false,
+                    },
+                    None => journal.entries.len(),
+                }
+            }
+            None => journal.entries.len().saturating_sub(1),
+        };
+        journal.entries[from..].iter().all(|e| match &e.effect {
+            LeafEffect::Other(id) => journal.ids.contains_key(id.as_ref()),
+            LeafEffect::Own | LeafEffect::Empty => true,
+        })
+    }
+
+    /// The newest items of the transcript, read from the last `region` bytes of the file only.
+    /// `None` when the region is the whole file (the reader itself is as fast), yields nothing,
+    /// or cannot tell the active leaf.
+    fn preview(
+        path: &Path,
+        region: u64,
+        want: usize,
+        anchor: Option<&LeafAnchor>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<(Vec<TranscriptItem>, Adopt)> {
+        let mut reader = TranscriptReader::new(path.to_path_buf());
+        reader.set_window(want);
+        reader.tail.seek_start_window(region).ok()?;
+        if reader.tail.offset() == 0 {
+            return None;
+        }
+        if let Some(anchor) = anchor {
+            reader.anchors.replace(anchor.clone());
+        }
+        let update = reader.refresh_until(cancelled).ok()?;
+        let rendered = reader.published?;
+        if update.items.is_empty() || !reader.preview_resolved() {
+            return None;
+        }
+        let entries = &reader.journal.entries;
+        let mut offsets = Vec::new();
+        let mut at = Some(rendered.leaf);
+        while let Some(i) = at {
+            offsets.push(entries[i].offset);
+            at = entries[i].parent.filter(|_| Some(i) != rendered.first);
+        }
+        offsets.reverse();
+        let adopt = Adopt {
+            offsets,
+            items: update.items.len(),
+        };
+        Some((update.items, adopt))
     }
 
     fn apply_anchor(&mut self) {
@@ -1139,76 +1315,120 @@ impl TranscriptReader {
         self.leaf = self.journal.fold(start, leaf);
     }
 
-    fn render(
-        &mut self,
-        mut file: File,
-        cancelled: &dyn Fn() -> bool,
-    ) -> io::Result<TranscriptUpdate> {
+    fn render(&mut self, file: File, cancelled: &dyn Fn() -> bool) -> io::Result<TranscriptUpdate> {
         let mut update = TranscriptUpdate {
             reset: self.reset_pending,
-            items: Vec::new(),
+            ..TranscriptUpdate::default()
         };
-        let old = self.published;
-        let mut at = self.leaf;
-        let mut suffix = Vec::new();
+        let entries = &self.journal.entries;
         // Parent links are immutable except for a missing parent that arrives late. Only the
-        // published root can acquire such a link; in that case the old path cannot be a prefix.
-        let boundary = old
-            .filter(|p| self.journal.entries[p.root].parent.is_none())
-            .map(|p| p.leaf);
+        // path's first entry can acquire such a link; in that case the old path cannot be a
+        // prefix. A window that stops short of it is unaffected.
+        let old = self.published.filter(|p| {
+            p.next.is_some() || p.first.is_none_or(|first| entries[first].parent.is_none())
+        });
+        // The entries appended to the old path, newest first.
+        let mut suffix = Vec::new();
+        let mut at = self.leaf.filter(|_| old.is_some());
         while let Some(i) = at {
-            if Some(i) == boundary {
+            if old.is_some_and(|p| p.leaf == i) {
                 break;
             }
             if suffix.len().is_multiple_of(256) {
                 check_cancelled(cancelled)?;
             }
             suffix.push(i);
-            at = self.journal.entries[i].parent;
+            at = entries[i].parent;
         }
-        let root = if at.is_some() {
-            old.map(|p| p.root)
-        } else {
-            update.reset |= old.is_some();
-            suffix.last().copied()
+        let mut spans = Spans {
+            file,
+            line: Vec::new(),
+            pos: None,
         };
-        let mut line = Vec::new();
-        let mut pos = None;
-        for (n, i) in suffix.into_iter().rev().enumerate() {
-            let entry = &self.journal.entries[i];
-            if n.is_multiple_of(256) || entry.len > SCAN_BUF {
-                check_cancelled(cancelled)?;
-            }
-            if entry.len == 0 {
-                continue;
-            }
-            line.resize(entry.len, 0);
-            let read = if pos == Some(entry.offset) {
-                file.read_exact(&mut line)
-            } else {
-                file.seek(SeekFrom::Start(entry.offset))
-                    .and_then(|_| file.read_exact(&mut line))
-            };
-            match read {
-                Ok(()) => {
-                    pos = Some(entry.offset + entry.len as u64);
-                    map_line(&line, &mut update.items);
+        let rendered = match (old, at, self.leaf) {
+            (Some(old), Some(_), Some(leaf)) => {
+                for (n, i) in suffix.into_iter().rev().enumerate() {
+                    let entry = &entries[i];
+                    if n.is_multiple_of(256) || entry.len > SCAN_BUF {
+                        check_cancelled(cancelled)?;
+                    }
+                    spans.map(entry, &mut update.items);
                 }
-                Err(e) => {
-                    pos = None;
-                    log::debug!(
-                        "agents: cannot read transcript entry at {}: {e}",
-                        entry.offset
-                    );
+                let mut rendered = Rendered {
+                    leaf,
+                    items: old.items + update.items.len(),
+                    ..old
+                };
+                update.earlier = self.backfill(&mut rendered, &mut spans, cancelled)?;
+                Some(rendered)
+            }
+            (_, _, leaf) => {
+                update.reset |= self.published.is_some();
+                match leaf {
+                    Some(leaf) => {
+                        let mut rendered = Rendered {
+                            first: None,
+                            next: Some(leaf),
+                            leaf,
+                            items: 0,
+                        };
+                        update.items = self.backfill(&mut rendered, &mut spans, cancelled)?;
+                        Some(rendered)
+                    }
+                    None => None,
                 }
             }
-        }
+        };
         check_cancelled(cancelled)?;
-        self.published = root
-            .zip(self.leaf)
-            .map(|(root, leaf)| ActivePath { root, leaf });
+        self.published = rendered;
         self.reset_pending = false;
         Ok(update)
+    }
+
+    /// Renders older entries in front of `rendered` until it holds the wanted items or reaches
+    /// the path's first entry. Returns their items, oldest first.
+    fn backfill(
+        &self,
+        rendered: &mut Rendered,
+        spans: &mut Spans,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Vec<TranscriptItem>> {
+        /// Entries per step when few items are missing: an entry may render to nothing.
+        const STEP: usize = 16;
+        let entries = &self.journal.entries;
+        // Newest batch first.
+        let mut batches: Vec<Vec<TranscriptItem>> = Vec::new();
+        let mut run = Vec::new();
+        while rendered.items < self.want && rendered.next.is_some() {
+            run.clear();
+            let step = (self.want - rendered.items).max(STEP);
+            let mut at = rendered.next;
+            while let Some(i) = at
+                && run.len() < step
+            {
+                if run.len().is_multiple_of(256) {
+                    check_cancelled(cancelled)?;
+                }
+                run.push(i);
+                at = entries[i].parent;
+            }
+            let mut batch = Vec::new();
+            for (n, &i) in run.iter().rev().enumerate() {
+                let entry = &entries[i];
+                if n.is_multiple_of(256) || entry.len > SCAN_BUF {
+                    check_cancelled(cancelled)?;
+                }
+                spans.map(entry, &mut batch);
+            }
+            rendered.first = run.last().copied().or(rendered.first);
+            rendered.next = at;
+            rendered.items += batch.len();
+            batches.push(batch);
+        }
+        Ok(match batches.len() {
+            0 | 1 => batches.pop().unwrap_or_default(),
+            _ => batches.into_iter().rev().flatten().collect(),
+        })
     }
 }
 
@@ -1236,15 +1456,112 @@ impl<R: Read> Read for CancelRead<'_, R> {
     }
 }
 
-#[derive(Default)]
-struct Published {
-    items: Arc<Vec<TranscriptItem>>,
-    epoch: u64,
+/// The newest part of a followed transcript.
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptWindow {
+    /// Bumps when `items` were replaced or renumbered.
+    pub epoch: u64,
+    /// Position of `items[0]`, stable while `epoch` is: `0` exactly when `items` start at the
+    /// transcript's first item, otherwise a large provisional number (the items before it were
+    /// not read, so they cannot be counted).
+    pub first: u64,
+    pub items: Arc<Vec<TranscriptItem>>,
+}
+
+/// Where a window that does not start at the transcript's first item is numbered from: far more
+/// than the items a transcript can hold in front of it.
+const PROVISIONAL_FIRST: u64 = 1 << 40;
+
+/// A tail preview reads this much of the end of the file, and the larger region when the smaller
+/// one yields too little. A file shorter than `PREVIEW_FACTOR` regions is indexed outright.
+const PREVIEW_REGIONS: [u64; 2] = [4 * 1024 * 1024, 32 * 1024 * 1024];
+const PREVIEW_FACTOR: u64 = 2;
+/// Items that make a preview worth showing without trying a larger region.
+const PREVIEW_ENOUGH: usize = 24;
+
+/// The newest items of a large transcript from its end alone, to show while the file is indexed.
+fn tail_preview(
+    path: &Path,
+    regions: &[u64],
+    want: usize,
+    anchor: Option<&LeafAnchor>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(Vec<TranscriptItem>, Adopt)> {
+    let len = std::fs::metadata(path).ok()?.len();
+    let mut best = None;
+    for &region in regions {
+        if cancelled() || len / PREVIEW_FACTOR < region {
+            break;
+        }
+        let Some(found) = TranscriptReader::preview(path, region, want, anchor, cancelled) else {
+            continue;
+        };
+        let enough = found.0.len() >= want.min(PREVIEW_ENOUGH);
+        best = Some(found);
+        if enough {
+            break;
+        }
+    }
+    best
 }
 
 #[derive(Default)]
+struct Published {
+    window: TranscriptWindow,
+    /// Something was published (an empty list too).
+    shown: bool,
+}
+
+impl Published {
+    /// Shows a tail preview before the first refresh.
+    fn preview(&mut self, items: Vec<TranscriptItem>) {
+        self.window.items = Arc::new(items);
+        self.window.first = PROVISIONAL_FIRST;
+        self.shown = true;
+    }
+
+    /// Applies a refresh (`at_start`: the reader's items now begin at the path's first entry).
+    /// True when readers have something new.
+    fn apply(&mut self, update: TranscriptUpdate, at_start: bool) -> bool {
+        let fresh = if at_start { 0 } else { PROVISIONAL_FIRST };
+        let mut changed = !self.shown;
+        self.shown = true;
+        let w = &mut self.window;
+        if update.reset {
+            w.items = Arc::new(update.items);
+            w.first = fresh;
+            w.epoch += 1;
+            return true;
+        }
+        let unnumbered = w.items.is_empty();
+        if !update.earlier.is_empty() {
+            let mut items = update.earlier;
+            w.first = w.first.saturating_sub(items.len() as u64);
+            let newer = std::mem::take(&mut w.items);
+            items.extend(Arc::try_unwrap(newer).unwrap_or_else(|shared| (*shared).clone()));
+            w.items = Arc::new(items);
+            changed = true;
+        }
+        if !update.items.is_empty() {
+            Arc::make_mut(&mut w.items).extend(update.items);
+            changed = true;
+        }
+        if unnumbered {
+            w.first = fresh;
+        } else if at_start && w.first != 0 {
+            // The whole path is here now: its real numbering replaces the provisional one.
+            w.first = 0;
+            w.epoch += 1;
+            changed = true;
+        }
+        changed
+    }
+}
+
 struct Control {
     anchors: Anchors,
+    /// Items wanted from the end of the transcript; `usize::MAX`: all of it.
+    want: usize,
 }
 
 struct Shared {
@@ -1272,7 +1589,23 @@ impl TranscriptWatcher {
         anchor: Option<LeafAnchor>,
         on_update: impl Fn() + Send + 'static,
     ) -> TranscriptWatcher {
-        let mut control = Control::default();
+        Self::spawn_window(path, anchor, usize::MAX, on_update)
+    }
+
+    /// Follow only the newest `items` items (`usize::MAX`: the whole transcript): nothing in
+    /// front of them is rendered or kept. For a large file they are first read from its end
+    /// alone, so they are there before the file is indexed. Read the result with
+    /// [`TranscriptWatcher::window`].
+    pub fn spawn_window(
+        path: PathBuf,
+        anchor: Option<LeafAnchor>,
+        items: usize,
+        on_update: impl Fn() + Send + 'static,
+    ) -> TranscriptWatcher {
+        let mut control = Control {
+            anchors: Anchors::default(),
+            want: items.max(1),
+        };
         if let Some(anchor) = anchor {
             control.anchors.replace(anchor);
         }
@@ -1297,20 +1630,37 @@ impl TranscriptWatcher {
         TranscriptWatcher { shared, handle }
     }
 
-    /// Current root-to-leaf transcript. A branch jump can replace it.
+    /// Change how many of the newest items are followed. Raising it brings the older ones in
+    /// (the window's `first` goes down); lowering it drops nothing.
+    pub fn set_window(&self, items: usize) {
+        let items = items.max(1);
+        let mut control = lock(&self.shared.control);
+        if control.want != items {
+            control.want = items;
+            self.shared.wake.notify_one();
+        }
+    }
+
+    /// The followed items: the whole root-to-leaf transcript unless a window was asked for. A
+    /// branch jump can replace it.
     pub fn latest(&self) -> Arc<Vec<TranscriptItem>> {
-        Arc::clone(&lock(&self.shared.latest).items)
+        Arc::clone(&lock(&self.shared.latest).window.items)
     }
 
     /// Bumps on every transcript reset.
     pub fn epoch(&self) -> u64 {
-        lock(&self.shared.latest).epoch
+        lock(&self.shared.latest).window.epoch
     }
 
     /// Read the reset epoch and the exact snapshot it describes together.
     pub fn latest_with_epoch(&self) -> (u64, Arc<Vec<TranscriptItem>>) {
         let latest = lock(&self.shared.latest);
-        (latest.epoch, Arc::clone(&latest.items))
+        (latest.window.epoch, Arc::clone(&latest.window.items))
+    }
+
+    /// The followed items with their position and epoch, read together.
+    pub fn window(&self) -> TranscriptWindow {
+        lock(&self.shared.latest).window.clone()
     }
 
     /// Queue a live leaf and wake the watcher without waiting for the regular poll.
@@ -1341,10 +1691,25 @@ impl Drop for TranscriptWatcher {
 }
 
 fn run(shared: &Shared, path: PathBuf, on_update: &dyn Fn()) {
-    let mut reader = TranscriptReader::new(path);
     let stopped = || shared.stop.load(Ordering::Relaxed);
+    let mut reader = TranscriptReader::new(path.clone());
+    let (mut want, anchor) = {
+        let control = lock(&shared.control);
+        (control.want, control.anchors.pending().cloned())
+    };
+    if want != usize::MAX
+        && let Some((items, adopt)) =
+            tail_preview(&path, &PREVIEW_REGIONS, want, anchor.as_ref(), &stopped)
+    {
+        if stopped() {
+            return;
+        }
+        lock(&shared.latest).preview(items);
+        shared.revision.fetch_add(1, Ordering::Release);
+        reader.adopt = Some(adopt);
+        on_update();
+    }
     let mut warned = false;
-    let mut published = false;
     loop {
         {
             let mut control = lock(&shared.control);
@@ -1355,7 +1720,9 @@ fn run(shared: &Shared, path: PathBuf, on_update: &dyn Fn()) {
                 control.anchors.pending = false;
                 reader.anchors.replace(anchor);
             }
+            want = control.want;
         }
+        reader.set_window(want);
         match reader.refresh_until(&stopped) {
             _ if stopped() => return,
             Ok(update) => {
@@ -1366,18 +1733,16 @@ fn run(shared: &Shared, path: PathBuf, on_update: &dyn Fn()) {
                         control.anchors.latest = None;
                     }
                 }
-                if !published || update.reset || !update.items.is_empty() {
-                    {
-                        let mut latest = lock(&shared.latest);
-                        if update.reset {
-                            latest.items = Arc::new(update.items);
-                            latest.epoch += 1;
-                        } else if !update.items.is_empty() {
-                            Arc::make_mut(&mut latest.items).extend(update.items);
-                        }
+                let at_start = reader.at_start();
+                let changed = {
+                    let mut latest = lock(&shared.latest);
+                    let changed = latest.apply(update, at_start);
+                    if changed {
                         shared.revision.fetch_add(1, Ordering::Release);
                     }
-                    published = true;
+                    changed
+                };
+                if changed {
                     on_update();
                 }
             }
@@ -1390,7 +1755,7 @@ fn run(shared: &Shared, path: PathBuf, on_update: &dyn Fn()) {
         }
         let mut control = lock(&shared.control);
         let deadline = std::time::Instant::now() + POLL;
-        while !stopped() && !control.anchors.pending {
+        while !stopped() && !control.anchors.pending && control.want == want {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break;
@@ -1447,5 +1812,161 @@ mod cancellation_tests {
             TranscriptReader::new(path).refresh().unwrap().items.len(),
             COUNT
         );
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// `count` prompts `p0..`, each the child of the one before (ids `0..`).
+    fn chain(count: usize) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        File::create(&path).unwrap();
+        for i in 0..count {
+            append(&path, i);
+        }
+        (dir, path)
+    }
+
+    fn append(path: &Path, i: usize) {
+        let parent = i.checked_sub(1).map(|n| n.to_string());
+        let mut file = File::options().append(true).open(path).unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"message","id":"{i}","parentId":{},"message":{{"role":"user","content":"p{i}"}}}}"#,
+            serde_json::json!(parent),
+        )
+        .unwrap();
+    }
+
+    fn texts(items: &[TranscriptItem]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item {
+                TranscriptItem::User { text, .. } => text.clone(),
+                other => panic!("unexpected item: {other:?}"),
+            })
+            .collect()
+    }
+
+    fn names(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|i| format!("p{i}")).collect()
+    }
+
+    fn preview(path: &Path, region: u64, want: usize) -> Option<(Vec<TranscriptItem>, Adopt)> {
+        tail_preview(path, &[region], want, None, &|| false)
+    }
+
+    #[test]
+    fn the_end_of_a_file_is_previewed_and_the_index_continues_it() {
+        let (_dir, path) = chain(400);
+        let (items, adopt) = preview(&path, 8 * 1024, 30).unwrap();
+        assert_eq!(texts(&items), names(370..400));
+
+        let mut reader = TranscriptReader::new(path.clone());
+        reader.set_window(30);
+        reader.adopt = Some(adopt);
+        // Nothing to add or replace: the preview was the end of the path.
+        assert_eq!(reader.refresh().unwrap(), TranscriptUpdate::default());
+        assert!(!reader.at_start());
+        append(&path, 400);
+        let update = reader.refresh().unwrap();
+        assert!(!update.reset && update.earlier.is_empty());
+        assert_eq!(texts(&update.items), ["p400"]);
+        reader.set_window(50);
+        let update = reader.refresh().unwrap();
+        assert!(!update.reset && update.items.is_empty());
+        assert_eq!(texts(&update.earlier), names(351..370));
+    }
+
+    #[test]
+    fn a_preview_short_of_the_window_is_completed_from_the_index() {
+        let (_dir, path) = chain(400);
+        let (items, adopt) = preview(&path, 2 * 1024, 100).unwrap();
+        let shown = items.len();
+        assert!((1..100).contains(&shown), "{shown} items fit 2 KiB");
+        assert_eq!(texts(&items), names(400 - shown..400));
+
+        let mut reader = TranscriptReader::new(path);
+        reader.set_window(100);
+        reader.adopt = Some(adopt);
+        let update = reader.refresh().unwrap();
+        assert!(!update.reset && update.items.is_empty());
+        assert_eq!(texts(&update.earlier), names(300..400 - shown));
+    }
+
+    #[test]
+    fn a_preview_is_refused_when_it_cannot_tell_the_leaf() {
+        let (_dir, path) = chain(400);
+        // The whole file is as quick to index.
+        assert!(preview(&path, 1024 * 1024, 30).is_none());
+        // A live leaf before the region.
+        let anchor = LeafAnchor {
+            leaf: Some("5".into()),
+            tail: None,
+        };
+        assert!(tail_preview(&path, &[8 * 1024], 30, Some(&anchor), &|| false).is_none());
+        // The file's last entry points at a leaf before the region.
+        let mut file = File::options().append(true).open(&path).unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"model_usage","id":"usage","parentId":"399","activeLeafId":"5"}}"#
+        )
+        .unwrap();
+        assert!(preview(&path, 8 * 1024, 30).is_none());
+    }
+
+    #[test]
+    fn a_preview_that_is_not_the_end_of_the_path_is_replaced() {
+        let (_dir, path) = chain(100);
+        let mut reader = TranscriptReader::new(path);
+        reader.set_window(20);
+        reader.adopt = Some(Adopt {
+            offsets: vec![3],
+            items: 7,
+        });
+        let update = reader.refresh().unwrap();
+        assert!(update.reset);
+        assert_eq!(texts(&update.items), names(80..100));
+    }
+
+    #[test]
+    fn positions_are_provisional_until_the_start_of_the_path_is_read() {
+        let note = |text: &str| TranscriptItem::Notice {
+            kind: "note".into(),
+            text: text.into(),
+        };
+        let mut shown = Published::default();
+        shown.preview(vec![note("c"), note("d")]);
+        assert_eq!(shown.window.first, PROVISIONAL_FIRST);
+
+        // Older items go in front; the items already shown keep their positions.
+        let update = TranscriptUpdate {
+            earlier: vec![note("b")],
+            ..TranscriptUpdate::default()
+        };
+        assert!(shown.apply(update, false));
+        assert_eq!(
+            (shown.window.first, shown.window.epoch),
+            (PROVISIONAL_FIRST - 1, 0)
+        );
+        assert!(!shown.apply(TranscriptUpdate::default(), false));
+
+        // With the first item read, positions count from 0: a new epoch.
+        let update = TranscriptUpdate {
+            reset: false,
+            items: vec![note("e")],
+            earlier: vec![note("a")],
+        };
+        assert!(shown.apply(update, true));
+        assert_eq!((shown.window.first, shown.window.epoch), (0, 1));
+        assert_eq!(
+            *shown.window.items,
+            ["a", "b", "c", "d", "e"].map(note).to_vec()
+        );
+        assert!(!shown.apply(TranscriptUpdate::default(), true));
     }
 }

@@ -67,6 +67,11 @@ impl LineTail {
         &self.path
     }
 
+    /// Bytes consumed so far (where a fresh tail starts after [`LineTail::seek_start_window`]).
+    pub(super) fn offset(&self) -> u64 {
+        self.offset
+    }
+
     pub(super) fn heap_weight(&self) -> usize {
         allocation_weight(self.path.capacity()) + allocation_weight(self.pending.capacity())
     }

@@ -1014,10 +1014,20 @@ export class Client {
         next = { start: value.start, items: value.items, resets: current === undefined ? 0 : current.resets + 1 };
       } else {
         const offset = value.start - current.start;
-        if (offset < 0 || offset > current.items.length) {
+        const end = offset + value.items.length;
+        if (offset < 0 && end >= 0 && end <= current.items.length) {
+          // Older items arrived in front (the desktop showed the end of a large session before it
+          // read the rest): what is already here past them stays.
+          next = { start: value.start, items: [...value.items, ...current.items.slice(end)], resets: current.resets };
+        } else if (offset < 0 || offset > current.items.length) {
           next = { start: value.start, items: value.items, resets: current.resets };
         } else {
-          next = { start: current.start, items: [...current.items.slice(0, offset), ...value.items], resets: current.resets };
+          // An append, or the next part of a list being sent again: items past it stay too.
+          next = {
+            start: current.start,
+            items: [...current.items.slice(0, offset), ...value.items, ...current.items.slice(end)],
+            resets: current.resets,
+          };
         }
       }
       const transcripts = new Map(this.#state.transcripts);

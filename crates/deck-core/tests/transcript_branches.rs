@@ -286,3 +286,92 @@ fn watcher_publishes_an_initial_empty_leaf_as_loaded() {
     assert_eq!(watcher.revision(), 1);
     assert!(items.is_empty());
 }
+
+/// `count` prompts `p0..`, each the child of the one before.
+fn chain(count: usize) -> (tempfile::TempDir, PathBuf) {
+    let (dir, path) = file(b"");
+    for i in 0..count {
+        let parent = i.checked_sub(1).map(|n| format!("p{n}"));
+        append(&path, &prompt(&format!("p{i}"), parent.as_deref()));
+    }
+    (dir, path)
+}
+
+fn names(range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|i| format!("p{i}")).collect()
+}
+
+#[test]
+fn a_window_reads_the_newest_items_and_grows_backwards_on_demand() {
+    let (_dir, path) = chain(60);
+    let mut reader = TranscriptReader::new(path.clone());
+    reader.set_window(20);
+    let update = reader.refresh().unwrap();
+    assert!(!update.reset && update.earlier.is_empty());
+    assert_eq!(texts(&update.items), names(40..60));
+    assert!(!reader.at_start());
+
+    append(&path, &prompt("p60", Some("p59")));
+    let update = reader.refresh().unwrap();
+    assert!(!update.reset && update.earlier.is_empty());
+    assert_eq!(texts(&update.items), ["p60"]);
+
+    reader.set_window(45);
+    let update = reader.refresh().unwrap();
+    assert!(!update.reset && update.items.is_empty());
+    assert_eq!(texts(&update.earlier), names(16..40));
+    assert!(!reader.at_start());
+
+    reader.set_window(usize::MAX);
+    let update = reader.refresh().unwrap();
+    assert!(!update.reset && update.items.is_empty());
+    assert_eq!(texts(&update.earlier), names(0..16));
+    assert!(reader.at_start());
+    assert_eq!(reader.refresh().unwrap(), TranscriptUpdate::default());
+}
+
+#[test]
+fn a_branch_jump_resets_a_window_to_the_new_path() {
+    let (_dir, path) = chain(60);
+    let mut reader = TranscriptReader::new(path.clone());
+    reader.set_window(20);
+    assert_eq!(texts(&reader.refresh().unwrap().items), names(40..60));
+    append(&path, &prompt("side", Some("p3")));
+    check(&mut reader, true, &["p0", "p1", "p2", "p3", "side"]);
+    assert!(reader.at_start());
+    // Back onto the long branch: its newest items only.
+    append(&path, &prompt("more", Some("p59")));
+    let update = reader.refresh().unwrap();
+    assert!(update.reset);
+    assert_eq!(update.items.len(), 20);
+    assert_eq!(texts(&update.items)[19], "more");
+    assert!(!reader.at_start());
+}
+
+#[test]
+fn a_watched_window_is_numbered_from_zero_once_it_reaches_the_start() {
+    let (_dir, path) = chain(60);
+    let (tx, rx) = mpsc::channel();
+    let watcher = TranscriptWatcher::spawn_window(path, None, 20, move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let window = watcher.window();
+    assert_eq!(texts(&window.items), names(40..60));
+    assert_eq!(window.epoch, 0);
+    assert!(window.first > 0, "items before the window exist");
+
+    // More is wanted: the items in front arrive at lower positions.
+    watcher.set_window(40);
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let grown = watcher.window();
+    assert_eq!(texts(&grown.items), names(20..60));
+    assert_eq!((grown.epoch, grown.first), (0, window.first - 20));
+
+    // Everything: exact positions, in a new epoch.
+    watcher.set_window(usize::MAX);
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let all = watcher.window();
+    assert_eq!(texts(&all.items), names(0..60));
+    assert_eq!((all.epoch, all.first), (1, 0));
+}
