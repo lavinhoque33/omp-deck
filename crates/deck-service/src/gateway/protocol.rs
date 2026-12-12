@@ -355,6 +355,8 @@ pub enum Query {
         days: u32,
     },
     OmpVersion,
+    /// Only sent when `GatewayStatus::control_revision` is present.
+    Health,
     OmpCheckUpdate,
     Models,
     /// omp's settings catalog with secret values replaced by `SECRET_PLACEHOLDER`.
@@ -495,6 +497,7 @@ pub enum Answer {
     /// Subscribe/Unsubscribe/ClientState done.
     Done,
     RunningDetail(RunningDetail),
+    Health(HealthReport),
     AgentDefs(AgentCatalog),
     WorktreeVerdict(WorktreeVerdict),
     PluginList(PluginList),
@@ -594,6 +597,33 @@ pub enum ContinueIn {
     Main,
     /// The main checkout switches back to the branch's base; the branch stays parked.
     SwitchBack,
+}
+
+/// A local, on-demand check. A missing greeting is not a protocol mismatch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub omp_version: Option<String>,
+    pub installed_host: Option<deck_host::protocol::Hello>,
+    pub host_protocol: u32,
+    pub detached_scanned: bool,
+    pub sessions: Vec<SessionHealth>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionHealth {
+    pub label: String,
+    pub path: Option<PathBuf>,
+    pub target: Option<SessionTarget>,
+    pub backend: BackendRef,
+    pub host: Option<deck_host::protocol::Hello>,
+    pub control: Option<ControlHello>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlHello {
+    /// Old extensions can speak our protocol without reporting a build identity.
+    pub revision: Option<String>,
+    pub ui_hook: bool,
 }
 
 /// [`Query::RunningDetail`].
@@ -851,6 +881,9 @@ pub struct GatewayStatus {
     pub primary_backend: Option<MuxKind>,
     pub omp_found: bool,
     pub live_control: bool,
+    /// Revision embedded in this gateway. Older gateways do not support Query::Health.
+    #[serde(default)]
+    pub control_revision: Option<String>,
     /// The machine is low on memory and the memory profile tightened its limits (an older
     /// gateway reports `false`).
     #[serde(default)]
@@ -1130,6 +1163,9 @@ pub struct MobileView {
 pub struct RelayConnectionView {
     pub url: String,
     pub room_id: String,
+    /// Last accepted handshake or incoming traffic, not the HTTP update check.
+    #[serde(default)]
+    pub contact_unix_ms: Option<u64>,
 }
 
 /// State of the gateway's relay connection.

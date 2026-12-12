@@ -59,6 +59,10 @@ fn host_running_reports_child_and_daemon_tree_until_killed() {
     assert_eq!(running.len(), 1, "{running:?}");
     let r = &running[0];
     assert_eq!((r.name.as_str(), r.backend), (name, MuxKind::Host));
+    assert_eq!(
+        host.namespace().hello(name),
+        Some(deck_host::protocol::Hello::ours())
+    );
     assert_eq!(r.cwd.as_deref(), Some(work.as_path()));
     assert!(
         r.started

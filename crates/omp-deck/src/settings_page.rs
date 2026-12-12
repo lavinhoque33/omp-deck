@@ -2,6 +2,8 @@
 //! with a nav rail on the left (OmpDeck's own preferences, then omp's settings tabs) and the
 //! selected section on the right, with a search field that filters across every omp tab.
 
+mod health;
+
 use std::path::Path;
 
 use crate::advisor_page::{self, AdvisorAction, AdvisorInput, AdvisorState};
@@ -72,16 +74,18 @@ pub enum OmpDeckPage {
     Appearance,
     Notifications,
     AgentTools,
+    Health,
     Updates,
     Backup,
 }
 
 impl OmpDeckPage {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Appearance,
         Self::Notifications,
         Self::AgentTools,
+        Self::Health,
         Self::Updates,
         Self::Backup,
     ];
@@ -92,6 +96,7 @@ impl OmpDeckPage {
             Self::Appearance => "Appearance",
             Self::Notifications => "Notifications",
             Self::AgentTools => "Agent tools",
+            Self::Health => "Health",
             Self::Updates => "Updates",
             Self::Backup => "Backup",
         }
@@ -104,6 +109,7 @@ impl OmpDeckPage {
             Self::Appearance => "appearance",
             Self::Notifications => "notifications",
             Self::AgentTools => "agent-tools",
+            Self::Health => "health",
             Self::Updates => "updates",
             Self::Backup => "backup",
         }
@@ -119,6 +125,7 @@ impl OmpDeckPage {
             Self::AgentTools => {
                 "What the agents of OmpDeck's sessions can call, and what OmpDeck does around their work"
             }
+            Self::Health => "Version compatibility, session controls and mobile connectivity",
             Self::Updates => "Keep OmpDeck and omp up to date",
             Self::Backup => "Back up your omp configuration to Google Drive or your own server",
         }
@@ -130,6 +137,7 @@ impl OmpDeckPage {
             Self::Appearance => ICON_PALETTE,
             Self::Notifications => ICON_BELL,
             Self::AgentTools => ICON_WORKFLOW,
+            Self::Health => ICON_CIRCLE_ALERT,
             Self::Updates => ICON_CIRCLE_ARROW_UP,
             Self::Backup => ICON_CLOUD_UPLOAD,
         }
@@ -164,6 +172,7 @@ struct OmpPane {
 #[derive(Default)]
 pub struct SettingsState {
     selected: Entry,
+    pub(crate) health: health::State,
     /// (selected page or `None` while searching, search query) last shown; used to reset scroll.
     view_key: Option<(Option<Entry>, String)>,
     omp: OmpPane,
@@ -186,6 +195,7 @@ impl SettingsState {
     pub fn opened(&mut self) {
         // The project's file may have changed since: read it again.
         self.layer_for = None;
+        self.health.invalidate();
         self.release_focus = true;
         self.focus_held = false;
         match self.selected {
@@ -422,6 +432,9 @@ pub struct BackendCard {
 
 #[derive(Debug, PartialEq)]
 pub enum SettingsAction {
+    ShowPage(OmpDeckPage),
+    RefreshHealth,
+    ReviewSession(usize),
     /// Close the window (✕, Esc, a click outside it).
     Close,
     FontSize(f32),
@@ -625,6 +638,9 @@ fn body(ui: &mut Ui, state: &mut SettingsState, input: &SettingsInput<'_>) -> Ve
                 .show(ui, |ui| nav(ui, state, input, searching));
         });
 
+    if searching || state.selected != Entry::OmpDeck(OmpDeckPage::Health) {
+        state.health.invalidate();
+    }
     let mut jump: Option<&'static str> = None;
     let content = pane_frame().fill(pal.bg).outer_margin(Margin {
         left: 10,
@@ -671,13 +687,9 @@ fn body(ui: &mut Ui, state: &mut SettingsState, input: &SettingsInput<'_>) -> Ve
                             omp_view(ui, &mut state.omp, View::Search, &mut actions);
                         } else {
                             match state.selected {
-                                Entry::OmpDeck(page) => ompdeck_page(
-                                    ui,
-                                    page,
-                                    input,
-                                    &mut state.server_form,
-                                    &mut actions,
-                                ),
+                                Entry::OmpDeck(page) => {
+                                    ompdeck_page(ui, page, input, state, &mut actions)
+                                }
                                 Entry::Sync => actions.extend(
                                     sync_view::page(ui, &input.sync)
                                         .into_iter()
@@ -1252,7 +1264,7 @@ fn ompdeck_page(
     ui: &mut Ui,
     page: OmpDeckPage,
     input: &SettingsInput<'_>,
-    server_form: &mut ServerForm,
+    state: &mut SettingsState,
     actions: &mut Vec<SettingsAction>,
 ) {
     let pal = Palette::of_ui(ui);
@@ -1273,7 +1285,8 @@ fn ompdeck_page(
                 .map(SettingsAction::Notify),
         ),
         OmpDeckPage::Updates => updates_cards(ui, input, actions),
-        OmpDeckPage::Backup => backup_card(ui, input, server_form, actions),
+        OmpDeckPage::Health => state.health.show(ui, input, actions),
+        OmpDeckPage::Backup => backup_card(ui, input, &mut state.server_form, actions),
     }
 }
 

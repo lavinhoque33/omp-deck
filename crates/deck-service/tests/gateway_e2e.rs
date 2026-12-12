@@ -358,6 +358,42 @@ fn headless_gateway_controls_real_omp_without_a_gui() {
         (!text.trim().is_empty()).then_some(())
     });
 
+    // The endpoint can appear before the gateway has received its hello.
+    let report = wait_for(
+        "the loaded control extension",
+        Duration::from_secs(30),
+        || match client.query(Query::Health).wait(Duration::from_secs(10)) {
+            Some(Ok(Answer::Health(report))) => report
+                .sessions
+                .iter()
+                .any(|s| s.target.as_ref() == Some(&target) && s.control.is_some())
+                .then_some(report),
+            other => panic!("health query: {other:?}"),
+        },
+    );
+    let row = report
+        .sessions
+        .iter()
+        .find(|s| s.target.as_ref() == Some(&target))
+        .unwrap();
+    let control = row.control.as_ref().unwrap();
+    assert_eq!(
+        control.revision.as_deref(),
+        Some(deck_core::ctl::extension_revision())
+    );
+    assert!(control.ui_hook);
+    assert!(report.omp_version.is_some_and(|v| !v.is_empty()));
+    if matches!(
+        row.backend,
+        deck_service::gateway::protocol::BackendRef::Mux {
+            kind: deck_core::mux::MuxKind::Host,
+            ..
+        }
+    ) {
+        assert_eq!(row.host.as_ref(), Some(&deck_host::protocol::Hello::ours()));
+        assert_eq!(report.installed_host, row.host);
+    }
+
     // Real command: /rename, through the controller's injection (delivery and runtime verdicts).
     let title = "gw-e2e-title";
     let rename = client.submit(

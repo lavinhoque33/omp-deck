@@ -9,6 +9,7 @@ import {
   PresenceSource,
   type PresenceClient,
   type WatchedDesktops,
+  devicePlatform,
   linkFromOpenUrl,
   nativeLabels,
   pressBack,
@@ -20,6 +21,28 @@ import type { NativeCalls } from '../src/app/native.ts';
 const A = 'ab'.repeat(32);
 const B = 'cd'.repeat(32);
 const BASE = 'https://appassets.androidplatform.net/assets/www/index.html';
+
+describe('device platform', () => {
+  test('an Android browser keeps the browser label', () => {
+    expect(devicePlatform('Android', null)()).toBe('Android');
+  });
+
+  test.each([
+    ['', 'Android'],
+    ['01.2.3', 'Android'],
+    ['1.2', 'Android'],
+    ['1.2.3.4', 'Android'],
+    ['1.2.3-dev', 'Android'],
+    ['1.2.3+4', 'Android'],
+    ['1.2.3\n', 'Android'],
+    ['12345678901234567.0.0', 'Android'],
+    ['1234567890123456.0.0', 'Android app 1234567890123456.0.0'],
+  ])('uses only clean numeric versions that fit the hello (%j)', async (version, expected) => {
+    const platform = devicePlatform('Android', { handshake: async () => ({ platform: 'android', version }) });
+    await Promise.resolve();
+    expect(platform()).toBe(expected);
+  });
+});
 
 describe('notification taps', () => {
   test('the url is path and hash; the hash names desktop and session', () => {

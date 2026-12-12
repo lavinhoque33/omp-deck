@@ -482,14 +482,14 @@ impl App {
             {
                 t.mux_name.clone().map(|n| {
                     let busy = Activity::of_terminal(t.terminal()) != Activity::Idle;
-                    (t.uid, n, busy)
+                    ((t.uid, t.target().clone()), n, busy)
                 })
             } else {
                 None
             }
         });
-        let (uid, mux_name, busy) = match tab {
-            Some((uid, name, busy)) => (Some(uid), name, busy),
+        let (tab, mux_name, busy) = match tab {
+            Some((identity, name, busy)) => (Some(identity), name, busy),
             None => match self.running_session_name(entry) {
                 Some(name) => (None, name, false),
                 None => {
@@ -510,13 +510,14 @@ impl App {
                 title: "Restart session?".to_owned(),
                 body: format!(
                     "Stops the omp process behind “{label}” and resumes the same session with \
-                     the control extension. The conversation is kept.{warn}"
+                     the control extension. The conversation is kept, but unsent drafts and \
+                     eval variables are lost.{warn}"
                 ),
                 confirm_label: "Restart".to_owned(),
                 danger: busy,
             },
             PendingConfirm::RestartSession(RestartTarget {
-                uid,
+                tab,
                 mux_name,
                 session: entry.path.clone(),
                 cwd: entry.cwd.clone(),
@@ -534,11 +535,21 @@ impl App {
         let at = self.tabs.iter().position(|t| {
             t.session_path() == Some(target.session.as_path()) && !t.terminal().is_exited()
         });
-        match (target.uid, at) {
-            (Some(uid), Some(at)) if self.tabs.get(at).is_some_and(|t| t.uid == uid) => {
+        match (target.tab, at) {
+            (Some((uid, generation)), Some(at))
+                if self
+                    .tabs
+                    .get(at)
+                    .is_some_and(|t| t.uid == uid && t.target() == &generation) =>
+            {
                 self.restart_tab_in_place(uid, None);
             }
-            (None, None) => {
+            (None, None)
+                if self.gw.running().is_some_and(|s| {
+                    s.holder(&target.session) == Some(target.mux_name.as_str())
+                        || (s.is_alive(&target.mux_name) && s.files_of(&target.mux_name).is_empty())
+                }) =>
+            {
                 self.restart_detached(ClosedTab {
                     mux_name: Some(target.mux_name),
                     cwd: target.cwd,

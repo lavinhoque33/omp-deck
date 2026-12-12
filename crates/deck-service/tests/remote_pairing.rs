@@ -570,6 +570,7 @@ fn pairing_reconnect_and_revocation_over_a_real_relay() {
     let view = wait_mobile(&client, "the relay link", |m| m.link == RelayLink::Up);
     let relay_view = view.relay.clone().expect("relay shown");
     assert_eq!(relay_view.url, relay.url());
+    assert!(relay_view.contact_unix_ms.is_some_and(|ms| ms > 0));
     assert_eq!(relay_view.room_id, relay::room_id(&relay.key.room));
     let gateway_fp = view.fingerprint.clone();
     assert!(!gateway_fp.is_empty());
@@ -738,13 +739,11 @@ fn pairing_reconnect_and_revocation_over_a_real_relay() {
         "replayed msg1 after a restart"
     );
     ts += 1;
-    let (init, msg1) = Initiator::start(
-        Mode::Reconnect,
-        &phone,
-        &s.invite.gateway_public,
-        &hello("Test phone", ts),
-    )
-    .expect("reconnect msg1");
+    let mut updated = hello("Test phone", ts);
+    updated.platform = "Android app 1.2.3".into();
+    let (init, msg1) =
+        Initiator::start(Mode::Reconnect, &phone, &s.invite.gateway_public, &updated)
+            .expect("reconnect msg1");
     let mut live = admit_when_online(&relay, &token).expect("device token admitted");
     match handshake(&mut live, &msg1) {
         Reply::Data(msg2) => {
@@ -757,6 +756,8 @@ fn pairing_reconnect_and_revocation_over_a_real_relay() {
     });
     assert_eq!(view.devices.len(), 1);
     assert_eq!(view.devices[0].name, "Pocket");
+    assert_eq!(view.devices[0].platform, updated.platform);
+    assert_eq!(view.devices[0].permissions, perms);
     let epoch_after = sb.relay_epoch().expect("the hello epoch is persisted");
     assert!(
         epoch_after > epoch_before,

@@ -652,7 +652,7 @@ pub fn relay_busy(r: &RelayView) -> bool {
 }
 
 /// "just now", "5m ago" or "never".
-fn checked_text(checked_unix_ms: Option<u64>, now_ms: u64) -> String {
+pub(crate) fn checked_text(checked_unix_ms: Option<u64>, now_ms: u64) -> String {
     let Some(at) = checked_unix_ms else {
         return "never".to_owned();
     };

@@ -242,7 +242,7 @@ fn prepare_creates_0700_components_and_rejects_unsafe_dirs() {
 fn install_extension_enforces_file_properties_even_when_content_matches() {
     let tmp = tempfile::tempdir().unwrap();
     let path = install_extension(tmp.path()).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), EXTENSION_SOURCE);
+    let installed = fs::read_to_string(&path).unwrap();
     assert_eq!(mode(&path), 0o600);
 
     // Right bytes, wrong mode -> repaired.
@@ -252,7 +252,7 @@ fn install_extension_enforces_file_properties_even_when_content_matches() {
 
     // Symlink with identical content -> replaced by a regular file; the target is untouched.
     let target = tmp.path().join("target.ts");
-    fs::write(&target, EXTENSION_SOURCE).unwrap();
+    fs::write(&target, &installed).unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
     fs::remove_file(&path).unwrap();
     symlink(&target, &path).unwrap();
@@ -262,10 +262,12 @@ fn install_extension_enforces_file_properties_even_when_content_matches() {
     assert_eq!(m.mode() & 0o777, 0o600);
     assert_eq!(mode(&target), 0o644);
 
-    // Different bytes -> rewritten; no temp files left behind.
-    fs::write(&path, "// tampered").unwrap();
+    // A private but unstamped installation is upgraded; no temp files are left behind.
+    fs::write(&path, EXTENSION_SOURCE).unwrap();
     install_extension(tmp.path()).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), EXTENSION_SOURCE);
+    let upgraded = fs::read_to_string(&path).unwrap();
+    assert_ne!(upgraded, EXTENSION_SOURCE);
+    assert_eq!(upgraded, installed);
     let names: Vec<_> = fs::read_dir(tmp.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())

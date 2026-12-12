@@ -3,8 +3,25 @@
 // paired desktops. Each piece takes its collaborators as parameters, so the tests drive them with
 // fakes and no WebView.
 
+import { MAX_PLATFORM_CHARS } from '../remote/protocol.ts';
 import { type Link, linkFromHash } from './nav.ts';
 import type { NativeHost } from './native.ts';
+
+const ANDROID_APP_PREFIX = 'Android app ';
+const BUILD_VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+
+/** Starts the shell handshake after listeners are attached; a hello never waits for display metadata. */
+export function devicePlatform(browserPlatform: string, host: Pick<NativeHost, 'handshake'> | null): () => string {
+  let platform = browserPlatform;
+  if (host !== null) {
+    void host.handshake().then(({ version }) => {
+      if (version.length <= MAX_PLATFORM_CHARS - ANDROID_APP_PREFIX.length && BUILD_VERSION.test(version)) {
+        platform = ANDROID_APP_PREFIX + version;
+      }
+    }).catch((error: unknown) => console.error('The Android app did not answer its handshake', error));
+  }
+  return () => platform;
+}
 
 // ---- notification taps ------------------------------------------------------------------------
 

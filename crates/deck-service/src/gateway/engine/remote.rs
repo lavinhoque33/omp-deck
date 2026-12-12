@@ -58,6 +58,7 @@ pub(super) struct Mobile {
     /// Generation of `link`: events of a stopped link are ignored.
     link_gen: u64,
     link_state: RelayLink,
+    contact_unix_ms: Option<u64>,
     pairing: Option<Window>,
     peers: HashMap<PeerId, Peer>,
     ttl: Duration,
@@ -102,6 +103,7 @@ impl Mobile {
             link: None,
             link_gen: 0,
             link_state: RelayLink::Off,
+            contact_unix_ms: None,
             pairing: None,
             peers: HashMap::new(),
             ttl: pairing::ttl(),
@@ -287,6 +289,7 @@ impl Mobile {
         let online = |id: &str| self.peers.values().any(|p| p.device.as_deref() == Some(id));
         MobileView {
             relay: self.relay.as_ref().map(|r| RelayConnectionView {
+                contact_unix_ms: self.contact_unix_ms,
                 url: r.url.as_str().to_owned(),
                 room_id: relay::room_id(&r.room_key.room),
             }),
@@ -529,8 +532,15 @@ impl Engine {
         let m = &mut self.mobile;
         match event {
             Event::Device { .. } => {}
+            Event::Contact(ms) => {
+                m.contact_unix_ms = Some(ms);
+                self.dirty.mobile = true;
+                return;
+            }
             Event::Link(state) => {
-                if state != RelayLink::Up {
+                if state == RelayLink::Up {
+                    m.contact_unix_ms = Some(crate::gateway::unix_ms());
+                } else {
                     // Every device connection went with the old socket.
                     m.peers.clear();
                     match m.pairing.as_mut().map(Window::on_link_lost) {
@@ -624,6 +634,7 @@ impl Engine {
         if let Err(e) = parts.registry.update(&id, |d| {
             d.last_ts = hello.ts;
             d.last_seen_unix_ms = seen;
+            d.platform.clone_from(&hello.platform);
         }) {
             log::error!("mobile access: recording {id}'s handshake failed, refusing it: {e}");
             m.close_peer(peer, close::UNAUTHORIZED);
@@ -748,6 +759,7 @@ impl Engine {
                     relay::room_id(&cfg.room_key.room)
                 );
                 self.mobile.relay = Some(cfg);
+                self.mobile.contact_unix_ms = None;
                 self.reset_relay_update();
                 self.restart_mobile_link();
                 Ok(Done::Unit)
@@ -755,6 +767,7 @@ impl Engine {
             Mutation::RelayClear => {
                 RelayConfig::clear(&self.mobile.dir.join(config::FILE)).map_err(failed)?;
                 self.mobile.relay = None;
+                self.mobile.contact_unix_ms = None;
                 self.reset_relay_update();
                 self.sync_mobile_link();
                 log::info!("mobile access: relay cleared");

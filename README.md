@@ -420,6 +420,19 @@ On Linux, Settings → OmpDeck → **Session backend** chooses Auto (tmux if ins
 OmpDeck host for new tabs; running sessions keep their backend. If neither is available, omp runs directly in
 the tab, a banner says so, and sessions end with the tab.
 
+### Compatibility and health
+
+Open **Settings → OmpDeck → Health** to compare the installed omp with the version verified in
+this build’s CI. Refresh checks the local runtime and running sessions without restarting anything.
+A different version is not by itself a protocol failure. The host installed for new sessions can
+differ from a host already running. A **Legacy** control extension predates revision reporting;
+**Different build** means the session loaded a different extension from the gateway’s. Save drafts
+before choosing **Restart…**: the conversation survives but unsent input and eval variables do not.
+
+The mobile section shows the relay’s last contact with this gateway separately from its HTTP
+version check. Reconnect a failed link or change the relay here. Paired Android apps report their
+version when they connect; browsers and older clients may not provide one.
+
 ### Memory management
 
 Settings → OmpDeck → General → **Memory management** applies only to this device. **Use omp
@@ -902,6 +915,10 @@ On Linux the gateway is verified end to end with real omp (`cargo test -p
 deck-service --test gateway_e2e`, systemd Background run, Xvfb GUI smoke). On Windows, CI runs the workspace tests,
 real-omp live control, the ConPTY host smoke and a GUI typing/screenshot check through the gateway; the Always on
 registration, `install.ps1` drain/resume and gateway toasts are not covered by CI.
+
+The daily **omp canary** runs against the latest real omp, separately from pinned CI. A sandboxed
+scripted model drives native chat screens. New interactive controls fail the check; cosmetic drift
+is reported separately for review.
 
 The shipped phone transport ([slice 3 design](docs/notes/mobile-relay.md)): `deck-remote` holds the relay
 wire format and the Noise device protocol (pairing `IKpsk1`, reconnect `IK`), with a TypeScript port for the

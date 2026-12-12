@@ -41,6 +41,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 tempfile.workspace = true
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+x11rb = { version = "0.13", features = ["xtest"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Desktop notifications: one session-bus connection (Notify, ActivationToken, ActionInvoked) and the
 # xdg-activation request that raises the window on Wayland, on winit's own wl_display.

@@ -16,6 +16,10 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings";
 
+// Replaced by install_extension. Keep the identity in this loaded module: the installed
+// file may be replaced while this process is still serving the older build.
+const EXTENSION_REVISION: string | undefined = undefined /* ompdeck-revision */;
+
 type ToolName = "open_session" | "notify" | "show_changes" | "request_review" | "sessions" | "send_prompt" | "wait_session" | "answer_question" | "finish_worktree" | "report" | "fan_out" | "watch_session" | "message_session" | "follow_worktree";
 type ToolResult = { content: { type: "text"; text: string }[]; details?: Record<string, unknown>; isError?: boolean };
 type OutgoingLine = { bytes: Buffer; offset: number };
@@ -1856,7 +1860,13 @@ export default async function ompdeckCtl(api: any) {
       const onOpen = (s: any) => {
         s.data = { buf: "", snapshots: true, tools: false, writer: { queue: [], bytes: 0, closed: false } }; clients.add(s);
         const tools = toolProcess.__ompdeckTools ?? [];
-        write(s, JSON.stringify({ t: "hello", v: 1, pid: process.pid, ui_hook: uiState.hook, features: tools.length ? ["tools", "deliver", "deliver_no_wake", "park_idle"] : ["park_idle"], ...(tools.length ? { tools } : {}) }) + "\n");
+        write(s, JSON.stringify({
+          t: "hello", v: 1, pid: process.pid,
+          ui_hook: uiState.hook,
+          extension_revision: EXTENSION_REVISION,
+          features: tools.length ? ["tools", "deliver", "deliver_no_wake", "park_idle"] : ["park_idle"],
+          ...(tools.length ? { tools } : {}),
+        }) + "\n");
         write(s, JSON.stringify(snapshot()) + "\n", true);
       };
       const onData = (s: any, chunk: any) => {

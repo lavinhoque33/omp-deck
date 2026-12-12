@@ -168,7 +168,7 @@ export interface ClientDeps {
   pair: Pairer;
   clock: Clock;
   random: () => number;
-  /** Shown to the desktop at pairing (display-safe, ≤ 32 characters). */
+  /** Read at each pairing or reconnect for display on the desktop (display-safe, ≤ 32 characters). */
   platform: string;
   /** `navigator.storage.persist()`; asked once a pairing is stored. */
   persistStorage: () => Promise<boolean>;

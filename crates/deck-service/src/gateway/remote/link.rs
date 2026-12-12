@@ -124,6 +124,8 @@ pub enum Cmd {
 #[derive(Debug)]
 pub enum Event {
     Link(RelayLink),
+    /// Successful inbound traffic. Coalesced so a busy phone cannot flood the owner.
+    Contact(u64),
     /// A device was admitted with the token whose hash is `token`. `serial` names this
     /// admission (unique for the link's lifetime, across relay connections): commands for the
     /// peer carry it. A peer number the relay opens again is reported `Closed` first.
@@ -628,6 +630,9 @@ impl Worker {
         );
         loop {
             if let Some(end) = self.pump(&mut conn) {
+                if conn.last_read > conn.reported {
+                    (self.events)(Event::Contact(conn.contact_ms));
+                }
                 return end;
             }
         }
@@ -660,7 +665,6 @@ impl Worker {
         loop {
             match conn.ws.read() {
                 Ok(message) => {
-                    conn.last_read = Instant::now();
                     match message {
                         Message::Binary(b) => {
                             let msg = match FromRelay::decode(&b) {
@@ -679,6 +683,12 @@ impl Worker {
                         Message::Close(frame) => return Some(closed_by_relay(frame, true)),
                         Message::Text(_) => return Some(lost("the relay sent text".into(), true)),
                         _ => {}
+                    }
+                    conn.last_read = Instant::now();
+                    conn.contact_ms = crate::gateway::unix_ms();
+                    if conn.last_read.duration_since(conn.reported) >= Duration::from_secs(5) {
+                        conn.reported = conn.last_read;
+                        (self.events)(Event::Contact(conn.contact_ms));
                     }
                 }
                 Err(e) if would_block(&e) => break,
@@ -1007,6 +1017,8 @@ struct Conn<S: Read + Write = MaybeTlsStream<TcpStream>> {
     /// still holds unwritten (it has no accessor for that), never less.
     unflushed: usize,
     last_read: Instant,
+    reported: Instant,
+    contact_ms: u64,
     last_ping: Instant,
 }
 
@@ -1018,6 +1030,8 @@ impl<S: Read + Write> Conn<S> {
             peers: HashMap::new(),
             unflushed: 0,
             last_read: now,
+            reported: now,
+            contact_ms: 0,
             last_ping: now,
         }
     }
@@ -1528,6 +1542,7 @@ mod tests {
     fn buffered_relay_pings_refresh_silence_before_the_deadline_check() {
         let mut r = routed(Keypair::generate().unwrap(), usize::MAX);
         r.worker.timing.silence = Duration::from_millis(200);
+        r.conn.reported -= Duration::from_secs(6);
         for _ in 0..4 {
             // A paused gateway drains buffered traffic before judging wall-clock silence.
             r.conn.last_read = Instant::now() - r.worker.timing.silence * 2;
@@ -1539,6 +1554,7 @@ mod tests {
             assert!(r.worker.pump(&mut r.conn).is_none());
             assert!(r.conn.last_read.elapsed() < r.worker.timing.silence);
         }
+        assert!(matches!(r.events().as_slice(), [Event::Contact(ms)] if *ms > 0));
     }
 
     #[test]

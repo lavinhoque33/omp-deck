@@ -124,7 +124,12 @@ impl Namespace {
 
     /// Whether `name` is alive.
     pub fn has(&self, name: &str) -> bool {
-        self.connect(name, PROBE_TIMEOUT).is_ok()
+        self.hello(name).is_some()
+    }
+
+    /// The frozen greeting is readable even when this client cannot attach to the daemon.
+    pub fn hello(&self, name: &str) -> Option<protocol::Hello> {
+        self.connect(name, PROBE_TIMEOUT).ok()?.peer
     }
 
     /// Session details.

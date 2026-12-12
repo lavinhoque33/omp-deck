@@ -343,6 +343,7 @@ pub fn query(ctx: &JobCtx, q: &Query) -> Option<Result<Answer, GatewayError>> {
                 .collect(),
         )),
         Query::Topic(_)
+        | Query::Health
         | Query::Screen(_)
         | Query::WorktreeSessions(_)
         | Query::WorktreeVerdict(_) => return None,

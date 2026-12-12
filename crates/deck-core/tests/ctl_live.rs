@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use deck_core::ctl::{
-    CtlClient, ctl_dir, ctl_env_with_key, install_extension, prepare_ctl_dir, prune_ctl_dirs,
-    with_ctl,
+    CtlClient, ctl_dir, ctl_env_with_key, extension_revision, install_extension, prepare_ctl_dir,
+    prune_ctl_dirs, with_ctl,
 };
 use deck_core::mux::{HostMux, Launch, Mux};
 
@@ -243,6 +243,11 @@ fn live_omp_serves_a_snapshot_of_its_session_through_the_host() {
         panic!("no snapshot within 30 s\n{}", diagnostics());
     };
     assert!(client.connected());
+    assert_eq!(
+        client.extension_revision().as_deref(),
+        Some(extension_revision()),
+        "hello from the installed extension"
+    );
     assert!(snap.pid > 0);
     let file = snap
         .session_file
@@ -256,6 +261,24 @@ fn live_omp_serves_a_snapshot_of_its_session_through_the_host() {
     );
     // A fresh resumed session with no subagents.
     assert!(snap.agents.is_empty(), "{:?}", snap.agents);
+
+    // A later hello must still identify the running extension after its installed file changes.
+    drop(client);
+    let source = fs::read_to_string(&ext).unwrap();
+    let changed = source.replacen(extension_revision(), "changed-on-disk", 1);
+    assert_ne!(changed, source);
+    fs::write(&ext, changed).unwrap();
+    let client = CtlClient::spawn_with_key(dir.clone(), key_file, || {});
+    let end = Instant::now() + Duration::from_secs(5);
+    while !client.connected() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(client.connected(), "no second hello\n{}", diagnostics());
+    assert_eq!(
+        client.extension_revision().as_deref(),
+        Some(extension_revision()),
+        "the loaded extension did not change"
+    );
 
     mux.kill(name).unwrap();
     let end = Instant::now() + Duration::from_secs(10);

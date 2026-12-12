@@ -15,7 +15,7 @@ import { DesktopsContext } from './app/ui/hooks.ts';
 import { askOthersToReload, registerServiceWorker, retireServiceWorkers } from './app/update.ts';
 import { watchInstall } from './app/install.ts';
 import { nativeHost } from './app/native.ts';
-import { OpenRouter, PresenceSource, pressBack, watchNativeLabels, watchNativePresence } from './app/native-app.ts';
+import { OpenRouter, PresenceSource, devicePlatform, pressBack, watchNativeLabels, watchNativePresence } from './app/native-app.ts';
 import { appMarkers, dropNativePush } from './app/native-push.ts';
 import './styles/app.css';
 import './styles/themes.css';
@@ -28,7 +28,7 @@ function storage(): Storage | null {
   }
 }
 
-function platform(): string {
+function browserPlatform(): string {
   const ua = navigator.userAgent;
   if (/iPhone|iPad|iPod/.test(ua)) return 'iOS';
   if (/Android/.test(ua)) return 'Android';
@@ -74,9 +74,8 @@ if (native !== null) {
   native.on('open', (detail) => openRouter.open(detail.url));
   native.on('visibility', (detail) => presence.setNative(detail.visible));
   native.on('back', () => pressBack(backHandler, () => void native.request('finish', {}).catch(() => undefined)));
-  // Listeners first: the shell holds its events back until this first call.
-  native.handshake().catch((error: unknown) => console.error('The Android app did not answer its handshake', error));
 }
+const helloPlatform = devicePlatform(browserPlatform(), native);
 const openDeepLink = (url: string) => {
   const link = linkFromHash(new URL(url, location.href).hash);
   if (link !== null) deepLink?.(link);
@@ -192,7 +191,7 @@ async function boot(): Promise<void> {
         pair: (invite, keypair, hello, onStage) => pairWithInvite(invite, keypair, hello, onStage),
         clock: browserClock,
         random: Math.random,
-        platform: platform(),
+        get platform() { return helloPlatform(); },
         persistStorage: () => navigator.storage?.persist?.() ?? Promise.resolve(false),
         // This desktop's subscription and registration only; the migrated desktop also takes the version 1 root one.
         dropPush: () => (native === null ? dropBrowserPush(id, desktops.getState().legacyPush === id) : dropNativePush(native, appMarkers(), id)),

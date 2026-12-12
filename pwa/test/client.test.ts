@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 import { Client, ClientError, DEVICE_FEATURES, type PairingStore, type ViewSink, composerDraftKey } from '../src/app/client.ts';
 import type { StoredPairing } from '../src/app/keystore.ts';
 import type { Dialer, DialTarget, LinkEvents } from '../src/app/link.ts';
+import { devicePlatform } from '../src/app/native-app.ts';
+import { NativeHost, type RawBridge } from '../src/app/native.ts';
 import { resumeFork } from '../src/app/screens/fleet/common.ts';
-import { type AppRecord, CLOSE, api } from '../src/remote/index.ts';
+import { type AppRecord, CLOSE, api, encodePairingInvite } from '../src/remote/index.ts';
 
 // ---- fakes ------------------------------------------------------------------------------------
 
@@ -211,6 +213,49 @@ describe('connection', () => {
     welcome(last());
     expect(client.getState().conn.phase).toBe('online');
     expect(client.getState().welcome?.next_seq).toBe(28);
+  });
+
+  test('uses the native build in both hellos once info arrives, without blocking an earlier connection', async () => {
+    let replyId: string | undefined;
+    const shell: RawBridge = {
+      onmessage: null,
+      postMessage: (message) => { replyId = JSON.parse(message).id; },
+    };
+    const host = new NativeHost(shell, {
+      setTimer: clock.setTimer,
+      clearTimer: (handle) => clock.clearTimer(handle as number),
+    });
+    const helloPlatform = devicePlatform('Android', host);
+    let pairedPlatform: string | undefined;
+    client = new Client({
+      store,
+      dial,
+      pair: async (_invite, _keypair, hello) => {
+        pairedPlatform = hello.platform;
+        return { token: new Uint8Array(32).fill(9), device: WELCOME.device, gateway: 'desk' };
+      },
+      clock,
+      random: () => 0.5,
+      get platform() { return helloPlatform(); },
+      persistStorage: async () => true,
+    });
+
+    const first = await connected();
+    expect(first.target.hello.platform).toBe('Android');
+    shell.onmessage?.({ data: JSON.stringify({ id: replyId, result: { platform: 'android', version: '0.36.14' } }) });
+    first.events.closed({ code: CLOSE.GATEWAY_OFFLINE, reason: '', stage: 'session', error: null });
+    await clock.advance(1000);
+    expect(last().target.hello.platform).toBe('Android app 0.36.14');
+
+    const invite = encodePairingInvite({
+      url: 'wss://relay.example',
+      room: new Uint8Array(16).fill(1),
+      token: new Uint8Array(32).fill(2),
+      gatewayPublic: new Uint8Array(32).fill(6),
+      psk: new Uint8Array(32).fill(7),
+    });
+    expect(await client.pair(invite, 'New Pixel')).toBe(true);
+    expect(pairedPlatform).toBe('Android app 0.36.14');
   });
 
   test('backs off after a drop, then reconnects and resubscribes every feed', async () => {

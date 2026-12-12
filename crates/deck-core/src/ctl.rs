@@ -11,11 +11,12 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 #[cfg(unix)]
 mod unix;
@@ -32,9 +33,17 @@ pub use unix::{ctl_dir, prepare_ctl_dir, proc_start_time, prune_ctl_dirs};
 #[cfg(windows)]
 pub use windows::{ctl_dir, prepare_ctl_dir, prune_ctl_dirs};
 
-/// The extension source: loaded with `omp -e <file>`, inert unless `OMPDECK_CTL_DIR` (Unix) or
+/// The raw extension source. [`install_extension`] stamps its build identity before it is loaded
+/// with `omp -e <file>`. The extension is inert unless `OMPDECK_CTL_DIR` (Unix) or
 /// `OMPDECK_CTL_PIPE` (Windows) is set.
 pub const EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-ctl.ts");
+
+/// Lowercase SHA-256 of the embedded ctl source, before stamping it for installation.
+pub fn extension_revision() -> &'static str {
+    static REVISION: LazyLock<String> =
+        LazyLock::new(|| format!("{:x}", Sha256::digest(EXTENSION_SOURCE.as_bytes())));
+    REVISION.as_str()
+}
 
 /// Comma-separated short names of agent tools enabled at session launch.
 pub const OMPDECK_TOOLS_ENV: &str = "OMPDECK_TOOLS";
@@ -73,8 +82,15 @@ const POLL: Duration = Duration::from_millis(50);
 /// the extension's path. Anything else at the path (a symlink, a foreign-owned or wrongly-moded
 /// file) is atomically replaced; a directory is an error.
 pub fn install_extension(dir: &Path) -> io::Result<PathBuf> {
+    static STAMPED_SOURCE: LazyLock<String> = LazyLock::new(|| {
+        EXTENSION_SOURCE.replacen(
+            "undefined /* ompdeck-revision */",
+            &format!("\"{}\"", extension_revision()),
+            1,
+        )
+    });
     install_asset(dir, ADVISOR_MODULE_FILE, ADVISOR_MODULE_SOURCE)?;
-    install_asset(dir, EXTENSION_FILE, EXTENSION_SOURCE)
+    install_asset(dir, EXTENSION_FILE, STAMPED_SOURCE.as_str())
 }
 
 /// [`install_extension`] for the session-delete extension (`<dir>/ompdeck-del.ts`), same hardening.
@@ -197,6 +213,17 @@ pub fn default_key_file() -> PathBuf {
 /// Read the endpoint's hello without subscribing or sending a command. `None` means the
 /// endpoint did not establish a compatible connection, not that it lacks the feature.
 pub fn probe_feature(dir: &Path, feature: &str) -> Option<bool> {
+    Some(probe_hello(dir)?.features.iter().any(|f| f == feature))
+}
+
+/// Read the loaded extension's revision and dialog-hook status without subscribing or sending
+/// a command. A compatible legacy hello still succeeds, with no revision.
+pub fn probe_control(dir: &Path) -> Option<(Option<String>, bool)> {
+    let hello = probe_hello(dir)?;
+    Some((hello.extension_revision, hello.ui_hook))
+}
+
+fn probe_hello(dir: &Path) -> Option<WireHello> {
     let mut stream = os::connect(dir, &default_key_file()).ok()?;
     let deadline = Instant::now() + POLL;
     let mut line = [0; 4096];
@@ -208,9 +235,7 @@ pub fn probe_feature(dir: &Path, feature: &str) -> Option<bool> {
         }
         if let Some(end) = memchr::memchr(b'\n', &line[len..len + count]) {
             return match serde_json::from_slice(&line[..len + end]).ok()? {
-                WireMsg::Hello { v, features, .. } if v == PROTOCOL_VERSION => {
-                    Some(features.iter().any(|f| f == feature))
-                }
+                WireMsg::Hello(hello) if hello.v == PROTOCOL_VERSION => Some(hello),
                 _ => None,
             };
         }
@@ -224,7 +249,6 @@ pub fn probe_feature(dir: &Path, feature: &str) -> Option<bool> {
 /// [`auth_line`]); the secret is per user and stable, so a restarted app can reconnect to live tabs.
 #[cfg(any(windows, test))]
 fn pipe_token(secret: &[u8], pipe: &str) -> String {
-    use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(secret);
     h.update(pipe.as_bytes());
@@ -1050,15 +1074,7 @@ pub enum ToolEvent {
 #[serde(tag = "t")]
 enum WireMsg {
     #[serde(rename = "hello")]
-    Hello {
-        v: u32,
-        #[serde(default)]
-        ui_hook: bool,
-        #[serde(default)]
-        features: Vec<String>,
-        #[serde(default)]
-        tools: Vec<String>,
-    },
+    Hello(WireHello),
     #[serde(rename = "agents")]
     Agents(Box<WireSnapshot>),
     #[serde(rename = "tool")]
@@ -1089,6 +1105,19 @@ enum WireMsg {
         #[serde(default)]
         message: Option<String>,
     },
+}
+
+#[derive(Deserialize)]
+struct WireHello {
+    v: u32,
+    #[serde(default)]
+    ui_hook: bool,
+    #[serde(default)]
+    features: Vec<String>,
+    #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default)]
+    extension_revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1594,6 +1623,7 @@ struct Shared {
     next_arrival: AtomicU64,
     latest: Mutex<Option<(u64, Arc<LiveSnapshot>)>>,
     replies: Mutex<Vec<(u64, (u64, CtlReply))>>,
+    extension_revision: Mutex<Option<String>>,
     features: Mutex<Vec<String>>,
     tools: Mutex<Vec<String>>,
     tool_requests: Mutex<Vec<ToolEvent>>,
@@ -1701,6 +1731,16 @@ impl CtlClient {
     /// drifted extension.
     pub fn ui_hook(&self) -> bool {
         self.shared.ui_hook.load(Ordering::Acquire)
+    }
+
+    /// Revision of the loaded extension from its hello, absent when offline or on a legacy hello.
+    pub fn extension_revision(&self) -> Option<String> {
+        let revision = lock(&self.shared.extension_revision);
+        if self.connected() {
+            revision.clone()
+        } else {
+            None
+        }
     }
 
     /// Features advertised by the connected extension; empty while offline.
@@ -1893,11 +1933,12 @@ impl Worker {
 
     /// Connection ended: drop the snapshot, fail unanswered requests, tell the UI.
     fn reset(&mut self) {
+        let was_connected = self.shared.connected.swap(false, Ordering::AcqRel);
         self.shared.ui_hook.store(false, Ordering::Release);
+        *lock(&self.shared.extension_revision) = None;
         lock(&self.shared.features).clear();
         lock(&self.shared.tools).clear();
         lock(&self.shared.tool_requests).clear();
-        let was_connected = self.shared.connected.swap(false, Ordering::AcqRel);
         let had_snapshot = lock(&self.shared.latest).take().is_some();
         let mut changed = was_connected || had_snapshot;
         if !self.pending.is_empty() {
@@ -2034,18 +2075,20 @@ impl Worker {
             }
         };
         match msg {
-            WireMsg::Hello {
+            WireMsg::Hello(WireHello {
                 v,
                 ui_hook,
                 features,
                 tools,
-            } => {
+                extension_revision,
+            }) => {
                 if v != PROTOCOL_VERSION {
                     log::warn!("ctl: unsupported protocol version {v}");
                     return false;
                 }
                 self.shared.connection.fetch_add(1, Ordering::Relaxed);
                 self.shared.ui_hook.store(ui_hook, Ordering::Release);
+                *lock(&self.shared.extension_revision) = extension_revision;
                 *lock(&self.shared.features) = features;
                 *lock(&self.shared.tools) = tools;
                 *hello = true;
@@ -2511,7 +2554,7 @@ mod tests {
             r#"{"t":"hello","v":1,"features":["tools"],"tools":["ompdeck_notify"]}"#,
         )
         .unwrap();
-        assert!(matches!(hello, WireMsg::Hello { features, .. } if features == ["tools"]));
+        assert!(matches!(hello, WireMsg::Hello(hello) if hello.features == ["tools"]));
     }
     #[test]
     fn switch_and_effort_commands_round_trip_and_encode() {
@@ -2814,7 +2857,6 @@ mod tests {
         // Pinned: sha256(secret || pipe) in lowercase hex.
         let mut input = secret.to_vec();
         input.extend_from_slice(br"\\.\pipe\ompdeck-ctl.u.ns.leaf");
-        use sha2::{Digest, Sha256};
         let want: String = Sha256::digest(&input)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -2873,7 +2915,7 @@ mod tests {
     fn install_extension_writes_once_and_repairs() {
         let tmp = tempfile::tempdir().unwrap();
         let p = install_extension(tmp.path()).unwrap();
-        assert_eq!(fs::read_to_string(&p).unwrap(), EXTENSION_SOURCE);
+        let installed = fs::read_to_string(&p).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2884,7 +2926,7 @@ mod tests {
         }
         fs::write(&p, "stale").unwrap();
         install_extension(tmp.path()).unwrap();
-        assert_eq!(fs::read_to_string(&p).unwrap(), EXTENSION_SOURCE);
+        assert_eq!(fs::read_to_string(&p).unwrap(), installed);
     }
 
     #[test]

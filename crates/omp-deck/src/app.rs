@@ -252,8 +252,8 @@ enum Start {
 
 /// What a sidebar restart was asked about.
 pub(super) struct RestartTarget {
-    /// The tab showing the session when asked (`None`: only a backend is running it).
-    pub uid: Option<u64>,
+    /// A reattached tab may have the same uid but a different controller generation.
+    pub tab: Option<(u64, SessionTarget)>,
     pub mux_name: String,
     pub session: PathBuf,
     pub cwd: PathBuf,
@@ -2367,6 +2367,25 @@ impl App {
         for a in actions {
             match a {
                 SettingsAction::Close => self.close_settings(),
+                SettingsAction::ShowPage(page) => self.settings.show_ompdeck_page(page),
+                SettingsAction::RefreshHealth => {
+                    if let Some(epoch) = self.settings.health.begin(gateway.as_deref()) {
+                        self.gw.query(Query::Health, move |app, answer| {
+                            let result = match answer {
+                                Ok(Answer::Health(report)) => Ok(report),
+                                Ok(_) => Err("Unexpected gateway response".to_owned()),
+                                Err(e) => Err(e),
+                            };
+                            let groups = app.groups();
+                            app.settings.health.finish(
+                                epoch,
+                                result,
+                                groups.as_deref().map(Vec::as_slice).unwrap_or_default(),
+                            );
+                        });
+                    }
+                }
+                SettingsAction::ReviewSession(index) => self.review_session_health(index),
                 SettingsAction::FontSize(s) => self.set_font_size(s),
                 SettingsAction::UiScale(s) => self.set_ui_scale(s),
                 SettingsAction::Theme(t) => self.set_theme(t),
@@ -2426,6 +2445,56 @@ impl App {
                 SettingsAction::Mobile(a) => self.apply_mobile_action(a),
             }
         }
+    }
+
+    fn review_session_health(&mut self, index: usize) {
+        use deck_service::gateway::protocol::BackendRef;
+
+        let Some(row) = self.settings.health.session(index) else {
+            return;
+        };
+        let BackendRef::Mux { name, kind } = &row.backend else {
+            return;
+        };
+        let groups = self.groups();
+        let entry = groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .flat_map(|g| &g.sessions)
+            .find(|e| Some(&e.path) == row.path.as_ref());
+        let current = self.gw.is_up()
+            && self
+                .tabs
+                .iter()
+                .filter(|t| t.session_path() == row.path.as_deref() && !t.terminal().is_exited())
+                .all(|t| {
+                    Some(t.target()) == row.target.as_ref() && t.mux_name.as_ref() == Some(name)
+                })
+            && self
+                .gw
+                .running()
+                .is_some_and(|s| s.owner_of(name) == Some(*kind))
+            && row.target.as_ref().is_none_or(|target| {
+                self.gw.controllers().is_some_and(|list| {
+                    list.iter().any(|c| {
+                        &c.target == target
+                            && c.exit_code.is_none()
+                            && c.session_path == row.path
+                            && c.backend == row.backend
+                    })
+                })
+            });
+        let Some(entry) =
+            entry.filter(|e| current && self.running_session_name(e).as_ref() == Some(name))
+        else {
+            self.toasts.info(
+                &self.ctx,
+                "Session changed. Refresh Health before trying again.",
+            );
+            return;
+        };
+        self.close_settings();
+        self.request_restart_session(entry);
     }
 
     fn show_terminal(&mut self, ui: &mut egui::Ui) {

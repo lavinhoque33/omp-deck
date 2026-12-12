@@ -6017,3 +6017,21 @@ reaches position 0); `pwa` `client.test.ts` (older items in front).
   no passive copy. One read per device connection, addressed to a live generation and a single ctl connection,
   rechecking permission and target before reply. The extension checks session file and idle state and returns
   clipboard text and image count without changing either. The phone keeps its own edits and attachments.
+
+## Compatibility and Health
+
+- Settings → OmpDeck → Health compares installed omp to this build's CI `OMP_VERSION`. Version
+  skew and wire incompatibility are distinct. `GatewayStatus.control_revision` advertises
+  `Query::Health` (private IPC v1); don't send it to older gateways. `HealthReport` is on demand.
+  Compare the installed `omp-deck-host --version-json` and running host greetings independently to
+  the gateway's host protocol. A failed probe is unknown, not an incompatible protocol.
+- Control hello v1 optionally carries `extension_revision`, the embedded source digest stamped at
+  installation, not read from the file after launch. Missing on a compatible hello means legacy.
+  Inspect the managed connection or read just a detached endpoint's hello. A restart requires
+  a mapped session, revalidation and confirmation; inspection never attaches, restarts or types.
+- `RelayConnectionView.contact_unix_ms` records accepted hello and inbound relay traffic, coalesced
+  while connected, retained on link loss and cleared on relay replacement. This is not the relay
+  update probe. `DeviceHello.platform` can carry `Android app <version>`; refresh it on authenticated
+  reconnect. Display metadata only, not an authorization or protocol decision.
+- The latest-omp canary captures sandbox TSP screens and exercises native egui chat interaction.
+  Newly unsupported interactive controls block the run; cosmetic-only drift is informational.

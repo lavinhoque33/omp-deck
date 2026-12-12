@@ -641,6 +641,7 @@ mod tests {
             relay: Some(RelayConnectionView {
                 url: "wss://r.example".into(),
                 room_id: "room".into(),
+                contact_unix_ms: None,
             }),
             link,
             fingerprint: "ffff".into(),

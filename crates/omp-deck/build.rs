@@ -1,10 +1,20 @@
 //! Windows: embeds the application icon and version information into the `.exe`.
-//! Other targets: nothing to do.
+//! All targets: ship the same omp baseline that this checkout tests in CI.
 
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../.github/workflows/ci.yml");
+    let Some(pin) = include_str!("../../.github/workflows/ci.yml")
+        .lines()
+        .find_map(|line| line.strip_prefix("  OMP_VERSION:"))
+        .map(|v| v.trim().trim_matches(['\'', '"']))
+        .filter(|v| !v.is_empty())
+    else {
+        panic!("missing CI omp version pin");
+    };
+    println!("cargo:rustc-env=OMPDECK_VERIFIED_OMP={pin}");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

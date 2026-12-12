@@ -22,6 +22,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
 
 jobs:
   live:
@@ -42,7 +44,7 @@ jobs:
             'https://archive.ubuntu.com/ubuntu' 2 | sudo tee /etc/apt/apt-mirrors.txt
           sudo apt-get --error-on=any update
           sudo apt-get install -y --no-install-recommends \
-            tmux pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            tmux xvfb libgl1-mesa-dri pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev \
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -64,6 +66,37 @@ jobs:
             exit 1
           fi
 
+      - name: Native chat interactions and TSP drift (latest omp)
+        id: native
+        run: |
+          export OMPDECK_TEST_OMP="$HOME/.local/bin/omp"
+          export OMPDECK_CANARY_DIR="$RUNNER_TEMP"
+          cargo test --locked -p omp-deck --bin omp-deck native_canary -- --show-output --test-threads=1 2>&1 | tee -a "$RUNNER_TEMP/canary.log"
+          # Do not let a renamed test or a skipped capture silently turn this gate green.
+          test -s "$RUNNER_TEMP/native-canary/report.txt"
+          for screen in idle slash reply tools ask; do
+            test -s "$RUNNER_TEMP/native-canary/$screen.tsp.json"
+          done
+          if grep -Eq '[1-9][0-9]* cosmetic$' "$RUNNER_TEMP/native-canary/report.txt"; then
+            echo '::warning title=Cosmetic TSP drift::New display vocabulary; see native-canary/report.txt. No unreviewed interactions.'
+          fi
+
+      - name: Keep sanitized native UI captures
+        if: always() && steps.native.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-canary
+          path: |
+            ${{ runner.temp }}/native-canary/*.json
+            ${{ runner.temp }}/native-canary/report.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Desktop keyboard through the native chat window (latest omp)
+        run: |
+          cargo build --locked -p deck-service -p omp-deck
+          OMPDECK_TEST_OMP="$HOME/.local/bin/omp" cargo test --locked -p omp-deck --test desktop_canary -- --ignored 2>&1 | tee -a "$RUNNER_TEMP/canary.log"
+
       # The live tests skip themselves without omp (OMPDECK_TEST_OMP, or omp on PATH) and need
       # omp-deck-host built in the test profile. Sandboxed HOME, scripted model: no account.
       - name: Live suites (real omp)
@@ -78,11 +111,14 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           version=$("$HOME/.local/bin/omp" --version 2>/dev/null || echo "omp (not installed)")
-          # Each failing test with its panic message, from the logs of the two test steps.
+          # Each failing test with its panic message, including the native renderer gate.
           failures=$( { sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/canary.log" 2>/dev/null || true; } |
             awk '/^---- .* stdout ----$/ { name = $2 } /panicked at/ { if (name != "" && (getline msg) > 0) { print "- `" name "`: " msg; name = "" } }')
           {
             echo "The [omp canary run]($RUN_URL) failed on \`$version\`."
+            if [ "${{ steps.native.outcome }}" = failure ]; then
+              echo "The native chat check failed. See the native step and its sanitized TSP captures for interaction drift."
+            fi
             echo
             if [ -n "$failures" ]; then
               echo "$failures"

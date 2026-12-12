@@ -17,6 +17,7 @@ use deck_host::{Namespace, SessionSpec};
 
 const USAGE: &str = "\
 usage: omp-deck-host <command> [--ns <namespace>] ...
+  --version-json                                     print the host handshake version
   serve --name <name> --spec <file> [--foreground]   run a session daemon
   new <name> [--cwd <dir>] [--env K=V]... [--size <cols>x<rows>] [--tsp] -- <program> [args...]
                                                      start a detached session (--tsp: the host
@@ -121,6 +122,10 @@ fn one_name(args: &Args) -> Result<&str, String> {
 
 fn run(args: &Args) -> Result<(), String> {
     let err = |e: deck_host::Error| e.to_string();
+    if args.command == "--version-json" {
+        return serde_json::to_writer(std::io::stdout(), &deck_host::protocol::Hello::ours())
+            .map_err(|e| e.to_string());
+    }
     if args.command == "serve" {
         let name = args.name.as_deref().ok_or("serve needs --name")?;
         let spec_file = args.spec.as_deref().ok_or("serve needs --spec")?;

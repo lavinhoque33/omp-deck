@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 
 use deck_core::ctl::{
     CtlClient, CtlCommand, CtlReply, DeleteOutcome, DeleteTarget, LiveAccount, LiveCredential,
-    LiveModel, LiveSnapshot, LiveStatus, SkippedAgent,
+    LiveModel, LiveSnapshot, LiveStatus, SkippedAgent, probe_control, probe_feature,
 };
 use deck_core::usage::OAuthIdentity;
 
 const HELLO: &str = r#"{"t":"hello","v":1,"pid":4242}"#;
+const VERSIONED_HELLO: &str =
+    r#"{"t":"hello","v":1,"extension_revision":"older-build","ui_hook":true,"features":["tools"]}"#;
 
 #[test]
 fn extension_writer_preserves_bytes_order_coalescing_and_backlog_limit() {
@@ -185,26 +187,64 @@ fn unread_is_parsed_and_absent_without_it() {
 }
 
 #[test]
-fn reconnects_after_server_restart() {
+fn reconnect_clears_extension_revision_even_when_the_next_hello_is_legacy() {
     let tmp = tempfile::tempdir().unwrap();
     let srv = fake(tmp.path());
     let client = CtlClient::spawn(tmp.path().to_path_buf(), || {});
     let mut s = srv.accept();
-    say(&mut s, HELLO);
+    say(&mut s, VERSIONED_HELLO);
     say(&mut s, &snapshot_line(1, AGENTS));
     assert_eq!(snapshot(&client).pid, 1);
+    assert_eq!(client.extension_revision().as_deref(), Some("older-build"));
 
     drop(s);
     drop(srv); // omp /restart: the socket vanishes
-    wait_for("disconnect", || !client.connected());
-    assert!(client.latest().is_none());
+    wait_for("disconnect", || {
+        !client.connected() && client.latest().is_none()
+    });
+    assert_eq!(client.extension_revision(), None);
 
     let srv = fake(tmp.path());
     let mut s = srv.accept();
+    assert_eq!(client.extension_revision(), None, "still awaiting hello");
     say(&mut s, HELLO);
     say(&mut s, &snapshot_line(2, ""));
     wait_for("reconnect", || client.latest().is_some_and(|s| s.pid == 2));
     assert!(client.connected());
+    assert_eq!(client.extension_revision(), None);
+}
+
+#[test]
+fn probes_current_and_legacy_hellos_without_subscribing() {
+    fn probe<T>(hello: &str, read: impl FnOnce(&Path) -> T) -> T {
+        let tmp = tempfile::tempdir().unwrap();
+        let srv = fake(tmp.path());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut stream = srv.accept();
+                stream.write_all(format!("{hello}\n").as_bytes()).unwrap();
+                let mut line = String::new();
+                assert_eq!(BufReader::new(stream).read_line(&mut line).unwrap(), 0);
+            });
+            read(tmp.path())
+        })
+    }
+
+    assert_eq!(
+        probe(VERSIONED_HELLO, probe_control),
+        Some((Some("older-build".to_owned()), true))
+    );
+    assert_eq!(probe(HELLO, probe_control), Some((None, false)));
+    assert_eq!(
+        probe(r#"{"t":"hello","v":2}"#, probe_control),
+        None,
+        "an incompatible hello is not a legacy hello"
+    );
+    assert_eq!(
+        probe(VERSIONED_HELLO, |dir| probe_feature(dir, "tools")),
+        Some(true)
+    );
+    assert_eq!(probe(HELLO, |dir| probe_feature(dir, "tools")), Some(false));
 }
 
 #[test]

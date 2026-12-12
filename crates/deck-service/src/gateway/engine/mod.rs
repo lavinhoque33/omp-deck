@@ -14,6 +14,7 @@ mod bookmarks;
 pub(super) mod checkpoints;
 mod deferred;
 mod device;
+mod health;
 mod interest;
 mod lane;
 mod memory;
@@ -1144,6 +1145,7 @@ impl Engine {
                 self.reply(conn, id, Ok(Answer::WorktreeSessions(list)));
             }
             Query::WorktreeVerdict(wt) => self.query_verdict(conn, id, wt.clone()),
+            Query::Health => self.query_health(conn, id),
             _ => {
                 let ctx = self.job_ctx();
                 self.spawn_worker("query", move || {
@@ -1378,6 +1380,7 @@ impl Engine {
             primary_backend: self.backends.primary().map(deck_core::mux::Mux::kind),
             omp_found: self.omp.is_some(),
             live_control: self.ctl_ext.is_some(),
+            control_revision: Some(deck_core::ctl::extension_revision().to_owned()),
             memory_pressure: self.pressure.low(),
         }
     }

@@ -25,6 +25,8 @@ mod highlight;
 mod layer;
 mod md;
 mod menu;
+#[cfg(all(test, unix))]
+mod native_canary;
 mod page;
 pub(crate) mod paint;
 mod redirect;
@@ -5032,6 +5034,288 @@ mod tests {
             );
             assert!(plain_input(&typed).contains('z'), "{name}: {typed:?}");
         }
+    }
+
+    // ---- native renderer canary --------------------------------------------------------------
+    //
+    // The documents are captured from the newest real omp (`OMPDECK_TEST_OMP`, see
+    // `native_canary`) and drawn and operated through the same harness as the recordings above.
+    // Without that variable each of these tests returns at once.
+
+    /// The harness over one capture of real omp: the replay a freshly attached chat view
+    /// receives (omp's own `hello` and surfaces included).
+    fn canary_harness(capture: &native_canary::Capture) -> Harness {
+        let mut h = Harness::spawn_wire(
+            &format!("canary-{}", capture.name),
+            capture.wire.clone(),
+            &[],
+            false,
+        );
+        // Tall enough for the transcript and the ask card to stand fully on screen.
+        h.height = 1600.0;
+        h
+    }
+
+    /// Frames until a galley containing `needle` is painted.
+    fn canary_paints(h: &mut Harness, needle: &str) -> egui::FullOutput {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            h.term.poll();
+            let out = h.frame(vec![]);
+            if galleys(&out).iter().any(|g| g.2.contains(needle)) {
+                return out;
+            }
+            assert!(
+                Instant::now() < until,
+                "{needle:?} was never painted: {:?}",
+                galleys(&out).into_iter().map(|g| g.2).collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Frames until the galley that is exactly `text` is painted and has stopped moving (the
+    /// transcript follows its end, areas fade in), then its centre. Live documents animate
+    /// (working rows, shimmer), so this never waits for the whole chat to settle.
+    fn canary_steady(h: &mut Harness, text: &str) -> Pos2 {
+        let until = Instant::now() + Duration::from_secs(10);
+        let (mut last, mut still) = (None::<Pos2>, 0);
+        loop {
+            h.term.poll();
+            let out = h.frame(vec![]);
+            // The exact galley, else the first one that holds the text (rows may add a marker).
+            let now = centre_of(&out, text).or_else(|| {
+                galleys(&out)
+                    .into_iter()
+                    .find(|g| g.2.contains(text))
+                    .map(|g| g.0 + g.1 / 2.0)
+            });
+            match (now, last) {
+                (Some(a), Some(b)) if (a - b).length() < 0.5 => {
+                    still += 1;
+                    if still >= 4 {
+                        return a;
+                    }
+                }
+                _ => still = 0,
+            }
+            last = now;
+            assert!(
+                Instant::now() < until,
+                "{text:?} never stood still: {:?}",
+                galleys(&out).into_iter().map(|g| g.2).collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The text of a prop that is a string or a list of `{"t": ...}` spans.
+    fn canary_text(prop: &serde_json::Value) -> String {
+        match prop {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(spans) => {
+                spans.iter().filter_map(|s| s["t"].as_str()).collect()
+            }
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn native_canary_real_omp_composer_takes_typing_and_its_model_chip_opens_the_picker() {
+        let Some(canary) = native_canary::shared() else {
+            eprintln!("skipping: OMPDECK_TEST_OMP is not set");
+            return;
+        };
+        let capture = canary.scenario("idle");
+        let (sf, nodes) = (capture.surface_id(), capture.nodes());
+        let editor = nodes
+            .iter()
+            .find(|(_, kind, props)| kind == "editor" && props["sendable"] == true)
+            .map(|(id, _, _)| id.clone())
+            .expect("the composer's editor");
+        let chip = nodes
+            .iter()
+            .find(|(id, _, _)| id.ends_with("/model/name"))
+            .map(|(_, _, props)| canary_text(&props["spans"]))
+            .filter(|name| !name.is_empty())
+            .expect("the composer's model name");
+        let mut h = canary_harness(capture);
+        h.focus();
+        canary_paints(&mut h, &chip);
+
+        // What is typed reaches omp's own composer node, addressed by its real ids.
+        h.frame(vec![Event::Text("canary draft".into())]);
+        let typed = h.typed(b"canary draft");
+        let to_editor = edits(&typed).iter().any(|e| {
+            e["id"] == editor.as_str()
+                && e["sf"] == sf.as_str()
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("canary draft"))
+        });
+        assert!(
+            to_editor || plain_input(&typed).contains("canary draft"),
+            "the draft never reached omp: {:?}",
+            String::from_utf8_lossy(&typed)
+        );
+
+        // The composer's model fact opens OmpDeck's picker instead of omp's.
+        let at = canary_steady(&mut h, &chip);
+        h.redirects.clear();
+        click_at(&mut h, at);
+        assert_eq!(h.redirects, [Redirect::ModelPicker], "clicked {chip:?}");
+    }
+
+    #[test]
+    fn native_canary_real_omp_slash_menu_is_drawn_and_a_row_click_selects_it() {
+        let Some(canary) = native_canary::shared() else {
+            eprintln!("skipping: OMPDECK_TEST_OMP is not set");
+            return;
+        };
+        let capture = canary.scenario("slash");
+        let (sf, nodes) = (capture.surface_id(), capture.nodes());
+        let (list, selected) = nodes
+            .iter()
+            .find(|(id, kind, _)| kind == "list" && id.contains("^complete"))
+            .map(|(id, _, props)| {
+                (
+                    id.clone(),
+                    props["selected"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .expect("the autocomplete list");
+        // Commands OmpDeck answers with its own screens are no plain rows.
+        const OMPDECK_SCREENS: [&str; 11] = [
+            "settings", "setup", "model", "switch", "usage", "resume", "tree", "login", "logout",
+            "hub", "agents",
+        ];
+        let (item, label) = nodes
+            .iter()
+            .filter(|(id, kind, _)| {
+                kind == "item" && id.starts_with(&format!("{list}/")) && *id != selected
+            })
+            .map(|(id, _, props)| (id.clone(), canary_text(&props["label"])))
+            .find(|(_, label)| !label.is_empty() && !OMPDECK_SCREENS.contains(&label.as_str()))
+            .expect("a plain command row");
+        let mut h = canary_harness(capture);
+        h.focus();
+        let at = canary_steady(&mut h, &label);
+        click_at(&mut h, at);
+        let typed = h.typed(b"select");
+        assert_eq!(
+            sent(&typed, "select"),
+            [serde_json::json!({"ev": "select", "sf": sf, "id": list, "item": item})],
+            "clicked {label:?}"
+        );
+        assert!(sent(&typed, "activate").is_empty());
+    }
+
+    #[test]
+    fn native_canary_real_omp_markdown_reply_and_tool_call_are_drawn() {
+        let Some(canary) = native_canary::shared() else {
+            eprintln!("skipping: OMPDECK_TEST_OMP is not set");
+            return;
+        };
+        for (scenario, wants) in [
+            (
+                "reply",
+                ["Canary heading", "first item", "second item"].as_slice(),
+            ),
+            ("tools", ["canary.txt", "Tools finished."].as_slice()),
+        ] {
+            let mut h = canary_harness(canary.scenario(scenario));
+            for want in wants {
+                canary_paints(&mut h, want);
+            }
+        }
+    }
+
+    #[test]
+    fn native_canary_real_omp_ask_card_is_drawn_and_its_rows_folds_and_buttons_operate() {
+        let Some(canary) = native_canary::shared() else {
+            eprintln!("skipping: OMPDECK_TEST_OMP is not set");
+            return;
+        };
+        let capture = canary.scenario("ask");
+        let (sf, nodes) = (capture.surface_id(), capture.nodes());
+        // A fold (a question to open), an unanswered option row, and the Submit button, all by
+        // omp's own ids and action names.
+        let (fold, open) = nodes
+            .iter()
+            .find(|(_, _, props)| props["role"] == "omp.ask.fold")
+            .map(|(id, _, props)| {
+                (
+                    id.clone(),
+                    props["actions"]["click"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .expect("a folded question");
+        let question = nodes
+            .iter()
+            .find(|(id, _, props)| {
+                id.starts_with(&format!("{fold}/")) && props["role"] == "omp.ask.fold.question"
+            })
+            .map(|(_, _, props)| canary_text(&props["spans"]))
+            .filter(|text| !text.is_empty())
+            .expect("the folded question's text");
+        let (option, option_label) = nodes
+            .iter()
+            .find(|(id, kind, props)| {
+                kind == "item"
+                    && props["role"] == "omp.ask.option"
+                    && props["disabled"] != true
+                    && props["tone"] != "accent"
+                    && !id.ends_with("/other")
+            })
+            .map(|(id, _, props)| (id.clone(), canary_text(&props["label"])))
+            .expect("an unanswered option row");
+        let list = option
+            .rsplit_once('/')
+            .map(|(list, _)| list.to_owned())
+            .expect("the option's list");
+        let submit = nodes
+            .iter()
+            .find(|(_, kind, props)| kind == "button" && props["text"] == "Submit")
+            .map(|(id, _, _)| id.clone())
+            .expect("the Submit button");
+
+        let mut h = canary_harness(capture);
+        let at = canary_steady(&mut h, &option_label);
+        click_at(&mut h, at);
+        let typed = h.typed(b"select");
+        assert_eq!(
+            sent(&typed, "select"),
+            [serde_json::json!({"ev": "select", "sf": sf, "id": list, "item": option})],
+            "clicked {option_label:?}"
+        );
+        let at = canary_steady(&mut h, &question);
+        click_at(&mut h, at);
+        h.typed(open.as_bytes());
+        let at = canary_steady(&mut h, "Submit");
+        click_at(&mut h, at);
+        let typed = h.typed(b"submit");
+        assert_eq!(
+            actions(&typed),
+            [(fold, open), (submit, "submit".to_owned())]
+        );
+    }
+
+    #[test]
+    fn native_canary_real_omp_documents_match_the_reviewed_contract() {
+        let Some(canary) = native_canary::shared() else {
+            eprintln!("skipping: OMPDECK_TEST_OMP is not set");
+            return;
+        };
+        let fatal = canary.check_contract(&native_canary::Contract::reviewed());
+        assert!(
+            fatal.is_empty(),
+            "the native renderer meets unreviewed omp ({}):\n{}",
+            canary.omp_version,
+            fatal.join("\n")
+        );
     }
 }
 
