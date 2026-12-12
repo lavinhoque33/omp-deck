@@ -67,6 +67,18 @@ export class SmokeGateway {
   modelProvider: string | null = null;
   /** Bookmarked (omp-pinned) session ids. */
   readonly bookmarks = new Set<string>();
+  /** Whether the gateway lists `editor_draft` (a desktop without it never gets the op). */
+  editorDraft = true;
+  /** The unsent text and image count in each session's desktop editor, by session id. */
+  readonly editorDrafts = new Map<string, { text: string; images: number }>();
+  /** How many `editor_draft` requests arrived (a copy is only ever the user's tap). */
+  editorDraftAsks = 0;
+  /** While set, `editor_draft` answers wait for it (an old answer arriving late). */
+  editorDraftHold: Promise<void> | null = null;
+  /** Draft-clear confirmations omp is waiting on, by session id (listed on the live feed's `requests`). */
+  readonly awaitingConfirm = new Map<string, api.OwnRequest>();
+  /** The answers given to those confirmations: `proceed` true = clear and run. */
+  readonly confirmAnswers: { request: number; proceed: boolean }[] = [];
   readonly pendingUi = new Map<string, api.UiRequestView | null>(fx.LIVE.map((spec) => [spec.session, spec.ui]));
   readonly activity = new Map<string, fx.LiveSpec['state']>(fx.LIVE.map((spec) => [spec.session, spec.state]));
   readonly extraItems = new Map<string, api.Item[]>();
@@ -124,7 +136,14 @@ export class SmokeGateway {
         max_feeds: api.MAX_FEEDS,
       },
       features: this.opts.s4
-        ? [api.FEATURE_S4, api.FEATURE_FORM, api.FEATURE_PROGRESS, api.FEATURE_BOOKMARKS, ...(this.treeNav ? [api.FEATURE_TREE_NAV] : [])]
+        ? [
+            api.FEATURE_S4,
+            api.FEATURE_FORM,
+            api.FEATURE_PROGRESS,
+            api.FEATURE_BOOKMARKS,
+            ...(this.editorDraft ? [api.FEATURE_EDITOR_DRAFT] : []),
+            ...(this.treeNav ? [api.FEATURE_TREE_NAV] : []),
+          ]
         : [],
     };
     if (this.opts.s4 && this.opts.pushKey !== null) welcome.push_key = this.opts.pushKey;
@@ -154,7 +173,11 @@ export class SmokeGateway {
       .filter((spec) => !this.deleted.has(spec.session) && (spec.state !== 'exited' || !this.forks.has(spec.session)))
       .map((spec) => this.liveOverrides.get(spec.session)
         ?? fx.liveSession({ ...spec, ui: this.pendingUi.get(spec.session) ?? null, state: this.activity.get(spec.session) ?? spec.state }))
-      .map((live) => (live.session !== null && this.bookmarks.has(live.session) ? { ...live, bookmarked: true } : live));
+      .map((live) => (live.session !== null && this.bookmarks.has(live.session) ? { ...live, bookmarked: true } : live))
+      .map((live) => {
+        const waiting = live.session === null ? undefined : this.awaitingConfirm.get(live.session);
+        return waiting === undefined ? live : { ...live, requests: [...live.requests, waiting] };
+      });
   }
 
   specByLive(live: api.LiveRef): fx.LiveSpec | undefined {
@@ -396,6 +419,16 @@ export class SmokeConnection {
         return { ok: { type: 'pong' } };
       case 'last_reply':
         return { ok: { type: 'text', text: fx.card(op.session).last_reply ?? '', truncated: false } };
+      case 'editor_draft': {
+        gw.editorDraftAsks++;
+        if (!gw.editorDraft) return { err: { code: 'unsupported' } };
+        const spec = gw.specByLive(op.live);
+        if (spec === undefined) return { err: { code: 'stale', current: null } };
+        if ((gw.activity.get(spec.session) ?? spec.state) === 'busy') return { err: { code: 'rejected', reason: { code: 'busy' } } };
+        const held = gw.editorDrafts.get(spec.session) ?? { text: '', images: 0 };
+        const answer = { ok: { type: 'editor_draft', text: held.text, images: held.images } } as const;
+        return gw.editorDraftHold === null ? answer : gw.editorDraftHold.then(() => answer);
+      }
       case 'export':
         return { ok: gw.download(`${op.session}.html`, 'text/html', gw.exportHtml(op.session)) };
       case 'blob':
@@ -599,8 +632,12 @@ export class SmokeConnection {
         }, 2_000);
         return ok({ type: 'answered', applied: true });
       }
-      case 'answer':
+      case 'answer': {
+        gw.confirmAnswers.push({ request: op.request, proceed: op.proceed });
+        for (const [session, waiting] of gw.awaitingConfirm) if (waiting.request === op.request) gw.awaitingConfirm.delete(session);
+        gw.changed('live');
         return ok({ type: 'answered', applied: true });
+      }
       case 'delete_sessions':
         for (const session of op.sessions) gw.deleted.add(session);
         gw.changed('sessions', 'inventory', 'live', 'projects');

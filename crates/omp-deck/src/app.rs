@@ -160,6 +160,8 @@ enum PendingConfirm {
         uid: u64,
         /// The controller request waiting for the answer.
         id: RequestId,
+        /// The draft as the controller saw it, quoted in the question.
+        draft: String,
     },
     /// Kill this subagent through the control link.
     KillAgent {
@@ -2546,17 +2548,23 @@ impl App {
     }
 
     fn show_confirm(&mut self, ctx: &egui::Context) {
-        let Some((question, _)) = &self.confirm else {
+        let Some((question, pending)) = &self.confirm else {
             return;
         };
-        let Some(answer) = confirm::show(ctx, "app", question) else {
+        let answer = match pending {
+            PendingConfirm::ClearDraft { draft, .. } => {
+                confirm::show_clear_draft(ctx, "app", question, draft)
+            }
+            _ => confirm::show(ctx, "app", question),
+        };
+        let Some(answer) = answer else {
             return;
         };
         let Some((_, pending)) = self.confirm.take() else {
             return;
         };
         self.focus_pending = true;
-        if let PendingConfirm::ClearDraft { uid, id } = pending {
+        if let PendingConfirm::ClearDraft { uid, id, .. } = pending {
             self.answer_draft(uid, id, answer);
             return;
         }

@@ -235,6 +235,12 @@ pub struct Local {
     pub pickers: HashMap<String, super::layer::PickerItems>,
     /// Scratch of the transcript's prefix sums (reused between frames).
     pub offsets: Vec<f32>,
+    /// The node omp's rewind page marked `pick` last brought into view.
+    pub picked: Option<String>,
+    /// Where each node with an `actions.outside` was last drawn (screen rect), by id.
+    pub outside: HashMap<String, Rect>,
+    /// Where the dock's composer was drawn last frame: presses there are never "outside".
+    pub composer_rect: Option<Rect>,
 }
 
 /// The editable fields drawn in a frame, in draw order: the entries (and their id strings) are
@@ -345,6 +351,16 @@ impl Local {
         self.pickers.retain(|id, _| live(id));
         self.thinking_full.retain(|id| live(id));
         self.diff_modes.retain(|id, _| live(id));
+        self.outside.retain(|id, _| live(id));
+        // A pick that went away (the rewind page closed, the mark moved) is brought into view
+        // again when it comes back.
+        if self
+            .picked
+            .as_deref()
+            .is_some_and(|id| snap.get(id).is_none_or(|n| n.str("mark") != Some("pick")))
+        {
+            self.picked = None;
+        }
         // Keys of folds are a node id, optionally followed by `\0` and a suffix.
         self.folds
             .retain(|k, _| live(k.split('\0').next().unwrap_or(k)));

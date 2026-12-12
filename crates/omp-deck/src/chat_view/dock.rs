@@ -19,6 +19,7 @@ use super::select::{self, ComposerSel};
 use super::snap::SNode;
 use super::style::{LABEL, PROSE, PROSE_LINE};
 use super::text::{self, Base};
+use super::tools;
 use super::transcript::measure_size;
 
 /// Padding inside the composer panel.
@@ -124,7 +125,7 @@ pub fn role_node(cx: &Cx, ui: &mut Ui, n: &SNode) -> bool {
     match n.role() {
         "omp.working" => working(cx, ui, n),
         "omp.queue" => queue(cx, ui, n),
-        "omp.editor" if n.kind == "col" => composer(cx, ui, n),
+        "omp.editor" | "omp.editor.btw" if n.kind == "col" => composer(cx, ui, n),
         "omp.editor.ask" => {
             panel(cx, ui, Panel::Ask, &|ui| ask_body(cx, ui, n));
         }
@@ -141,9 +142,121 @@ pub fn role_node(cx: &Cx, ui: &mut Ui, n: &SNode) -> bool {
         "omp.composer.send" => send_button(cx, ui, n),
         "omp.composer.stop" => stop_button(cx, ui, n),
         "omp.composer.context" => context_bar(cx, ui, n),
+        "omp.hud.job" if n.kind == "row" => job_line(cx, ui, n),
+        "omp.hud.job.hook" => job_hook(cx, ui),
+        "omp.hud.job.dot" => job_dot(cx, ui, false),
+        "omp.hud.job.dot.queued" => job_dot(cx, ui, true),
         _ => return false,
     }
     true
+}
+
+// ---- job lines ------------------------------------------------------------------------------
+
+/// Side of a job line's hover button.
+const JOB_BTN: f32 = 20.0;
+/// Height of a job line's host-drawn marks.
+const JOB_MARK: f32 = 18.0;
+
+/// The empty texts of omp's job lines (`omp.hud.job.*`) that the host draws: the branch from the
+/// working line, and the job's state dot.
+pub fn host_drawn(n: &SNode) -> bool {
+    matches!(
+        n.role(),
+        "omp.hud.job.hook" | "omp.hud.job.dot" | "omp.hud.job.dot.queued"
+    )
+}
+
+/// One background job under the working line: omp's row (a click shows the job, a right click
+/// offers its menu) with that menu's entries, "Show job details" and "Cancel job", as buttons at
+/// the right that show while the line is hovered.
+fn job_line(cx: &Cx, ui: &mut Ui, n: &SNode) {
+    let ink = cx.ink;
+    let acts = tools::card_acts(cx, n);
+    let w = ui.available_width();
+    let bw = acts.len() as f32 * (JOB_BTN + 2.0);
+    let top = ui.cursor().min;
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("job-line", n.id.as_str()))
+            .max_rect(Rect::from_min_size(top, vec2((w - bw).max(40.0), JOB_MARK)))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    render::plain(cx, &mut row, n);
+    let h = row.min_rect().height().max(JOB_MARK);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    render::claim_menu(cx, n, rect);
+    let hot = ui.rect_contains_pointer(rect);
+    let mut bu = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("job-acts", n.id.as_str()))
+            .max_rect(Rect::from_min_max(
+                pos2(rect.right() - bw, rect.top()),
+                rect.max,
+            ))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    bu.spacing_mut().item_spacing.x = 2.0;
+    for act in acts.iter().rev() {
+        let sense = if act.disabled || !hot {
+            Sense::hover()
+        } else {
+            Sense::click()
+        };
+        let (r, resp) = bu.allocate_exact_size(vec2(JOB_BTN, JOB_BTN), sense);
+        if !hot {
+            continue;
+        }
+        let over = resp.hovered() && !act.disabled;
+        if over {
+            paint::boxed(
+                bu.painter(),
+                r,
+                4,
+                ink.p.hover_bg,
+                Stroke::new(1.0, ink.line()),
+            );
+        }
+        let color = if act.disabled {
+            ink.faint()
+        } else if act.danger {
+            ink.p.danger
+        } else if over {
+            ink.text()
+        } else {
+            ink.dim()
+        };
+        glyphs::paint(bu.painter(), act.icon, r.center(), 12.0, color);
+        let resp = resp.on_hover_text(act.label.clone());
+        if !act.disabled && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            tools::perform(cx, n, act);
+        }
+    }
+}
+
+/// The branch from the working line to a job line: └ in the line colour.
+fn job_hook(cx: &Cx, ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(12.0, JOB_MARK), Sense::hover());
+    let x = r.left() + 4.0;
+    let stroke = Stroke::new(1.0, cx.ink.faint());
+    let p = ui.painter();
+    p.line_segment([pos2(x, r.top()), pos2(x, r.center().y)], stroke);
+    p.line_segment(
+        [pos2(x, r.center().y), pos2(r.right(), r.center().y)],
+        stroke,
+    );
+}
+
+/// A job's state: a filled accent dot while it runs, a hollow dim ring while it waits its turn.
+fn job_dot(cx: &Cx, ui: &mut Ui, queued: bool) {
+    let ink = cx.ink;
+    let (r, _) = ui.allocate_exact_size(vec2(10.0, JOB_MARK), Sense::hover());
+    let p = ui.painter();
+    if queued {
+        p.circle_stroke(r.center(), 3.0, Stroke::new(1.2, ink.dim()));
+    } else {
+        p.circle_filled(r.center(), 3.5, ink.p.accent);
+    }
 }
 
 fn ask_body(cx: &Cx, ui: &mut Ui, n: &SNode) {
@@ -197,7 +310,8 @@ enum Panel {
 }
 
 /// A framed dock panel: measured first so the glass, shadow and outline sit behind the content.
-fn panel(cx: &Cx, ui: &mut Ui, kind: Panel, body: &dyn Fn(&mut Ui)) {
+/// Returns the panel's rect.
+fn panel(cx: &Cx, ui: &mut Ui, kind: Panel, body: &dyn Fn(&mut Ui)) -> Rect {
     let ink = cx.ink;
     let w = ui.available_width();
     let inner_w = w - 2.0 * PAD_X;
@@ -281,6 +395,7 @@ fn panel(cx: &Cx, ui: &mut Ui, kind: Panel, body: &dyn Fn(&mut Ui)) {
             .layout(Layout::top_down(Align::Min)),
     );
     body(&mut child);
+    rect
 }
 
 // ---- composer -------------------------------------------------------------------------------
@@ -290,7 +405,10 @@ fn composer(cx: &Cx, ui: &mut Ui, n: &SNode) {
         ui.spacing_mut().item_spacing.y = 8.0;
         render::children(cx, ui, n);
     };
-    panel(cx, ui, Panel::Composer, &body);
+    let rect = panel(cx, ui, Panel::Composer, &body);
+    if ui.is_visible() && !ui.is_sizing_pass() {
+        cx.loc(|l| l.composer_rect = Some(rect));
+    }
 }
 
 /// The context meter as a slim bar with its label at the right.
@@ -873,6 +991,10 @@ pub fn editor_job(cx: &Cx, n: &SNode, width: f32) -> LayoutJob {
             f.italics = st.italic;
             if let Some(bg) = st.background {
                 f.background = bg;
+            } else if d.get("atom").and_then(Value::as_bool) == Some(true) {
+                // An atom (an attached image or paste, as a restored prompt brings them back)
+                // reads as one chip, not as typed text.
+                f.background = ink.wash(b.color);
             }
             ranges.push((
                 utf16_to_char(&t, from as usize),

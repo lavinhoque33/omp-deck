@@ -42,6 +42,8 @@
 //! and puts bookmarked sessions first in a `sessions` page only for a device that announced it,
 //! which sends [`Op::SetBookmark`] only when the gateway lists it. See
 //! `tests/vectors/api-bookmarks.json`.
+//! [`FEATURE_EDITOR_DRAFT`] lets a Control device explicitly read the idle editor, without
+//! publishing unsent text in feeds or retaining it in the outcome journal.
 //!
 //! A request that is well-formed JSON with a numeric `id` but names an op, feed, session
 //! action type, tagged request value or enum value this gateway does not know (for example
@@ -198,6 +200,8 @@ pub const FEATURE_UPDATES_V2: &str = "updates_v2";
 /// Bookmarks (omp session pins): `bookmarked` on [`SessionSummary`], [`InventoryView`] and
 /// [`LiveSession`], bookmarked sessions first in a `sessions` page, and [`Op::SetBookmark`].
 pub const FEATURE_BOOKMARKS: &str = "bookmarks";
+/// On-demand, read-only copy of the desktop draft, including a withdrawn turn.
+pub const FEATURE_EDITOR_DRAFT: &str = "editor_draft";
 /// Fields of a [`UiFormView`] at most.
 pub const MAX_FORM_FIELDS: usize = 40;
 /// Cards of a [`UiFormView`] at most.
@@ -1523,6 +1527,10 @@ pub enum Op {
         session: String,
         bookmarked: bool,
     },
+    /// Control, non-journaled. Requires [`FEATURE_EDITOR_DRAFT`] at both ends.
+    EditorDraft {
+        live: LiveRef,
+    },
 }
 
 fn model_pref_ok(text: &str) -> bool {
@@ -1622,6 +1630,7 @@ impl Op {
         "model_favorite",
         "model_provider",
         "set_bookmark",
+        "editor_draft",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -1716,6 +1725,7 @@ impl Op {
             Op::ModelFavorite { .. } => "model_favorite",
             Op::ModelProvider { .. } => "model_provider",
             Op::SetBookmark { .. } => "set_bookmark",
+            Op::EditorDraft { .. } => "editor_draft",
         }
     }
 
@@ -1791,7 +1801,8 @@ impl Op {
             | Op::CloseOnDesktop { .. }
             | Op::ModelFavorite { .. }
             | Op::ModelProvider { .. }
-            | Op::SetBookmark { .. } => Class::Control,
+            | Op::SetBookmark { .. }
+            | Op::EditorDraft { .. } => Class::Control,
             Op::DeleteSessions { .. }
             | Op::CopySession { .. }
             | Op::MoveSession { .. }
@@ -1818,7 +1829,7 @@ impl Op {
     }
 
     /// Journaled (needs a `seq`): every Control/Manage op except `attach`/`detach`, the
-    /// uploads and `update_check`.
+    /// uploads, `editor_draft` and `update_check`.
     pub fn journaled(&self) -> bool {
         match self {
             Op::Attach { .. }
@@ -1826,6 +1837,7 @@ impl Op {
             | Op::UploadBegin { .. }
             | Op::UploadChunk { .. }
             | Op::UploadCancel { .. }
+            | Op::EditorDraft { .. }
             | Op::UpdateCheck {} => false,
             other => other.class() != Class::View,
         }
@@ -2602,6 +2614,11 @@ pub enum Resp {
     Text {
         text: String,
         truncated: bool,
+    },
+    /// Whole plain text (at most [`MAX_MOVED_TEXT`] bytes); images stay in omp.
+    EditorDraft {
+        text: String,
+        images: u32,
     },
     /// `export`/`blob`: pull it with [`Op::Download`]; `size` in bytes.
     Download {

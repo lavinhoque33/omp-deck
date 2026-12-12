@@ -662,8 +662,10 @@ fn build_acts(snap: &Snap, n: &SNode) -> Vec<CardAct> {
 }
 
 /// The Tern icon for an action id omp named (`retry` → refresh; a prefixed id by its last word,
-/// `btw-branch` → branch; unknown ids get the neutral dot).
+/// `btw-branch` → branch; the value of `act=value` aside, `jobs.cancel=<id>` → stop; unknown ids
+/// get the neutral dot).
 fn glyph_of(id: &str) -> &'static str {
+    let id = id.split_once('=').map_or(id, |(act, _)| act);
     match id {
         "rerun" | "retry" | "refresh" => "refresh",
         "stop" | "cancel" | "kill" | "abort" => "stop",
@@ -677,6 +679,7 @@ fn glyph_of(id: &str) -> &'static str {
         "history" => "history",
         "inject" | "send" => "send",
         "focus" => "message",
+        "open" => "external-link",
         _ => id
             .rsplit_once(['-', '.'])
             .map_or("dot", |(_, last)| glyph_of(last)),
@@ -2835,6 +2838,17 @@ mod tests {
             acts[0].what,
             What::Open("file:///tmp/sandbox-image.png".into())
         );
+    }
+
+    #[test]
+    fn actions_carrying_a_target_id_get_their_verbs_icon() {
+        // omp 19.5's job lines and tangent cards name their target after `=`, dots included.
+        assert_eq!(glyph_of("jobs.cancel=bash.3"), "stop");
+        assert_eq!(glyph_of("jobs.open=bash.3"), "external-link");
+        assert_eq!(glyph_of("tan.stop=scout-1"), "stop");
+        assert_eq!(glyph_of("tan.fold=a.b"), "chev-up");
+        assert_eq!(glyph_of("btw-branch"), "branch");
+        assert_eq!(glyph_of("mystery=x.retry"), "dot");
     }
 
     #[test]

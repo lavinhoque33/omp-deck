@@ -840,6 +840,15 @@ change.
   start, without `reset`.
 - **Phone:** such a value is merged in front of the held items (`client.ts` `#onFeed`).
 
+## Desktop draft copy (feature `editor_draft`)
+
+A Control device that announced `editor_draft` may request the idle editor of a `live` target when the gateway
+offers the feature. The reply contains the full plain-text clipboard projection (64 KiB UTF-8 maximum, otherwise
+`too_large`) and a count of desktop image slots, never their contents. It is a private query, not an outcome or a
+subscription. Copy does not remove anything from omp or send a prompt. An older running extension may need a session
+restart. A phone send that would replace the desktop draft still requires confirmation. This also lets a phone user
+recover text after omp 19.5.1 withdraws an unanswered turn on Interrupt.
+
 ## Steps and gates
 
 | Step | Deliverable | Owner | Gate |

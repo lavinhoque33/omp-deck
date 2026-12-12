@@ -410,10 +410,10 @@ pub struct Confirm {
 enum Stage {
     /// Look at the composer first.
     Start,
-    /// Waiting for the user to decide about the draft.
-    AwaitConfirm,
-    /// Waiting until a Ctrl+C is safe.
-    ClearPending,
+    /// Fingerprint of the draft shown to the user; input remains live while they decide.
+    AwaitConfirm(u64),
+    /// Waiting until a Ctrl+C is safe, for that draft only.
+    ClearPending(u64),
     /// The composer must read empty from this instant on (Ctrl+C sent, or nothing to clear).
     Cleared(Instant),
     /// Attachment `next - 1` was pasted at `at` onto a composer that read `before`; the next
@@ -507,7 +507,7 @@ impl Injector {
         matches!(
             self.active,
             Some(Active {
-                stage: Stage::AwaitConfirm,
+                stage: Stage::AwaitConfirm(_),
                 ..
             })
         )
@@ -519,8 +519,10 @@ impl Injector {
             return;
         }
         if clear {
-            if let Some(a) = &mut self.active {
-                a.stage = Stage::ClearPending;
+            if let Some(a) = &mut self.active
+                && let Stage::AwaitConfirm(draft) = a.stage
+            {
+                a.stage = Stage::ClearPending(draft);
             }
         } else {
             self.active = None;
@@ -820,14 +822,21 @@ fn check_editor(a: &mut Active, obs: &mut Obs, env: &Env<'_>) -> Option<Duration
     }
 }
 
+fn draft_key(draft: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    draft.hash(&mut h);
+    h.finish()
+}
+
 fn confirm_draft(a: &mut Active, out: &mut Poll, draft: String) -> Step {
     a.editor_check = None;
+    a.stage = Stage::AwaitConfirm(draft_key(&draft));
     out.confirm = Some(Confirm {
         id: a.id,
         label: a.job.label.clone(),
         draft,
     });
-    a.stage = Stage::AwaitConfirm;
     Step::Blocked
 }
 
@@ -851,7 +860,7 @@ fn atomic_text(payload: &Payload, tsp: Option<&TspComposer>) -> Option<String> {
 fn step(a: &mut Active, env: &Env<'_>, ctrl_c: &mut Option<Instant>, out: &mut Poll) -> Step {
     let now = env.now;
     let wait_until = |t: Instant| Step::Wait(t.saturating_duration_since(now));
-    // Focus mode retargets even composer hotkeys and pending multi-step input at the subagent.
+    // A subagent, tangent or side question can capture a plain prompt intended for Main.
     // Refuse before any write, including a draft-clear or attachment continuation.
     if env.tsp.is_some_and(|read| read().viewing.is_some()) {
         return Step::Dropped(End::DialogOpen);
@@ -947,21 +956,24 @@ fn step(a: &mut Active, env: &Env<'_>, ctrl_c: &mut Option<Instant>, out: &mut P
             },
             _,
         ) => Step::Done,
-        (Payload::Slash(_) | Payload::Text { .. }, Stage::AwaitConfirm) => Step::Blocked,
-        (Payload::Slash(_) | Payload::Text { .. }, Stage::ClearPending) => {
-            // A draft is cleared with Ctrl+C like on the grid, never displaced into omp's recall
-            // history by the `send` itself. Not into an ask or dialog that took the composer
-            // while the confirmation was open: Ctrl+C there would answer it.
-            if env.tsp.is_some_and(|f| {
-                let t = f();
-                t.state == Composer::Missing && atomic_text(&a.job.payload, Some(&t)).is_some()
-            }) {
-                return Step::Dropped(End::DialogOpen);
-            }
+        (Payload::Slash(_) | Payload::Text { .. }, Stage::AwaitConfirm(_)) => Step::Blocked,
+        (Payload::Slash(_) | Payload::Text { .. }, Stage::ClearPending(approved)) => {
             let last = [*ctrl_c, env.last_ctrl_c].into_iter().flatten().max();
             match last {
                 Some(t) if now < t + CTRL_C_GAP => wait_until(t + CTRL_C_GAP),
                 _ => {
+                    // A pending dialog can outlive a withdrawal, an edit or a new prompt.
+                    // Never let approval of the old preview clear the new one, or send
+                    // Ctrl+C to a dialog that took the editor in the meantime.
+                    let current = match env.tsp {
+                        Some(read) => read().state,
+                        None => composer::inspect(&(env.screen)()),
+                    };
+                    match current {
+                        Composer::Missing => return Step::Dropped(End::DialogOpen),
+                        Composer::Draft(d) if draft_key(&d) == *approved => {}
+                        _ => return Step::Aborted,
+                    }
                     write(a, out, CTRL_C_KEY);
                     *ctrl_c = Some(now);
                     a.editor_check = None;
@@ -2700,7 +2712,7 @@ mod tests {
                     .as_ref()
                     .map(|_| ("s:1".to_owned(), "3.line/input".to_owned())),
                 state,
-                viewing: self.viewing.clone(),
+                viewing: self.viewing.clone().map(composer::ComposerRecipient::Agent),
                 can_send: self.can_send,
                 chips: self.chips,
                 loading: self.now < self.loading_until,
@@ -2848,6 +2860,20 @@ mod tests {
         let (writes, _) = fx.drain(&mut inj);
         assert!(writes.is_empty());
         assert_eq!(fx.text.as_deref(), Some("half typed"));
+    }
+
+    #[test]
+    fn an_old_clear_answer_cannot_discard_later_input() {
+        let mut fx = TspFixture::new();
+        fx.text = Some("withdrawn prompt".into());
+        let mut inj = Injector::default();
+        inj.push(Job::slash("Compact", "/compact", Requires::Idle));
+        assert!(fx.poll(&mut inj, 0).confirm.is_some());
+        fx.text = Some("withdrawn prompt and more".into());
+        inj.answer(true);
+        let next = fx.poll(&mut inj, 100);
+        assert!(next.writes.is_empty());
+        assert_eq!(next.aborted(), ["Compact"]);
     }
 
     #[test]

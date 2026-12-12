@@ -415,6 +415,14 @@ fn pi(s: &ScreenText, r: usize) -> Option<Region> {
     })
 }
 
+/// Where omp would deliver text instead of sending it to the main conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComposerRecipient {
+    Agent(String),
+    SideQuestion,
+    Tangent,
+}
+
 /// What omp's TSP document says of its composer: the same three-way answer as [`inspect`] gives
 /// for the grid, plus what a `send` event needs. A chat session (a live TSP mirror) has no
 /// composer on its grid at all.
@@ -429,9 +437,8 @@ pub struct TspComposer {
     pub state: Composer,
     /// `(surface id, editor id)` of the sendable editor.
     pub target: Option<(String, String)>,
-    /// The subagent in the dock's `omp.composer.focus` row. Injected commands must never
-    /// reach that session; ordinary user input remains omp's responsibility.
-    pub viewing: Option<String>,
+    /// Non-main recipient of plain text. Human input still goes to omp as usual.
+    pub viewing: Option<ComposerRecipient>,
     /// The program's hello advertised `send`: an event may submit text atomically.
     pub can_send: bool,
     /// Attachment chips the composer carries (a pasted file drop shows up as one).
@@ -452,7 +459,7 @@ impl TspComposer {
         let missing = |scan: &DockScan<'_>, popup| TspComposer {
             state: Composer::Missing,
             target: None,
-            viewing: scan.viewing.map(str::to_owned),
+            viewing: scan.recipient(),
             can_send,
             chips: scan.chips,
             loading: scan.loading,
@@ -483,7 +490,11 @@ impl TspComposer {
         let Some((editor, text)) = scan.editor else {
             return missing(&scan, popup);
         };
-        if scan.asking || scan.viewing.is_some() || surface.focus() != Some(editor) {
+        if scan.asking
+            || scan.viewing.is_some()
+            || scan.side.is_some()
+            || surface.focus() != Some(editor)
+        {
             return missing(&scan, popup);
         }
         TspComposer {
@@ -497,12 +508,14 @@ impl TspComposer {
         }
     }
 
-    /// Why injected input is refused while omp is displaying a subagent transcript.
-    /// Other missing-composer states keep the caller's existing refusal message.
+    /// Why injected input is refused while the composer targets another conversation.
     pub fn viewing_refusal(&self) -> Option<String> {
-        self.viewing
-            .as_ref()
-            .map(|id| format!("Viewing subagent {id} — press Esc to return to the main session"))
+        let who = match self.viewing.as_ref()? {
+            ComposerRecipient::Agent(id) => format!("Viewing subagent {id}"),
+            ComposerRecipient::SideQuestion => "Messaging a side question".into(),
+            ComposerRecipient::Tangent => "Messaging a tangent".into(),
+        };
+        Some(format!("{who} — press Esc to return to the main session"))
     }
 
     /// Changes whenever the composer shows something new (text or attachments).
@@ -518,6 +531,11 @@ impl TspComposer {
 fn draft_with_chips(text: &str, chips: usize) -> Composer {
     match draft_of(text) {
         Composer::Empty if chips > 0 => Composer::Draft(format!("[{chips} attachment(s)]")),
+        Composer::Draft(mut draft) if chips > 0 => {
+            use std::fmt::Write as _;
+            let _ = write!(draft, " [{chips} attachment(s)]");
+            Composer::Draft(draft)
+        }
         state => state,
     }
 }
@@ -541,6 +559,7 @@ struct DockScan<'a> {
     /// The first sendable editor: its id and text.
     editor: Option<(&'a str, &'a str)>,
     viewing: Option<&'a str>,
+    side: Option<ComposerRecipient>,
     asking: bool,
     popup: bool,
     chips: usize,
@@ -548,12 +567,32 @@ struct DockScan<'a> {
 }
 
 impl<'a> DockScan<'a> {
+    fn recipient(&self) -> Option<ComposerRecipient> {
+        self.viewing
+            .map(|id| ComposerRecipient::Agent(id.to_owned()))
+            .or_else(|| self.side.clone())
+    }
+
     fn visit(&mut self, node: NodeRef<'a>) {
         let role = node.str_prop("role").unwrap_or_default();
         self.asking |= role.starts_with("omp.editor.ask");
         self.popup |= role == "omp.autocomplete";
         if node.kind() == "row" && role == "omp.composer.focus" {
             self.viewing = focused_agent(node);
+        }
+        // A tangent still uses `omp.editor` and a sendable field. Its exit chip,
+        // unlike pending compaction or shell mode, is bound to interrupt.
+        if role == "omp.editor.btw" {
+            self.side = Some(ComposerRecipient::SideQuestion);
+        } else if self.side.is_none()
+            && role == "omp.composer.mode"
+            && node
+                .prop("actions")
+                .and_then(|a| a.get("click"))
+                .and_then(|a| a.as_str())
+                == Some("interrupt")
+        {
+            self.side = Some(ComposerRecipient::Tangent);
         }
         if role == "omp.composer.chip" {
             self.chips += 1;
@@ -1019,6 +1058,7 @@ mod tests {
             Some("ed"),
         );
         assert_eq!((c.chips, c.popup), (1, true));
+        assert_eq!(c.state, Composer::Draft("/ef [1 attachment(s)]".into()));
         assert_ne!(c.fingerprint(), empty.fingerprint());
 
         // `send` must be in the hello.
@@ -1074,7 +1114,10 @@ mod tests {
         };
         let focused = read(composer.clone());
         assert_eq!(focused.state, Composer::Missing);
-        assert_eq!(focused.viewing.as_deref(), Some("Probe"));
+        assert_eq!(
+            focused.viewing,
+            Some(ComposerRecipient::Agent("Probe".into()))
+        );
         assert_eq!(focused.target, None);
         assert_eq!(
             focused.viewing_refusal().as_deref(),
@@ -1090,6 +1133,33 @@ mod tests {
             main.target,
             Some(("s".to_owned(), "3.line/input".to_owned()))
         );
+    }
+
+    #[test]
+    fn side_conversations_redirect_plain_input_but_compaction_does_not() {
+        for (role, action, recipient) in [
+            ("omp.editor", "interrupt", Some(ComposerRecipient::Tangent)),
+            (
+                "omp.editor.btw",
+                "interrupt",
+                Some(ComposerRecipient::SideQuestion),
+            ),
+            ("omp.editor", "compact.cancel", None),
+        ] {
+            let doc = tsp_document(
+                serde_json::json!([{"id":"compose","k":"col","p":{"role":role},"c":[
+                    {"id":"mode","k":"row","p":{"role":"omp.composer.mode","actions":{"click":action}}},
+                    editor("private", true)
+                ]}]),
+                serde_json::json!([]),
+                Some("ed"),
+                &["send"],
+            );
+            let c = TspComposer::of(&doc);
+            assert_eq!(c.viewing, recipient);
+            assert_eq!(c.target.is_none(), recipient.is_some());
+            assert_eq!(c.state == Composer::Missing, recipient.is_some());
+        }
     }
 
     #[test]

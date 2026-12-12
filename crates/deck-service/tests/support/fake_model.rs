@@ -5,8 +5,9 @@
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -14,10 +15,102 @@ use serde_json::{Value, json};
 /// omp's provider and model id of the fake (`fake/fake-1`).
 pub const MODEL: &str = "fake/fake-1";
 
-/// How a request is answered: SSE chunks written `pace` apart.
+/// How a request is answered: SSE chunks written `pace` apart, some of them withheld until a
+/// [`Gate`] lets them through.
 pub struct Reply {
     chunks: Vec<Value>,
     pace: Duration,
+    /// `(index of the chunk, gate)`: the chunk and everything after it is withheld while the gate
+    /// holds.
+    holds: Vec<(usize, Gate)>,
+}
+
+/// A point of a reply that a test controls: the server withholds the reply there (the connection
+/// stays open, nothing further is written) until [`Gate::open`], or until the
+/// client hangs up (omp aborted the request). Cheap to clone; the clones share one state.
+///
+/// The counters are the test's semantic signals, so it never has to guess how long omp needs:
+/// [`arrivals`](Gate::arrivals) says the request got that far, i.e. omp is waiting on the model
+/// and everything written before the hold was flushed to omp.
+#[derive(Clone, Default)]
+pub struct Gate(Arc<GateShared>);
+
+#[derive(Default)]
+struct GateShared {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    arrived: usize,
+    passed: usize,
+    open: bool,
+}
+
+impl Gate {
+    /// Requests that reached the hold so far.
+    pub fn arrivals(&self) -> usize {
+        lock(&self.0.state).arrived
+    }
+
+    /// Requests that were let through the hold.
+    pub fn passed(&self) -> usize {
+        lock(&self.0.state).passed
+    }
+
+    /// Lets every request through, now and later.
+    pub fn open(&self) {
+        lock(&self.0.state).open = true;
+        self.0.changed.notify_all();
+    }
+
+    /// Server side: holds until let through (`true`), or until the client hung up or the server
+    /// stops (`false`).
+    fn hold(&self, stream: &TcpStream, stop: &AtomicBool) -> bool {
+        let mut st = lock(&self.0.state);
+        st.arrived += 1;
+        loop {
+            if st.open {
+                st.passed += 1;
+                return true;
+            }
+            if stop.load(Ordering::Relaxed) || peer_closed(stream) {
+                return false;
+            }
+            // Disconnects don't notify the condition variable.
+            st = self
+                .0
+                .changed
+                .wait_timeout(st, Duration::from_millis(50))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// The peer closed its end (nothing more will be read, so a read-ahead of 0 bytes is the FIN).
+fn peer_closed(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut byte = [0u8; 1];
+    let closed = match stream.peek(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    };
+    let _ = stream.set_nonblocking(false);
+    closed
+}
+
+/// One streamed part of an assistant reply (see [`Reply::deltas`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Delta<'a> {
+    /// Reasoning, streamed as `reasoning_content`.
+    Reasoning(&'a str),
+    /// Visible answer text.
+    Text(&'a str),
 }
 
 /// Pieces a slow reply is cut into.
@@ -71,7 +164,56 @@ impl Reply {
         );
         chunks.push(chunk(json!({}), Some("stop")));
         chunks.push(usage());
-        Reply { chunks, pace }
+        Reply {
+            chunks,
+            pace,
+            holds: Vec::new(),
+        }
+    }
+
+    /// An assistant reply of exactly these streamed parts, one chunk each, written about `total`
+    /// apart in all (`Duration::ZERO`: at once). Unlike [`Reply::slow_text`] the cuts are the
+    /// test's, so it knows which words the first chunk carries.
+    pub fn deltas(items: &[Delta<'_>], total: Duration) -> Reply {
+        let mut chunks = vec![chunk(json!({ "role": "assistant", "content": "" }), None)];
+        chunks.extend(items.iter().map(|d| match d {
+            Delta::Reasoning(t) => chunk(json!({ "reasoning_content": t }), None),
+            Delta::Text(t) => chunk(json!({ "content": t }), None),
+        }));
+        chunks.push(chunk(json!({}), Some("stop")));
+        chunks.push(usage());
+        Reply {
+            chunks,
+            pace: total / items.len().max(1) as u32,
+            holds: Vec::new(),
+        }
+    }
+
+    /// Withholds the whole reply (the 200 response headers are out, no chunk is) until `gate` lets
+    /// it through: omp's request is in flight and the model has produced nothing, not even the
+    /// assistant role.
+    pub fn hold_at_start(mut self, gate: &Gate) -> Reply {
+        self.holds.push((0, gate.clone()));
+        self
+    }
+
+    /// Withholds the reply from its `n`th (0-based) visible text chunk on: everything before it,
+    /// reasoning and earlier text, was written and flushed first.
+    pub fn hold_before_text(mut self, n: usize, gate: &Gate) -> Reply {
+        let at = self
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .is_some_and(|t| !t.is_empty())
+            })
+            .nth(n)
+            .map(|(i, _)| i)
+            .expect("the reply has that many text chunks");
+        self.holds.push((at, gate.clone()));
+        self
     }
 
     /// One call of tool `name` with `args`, at once.
@@ -101,7 +243,11 @@ impl Reply {
         chunks.extend(parts.into_iter().map(|p| chunk(call(p, false), None)));
         chunks.push(chunk(json!({}), Some("tool_calls")));
         chunks.push(usage());
-        Reply { chunks, pace }
+        Reply {
+            chunks,
+            pace,
+            holds: Vec::new(),
+        }
     }
 }
 
@@ -257,7 +403,13 @@ fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
               Connection: close\r\n\r\n",
         )?;
-        for c in &reply.chunks {
+        for (i, c) in reply.chunks.iter().enumerate() {
+            for (at, gate) in &reply.holds {
+                if *at == i && !gate.hold(&out, &shared.stop) {
+                    // The client gave up (omp aborted the request): nothing more to write.
+                    return Ok(());
+                }
+            }
             out.write_all(format!("data: {c}\n\n").as_bytes())?;
             out.flush()?;
             if !reply.pace.is_zero() {
@@ -278,6 +430,98 @@ fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     } else {
         out.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     }
+}
+
+// ---- the omp under test -------------------------------------------------------------------------
+
+/// The first omp that withdraws a turn the model has not answered yet when Esc interrupts it: its
+/// prompt (and any queued or later-typed input) goes back to the composer and the turn leaves the
+/// active branch. Older omp only aborts the turn, which stays in the conversation, and leaves the
+/// composer alone.
+const WITHDRAWS_SINCE: [u64; 3] = [19, 5, 1];
+
+/// Whether `omp` (`omp --version`: `omp/19.5.1`) withdraws an unstarted turn on Esc.
+pub fn omp_withdraws_unstarted_turns(omp: &Path) -> bool {
+    let out = std::process::Command::new(omp)
+        .arg("--version")
+        .output()
+        .expect("run omp --version");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let version: Vec<u64> = text
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map(|part| {
+            part.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0)
+        })
+        .collect();
+    assert!(
+        version.len() >= 3,
+        "cannot read the omp version from `omp --version`: {text:?}"
+    );
+    version[..3] >= WITHDRAWS_SINCE[..]
+}
+
+/// A `side`×`side` 8-bit grayscale PNG (stored deflate blocks), a gradient. omp passes an image
+/// through unchanged when each side is at least 200 px and it is well under its byte budget.
+pub fn gradient_png(side: u32) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for b in bytes {
+            crc ^= u32::from(*b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let crc = crc32(&out[start..]);
+        out.extend(crc.to_be_bytes());
+    }
+    let mut raw = Vec::new();
+    for y in 0..side {
+        raw.push(0); // filter: none
+        raw.extend((0..side).map(|x| ((x + y) % 256) as u8));
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        zlib.push(u8::from(i + 1 == blocks.len()));
+        let len = block.len() as u16;
+        zlib.extend(len.to_le_bytes());
+        zlib.extend((!len).to_le_bytes());
+        zlib.extend(*block);
+    }
+    zlib.extend(((b << 16) | a).to_be_bytes());
+    let mut ihdr = Vec::new();
+    ihdr.extend(side.to_be_bytes());
+    ihdr.extend(side.to_be_bytes());
+    ihdr.extend([8, 0, 0, 0, 0]); // 8-bit grayscale, deflate, no filter, no interlace
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_chunk(&mut out, b"IHDR", &ihdr);
+    png_chunk(&mut out, b"IDAT", &zlib);
+    png_chunk(&mut out, b"IEND", &[]);
+    out
 }
 
 // ---- reading requests ---------------------------------------------------------------------------

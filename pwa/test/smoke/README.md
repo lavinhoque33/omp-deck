@@ -12,6 +12,11 @@ A deterministic fake desktop for the phone app. One Bun server on `127.0.0.1` is
   side, `gateway.ts`, answers every v1 and slice-4 feed and op from `fixtures.ts`. `gateway.connections` counts a
   desktop's open device connections, which is how the e2e run proves that only the active desktop is connected.
 
+The gateway lists `editor_draft` unless `gateway.editorDraft` is false. `editorDrafts` holds the unsent text and image count of
+each session's desktop editor, answered only to an explicit `editor_draft` request (never on a feed, `editorDraftAsks` counts
+them, `editorDraftHold` delays the answer); a busy session answers `rejected` `busy`. `awaitingConfirm` lists a draft-clear
+confirmation on the live feed's `requests` until an `answer` op removes it (`confirmAnswers` records `proceed`).
+
 Mutations are journaled like the real gateway. They answer `accepted` at once. Long ops (backups, updates, restores,
 worktree finish) then send `progress` events, and every op finishes with its outcome event. A prompt, compose or review
 appends the user item and, about 1.5 s later, an assistant reply to the live transcript. `answer_ui` clears the request.
@@ -26,6 +31,7 @@ None of this ships: `test/build.test.ts` asserts that `dist/` contains no smoke 
 | `bun test/smoke/serve.ts [--port 4780] [--minify]` | Starts the harness and prints the URL of every route plus a pairing link. Restart it to rebuild. |
 | `bun test/smoke/shoot.ts --out /tmp/pwa-smoke/<agent> [--themes aurora,blueprint] [--wait 1500] [--full] TARGET…` | Builds, starts the harness, and writes `<label>-<theme>.png` at 390×844 per target and theme. |
 | `bun run e2e` | Runs the Playwright end-to-end spec (`e2e/`) against the harness. |
+| `bun run e2e --draft` | Runs only the desktop-draft recovery scenarios (`draft:`), with screenshots `draft-*.png` in `E2E_OUT` (default `/tmp/pwa-smoke/e2e`). `--tree` likewise runs only the `tree:` scenarios. |
 
 ### Shoot targets
 

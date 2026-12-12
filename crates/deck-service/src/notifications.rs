@@ -53,6 +53,9 @@ pub struct Observation<'a> {
     pub visible: bool,
     /// omp's state is known ([`tracker::Sighting::omp_title`]).
     pub omp_title: bool,
+    /// omp explicitly reported OSC 7501 `idle`, not `done` or `error`. This includes
+    /// interrupted and withdrawn turns that may leave no assistant entry to classify.
+    pub idle_prompt: bool,
 }
 
 /// Which sound a desktop pop-up asks for: a name of the freedesktop sound theme, so the user's
@@ -231,6 +234,7 @@ impl NotificationCenter {
             if let Some(event) =
                 self.tracker
                     .observe(o.target.clone(), now, seen, window_focused, cfg)
+                && !(event == Event::TurnFinished && o.idle_prompt)
             {
                 fired.push((o.target.clone(), event));
             }
@@ -531,6 +535,7 @@ mod tests {
             project: "proj",
             visible,
             omp_title: true,
+            idle_prompt: false,
         }
     }
 
@@ -602,6 +607,31 @@ mod tests {
             }],
             "no bell and no pop-up for a focused session in view"
         );
+    }
+
+    #[test]
+    fn a_withdrawn_turn_does_not_reuse_the_previous_reply() {
+        let key = target(SessionKey::host("omp-deck", "withdraw"), 1);
+        let cfg = NotifyConfig::default();
+        let mut c = center();
+        let t = Instant::now();
+        let file = session_file(&[
+            r#"{"type":"message","timestamp":"2099-01-01T00:00:00Z","message":{"role":"assistant","stopReason":"stop","content":[]}}"#,
+        ]);
+        let path = Some(file.path());
+        let busy = obs(&key, TabStatus::Busy, path, false);
+        let mut idle = obs(&key, TabStatus::Idle, path, false);
+        idle.idle_prompt = true;
+        c.tick(t, &[busy], false, &cfg);
+        let end = t + Duration::from_secs(10);
+        assert!(c.tick(end, &[idle], false, &cfg).effects.is_empty());
+        assert!(c.inbox().entries().is_empty());
+        assert!(!c.tracker.is_busy(&key));
+        // A subsequent genuine completion must still reach the phone.
+        c.tick(end, &[busy], false, &cfg);
+        idle.idle_prompt = false;
+        let effects = settle(&mut c, end + Duration::from_secs(10), &[idle], false, &cfg);
+        assert_eq!(mobile(&effects), [(key, MobileKind::TurnFinished)]);
     }
 
     #[test]

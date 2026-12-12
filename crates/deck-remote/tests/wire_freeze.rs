@@ -19,6 +19,10 @@ const PINNED: &[(&str, &str)] = &[
         "a6a24653d795d920c7246a38cdfdfceeeeb9c4cf299db955c6592e8a8e6ac02e",
     ),
     (
+        "api-editor-draft.json",
+        "dfb0373e6005754366328de544bf2392cb236b8b7a8b7a5e3193510424c35fad",
+    ),
+    (
         "api-form-cards.json",
         "9829ff605f33fcd68034b9131099cbc64f308ae8467365665ad30c48804de14d",
     ),

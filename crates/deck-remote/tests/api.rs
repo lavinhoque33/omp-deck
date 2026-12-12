@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 mod api_android;
 mod api_bookmarks;
+mod api_editor_draft;
 mod api_form;
 mod api_form_cards;
 mod api_models;
@@ -1915,6 +1916,7 @@ fn unknown_tags_and_enum_values_anywhere_in_an_op_are_unsupported() {
         .chain(api_form_cards::requests())
         .chain(api_updates::requests())
         .chain(api_bookmarks::requests())
+        .chain(api_editor_draft::requests())
     {
         let value = serde_json::to_value(&request).unwrap();
         let mut paths = Vec::new();
@@ -2411,6 +2413,7 @@ variants!(Op, Some("op"), {
         session: e(),
         bookmarked: true,
     },
+    Op::EditorDraft { .. } => Op::EditorDraft { live: live() },
 });
 
 fn e() -> String {
@@ -2643,6 +2646,7 @@ variants!(Resp, Some("type"), {
         text: e(),
         truncated: false,
     },
+    Resp::EditorDraft { .. } => Resp::EditorDraft { text: e(), images: 0 },
     Resp::Download { .. } => Resp::Download {
         download: e(),
         name: e(),
@@ -3122,6 +3126,7 @@ fn the_vectors_cover_every_variant() {
         .chain(treenav_file["messages"].as_array().unwrap())
         .chain(updates_file["messages"].as_array().unwrap())
         .chain(bookmarks_file["messages"].as_array().unwrap())
+        .chain(api_editor_draft::vectors()["messages"].as_array().unwrap())
     {
         let text = m["json"].as_str().unwrap();
         match m["type"].as_str().unwrap() {
@@ -3197,6 +3202,7 @@ fn the_vectors_cover_every_variant() {
         .chain(api_form_cards::requests())
         .chain(api_updates::requests())
         .chain(api_bookmarks::requests())
+        .chain(api_editor_draft::requests())
     {
         assert_eq!(serde_json::to_value(&r.op).unwrap()["op"], r.op.name());
     }

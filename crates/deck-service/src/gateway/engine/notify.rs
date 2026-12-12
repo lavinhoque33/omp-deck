@@ -80,6 +80,11 @@ impl Engine {
                     project,
                     visible: visible.contains(target),
                     omp_title: m.ctl.activity() != crate::statusfmt::Activity::Unknown,
+                    idle_prompt: m
+                        .ctl
+                        .terminal()
+                        .run_state()
+                        .is_some_and(|s| s.state == deck_term::RunPhase::Idle),
                 }
             })
             .collect();

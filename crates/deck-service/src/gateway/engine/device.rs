@@ -67,6 +67,8 @@ pub(super) struct Devices {
     /// Files of sessions a device asked to delete, with their ids.
     deleted: HashMap<PathBuf, String>,
     created: Vec<CreatedFile>,
+    /// At most one outstanding private read per connection. Never a job or a feed.
+    pub(super) drafts: Vec<DraftRead>,
     /// Canonical forms of the folders and files the projections compare.
     canon: Canon,
     /// Slice-4 sources: caches the s4 feeds and ops read.
@@ -76,6 +78,15 @@ pub(super) struct Devices {
     pub(super) revoked: Arc<crate::attachments::Revocations>,
     /// Finished uploads of every device (they outlive its sessions).
     pub(super) uploads: transfer::Finished,
+}
+
+pub(super) struct DraftRead {
+    conn: u64,
+    id: u64,
+    pub(super) target: SessionTarget,
+    connection: u64,
+    pub(super) rid: u64,
+    deadline: Instant,
 }
 
 struct CreatedFile {
@@ -1182,6 +1193,7 @@ impl Engine {
             api::FEATURE_FORM_CARDS.to_owned(),
             api::FEATURE_UPDATES_V2.to_owned(),
             api::FEATURE_BOOKMARKS.to_owned(),
+            api::FEATURE_EDITOR_DRAFT.to_owned(),
         ];
         if self.notify.push.android_configured() {
             // Only with a valid FCM service account: a phone must not offer a registration the
@@ -1265,7 +1277,19 @@ impl Engine {
     pub(super) fn step_devices(&mut self) {
         self.step_created_files();
         self.sync_devices();
-        self.step_s4_sources(std::time::Instant::now());
+        let now = Instant::now();
+        self.step_s4_sources(now);
+        let mut i = 0;
+        while i < self.devices.drafts.len() {
+            let read = &self.devices.drafts[i];
+            if let Err(e) = self.check_draft_read(read, now) {
+                let read = self.devices.drafts.swap_remove(i);
+                self.device_answer(read.conn, read.id, Err(e));
+            } else {
+                self.soon = Some(self.soon.map_or(read.deadline, |s| s.min(read.deadline)));
+                i += 1;
+            }
+        }
         let conns: Vec<u64> = self
             .conns
             .iter()
@@ -1797,7 +1821,10 @@ impl Engine {
             Op::Subscribe { feed } | Op::Unsubscribe { feed } => s4::s4_feed(feed),
             op => s4::s4_op(op),
         };
-        if gated && !s4 {
+        if gated && !s4
+            || matches!(req.op, Op::EditorDraft { .. })
+                && !link.features.contains(api::FEATURE_EDITOR_DRAFT)
+        {
             return self.device_answer(conn, id, Err(ApiError::Unsupported {}));
         }
         if let Err(need) = req.op.allowed(api_permissions(perms)) {
@@ -1866,6 +1893,11 @@ impl Engine {
                 self.device_answer(conn, id, Ok(Resp::Outcome { outcome }));
             }
             Op::Models {} => self.on_query(conn, id, Query::Models),
+            Op::EditorDraft { live } => {
+                if let Err(e) = self.read_device_draft(conn, id, &live) {
+                    self.device_answer(conn, id, Err(e));
+                }
+            }
             Op::Diff {
                 project,
                 file,
@@ -1902,6 +1934,117 @@ impl Engine {
             // The rest of slice 4 (journaled ops were handled above).
             op => self.on_s4_request(conn, id, &device, op),
         }
+    }
+
+    fn draft_client(&self, target: &SessionTarget) -> Result<&deck_core::ctl::CtlClient, ApiError> {
+        let i = self
+            .sess
+            .find(&target.key)
+            .ok_or(ApiError::Stale { current: None })?;
+        let m = &self.sess.managed[i];
+        if m.ctl.target() != target || m.exited() {
+            return Err(ApiError::Stale {
+                current: Some(live_ref(m.ctl.target())),
+            });
+        }
+        if m.ctl.activity() != Activity::Idle {
+            return Err(ApiError::Rejected {
+                reason: api::RejectedView::Busy {},
+            });
+        }
+        m.live
+            .as_ref()
+            .map(|link| &link.client)
+            .filter(|c| c.connected())
+            .ok_or(ApiError::Unsupported {})
+    }
+
+    fn read_device_draft(
+        &mut self,
+        conn: u64,
+        id: u64,
+        live: &api::LiveRef,
+    ) -> Result<(), ApiError> {
+        if self.devices.drafts.iter().any(|d| d.conn == conn) {
+            return Err(ApiError::TooManyRequests {});
+        }
+        let target = self.live_target(live)?;
+        let client = self.draft_client(&target)?;
+        let connection = client.connection_serial();
+        let snapshot = client.latest().ok_or(ApiError::Unsupported {})?;
+        // A fresh editor can have a path before its first journal write. Never cross
+        // a /resume while the controller is still following the previous file.
+        let root = snapshot.session_file.clone();
+        let i = self
+            .sess
+            .find(&target.key)
+            .ok_or(ApiError::Stale { current: None })?;
+        if let Some(path) = self.sess.managed[i].ctl.session_path()
+            && root.as_deref().is_none_or(|r| !same_spelling(path, r))
+        {
+            return Err(ApiError::Stale { current: None });
+        }
+        let rid = client.send_on(connection, deck_core::ctl::CtlCommand::EditorDraft { root });
+        let wait = Duration::from_secs(5);
+        self.devices.drafts.push(DraftRead {
+            conn,
+            id,
+            target,
+            connection,
+            rid,
+            deadline: Instant::now() + wait,
+        });
+        self.wake_within(wait);
+        Ok(())
+    }
+
+    fn check_draft_read(&self, read: &DraftRead, now: Instant) -> Result<(), ApiError> {
+        if !self
+            .conns
+            .get(&read.conn)
+            .and_then(|c| self.mobile.permissions(&c.client_id))
+            .is_some_and(|p| p.control)
+        {
+            return Err(ApiError::NotAllowed {
+                need: api::Class::Control,
+            });
+        }
+        if now >= read.deadline {
+            return Err(ApiError::Expired {});
+        }
+        if self.draft_client(&read.target)?.connection_serial() != read.connection {
+            return Err(ApiError::Stale { current: None });
+        }
+        Ok(())
+    }
+
+    pub(super) fn device_draft_reply(&self, read: DraftRead, reply: deck_core::ctl::CtlReply) {
+        #[derive(serde::Deserialize)]
+        struct Draft {
+            text: String,
+            images: u32,
+        }
+        let result = self.check_draft_read(&read, Instant::now()).and_then(|()| {
+            if !reply.ok {
+                return Err(match reply.code.as_deref() {
+                    Some("root_mismatch") => ApiError::Stale { current: None },
+                    Some("too_large") => ApiError::TooLarge {},
+                    Some("busy") => ApiError::Rejected {
+                        reason: api::RejectedView::Busy {},
+                    },
+                    _ => ApiError::Unsupported {},
+                });
+            }
+            let Draft { text, images } = reply
+                .value
+                .and_then(|v| serde_json::from_value(v).ok())
+                .ok_or(ApiError::Unsupported {})?;
+            if text.len() > api::MAX_MOVED_TEXT {
+                return Err(ApiError::TooLarge {});
+            }
+            Ok(Resp::EditorDraft { text, images })
+        });
+        self.device_answer(read.conn, read.id, result);
     }
 
     fn device_subscribe(&mut self, conn: u64, feed: Feed) -> Result<Resp, ApiError> {
@@ -2290,6 +2433,7 @@ impl Engine {
             | Op::Unsubscribe { .. }
             | Op::Outcome { .. }
             | Op::Models {}
+            | Op::EditorDraft { .. }
             | Op::Diff { .. }
             | Op::Attach { .. }
             | Op::Detach { .. }

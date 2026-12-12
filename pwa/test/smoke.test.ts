@@ -85,6 +85,7 @@ const VIEW_OPS: [api.Op, api.Resp['type']][] = [
   [{ op: 'attach', live: LIVE, mode: 'control' }, 'attached'],
   [{ op: 'ping' }, 'pong'],
   [{ op: 'last_reply', session: 's-convo' }, 'text'],
+  [{ op: 'editor_draft', live: LIVE }, 'editor_draft'],
   [{ op: 'export', session: 's-convo' }, 'download'],
   [{ op: 'blob', session: 's-convo', blob: fx.IMAGE_BLOB }, 'download'],
   [{ op: 'tree', session: 's-convo', filter: 'default', limit: 10 }, 'tree'],
@@ -102,7 +103,7 @@ const VIEW_OPS: [api.Op, api.Resp['type']][] = [
 
 describe('smoke gateway', () => {
   test('the Welcome announces optional phone features and a push key, or neither for an old desktop', () => {
-    expect(setup().recorder.welcome).toMatchObject({ features: ['s4', 'form', 'progress', 'bookmarks'], push_key: 'BAAA' });
+    expect(setup().recorder.welcome).toMatchObject({ features: ['s4', 'form', 'progress', 'bookmarks', 'editor_draft'], push_key: 'BAAA' });
     const old = setup(false).recorder.welcome;
     expect(old?.features).toEqual([]);
     expect(old?.push_key).toBeUndefined();
@@ -189,6 +190,45 @@ describe('smoke gateway', () => {
     expect(reply.ok.favorites).toEqual(['openai/gpt-5.1', 'google/gemini-3-pro']);
     expect(reply.ok.provider).toBe('google');
     expect(reply.ok.models.map((model) => model.provider)).toEqual(['anthropic', 'anthropic', 'anthropic', 'google', 'openai']);
+  });
+
+  test('editor_draft answers the held text and images only on request, never while busy', async () => {
+    const { gateway, recorder, send } = setup();
+    gateway.editorDrafts.set('s-idle', { text: 'Review this\n  and that', images: 1 });
+    gateway.editorDrafts.set('s-convo', { text: 'withdrawn', images: 0 });
+    const busy = fx.liveRef(fx.LIVE[0] as fx.LiveSpec);
+    const ids = [send({ op: 'editor_draft', live: LIVE }), send({ op: 'editor_draft', live: busy }), send({ op: 'editor_draft', live: { key: 'gone', generation: 1 } })];
+    await recorder.until(() => recorder.replies.length === ids.length);
+    expect(recorder.reply(ids[0] ?? 0)).toEqual({ id: ids[0] ?? 0, ok: { type: 'editor_draft', text: 'Review this\n  and that', images: 1 } });
+    expect(recorder.reply(ids[1] ?? 0)).toEqual({ id: ids[1] ?? 0, err: { code: 'rejected', reason: { code: 'busy' } } });
+    expect(recorder.reply(ids[2] ?? 0)).toEqual({ id: ids[2] ?? 0, err: { code: 'stale', current: null } });
+    // Draft text is never on a feed.
+    send({ op: 'subscribe', feed: { feed: 'live' } });
+    await recorder.until(() => recorder.events.length === 1);
+    expect(JSON.stringify(recorder.events)).not.toContain('Review this');
+  });
+
+  test('a desktop that does not list editor_draft refuses it', async () => {
+    const { gateway, recorder, send } = setup();
+    gateway.editorDraft = false;
+    const id = send({ op: 'editor_draft', live: LIVE });
+    await recorder.until(() => recorder.replies.length === 1);
+    expect(recorder.reply(id)).toEqual({ id, err: { code: 'unsupported' } });
+    expect(setup().gateway.editorDraft).toBe(true);
+  });
+
+  test('a draft-clear confirmation rides the live feed until it is answered', async () => {
+    const { gateway, recorder, send } = setup();
+    gateway.awaitingConfirm.set('s-idle', { request: 41, seq: 9, label: 'Compact', delivery: { state: 'awaiting_confirm', draft: 'half\ntyped' } });
+    send({ op: 'subscribe', feed: { feed: 'live' } });
+    await recorder.until(() => recorder.events.length === 1);
+    const first = recorder.events[0];
+    const waiting = first?.type === 'feed' && first.value.feed === 'live' ? first.value.sessions.find((s) => s.session === 's-idle')?.requests : [];
+    expect(waiting?.map((r) => r.delivery.state)).toEqual(['awaiting_confirm']);
+    send({ op: 'answer', live: LIVE, request: 41, proceed: false }, 300);
+    await recorder.until(() => recorder.events.length >= 3);
+    expect(gateway.confirmAnswers).toEqual([{ request: 41, proceed: false }]);
+    expect(gateway.awaitingConfirm.size).toBe(0);
   });
 
   test('an old desktop refuses s4 ops as unsupported', async () => {

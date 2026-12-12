@@ -2,15 +2,24 @@
 //! scripted model, on a chat session of a real gateway:
 //! - `ResumeHere` types `/resume <file>` while omp is idle, is turned away (`Busy`, nothing
 //!   journaled) while a turn runs, and with `force` stops the turn, waits for idle and then
-//!   resumes;
+//!   resumes. Stop (Esc) on a turn that has shown output is an interrupt that leaves the composer
+//!   empty. On a turn the model has not answered yet omp ≥ 19.5.1 withdraws the turn instead: its
+//!   prompt returns to the composer, so the resume asks about that draft first (declining keeps
+//!   the draft and resumes nothing, an explicit clear resumes), also when the forced resume races
+//!   the prompt that starts the turn; older omp just aborts and the resume needs no answer;
 //! - `SessionRename` of a running session is typed into it (like the status bar);
 //! - `SessionLabel` of a running session goes through live control and lands in the file;
 //! - `SessionPin` shows in `Query::SessionPins`.
 //!
+//! The model's replies are held by [`Gate`]s, so "no output yet" and "output shown" are states the
+//! test creates and observes, never guessed from timing.
+//!
 //! Private HOME/XDG tree and own `omp-deck-test-*` namespace; skipped when omp is not installed.
+//! `OMPDECK_TEST_OMP` selects the omp binary (otherwise `omp` on `PATH`).
 
 mod support;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -18,8 +27,8 @@ use std::time::{Duration, Instant};
 use deck_core::config::SessionView;
 use deck_core::omp::PluginScope;
 use deck_host::Namespace;
-use deck_service::controller::{CommandKind, Delivery, Rejected};
-use deck_service::gateway::client::{GatewayClient, Link};
+use deck_service::controller::{CommandKind, Delivery, Rejected, RequestRecord, SessionKey};
+use deck_service::gateway::client::{GatewayClient, Link, Mutating};
 use deck_service::gateway::protocol::{
     Answer, ControllerInfo, Done, GatewayError, LaunchSpec, Mutation, Outcome, Query, SessionRole,
     Topic, TopicValue,
@@ -27,7 +36,7 @@ use deck_service::gateway::protocol::{
 use deck_service::statusfmt::Activity;
 use serde_json::Value;
 use support::device::{OMP_CONFIG, Sandbox, wait_for};
-use support::fake_model::{self as fm, FakeModel, Reply};
+use support::fake_model::{self as fm, Delta, FakeModel, Gate, Reply};
 
 const TURN: Duration = Duration::from_secs(60);
 const STREAM_TIME: Duration = Duration::from_secs(12);
@@ -53,34 +62,41 @@ fn which(program: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn ensure_host_exe() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let exe = if cfg!(windows) {
-            "omp-deck-host.exe"
-        } else {
-            "omp-deck-host"
-        };
-        let beside = PathBuf::from(support::device::GATEWAY).with_file_name(exe);
-        let status = std::process::Command::new(env!("CARGO"))
-            .args(["build", "-p", "deck-host", "--bin", "omp-deck-host"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status()
-            .expect("run cargo build");
-        assert!(status.success(), "cargo build -p deck-host");
-        assert!(beside.is_file(), "{} exists", beside.display());
-        // SAFETY: single-threaded here (no daemon, model server or client started yet).
-        unsafe { std::env::set_var(deck_host::HOST_EXE_ENV, &beside) };
-    });
+const OUTPUT_PROMPT: &str = "OUTPUT-MARK two";
+const OUTPUT_FIRST: &str = "Visible first words.";
+const WITHHELD_THREE: &str = "EARLY-MARK three";
+const WITHHELD_FOUR: &str = "EARLY-MARK four";
+
+/// Where the scripted model holds its replies.
+#[derive(Clone, Default)]
+struct Gates {
+    /// Before any output: the request is in flight, nothing came back (`EARLY-MARK` prompts).
+    start: Gate,
+    /// After the first words (`OUTPUT-MARK` prompts).
+    output: Gate,
 }
 
-fn script() -> impl FnMut(&Value) -> Reply + Send + 'static {
+fn script(gates: Gates) -> impl FnMut(&Value) -> Reply + Send + 'static {
     move |req| {
         if !fm::has_tools(req) {
             return Reply::text("Fake title");
         }
-        if fm::last_user_text(req).contains("STREAM-MARK") {
+        let user = fm::last_user_text(req);
+        if user.contains("STREAM-MARK") {
             return Reply::slow_text("Streamed answer that takes a while to arrive.", STREAM_TIME);
+        }
+        if user.contains("OUTPUT-MARK") {
+            return Reply::deltas(
+                &[
+                    Delta::Text(OUTPUT_FIRST),
+                    Delta::Text(" The rest only arrives when it is released."),
+                ],
+                Duration::ZERO,
+            )
+            .hold_before_text(1, &gates.output);
+        }
+        if user.contains("EARLY-MARK") {
+            return Reply::text("ok").hold_at_start(&gates.start);
         }
         Reply::text("ok")
     }
@@ -140,6 +156,222 @@ fn editor(doc: &Value) -> Option<&Value> {
         .find_map(|s| find(&s["root"]))
 }
 
+/// Whether any text of the open inline surfaces outside the composer's editors contains `needle`.
+fn shown(doc: &Value, needle: &str) -> bool {
+    fn text_in(v: &Value, needle: &str) -> bool {
+        match v {
+            Value::String(s) => s.contains(needle),
+            Value::Array(a) => a.iter().any(|x| text_in(x, needle)),
+            Value::Object(o) => o.values().any(|x| text_in(x, needle)),
+            _ => false,
+        }
+    }
+    fn walk(n: &Value, needle: &str) -> bool {
+        if n["k"] == "editor" {
+            return false;
+        }
+        text_in(&n["p"], needle)
+            || n["c"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| walk(c, needle)))
+    }
+    doc["surfaces"].as_array().is_some_and(|s| {
+        s.iter()
+            .filter(|s| s["mode"] == "inline" && s["open"] == true)
+            .any(|s| walk(&s["root"], needle))
+    })
+}
+
+/// Whether the open inline surfaces hold a node with `role`.
+fn has_role(doc: &Value, role: &str) -> bool {
+    fn find(n: &Value, role: &str) -> bool {
+        n["p"]["role"] == role
+            || n["c"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| find(c, role)))
+    }
+    doc["surfaces"].as_array().is_some_and(|s| {
+        s.iter()
+            .filter(|s| s["mode"] == "inline" && s["open"] == true)
+            .any(|s| find(&s["root"], role))
+    })
+}
+
+/// A delivery for a diagnostic: a draft is private, only its size is named.
+fn delivery_name(d: &Delivery) -> String {
+    match d {
+        Delivery::AwaitingConfirm { draft } => {
+            format!("AwaitingConfirm(draft of {} chars)", draft.chars().count())
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// The delivery a finished submit-like mutation reports.
+fn delivery_of(done: &Done) -> Option<&Delivery> {
+    match done {
+        Done::Submitted(r) => Some(&r.delivery),
+        _ => None,
+    }
+}
+
+/// One session of the gateway, observed from outside: its controller as the gateway reports it
+/// and omp's own document.
+struct Probe<'a> {
+    client: &'a GatewayClient,
+    key: &'a SessionKey,
+    ns: &'a Namespace,
+    name: &'a str,
+    /// The session files the test moves between, named for diagnostics.
+    files: [(&'a Path, &'a str); 2],
+}
+
+impl Probe<'_> {
+    fn info(&self) -> Option<ControllerInfo> {
+        controller(self.client, self.key)
+    }
+
+    fn peek(&self) -> Option<Value> {
+        deck_host::tsp_peek(self.ns, self.name).ok()
+    }
+
+    fn editor_text(&self) -> String {
+        self.peek().and_then(|d| draft(&d)).unwrap_or_default()
+    }
+
+    /// The session's state without any text: where it is, what it does, the newest requests and
+    /// the composer's size.
+    fn diagnostics(&self) -> String {
+        let document = match self.peek() {
+            Some(doc) => format!(
+                "composer: {} chars; working row: {}",
+                draft(&doc).map_or_else(|| "none".to_owned(), |d| d.chars().count().to_string()),
+                has_role(&doc, "omp.working")
+            ),
+            None => "no document".to_owned(),
+        };
+        let Some(info) = self.info() else {
+            return format!("no controller; {document}");
+        };
+        let place = info
+            .session_path
+            .as_deref()
+            .and_then(|p| self.files.iter().find(|(f, _)| *f == p).map(|(_, n)| *n))
+            .unwrap_or("elsewhere");
+        let newest: Vec<String> = info.requests[info.requests.len().saturating_sub(6)..]
+            .iter()
+            .map(|r| {
+                format!(
+                    "#{} {:?} from {} {}",
+                    r.id.0,
+                    r.kind,
+                    r.key.client,
+                    delivery_name(&r.delivery)
+                )
+            })
+            .collect();
+        format!(
+            "on the {place} session file; activity: {:?}; newest requests: [{}]; {document}",
+            info.activity,
+            newest.join(", ")
+        )
+    }
+
+    /// Polls `f` until it has a result; a timeout names what was waited for and the session's state.
+    fn wait<T>(&self, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        let end = Instant::now() + TURN;
+        loop {
+            if let Some(v) = f() {
+                return v;
+            }
+            if Instant::now() >= end {
+                panic!("timed out waiting for {what}; {}", self.diagnostics());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn idle(&self) -> ControllerInfo {
+        self.wait("an idle controller", || {
+            self.info().filter(|c| c.activity == Activity::Idle)
+        })
+    }
+
+    fn busy(&self) {
+        self.wait("a running turn", || {
+            self.info()
+                .filter(|c| c.activity == Activity::Busy)
+                .map(|_| ())
+        });
+    }
+
+    fn held(&self, gate: &Gate, base: usize, what: &str) {
+        self.wait(what, || (gate.arrivals() > base).then_some(()));
+    }
+
+    /// The outcome of `m`. Meanwhile every draft confirmation the session's controller raises is
+    /// answered by `policy` (the request that asks and the draft's text: `Some(true)` clears the
+    /// draft and goes on, `Some(false)` declines). `None` is a confirmation nobody expected and
+    /// fails the test at once: it is never answered on the test's behalf.
+    fn drive(
+        &self,
+        what: &str,
+        m: Mutating,
+        mut policy: impl FnMut(&RequestRecord, &str) -> Option<bool>,
+    ) -> Result<Outcome, GatewayError> {
+        match m.accepted.wait(Duration::from_secs(30)) {
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e),
+            None => panic!("{what}: not accepted in time; {}", self.diagnostics()),
+        }
+        let mut answered = HashSet::new();
+        let end = Instant::now() + TURN;
+        loop {
+            if let Some(outcome) = m.outcome.try_take() {
+                return outcome;
+            }
+            if let Some(info) = self.info() {
+                for r in &info.requests {
+                    let Delivery::AwaitingConfirm { draft } = &r.delivery else {
+                        continue;
+                    };
+                    if !answered.insert(r.id) {
+                        continue;
+                    }
+                    let Some(clear) = policy(r, draft) else {
+                        panic!(
+                            "{what}: unexpected draft confirmation for the {:?} request #{} of \
+                             {} (the composer holds {} chars); {}",
+                            r.kind,
+                            r.id.0,
+                            r.key.client,
+                            draft.chars().count(),
+                            self.diagnostics()
+                        );
+                    };
+                    let answer = run(
+                        self.client,
+                        Mutation::Answer {
+                            target: info.target.clone(),
+                            id: r.id,
+                            clear,
+                        },
+                    );
+                    assert!(
+                        matches!(&answer, Ok(Outcome::Done(d)) if matches!(**d, Done::Answered(true))),
+                        "{what}: the answer ({}) did not apply to the confirmation",
+                        if clear { "clear" } else { "decline" }
+                    );
+                }
+            }
+            if Instant::now() >= end {
+                panic!("timed out waiting for {what}; {}", self.diagnostics());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
 fn entry_id(file: &Path, kind: &str) -> String {
     std::fs::read_to_string(file)
         .expect("session file")
@@ -153,15 +385,21 @@ fn entry_id(file: &Path, kind: &str) -> String {
 #[test]
 fn the_screens_mutations_reach_a_running_session() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-    if which(if cfg!(windows) { "omp.exe" } else { "omp" }).is_none() {
-        eprintln!("skipped: omp is not installed");
+    if !support::isolated_device_test("the_screens_mutations_reach_a_running_session") {
         return;
     }
+    support::build_host();
+    let _omp_override = support::test_omp_override();
+    let Some(omp) = which(if cfg!(windows) { "omp.exe" } else { "omp" }) else {
+        eprintln!("skipped: omp is not installed");
+        return;
+    };
+    let withdraws = fm::omp_withdraws_unstarted_turns(&omp);
     let config = format!("{OMP_CONFIG}modelRoles:\n  default: {}\n", fm::MODEL);
     let sb = Sandbox::new(SERIAL_NAME, &config);
     sb.report_failures();
-    ensure_host_exe();
-    let model = FakeModel::start(script());
+    let gates = Gates::default();
+    let model = FakeModel::start(script(gates.clone()));
     std::fs::write(sb.agent().join("models.yml"), model.models_yml()).expect("models.yml");
     let ns = Namespace::new(&sb.ns).expect("namespace");
     let _cleanup = Cleanup(Namespace::new(&sb.ns).expect("namespace"));
@@ -425,80 +663,203 @@ fn the_screens_mutations_reach_a_running_session() {
     });
     assert_eq!(reload.delivery, Delivery::Delivered, "{reload:?}");
     wait_idle(&client, &target.key);
-    // A second turn for the forced resume.
-    let Ok(Outcome::Done(_)) = run(
-        &client,
-        Mutation::Submit {
+    let probe = Probe {
+        client: &client,
+        key: &target.key,
+        ns: &ns,
+        name: &name,
+        files: [(file.as_path(), "first"), (other.as_path(), "second")],
+    };
+    let prompt_of =
+        |target: &deck_service::controller::SessionTarget, text: &str| Mutation::Submit {
             target: target.clone(),
             command: deck_service::controller::Command::Prompt {
-                text: "STREAM-MARK two".to_owned(),
+                text: text.to_owned(),
             },
-        },
-    ) else {
-        panic!("second stream prompt")
-    };
-    wait_for("a running turn", TURN, || {
-        controller(&client, &target.key).filter(|c| c.activity == Activity::Busy)
-    });
-    // Forced: the turn is stopped, omp goes idle, then the resume is typed.
-    let Ok(Outcome::Done(done)) = run(
-        &client,
-        Mutation::ResumeHere {
+        };
+    let resume_of =
+        |target: &deck_service::controller::SessionTarget, to: &Path| Mutation::ResumeHere {
             target: target.clone(),
-            file: other.clone(),
+            file: to.to_path_buf(),
             force: true,
-        },
-    ) else {
-        panic!("forced resume")
+        };
+
+    // A forced resume of a turn that has shown output: Stop interrupts it (the first words are on
+    // screen, the rest is withheld, so only the Stop can end it) and nothing is left in the
+    // composer: no confirmation, on any omp.
+    let base = gates.output.arrivals();
+    let Ok(Outcome::Done(_)) = run(&client, prompt_of(&target, OUTPUT_PROMPT)) else {
+        panic!("output prompt")
     };
-    assert!(
-        matches!(&*done, Done::Submitted(r) if r.delivery == Delivery::Delivered),
-        "{done:?}"
+    probe.held(
+        &gates.output,
+        base,
+        "the model to hold its reply after the first words",
     );
-    let started = Instant::now();
-    let moved = wait_for("the tab on the other session", TURN, || {
-        controller(&client, &target.key)
+    probe.wait("the first words on screen", || {
+        probe.peek().filter(|d| shown(d, OUTPUT_FIRST)).map(|_| ())
+    });
+    probe.busy();
+    let m = client.mutate(resume_of(&target, &other));
+    let outcome = probe.drive("the forced resume of an interrupted turn", m, |_, _| None);
+    let Ok(Outcome::Done(done)) = outcome else {
+        panic!("forced resume: {outcome:?}")
+    };
+    assert_eq!(
+        delivery_of(&done),
+        Some(&Delivery::Delivered),
+        "the forced resume was typed"
+    );
+    assert_eq!(gates.output.passed(), 0, "the turn ended through the Stop");
+    let moved = probe.wait("the tab on the other session", || {
+        probe
+            .info()
             .filter(|c| c.session_path.as_deref() == Some(other.as_path()))
     });
-    assert!(started.elapsed() < TURN);
-    assert_eq!(moved.session_path.as_deref(), Some(other.as_path()));
+    probe.wait("an empty composer on the other session", || {
+        (probe.editor_text() == "").then_some(())
+    });
 
-    // A forced resume that arrives while an earlier prompt is still being delivered stops the
-    // turn that prompt starts, and a later command of the same client (a higher sequence number
-    // than the resume's) does not make the accepted resume expire.
-    wait_idle(&client, &target.key);
+    // A forced resume of a turn the model has not answered yet. omp ≥ 19.5.1 withdraws that turn
+    // when the resume stops it: the prompt is in the composer, the resume asks about it, and
+    // declining keeps the draft and resumes nothing. Older omp only aborts: no draft, no question.
+    probe.idle();
     let now = moved.target.clone();
-    let prompt = client.mutate(Mutation::Submit {
-        target: now.clone(),
-        command: deck_service::controller::Command::Prompt {
-            text: "STREAM-MARK three".to_owned(),
-        },
+    let base = gates.start.arrivals();
+    let Ok(Outcome::Done(_)) = run(&client, prompt_of(&now, WITHHELD_THREE)) else {
+        panic!("withheld prompt")
+    };
+    probe.held(&gates.start, base, "the request held before any output");
+    probe.busy();
+    let back = if withdraws {
+        let m = client.mutate(resume_of(&now, &file));
+        let outcome = probe.drive("the forced resume over a withdrawn prompt", m, |r, d| {
+            (r.kind == CommandKind::Resume && d == WITHHELD_THREE).then_some(false)
+        });
+        let Ok(Outcome::Done(done)) = outcome else {
+            panic!("declined resume: {outcome:?}")
+        };
+        assert_eq!(
+            delivery_of(&done),
+            Some(&Delivery::Declined),
+            "declining ends the resume without typing it"
+        );
+        let info = probe.info().expect("the controller");
+        assert_eq!(
+            info.session_path.as_deref(),
+            Some(other.as_path()),
+            "nothing was resumed"
+        );
+        assert_eq!(info.target, now, "the session is the same generation");
+        assert_eq!(info.activity, Activity::Idle);
+        assert_eq!(
+            probe.editor_text(),
+            WITHHELD_THREE,
+            "the withdrawn prompt is still in the composer"
+        );
+        // An explicit clear resumes: the draft goes, the session file changes.
+        let m = client.mutate(resume_of(&now, &file));
+        let outcome = probe.drive("the resume that clears the withdrawn prompt", m, |r, d| {
+            (r.kind == CommandKind::Resume && d == WITHHELD_THREE).then_some(true)
+        });
+        let Ok(Outcome::Done(done)) = outcome else {
+            panic!("cleared resume: {outcome:?}")
+        };
+        assert_eq!(delivery_of(&done), Some(&Delivery::Delivered));
+        probe.wait("the tab back on the first session", || {
+            probe
+                .info()
+                .filter(|c| c.session_path.as_deref() == Some(file.as_path()))
+        })
+    } else {
+        let m = client.mutate(resume_of(&now, &file));
+        let outcome = probe.drive("the forced resume over an aborted turn", m, |_, _| None);
+        let Ok(Outcome::Done(done)) = outcome else {
+            panic!("forced resume: {outcome:?}")
+        };
+        assert_eq!(delivery_of(&done), Some(&Delivery::Delivered));
+        probe.wait("the tab back on the first session", || {
+            probe
+                .info()
+                .filter(|c| c.session_path.as_deref() == Some(file.as_path()))
+        })
+    };
+    assert_ne!(back.target, now, "the resumed session is a new generation");
+    probe.wait("an empty composer on the first session", || {
+        (probe.editor_text() == "").then_some(())
     });
-    let resume = client.mutate(Mutation::ResumeHere {
-        target: now.clone(),
-        file: file.clone(),
-        force: true,
-    });
+
+    // A forced resume that arrives while an earlier prompt is still being delivered stops the turn
+    // that prompt starts (the reply is withheld, so the turn cannot end on its own before the
+    // Stop, whenever it lands), and a later command of the same client (a higher sequence number
+    // than the resume's) does not make the accepted resume expire. omp ≥ 19.5.1 withdraws the
+    // prompt: the resume, and the rename if it got far enough to run, ask about it; the policy
+    // clears for the resume and declines the rename.
+    probe.idle();
+    let now = back.target.clone();
+    let prompt = client.mutate(prompt_of(&now, WITHHELD_FOUR));
+    let resume = client.mutate(resume_of(&now, &other));
     let rename = client.mutate(Mutation::Submit {
         target: now.clone(),
         command: deck_service::controller::Command::Action(
             deck_service::session_actions::Action::Rename("After Resume".to_owned()),
         ),
     });
-    assert!(matches!(
-        resume.accepted.wait(Duration::from_secs(30)),
-        Some(Ok(_))
-    ));
-    let outcome = resume.outcome.wait(TURN);
-    assert!(
-        matches!(&outcome, Some(Ok(Outcome::Done(d))) if matches!(&**d, Done::Submitted(r) if r.delivery == Delivery::Delivered)),
-        "{outcome:?}"
+    let policy = |r: &RequestRecord, d: &str| -> Option<bool> {
+        if !withdraws || d != WITHHELD_FOUR {
+            return None;
+        }
+        match r.kind {
+            CommandKind::Resume => Some(true),
+            CommandKind::Action => Some(false),
+            _ => None,
+        }
+    };
+    let outcome = probe.drive("the forced resume racing an earlier prompt", resume, policy);
+    let Ok(Outcome::Done(done)) = outcome else {
+        panic!("racing resume: {outcome:?}")
+    };
+    assert_eq!(
+        delivery_of(&done),
+        Some(&Delivery::Delivered),
+        "the accepted resume did not expire"
     );
-    wait_for("the tab back on the first session", TURN, || {
-        controller(&client, &target.key)
-            .filter(|c| c.session_path.as_deref() == Some(file.as_path()))
+    probe.wait("the tab on the second session again", || {
+        probe
+            .info()
+            .filter(|c| c.session_path.as_deref() == Some(other.as_path()))
     });
-    let _ = (prompt.outcome.wait(TURN), rename.outcome.wait(TURN));
+    // The earlier prompt was typed in full; the rename ended one way or the other (turned away
+    // while the turn ran, declined, cancelled by the session change), never left waiting.
+    let outcome = probe.drive("the earlier prompt", prompt, policy);
+    let Ok(Outcome::Done(done)) = outcome else {
+        panic!("earlier prompt: {outcome:?}")
+    };
+    assert_eq!(delivery_of(&done), Some(&Delivery::Delivered));
+    let outcome = probe.drive("the later rename", rename, policy);
+    assert!(
+        !matches!(
+            &outcome,
+            Ok(Outcome::Done(d)) if delivery_of(d).is_some_and(|d| !d.is_final())
+        ),
+        "the rename settled"
+    );
+    probe.wait("every request of the session settled", || {
+        probe
+            .info()
+            .filter(|c| c.requests.iter().all(|r| r.delivery.is_final()))
+            .map(|_| ())
+    });
+    probe.wait("an empty composer", || {
+        (probe.editor_text() == "").then_some(())
+    });
+    assert_eq!(
+        gates.start.passed(),
+        0,
+        "no withheld reply was ever let through"
+    );
+    gates.start.open();
+    gates.output.open();
 }
 
 /// What the composer holds, per the document.
@@ -522,6 +883,11 @@ fn changes(file: &Path) -> Vec<Value> {
 #[test]
 fn model_and_effort_changes_leave_the_composer_draft_alone() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    if !support::isolated_device_test("model_and_effort_changes_leave_the_composer_draft_alone") {
+        return;
+    }
+    support::build_host();
+    let _omp_override = support::test_omp_override();
     if which(if cfg!(windows) { "omp.exe" } else { "omp" }).is_none() {
         eprintln!("skipped: omp is not installed");
         return;
@@ -529,8 +895,7 @@ fn model_and_effort_changes_leave_the_composer_draft_alone() {
     let config = format!("{OMP_CONFIG}modelRoles:\n  default: {}\n", fm::MODEL);
     let sb = Sandbox::new("scrm", &config);
     sb.report_failures();
-    ensure_host_exe();
-    let model = FakeModel::start(script());
+    let model = FakeModel::start(script(Gates::default()));
     // A second model that can think, to switch to.
     let models = model.models_yml()
         + "      - id: fake-2\n        name: Fake Two\n        reasoning: true\n        \

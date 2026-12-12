@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
-import { Client, ClientError, type PairingStore, type ViewSink, composerDraftKey } from '../src/app/client.ts';
+import { Client, ClientError, DEVICE_FEATURES, type PairingStore, type ViewSink, composerDraftKey } from '../src/app/client.ts';
 import type { StoredPairing } from '../src/app/keystore.ts';
 import type { Dialer, DialTarget, LinkEvents } from '../src/app/link.ts';
 import { resumeFork } from '../src/app/screens/fleet/common.ts';
@@ -207,7 +207,7 @@ describe('connection', () => {
     expect(client.getState().conn.phase).toBe('connecting');
     expect(last().target.hello.ts).toBe(11);
     expect(store.value?.last).toBe(11);
-    expect(last().target.hello.features).toEqual(['s4', 'form', 'progress', 'tree_nav', 'form_cards', 'bookmarks']);
+    expect(last().target.hello.features).toEqual(['s4', 'form', 'progress', 'tree_nav', 'form_cards', 'bookmarks', 'editor_draft']);
     welcome(last());
     expect(client.getState().conn.phase).toBe('online');
     expect(client.getState().welcome?.next_seq).toBe(28);
@@ -749,5 +749,126 @@ describe('slice 4', () => {
     welcome(last(), { features: ['s4'] });
     await settle();
     expect(online).toBe(true);
+  });
+});
+
+describe('desktop draft copy (editor_draft)', () => {
+  const FEATURES = ['s4', 'editor_draft'];
+  const DESKTOP = 'first line\n\n  indented second\ntrailing space \n';
+
+  async function ready(features: string[] = FEATURES): Promise<Dial> {
+    await client.start();
+    await settle();
+    const entry = last();
+    welcome(entry, { features });
+    client.follow({ feed: 'live' });
+    event(entry, { type: 'feed', feed: { feed: 'live' }, value: { feed: 'live', sessions: [liveSession()], truncated: false } });
+    return entry;
+  }
+
+  const draftRequests = (entry: Dial) => requests(entry).filter((request) => request.op.op === 'editor_draft');
+  const answer = async (entry: Dial, body: unknown) => {
+    reply(entry, draftRequests(entry).at(-1)?.id ?? 0, body);
+    await settle();
+  };
+  const draftOf = () => client.getState().composerDrafts.get(composerDraftKey(LIVE))?.text;
+
+  test('the phone announces the feature and sends an unjournaled Control op', async () => {
+    expect(DEVICE_FEATURES).toContain('editor_draft');
+    const entry = await ready();
+    const copy = client.copyEditorDraft(LIVE);
+    expect(draftRequests(entry)).toEqual([{ id: expect.any(Number), seq: null, op: { op: 'editor_draft', live: LIVE } }]);
+    await answer(entry, { type: 'editor_draft', text: DESKTOP, images: 0 });
+    expect(await copy).toEqual({ status: 'copied', chars: DESKTOP.length, images: 0 });
+    // Exact text, nothing normalised, and it is only ever a copy: no desktop-clearing op follows.
+    expect(draftOf()).toBe(DESKTOP);
+    expect(requests(entry).map((request) => request.op.op)).not.toContain('prompt');
+  });
+
+  test('a desktop without the feature is never asked, and neither is a phone without Control', async () => {
+    const entry = await ready(['s4']);
+    expect(client.canSend({ op: 'editor_draft', live: LIVE })).toBe(false);
+    await expect(client.copyEditorDraft(LIVE)).rejects.toMatchObject({ kind: 'unsupported' });
+    expect(draftRequests(entry)).toEqual([]);
+    const second = last();
+    second.events.closed({ code: CLOSE.GATEWAY_OFFLINE, reason: '', stage: 'session', error: null });
+    await clock.advance(1000);
+    welcome(last(), { features: FEATURES, permissions: { control: false, manage: false } });
+    await expect(client.copyEditorDraft(LIVE)).rejects.toMatchObject({ kind: 'not_allowed' });
+    expect(draftRequests(last())).toEqual([]);
+  });
+
+  test('the phone draft survives: desktop text first, what was typed while asking kept below it', async () => {
+    const entry = await ready();
+    client.setComposerDraft(LIVE, 'phone text', WELCOME.epoch);
+    const copy = client.copyEditorDraft(LIVE);
+    client.setComposerDraft(LIVE, 'phone text, edited while asking', WELCOME.epoch);
+    await answer(entry, { type: 'editor_draft', text: 'from desktop', images: 2 });
+    expect(await copy).toEqual({ status: 'copied', chars: 12, images: 2 });
+    expect(draftOf()).toBe('from desktop\n\nphone text, edited while asking');
+  });
+
+  test('a second tap shares the running copy and a later one never doubles the text', async () => {
+    const entry = await ready();
+    const first = client.copyEditorDraft(LIVE);
+    const second = client.copyEditorDraft(LIVE);
+    expect(second).toBe(first);
+    expect(draftRequests(entry)).toHaveLength(1);
+    await answer(entry, { type: 'editor_draft', text: 'once', images: 0 });
+    await first;
+    const again = client.copyEditorDraft(LIVE);
+    await answer(entry, { type: 'editor_draft', text: 'once', images: 1 });
+    expect(await again).toEqual({ status: 'already', chars: 4, images: 1 });
+    expect(draftOf()).toBe('once');
+    client.setComposerDraft(LIVE, 'once\n\nmore', WELCOME.epoch);
+    const third = client.copyEditorDraft(LIVE);
+    await answer(entry, { type: 'editor_draft', text: 'once', images: 0 });
+    expect((await third).status).toBe('already');
+    expect(draftOf()).toBe('once\n\nmore');
+  });
+
+  test('an empty desktop draft copies nothing but still reports its images', async () => {
+    const entry = await ready();
+    client.setComposerDraft(LIVE, 'mine', WELCOME.epoch);
+    const copy = client.copyEditorDraft(LIVE);
+    await answer(entry, { type: 'editor_draft', text: '', images: 3 });
+    expect(await copy).toEqual({ status: 'empty', images: 3 });
+    expect(draftOf()).toBe('mine');
+  });
+
+  test('an answer for a session replaced meanwhile writes nothing', async () => {
+    const entry = await ready();
+    const copy = client.copyEditorDraft(LIVE);
+    const replaced = { key: LIVE.key, generation: LIVE.generation + 1 };
+    event(entry, { type: 'feed', feed: { feed: 'live' }, value: { feed: 'live', sessions: [{ ...liveSession(), live: replaced }], truncated: false } });
+    await answer(entry, { type: 'editor_draft', text: 'old session text', images: 0 });
+    expect(await copy).toEqual({ status: 'stale' });
+    expect(client.getState().composerDrafts.size).toBe(0);
+  });
+
+  test('a restarted gateway drops the pending copy instead of writing into the new epoch', async () => {
+    const entry = await ready();
+    const copy = client.copyEditorDraft(LIVE);
+    const outcome = copy.catch((error: unknown) => error);
+    entry.events.closed({ code: CLOSE.GATEWAY_OFFLINE, reason: '', stage: 'session', error: null });
+    expect(await outcome).toMatchObject({ kind: 'disconnected' });
+    await clock.advance(1000);
+    welcome(last(), { features: FEATURES, epoch: '112233445566778899aabbccddeeff00' });
+    expect(client.getState().composerDrafts.size).toBe(0);
+  });
+
+  test('busy, unavailable and too large answers reject and leave the draft alone', async () => {
+    const entry = await ready();
+    client.setComposerDraft(LIVE, 'mine', WELCOME.epoch);
+    for (const err of [{ code: 'rejected', reason: { code: 'busy' } }, { code: 'unsupported' }, { code: 'too_large' }]) {
+      const copy = client.copyEditorDraft(LIVE);
+      reply2(entry, err);
+      await expect(copy).rejects.toMatchObject({ kind: 'api', api: err });
+    }
+    expect(draftOf()).toBe('mine');
+
+    function reply2(target: Dial, err: unknown): void {
+      deliver(target, [{ kind: 'reply', body: encoder.encode(JSON.stringify({ id: draftRequests(target).at(-1)?.id ?? 0, err })) }]);
+    }
   });
 });

@@ -2177,7 +2177,8 @@ fn actions_row(ui: &mut Ui, ink: &Ink, input: &BarInput<'_>, out: &mut Vec<BarAc
             ui,
             ink,
             ICON_SQUARE,
-            "Stop the current turn (Esc)",
+            "Stop the current turn (Esc). Before the first output, omp may return the prompt \
+             to the composer.",
             true,
             None,
             true,

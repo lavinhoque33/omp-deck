@@ -268,6 +268,7 @@ pub(super) fn s4_op(op: &Op) -> bool {
             | Op::ModelFavorite { .. }
             | Op::ModelProvider { .. }
             | Op::SetBookmark { .. }
+            | Op::EditorDraft { .. }
     )
 }
 

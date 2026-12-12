@@ -1920,6 +1920,7 @@ impl Engine {
         let mut finished: Vec<(RequestKey, Result<Done, GatewayError>)> = Vec::new();
         let mut changed: Vec<(SessionKey, bool)> = Vec::new();
         let mut replies = Vec::new();
+        let mut drafts = Vec::new();
         let mut resolved = false;
         for i in 0..self.sess.managed.len() {
             let key = self.sess.managed[i].ctl.target().key.clone();
@@ -2051,6 +2052,15 @@ impl Engine {
                 if newer_than_snapshot && let Some(snapshot) = snapshot.take() {
                     link.observe_leaf_snapshot(&self.interest, snapshot, m.ctl.session_path());
                 }
+                if let Some(at) = self
+                    .devices
+                    .drafts
+                    .iter()
+                    .position(|d| d.rid == rid && &d.target == m.ctl.target())
+                {
+                    drafts.push((self.devices.drafts.swap_remove(at), reply));
+                    continue;
+                }
                 if let Some(at) = link.editor.iter().position(|(id, _)| *id == rid) {
                     let (_, sent) = link.editor.swap_remove(at);
                     m.ctl.editor_answered(sent, reply.editor_empty());
@@ -2169,6 +2179,9 @@ impl Engine {
                 link.seen = (connected, latest);
                 changed.push((key, connection_changed || model_changed));
             }
+        }
+        for (read, reply) in drafts {
+            self.device_draft_reply(read, reply);
         }
         for (key, rid, ok, root_mismatch, error) in replies {
             self.agent_tool_reply_done(&key, rid, ok, root_mismatch, error);

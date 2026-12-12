@@ -192,6 +192,53 @@ pub fn show(ctx: &Context, id: &str, confirm: &Confirm) -> Option<bool> {
     )
 }
 
+/// The question before a command clears a tab's unsent draft: `confirm`'s text over the draft
+/// itself, quoted as typed (scrolling when long), with "Keep draft" as the way out. Esc and a
+/// click outside keep it too: only the confirm button clears. `Some(true)` = clear.
+pub fn show_clear_draft(ctx: &Context, id: &str, confirm: &Confirm, draft: &str) -> Option<bool> {
+    let pal = Palette::of_ctx(ctx);
+    show_dialog_labeled(
+        ctx,
+        &Dialog {
+            id,
+            title: &confirm.title,
+            width: 520.0,
+            confirm_label: &confirm.confirm_label,
+            confirm_enabled: true,
+            danger: confirm.danger,
+            esc_hint: Some("keeps draft"),
+            ..Dialog::default()
+        },
+        "Keep draft",
+        |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(&confirm.body).color(pal.text))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            ui.add_space(8.0);
+            egui::Frame::NONE
+                .fill(pal.surface)
+                .stroke(egui::Stroke::new(1.0, pal.stroke))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt((id, "clear-draft"))
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(draft.trim_end()).color(pal.text_strong),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        });
+                });
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

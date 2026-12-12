@@ -1242,6 +1242,7 @@ textarea.input {
   z-index: 3;
 }
 .keys {
+  overflow-x: auto;
   height: 43px;
   flex: none;
   display: flex;
@@ -1253,8 +1254,8 @@ textarea.input {
   background: var(--surface);
 }
 .keys button {
-  flex: 1;
-  min-width: 0;
+  flex: 1 0 auto;
+  min-width: 24px;
   text-align: center;
   font: 10px var(--mono);
   background: var(--raised);

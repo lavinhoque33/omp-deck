@@ -112,8 +112,13 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   Model, thinking effort, path, git state, context meter, tokens and cost, plus a
   model picker and actions (handoff, compact, shake, fork, rename, plan, retry, stop, export).
   Shake runs omp's `/shake` to drop tool results/large blocks, images or thinking from the context.
-  Hovering the
-  context meter shows omp's `/context` breakdown (system prompt, tools, skills, messages, free space,
+  With omp 19.5.1 or later, **Stop** before the first output takes back your prompt, images and queued input.
+  Check the editor before sending again. Once output has started, Stop interrupts the turn instead.
+  On the phone, you can copy the idle desktop draft into the phone composer. Images stay on the desktop;
+  copying doesn't send the message or clear either editor.
+  In chat view, click a `/tan` or `/btw` heading to send follow-ups there. Click outside to return to Main.
+  Hover a running job to show its details or cancel it. `/rewind` highlights the selected turn and dims later turns.
+  Hovering the context meter shows omp's `/context` breakdown (system prompt, tools, skills, messages, free space,
   auto-compact buffer, per-tool schema sizes) for tabs running with live control.
   Changing the model or thinking effort from the picker, the palette or the phone leaves a half-typed message in omp's
   composer untouched (no "discard draft?" question) for tabs running with live control; only a switch that first needs

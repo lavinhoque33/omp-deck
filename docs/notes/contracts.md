@@ -5950,3 +5950,20 @@ publication through the preview takes 5–20 ms at every size. A tail of 500 on 
 position rules); `deck-service` `device.rs` `transcript_step` tests, `remote_device_s4.rs`
 `a_large_session_opens_from_its_end` (10 MiB session through a real gateway + relay: newest 120, append, tail 500
 reaches position 0); `pwa` `client.test.ts` (older items in front).
+
+## omp 19.5 — interrupts and editor drafts
+
+- Stop still sends Escape. Since 19.5.1, before output this can move the live leaf back and restore the prompt,
+  images and subsequent input. A forced resume consents to stopping the turn, **not** clearing that draft.
+  A declined clear leaves the editor in place. A turn with output stays on the branch. An explicit OSC 7501
+  `idle` rather than `done`/`error` is not a completion; a title-only session keeps the journal classifier.
+- A TSP side-question or tangent recipient blocks injected input like subagent focus; direct user input stays
+  with omp. `coverInline` requires the optional TSP `inline` feature; OmpDeck does not advertise it, so omp
+  updates the current inline regions. Session leases still go through omp's storage API, not owner files.
+- The host advertises `jobs`: the chat dock renders the state dots and branches and offers the row's
+  details/cancel actions. Rewind `pick` highlights and scrolls into view, `drop` dims later turns.
+  A click outside a focused tangent or side question sends its outside action, except on the composer.
+- Additive device feature `editor_draft`, shared `api-editor-draft.json`. Control only, no sequence, no journal,
+  no passive copy. One read per device connection, addressed to a live generation and a single ctl connection,
+  rechecking permission and target before reply. The extension checks session file and idle state and returns
+  clipboard text and image count without changing either. The phone keeps its own edits and attachments.

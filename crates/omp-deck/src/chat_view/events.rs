@@ -63,6 +63,39 @@ pub fn action_value(sf: &str, id: &str, act: &str, value: Option<&str>) -> Event
     }
 }
 
+/// A primary press at `p` on the chat: the `actions.outside` of every node it starts outside of
+/// (an active `/tan` card or `/btw` note gives the composer back to Main), where `drawn` holds
+/// each such node's last drawn rect. A press on the dock's `composer` is outside nothing (the
+/// draft being typed belongs to that card). Entries whose node no longer offers the action are
+/// dropped from `drawn`.
+pub fn outside(
+    snap: &Snap,
+    drawn: &mut std::collections::HashMap<String, egui::Rect>,
+    composer: Option<egui::Rect>,
+    p: egui::Pos2,
+) -> Vec<Event> {
+    let act = |id: &str| {
+        snap.get(id)?
+            .obj("actions")?
+            .get("outside")?
+            .as_str()
+            .map(str::to_owned)
+    };
+    drawn.retain(|id, _| act(id).is_some());
+    if composer.is_some_and(|c| c.contains(p)) {
+        return Vec::new();
+    }
+    let mut hits: Vec<(&String, String)> = drawn
+        .iter()
+        .filter(|(_, r)| !r.contains(p))
+        .filter_map(|(id, _)| act(id).map(|a| (id, a)))
+        .collect();
+    hits.sort();
+    hits.into_iter()
+        .map(|(id, a)| action(snap.sf.as_str(), id, &a))
+        .collect()
+}
+
 /// The reader pressed into the editor or input `id`, which lacks omp's keys: omp focuses it.
 pub fn focus_field(sf: &str, id: &str) -> Event {
     Event::Focus {
@@ -233,6 +266,40 @@ mod tests {
             resolve_click(&s, copy, "select", false),
             Click::Send(select("s:1", &copy.id, &copy.id))
         );
+    }
+
+    #[test]
+    fn a_press_outside_an_active_card_fires_its_outside_action_but_not_on_the_composer() {
+        use crate::chat_view::snap::tests::{feed_frame, fixture_mirror, sync_doc};
+        use egui::{Rect, pos2};
+
+        let mut mirror = fixture_mirror(usize::MAX);
+        feed_frame(
+            &mut mirror,
+            &json!([["add", "tan", "main", null, {"id": "tan", "k": "col", "p": {
+                "role": "omp.tan.note.active",
+                "actions": {"outside": "tan.blur=scout"}
+            }}]]),
+        );
+        let mut snap = Snap::default();
+        sync_doc(&mut snap, &mirror);
+        let card = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 50.0));
+        let composer = Rect::from_min_max(pos2(0.0, 200.0), pos2(100.0, 260.0));
+        let mut drawn = std::collections::HashMap::from([("tan".to_owned(), card)]);
+
+        assert!(outside(&snap, &mut drawn, Some(composer), pos2(10.0, 10.0)).is_empty());
+        assert!(outside(&snap, &mut drawn, Some(composer), pos2(10.0, 230.0)).is_empty());
+        let fired = outside(&snap, &mut drawn, Some(composer), pos2(10.0, 120.0));
+        assert_eq!(
+            fired.iter().map(j).collect::<Vec<_>>(),
+            vec![json!({"ev":"action","sf":"s:1","id":"tan","act":"tan.blur","value":"scout"})]
+        );
+
+        // Blurred, the card no longer asks for presses outside it: nothing fires and it is forgotten.
+        feed_frame(&mut mirror, &json!([["set", "tan", {"actions": {}}]]));
+        sync_doc(&mut snap, &mirror);
+        assert!(outside(&snap, &mut drawn, Some(composer), pos2(10.0, 120.0)).is_empty());
+        assert!(drawn.is_empty());
     }
 
     #[test]

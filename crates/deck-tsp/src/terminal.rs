@@ -14,7 +14,8 @@
 //! - `blobs`: the `b` verb and the `blobs` query (verified by SHA-256, LRU-capped store);
 //! - `settle`: tracked per node ([`crate::document::NodeRef::is_settled`]);
 //! - `adopt`: `o` with `adopt:true` reopens a closed inline surface;
-//! - `reduce-motion`: the reply carries `reduceMotion`, [`Responder::motion`] sends `motion`.
+//! - `reduce-motion`: the reply carries `reduceMotion`, [`Responder::motion`] sends `motion`;
+//! - `jobs`: the chat renderer draws the job lines' branches, state dots and actions.
 //!
 //! Not advertised: `dock`/`aside`/`font` (renderer layout, not protocol state: this crate draws
 //! nothing and omp 18.15 never branches on `dock`), `scroll` (the `scroll` op is only
@@ -38,7 +39,7 @@ use crate::wire::{DEFAULT_APC_LIMIT, DEFAULT_CREDITS, Event, KINDS, Query, Reply
 /// `term` of the hello reply.
 pub const TERM_NAME: &str = "omp-deck";
 /// Terminal features of the hello reply (see the module docs).
-pub const FEATURES: [&str; 4] = ["blobs", "settle", "adopt", "reduce-motion"];
+pub const FEATURES: [&str; 5] = ["blobs", "settle", "adopt", "reduce-motion", "jobs"];
 /// Errors held before the hello is answered, at most (older ones are kept, newer dropped).
 const MAX_HELD_ERRORS: usize = 256;
 
@@ -382,7 +383,7 @@ mod tests {
         let expected = json!({
             "r": "hello", "v": 1, "term": "omp-deck", "ver": env!("CARGO_PKG_VERSION"),
             "kinds": kinds,
-            "features": ["blobs", "settle", "adopt", "reduce-motion"],
+            "features": ["blobs", "settle", "adopt", "reduce-motion", "jobs"],
             "apc": 65536, "credits": 2, "cols": 120, "dark": true, "reduceMotion": false,
             "hour12": false,
         });

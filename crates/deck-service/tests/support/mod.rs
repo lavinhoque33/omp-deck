@@ -29,6 +29,23 @@ pub fn test_omp_override() -> Option<tempfile::TempDir> {
     Some(dir)
 }
 
+/// Rebuild before Sandbox replaces HOME (rustup needs the project toolchain).
+/// Sandbox publishes the adjacent binary to the host client.
+pub fn build_host() {
+    let status = std::process::Command::new(env!("CARGO"))
+        .args(["build", "-p", "deck-host", "--bin", "omp-deck-host"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .expect("run cargo build");
+    assert!(status.success(), "cargo build -p deck-host");
+    let exe = format!("omp-deck-host{}", std::env::consts::EXE_SUFFIX);
+    assert!(
+        std::path::Path::new(device::GATEWAY)
+            .with_file_name(exe)
+            .is_file()
+    );
+}
+
 /// The gateway fixtures configure HOME/XDG in their own process before starting workers.
 pub fn isolated_device_test(name: &str) -> bool {
     const CASE: &str = "OMP_DECK_DEVICE_TEST_CASE";

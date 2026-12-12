@@ -914,6 +914,10 @@ pub enum CtlCommand {
     /// buffer exactly like a one-row draft with the cursor at its start. Answer:
     /// [`CtlReply::editor_empty`]; an older extension replies `unknown cmd`.
     EditorState,
+    /// Private read, not a snapshot field: copy only this session's idle composer.
+    EditorDraft {
+        root: Option<PathBuf>,
+    },
 }
 
 /// How much of the branch left behind by [`CtlCommand::Navigate`] omp summarises into the new
@@ -1554,6 +1558,9 @@ fn encode(rid: u64, cmd: &CtlCommand) -> Vec<u8> {
                 "agents": agents, "keepRunning": keep_running})
         }
         CtlCommand::EditorState => serde_json::json!({"rid": rid, "t": "editor_state"}),
+        CtlCommand::EditorDraft { root } => {
+            serde_json::json!({"rid": rid, "t": "editor_draft", "root": root})
+        }
     };
     let mut line = v.to_string().into_bytes();
     line.push(b'\n');

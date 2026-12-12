@@ -14,6 +14,7 @@ import type { api } from '../../remote/index.ts';
 import { ApcStripper } from '../apc.ts';
 import { ClientError, type TermView } from '../client.ts';
 import { useNav } from '../nav.ts';
+import { DraftRecoveryBar, useEditorDraft } from '../ui/draft.tsx';
 import { shortModel, statusLabel } from '../ui/format.ts';
 import { useClient, useClientState } from '../ui/hooks.ts';
 import { Sheet } from '../ui/kit.tsx';
@@ -98,6 +99,26 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
   const [ctrl, setCtrl] = useState(false);
   const [line, setLine] = useState('');
   const [modeSheet, setModeSheet] = useState(false);
+  const recovery = useEditorDraft(live);
+  /** Esc or Ctrl+C went to omp from here: it may have put the prompt back into its desktop composer. */
+  const [interrupted, setInterrupted] = useState(false);
+  const liveIdentity = live === null ? null : `${live.live.generation}:${live.live.key}`;
+  useEffect(() => setInterrupted(false), [liveIdentity]);
+  const copyNote = recovery.note;
+  useEffect(() => {
+    if (copyNote !== null) setInterrupted(false);
+  }, [copyNote]);
+
+  /** The phone's message composer for this session (a copied draft is waiting there). */
+  const openComposer = () => {
+    if (live === null) return;
+    const below = nav.stack.at(-2);
+    if (below?.kind === 'conversation' && (below.liveKey === live.live.key || (below.session !== null && below.session === live.session))) {
+      nav.pop();
+      return;
+    }
+    nav.replace({ kind: 'conversation', session: live.session, liveKey: live.live.key, title: live.title ?? live.label });
+  };
 
   // The terminal renderer, created once.
   useEffect(() => {
@@ -271,7 +292,11 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
   const typing = mode !== 'observe' && attached !== null && attached !== 'observe' && ended === null && online && !held;
   const send = (bytes: Uint8Array<ArrayBuffer>, ctrlC = false) => {
     const view = viewRef.current;
-    if (view === null || !view.input(bytes, ctrlC)) client.notify('Not connected to the terminal.', 'warn');
+    if (view === null || !view.input(bytes, ctrlC)) {
+      client.notify('Not connected to the terminal.', 'warn');
+      return;
+    }
+    if (ctrlC || (bytes.length === 1 && bytes[0] === 0x1b)) setInterrupted(true);
   };
   const sendText = (text: string) => send(encoder.encode(text));
   const onLine = (value: string) => {
@@ -331,6 +356,15 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
           {size === null ? '' : `${size.cols}×${size.rows}`}
         </span>
       </div>
+      <DraftRecoveryBar recovery={recovery} interrupted={interrupted} onDismissOffer={() => setInterrupted(false)}>
+        {(note) =>
+          note.landed && (
+            <button type="button" className="button small-btn" onClick={openComposer}>
+              Open message
+            </button>
+          )
+        }
+      </DraftRecoveryBar>
       <div className="keys" role="toolbar" aria-label="Terminal keys">
         {KEYS.slice(0, 2).map(([label, bytes]) => (
           <button key={label} type="button" disabled={!typing} onClick={() => sendText(bytes)}>
@@ -348,6 +382,17 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
         <button type="button" disabled={!typing} onClick={() => send(Uint8Array.of(3), true)}>
           Ctrl+C
         </button>
+        {recovery.offered && (
+          <button
+            type="button"
+            disabled={!recovery.ready}
+            title={recovery.blocked ?? 'Copy the text omp holds unsent on the desktop into this session’s message'}
+            onClick={recovery.copy}
+            aria-label="Copy desktop draft"
+          >
+            {recovery.copying ? '…' : '✎'}
+          </button>
+        )}
       </div>
       <form
         className="term-input"

@@ -192,18 +192,11 @@ impl App {
         match event {
             ControllerEvent::Confirm { id, label, draft } => {
                 if self.confirm.is_none() {
+                    let restored = label == deck_service::controller::RESUME_LABEL
+                        && self.forced_resume_into(uid);
                     self.confirm = Some((
-                        Confirm {
-                            title: "Clear your unsent message?".to_owned(),
-                            body: format!(
-                                "The composer holds “{}”. Running {} clears it first.",
-                                deck_service::statusfmt::ellipsize_left(&draft, 80),
-                                label
-                            ),
-                            confirm_label: "Clear and run".to_owned(),
-                            danger: true,
-                        },
-                        PendingConfirm::ClearDraft { uid, id },
+                        clear_draft_question(&label, restored),
+                        PendingConfirm::ClearDraft { uid, id, draft },
                     ));
                 } else {
                     self.answer_draft(uid, id, false);
@@ -843,6 +836,35 @@ enum DirectNotice {
     /// Nothing to say: the typed fallback reports itself through the controller's events, and a
     /// refusal that only restates the session's state stays silent as it always did.
     Quiet,
+}
+
+/// The question before command `label` clears a tab's draft (the dialog quotes the draft under
+/// it). `restored`: the draft is most likely the prompt a forced resume's stop just withdrew
+/// (omp ≥ 19.5.1 puts an unanswered turn's prompt back into the composer), so the question is
+/// about that prompt, and keeping it is spelled out as leaving the turn stopped and nothing
+/// resumed. Clearing is never assumed: keeping is the default way out.
+fn clear_draft_question(label: &str, restored: bool) -> Confirm {
+    if restored {
+        Confirm {
+            title: "Clear the composer to resume?".to_owned(),
+            body: "The turn stopped. omp may have restored your prompt and queued messages.\n\n\
+                   Resuming discards the draft below and any attached images. Keep the draft \
+                   to stay in this session."
+                .to_owned(),
+            confirm_label: "Clear and resume".to_owned(),
+            danger: true,
+        }
+    } else {
+        Confirm {
+            title: "Clear your unsent message?".to_owned(),
+            body: format!(
+                "Running {label} clears the composer first, discarding the draft below with \
+                 any attached images.\n\nKeep it to skip {label}; the draft stays as it is."
+            ),
+            confirm_label: "Clear and run".to_owned(),
+            danger: true,
+        }
+    }
 }
 
 /// The final result of a live-control change. A typed fallback (omp must compact first) ends

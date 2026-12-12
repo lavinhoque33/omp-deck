@@ -71,6 +71,12 @@ export const FEATURE_TREE_NAV = 'tree_nav';
 export const FEATURE_UPDATES_V2 = 'updates_v2';
 /** Bookmarks (omp session pins): `bookmarked` flags on sessions, inventory and live entries, and `set_bookmark`. */
 export const FEATURE_BOOKMARKS = 'bookmarks';
+/**
+ * `editor_draft`: the explicit, on-demand copy of the text omp holds unsent in its desktop editor
+ * (for instance a prompt omp 19.5 withdrew after an Escape). Announced by the device, listed by the gateway;
+ * a device sends the op only when the Welcome lists it. Never carried on a feed.
+ */
+export const FEATURE_EDITOR_DRAFT = 'editor_draft';
 /** `moved.editor_text` is cut by the gateway to at most this many bytes at a character boundary. */
 export const MAX_MOVED_TEXT = 64 * 1024;
 /**
@@ -378,7 +384,9 @@ export type Op =
   | { op: 'model_favorite'; selector: string; favorite: boolean }
   | { op: 'model_provider'; provider?: string | null }
   // feature `bookmarks`: an omp session pin, desired state not a toggle
-  | { op: 'set_bookmark'; session: string; bookmarked: boolean };
+  | { op: 'set_bookmark'; session: string; bookmarked: boolean }
+  // feature `editor_draft`: Control on a session under live control; not journaled, answers `editor_draft`
+  | { op: 'editor_draft'; live: LiveRef };
 
 export type OpName = Op['op'];
 
@@ -481,6 +489,7 @@ const OP_CLASS: { readonly [K in OpName]: Class } = {
   model_favorite: 'control',
   model_provider: 'control',
   set_bookmark: 'control',
+  editor_draft: 'control',
 };
 
 /** Every op tag, in Rust `Op::NAMES` order. */
@@ -500,9 +509,10 @@ const UNJOURNALED: Partial<Record<OpName, true>> = {
   upload_chunk: true,
   upload_cancel: true,
   update_check: true,
+  editor_draft: true,
 };
 
-/** Journaled (needs a `seq`): every Control/Manage op except `attach`/`detach`, the uploads and `update_check`. */
+/** Journaled (needs a `seq`): every Control/Manage op except `attach`/`detach`, the uploads, `update_check` and `editor_draft`. */
 export function opJournaled(op: Op): boolean {
   return UNJOURNALED[op.op] !== true && opClass(op) !== 'view';
 }
@@ -1551,7 +1561,12 @@ export type Resp =
   | { type: 'omp_settings'; groups: SettingsGroup[]; truncated: boolean }
   | { type: 'backup_list'; hosts: BackupHost[]; truncated: boolean }
   | { type: 'sync_backups'; backups: SyncBackupView[]; truncated: boolean }
-  | { type: 'upload'; upload: string };
+  | { type: 'upload'; upload: string }
+  /**
+   * Feature `editor_draft`: omp's unsent desktop editor text, exactly as typed (multiline), and how many
+   * images sit in that editor. Images stay on the desktop; only their count is sent.
+   */
+  | { type: 'editor_draft'; text: string; images: number };
 
 /** A refused request (tag `code`). */
 export type ApiError =
@@ -2468,6 +2483,7 @@ const resp = tagged<Resp, 'type'>('type', {
   backup_list: { hosts: list(backupHost), truncated: bool },
   sync_backups: { backups: list(syncBackupView), truncated: bool },
   upload: { upload: str },
+  editor_draft: { text: str, images: u32 },
 });
 const apiError = tagged<ApiError, 'code'>('code', {
   unsupported: {},
@@ -2664,6 +2680,7 @@ const opV = tagged<Op, 'op'>('op', {
   model_favorite: { selector: str, favorite: bool },
   model_provider: { provider: nullable(str) },
   set_bookmark: { session: str, bookmarked: bool },
+  editor_draft: { live: liveRef },
 });
 const requestV = struct<Request>({ id: u64, seq: nullable(u64), op: opV });
 

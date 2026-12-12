@@ -224,6 +224,13 @@ impl Flow {
         Some(file)
     }
 
+    /// A forced resume is on its way: its running turn is stopped first, which in omp ≥ 19.5.1
+    /// withdraws a turn that had not answered yet and puts its prompt back into the composer.
+    /// That restored prompt is then the draft the resume asks to clear.
+    pub fn forcing(&self) -> bool {
+        matches!(self, Flow::Resuming { force: true, .. })
+    }
+
     /// Starts importing foreign session `id`; only from idle.
     pub fn begin_import(&mut self, id: String, then: Then) -> bool {
         if !self.is_idle() {
@@ -525,6 +532,7 @@ mod tests {
     fn a_busy_refusal_asks_then_repeats_with_force() {
         let mut f = Flow::Idle;
         assert!(f.begin_resume(PathBuf::from("/s/a.jsonl")));
+        assert!(!f.forcing(), "a plain resume stops nothing");
         assert!(
             !f.begin_resume(PathBuf::from("/s/b.jsonl")),
             "one at a time"
@@ -539,8 +547,11 @@ mod tests {
                 file: PathBuf::from("/s/a.jsonl")
             }
         );
-        // Confirmed: the same file again, now forced.
+        assert!(!f.forcing(), "nothing is stopped while the user is asked");
+        // Confirmed: the same file again, now forced: a draft question from here on is about
+        // the prompt the stop gave back.
         assert_eq!(f.force(true), Some(PathBuf::from("/s/a.jsonl")));
+        assert!(f.forcing());
         assert_eq!(
             f,
             Flow::Resuming {
@@ -554,6 +565,7 @@ mod tests {
             ResumeNext::Failed(Rejected::Busy.to_string())
         );
         assert!(f.is_idle());
+        assert!(!f.forcing());
     }
 
     #[test]
@@ -563,6 +575,7 @@ mod tests {
         f.resume_answer(Err(Failure::Busy));
         assert_eq!(f.force(false), None);
         assert!(f.is_idle());
+        assert!(!f.forcing(), "declined: no turn is stopped");
         // Nothing is waiting any more.
         assert_eq!(f.force(true), None);
     }

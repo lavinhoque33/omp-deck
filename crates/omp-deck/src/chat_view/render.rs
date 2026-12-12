@@ -49,6 +49,10 @@ pub fn blank(cx: &Cx, n: &SNode) -> bool {
     if cx.hide_duplicates && (dock::duplicate(n) || dock::dangling_separator(cx, n)) {
         return true;
     }
+    // Empty texts omp leaves for the host to draw (a job line's branch and state dot).
+    if dock::host_drawn(n) {
+        return false;
+    }
     match n.kind.as_str() {
         "col" | "row" | "status" => {
             n.text().is_empty()
@@ -65,17 +69,77 @@ pub fn node(cx: &Cx, ui: &mut Ui, n: &SNode) {
     if blank(cx, n) {
         return;
     }
-    cx.in_node(n.ord, || {
-        if transcript::role_node(cx, ui, n)
-            || super::btw::role_node(cx, ui, n)
-            || dock::role_node(cx, ui, n)
-            || ask_card::role_node(cx, ui, n)
-            || page::role_node(cx, ui, n)
-        {
-            return;
+    let draw = |ui: &mut Ui| {
+        cx.in_node(n.ord, || {
+            if transcript::role_node(cx, ui, n)
+                || super::btw::role_node(cx, ui, n)
+                || super::tan::role_node(cx, ui, n)
+                || dock::role_node(cx, ui, n)
+                || ask_card::role_node(cx, ui, n)
+                || page::role_node(cx, ui, n)
+            {
+                return;
+            }
+            plain(cx, ui, n);
+        });
+    };
+    let mark = n.str("mark").filter(|m| matches!(*m, "pick" | "drop"));
+    let outside = n
+        .obj("actions")
+        .and_then(|a| a.get("outside"))
+        .and_then(Value::as_str)
+        .is_some();
+    if mark.is_none() && !outside {
+        draw(ui);
+        return;
+    }
+    let bg = (mark == Some("pick")).then(|| paint::reserve(ui.painter()));
+    let rect = ui
+        .scope(|ui| {
+            // What the choice discards (omp's rewind page, a skipped ask) fades.
+            if mark == Some("drop") {
+                ui.multiply_opacity(0.45);
+            }
+            draw(ui);
+        })
+        .response
+        .rect;
+    // A measuring pass has no place on screen: only a drawn node records or scrolls.
+    let drawn = ui.is_visible() && !ui.is_sizing_pass();
+    if let Some(bg) = bg {
+        paint_pick(cx, ui, bg, rect);
+        if drawn && cx.loc(|l| note_pick(&mut l.picked, &n.id)) {
+            ui.scroll_to_rect(rect, Some(Align::Center));
         }
-        with_click(cx, ui, n, |ui| kind(cx, ui, n));
-    });
+    }
+    if outside && drawn {
+        cx.loc(|l| {
+            l.outside.insert(n.id.clone(), rect);
+        });
+    }
+}
+
+/// The chosen point of omp's rewind page (`mark: pick`): a tinted box with an accent outline
+/// behind and around the node.
+fn paint_pick(cx: &Cx, ui: &Ui, bg: egui::layers::ShapeIdx, rect: Rect) {
+    let ink = cx.ink;
+    let r = rect.expand2(vec2(6.0, 3.0));
+    ui.painter().set(
+        bg,
+        egui::Shape::rect_filled(r, 6.0, ink.wash(ink.p.accent).gamma_multiply(0.7)),
+    );
+    ui.painter()
+        .rect_stroke(r, 6.0, Stroke::new(1.5, ink.p.accent), StrokeKind::Outside);
+}
+
+/// Records `id` as the picked node; true when the pick moved to it (it is then brought into
+/// view once, as Tern follows the rewind page's selection).
+pub fn note_pick(last: &mut Option<String>, id: &str) -> bool {
+    if last.as_deref() == Some(id) {
+        return false;
+    }
+    *last = Some(id.to_owned());
+    true
 }
 
 /// Wraps `add` so a node with `actions.click` is a button: hover pop, hand cursor, tooltip, event.
@@ -135,6 +199,18 @@ pub fn claim_menu(cx: &Cx, n: &SNode, rect: Rect) {
             l.ctx_claim = Some(super::ctx::Claim::Card(n.id.clone()));
         }
     });
+}
+
+/// Draws `n` by its kind alone (its click and menu included), for a role renderer that only
+/// frames or decorates it.
+pub fn plain(cx: &Cx, ui: &mut Ui, n: &SNode) {
+    with_click(cx, ui, n, |ui| kind(cx, ui, n));
+}
+
+/// Draws `n` by its kind without taking its click: for a role renderer that registers the click
+/// first, so the controls inside it (registered after) stay on top of it.
+pub fn layout(cx: &Cx, ui: &mut Ui, n: &SNode) {
+    kind(cx, ui, n);
 }
 
 /// Dispatch by kind.

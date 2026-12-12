@@ -18,7 +18,7 @@ env:
   CARGO_TERM_COLOR: always
   # The omp the live gates run against. A new omp must not turn an unrelated commit red: drift is
   # caught by omp-canary.yml (latest omp, daily); bump this once the canary is green on it.
-  OMP_VERSION: '19.4.11'
+  OMP_VERSION: '19.5.1'
 
 jobs:
   check:

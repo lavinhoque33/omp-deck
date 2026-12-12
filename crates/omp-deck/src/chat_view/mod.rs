@@ -32,6 +32,7 @@ mod render;
 mod select;
 mod snap;
 mod style;
+mod tan;
 mod text;
 mod tools;
 mod transcript;
@@ -328,9 +329,24 @@ impl<'a> ChatView<'a> {
         loc.toast_galleys
             .retain(|seq, _| loc.toasts.iter().any(|t| t.seq == *seq));
 
+        // A press starting outside a node with `actions.outside` (an active `/tan` card or
+        // `/btw` note) tells omp, as Tern does: the composer goes back to Main. Where the nodes
+        // and the composer were drawn last frame decides; a press on a popup above is not ours.
+        let mut refused = None;
+        if exit.is_none()
+            && pressed_here
+            && let Some(p) = pressed_at
+            && !loc.outside.is_empty()
+        {
+            for e in events::outside(snap, &mut loc.outside, loc.composer_rect, p) {
+                if let Err(r) = term.send_tsp(&e) {
+                    refused.get_or_insert(r);
+                }
+            }
+        }
+
         // Selections, then the keys to omp (before drawing: the echo of this frame's typing shows
         // next frame). See `select` for what Ctrl+C and typing over a selection do.
-        let mut refused = None;
         loc.tsel.begin(snap);
         if let Some(s) = &loc.sel
             && (!snap.composer().is_some_and(|c| s.is_for(&c.id, c.text()))
@@ -4513,6 +4529,29 @@ mod tests {
             acts_for(&h.typed(b"btw-focus"), "btw-1"),
             ["btw-branch", "btw-focus"]
         );
+    }
+
+    #[test]
+    fn a_btw_heading_can_own_focus_without_retargeting_clicks_on_the_answer() {
+        let mut ops = btw_note_ops(false);
+        let note = &mut ops[0][4];
+        note["p"]["actions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("click");
+        note["c"][0]["p"]["actions"] = serde_json::json!({"click": "btw-focus"});
+        let mut h = Harness::with_frames("btw-head", &[ops]);
+        h.focus();
+        show_until(&mut h, "BTW");
+        let out = h.settle();
+        click_at(
+            &mut h,
+            centre_of(&out, "Yes, it predates the batch logging.").expect("answer"),
+        );
+        click_at(&mut h, centre_of(&out, "BTW").expect("heading"));
+        let typed = h.typed(b"btw-focus");
+        assert_eq!(acts_for(&typed, "btw-1/head"), ["btw-focus"]);
+        assert!(acts_for(&typed, "btw-1").is_empty());
     }
 
     /// A folded note is one line that opens on a click (`btw-expand`).

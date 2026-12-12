@@ -402,6 +402,46 @@
   outline: none;
 }
 
+/* ---- desktop draft recovery ---- */
+.draft-offer {
+  margin-bottom: 8px;
+}
+.chat:has(.draft-offer) .chat-content {
+  --composer-space: 290px;
+}
+.terminal .draft-offer {
+  flex: none;
+  margin: 6px 8px 0;
+}
+.draft-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--accent);
+  border-radius: var(--r);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.draft-note.ok {
+  border-color: color-mix(in oklab, var(--ok-text) 45%, var(--border));
+}
+.draft-note.warn {
+  border-color: var(--warn-border);
+}
+.draft-note small {
+  display: block;
+  color: var(--muted);
+}
+.draft-note .button {
+  flex: none;
+}
+.draft-note .attach-x {
+  flex: none;
+}
+
 /* ---- transcript images ---- */
 .img-strip {
   display: flex;

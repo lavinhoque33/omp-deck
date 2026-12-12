@@ -294,6 +294,11 @@ export function ConversationScreen({
   );
 }
 
+/**
+ * omp holds an unsent message in its desktop composer and the request would clear it first. The
+ * choice is explicit, as on the desktop: "Clear and run" or "Keep draft" (the request is dropped
+ * and the message stays).
+ */
 function ApprovalCard({ confirm }: { confirm: ConfirmView }): ReactNode {
   const client = useClient();
   const can = useCan();
@@ -303,23 +308,25 @@ function ApprovalCard({ confirm }: { confirm: ConfirmView }): ReactNode {
     await perform(
       client,
       { op: 'answer', live: confirm.live, request: confirm.request, proceed },
-      proceed ? `Approve “${confirm.label}”` : `Deny “${confirm.label}”`,
+      proceed ? `Clear the draft and run “${confirm.label}”` : `Keep the draft, drop “${confirm.label}”`,
     );
     setBusy(false);
   };
   const allowed = can({ op: 'answer', live: confirm.live, request: confirm.request, proceed: true });
   return (
-    <section className="approval">
-      <header>⚠ APPROVAL REQUIRED</header>
+    <section className="approval" aria-label="Clear the unsent desktop message?">
+      <header>⚠ CLEAR YOUR UNSENT MESSAGE?</header>
       <div className="approval-body">
-        <p>{confirm.label}</p>
+        <p>
+          Running <b>{confirm.label}</b> clears the desktop draft, including any attachments.
+        </p>
         {confirm.draft.length > 0 && <pre>{confirm.draft}</pre>}
         <div className="buttons">
-          <button type="button" className="button primary" disabled={!allowed || busy} onClick={() => void answer(true)}>
-            ✓ Approve
+          <button type="button" className="button danger" disabled={!allowed || busy} onClick={() => void answer(true)}>
+            Clear and run
           </button>
-          <button type="button" className="button" disabled={!allowed || busy} onClick={() => void answer(false)}>
-            Deny
+          <button type="button" className="button primary" disabled={!allowed || busy} onClick={() => void answer(false)}>
+            Keep draft
           </button>
         </div>
       </div>

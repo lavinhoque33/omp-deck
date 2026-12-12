@@ -20,6 +20,7 @@ import {
   type PairingInvite,
   parsePairingInvite,
 } from '../remote/index.ts';
+import { type EditorDraftCopy, mergeEditorDraft } from './draft.ts';
 import type { StoredPairing } from './keystore.ts';
 import type { Dialer, Link, LinkClose, PairingResult, PairingStage } from './link.ts';
 import { decideRetry, type Stop } from './retry.ts';
@@ -32,6 +33,7 @@ export const DEVICE_FEATURES: readonly string[] = [
   api.FEATURE_TREE_NAV,
   api.FEATURE_FORM_CARDS,
   api.FEATURE_BOOKMARKS,
+  api.FEATURE_EDITOR_DRAFT,
 ];
 
 /** Feeds of protocol v1; every other feed needs a gateway announcing `s4`. */
@@ -108,9 +110,15 @@ export function hasBookmarks(welcome: api.Welcome | null): boolean {
   return welcome?.features.includes(api.FEATURE_BOOKMARKS) === true;
 }
 
+/** Whether the gateway answers `editor_draft` (the on-demand copy of omp's unsent desktop editor text). */
+export function hasEditorDraft(welcome: api.Welcome | null): boolean {
+  return welcome?.features.includes(api.FEATURE_EDITOR_DRAFT) === true;
+}
+
 function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
   if (!hasS4(welcome) && isS4Op(op)) return false;
   if (op.op === 'set_bookmark' && !hasBookmarks(welcome)) return false;
+  if (op.op === 'editor_draft' && !hasEditorDraft(welcome)) return false;
   if ((op.op === 'relay_update' || (op.op === 'app_update' && op.step === 'install')) && !hasUpdatesV2(welcome)) return false;
   if (op.op === 'answer_ui' && (op.value.type === 'decline' || (op.value.type === 'form' && (op.value.cards?.length ?? 0) > 0))) {
     return welcome?.features.includes(api.FEATURE_FORM) === true && welcome.features.includes(api.FEATURE_FORM_CARDS);
@@ -486,6 +494,8 @@ export class Client {
   readonly #subs = new Map<string, { feed: api.Feed; refs: number }>();
   /** High-water marks survive missing live rows, but not a gateway epoch or pairing change. */
   readonly #maxGeneration = new Map<string, number>();
+  /** Explicit desktop-draft copies in flight, by composer draft key. */
+  readonly #draftCopies = new Map<string, Promise<EditorDraftCopy>>();
   readonly #views = new Map<number, ViewEntry>();
   readonly #orphans = new Map<number, TermRecord[]>();
   /** The latest `term_state` of views not yet registered. */
@@ -538,6 +548,35 @@ export class Client {
   acceptsLiveDraft(live: api.LiveRef, epoch: string | null): boolean {
     return !this.#stopped && epoch !== null && epoch === this.#state.welcome?.epoch &&
       (this.#maxGeneration.get(live.key) ?? live.generation) <= live.generation;
+  }
+
+  /**
+   * The user's explicit copy of omp's unsent desktop editor text into this phone's composer draft
+   * for `live`. One copy runs at a time per session (a second call shares it), and the text is
+   * merged into whatever the draft holds when the answer arrives, so nothing typed meanwhile is
+   * lost; the desktop's text and images are never touched. An answer for a session or gateway that
+   * changed meanwhile writes nothing (`stale`). Refusals (busy, unavailable, too large) reject.
+   */
+  copyEditorDraft(live: api.LiveRef): Promise<EditorDraftCopy> {
+    const key = composerDraftKey(live);
+    const running = this.#draftCopies.get(key);
+    if (running !== undefined) return running;
+    const epoch = this.#state.welcome?.epoch ?? null;
+    const copy: Promise<EditorDraftCopy> = (async (): Promise<EditorDraftCopy> => {
+      const resp = await this.request({ op: 'editor_draft', live });
+      if (resp.type !== 'editor_draft') throw new ClientError('invalid', 'unexpected answer to editor_draft');
+      const sent = Array.from(resp.text).length;
+      if (!this.acceptsLiveDraft(live, epoch)) return { status: 'stale' };
+      const merged = mergeEditorDraft(this.#state.composerDrafts.get(key)?.text ?? '', resp.text);
+      if (resp.text.length === 0) return { status: 'empty', images: resp.images };
+      if (!merged.added) return { status: 'already', chars: sent, images: resp.images };
+      if (!this.setComposerDraft(live, merged.text, epoch)) return { status: 'stale' };
+      return { status: 'copied', chars: sent, images: resp.images };
+    })().finally(() => {
+      if (this.#draftCopies.get(key) === copy) this.#draftCopies.delete(key);
+    });
+    this.#draftCopies.set(key, copy);
+    return copy;
   }
 
   setComposerDraft(live: api.LiveRef, text: string, epoch: string | null): boolean {

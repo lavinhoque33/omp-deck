@@ -82,10 +82,16 @@ fn marks_of(raw: &[Value]) -> Vec<Mark> {
                 .and_then(Value::as_str)
                 .filter(|t| !t.is_empty())?;
             let s = m.get("s").and_then(Value::as_str).unwrap_or("");
-            Some(Mark {
-                t: t.to_owned(),
-                s: s.into(),
-            })
+            // An attachment chip's own colour (`fg`) rides along as a `#rrggbb` token.
+            let s: Arc<str> = match m
+                .get("fg")
+                .and_then(Value::as_str)
+                .filter(|fg| text::hex_color(fg).is_some())
+            {
+                Some(fg) => format!("{s} {fg}").into(),
+                None => s.into(),
+            };
+            Some(Mark { t: t.to_owned(), s })
         })
         .collect()
 }
@@ -1286,13 +1292,19 @@ fn run_format(ink: &Ink, base: &Base, run: &Run, bold: bool) -> TextFormat {
     f
 }
 
-/// Colour of a chip: the last colouring token of its style (`strong` only sets the weight).
+/// Colour of a chip: its explicit `#rrggbb` (an attachment's), else the last colouring token of
+/// its style (`strong` only sets the weight).
 fn chip_color(ink: &Ink, tokens: &str) -> Color32 {
     tokens
         .split_whitespace()
-        .filter(|t| *t != "strong")
-        .filter_map(|t| text::span_style(ink, t).color)
-        .next_back()
+        .find_map(text::hex_color)
+        .or_else(|| {
+            tokens
+                .split_whitespace()
+                .filter(|t| *t != "strong")
+                .filter_map(|t| text::span_style(ink, t).color)
+                .next_back()
+        })
         .unwrap_or(ink.a)
 }
 
@@ -2240,6 +2252,23 @@ fn main() {}
         assert_eq!(skill.background, theme::mix(ink.wash(user), user, 0.16));
         assert_ne!(skill.coords, plain.coords, "chips are strong");
         assert_eq!(plain.background, Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn an_image_chip_of_a_sent_prompt_keeps_its_own_colour() {
+        let ink = ink();
+        let marks = vec![json!({"t": "#1", "s": "accent strong", "fg": "#ffb366"})];
+        let doc = parse_doc("k", "look at #1 please", &marks);
+        let Block::Para(p) = &doc.blocks[0] else {
+            panic!("para");
+        };
+        let base = Base::new(ink.prose(PROSE), ink.text(), &ink);
+        let chip = p.runs.iter().find(|r| r.chip.is_some()).expect("chip");
+        assert_eq!(chip.text, "#1");
+        assert_eq!(
+            run_format(&ink, &base, chip, false).color,
+            Color32::from_rgb(0xff, 0xb3, 0x66)
+        );
     }
 
     #[test]

@@ -1,0 +1,17 @@
+{
+  "description": "Explicit, non-destructive editor draft copy. Control only, never journaled. Images stay in omp.",
+  "features": ["editor_draft"],
+  "messages": [
+    {
+      "case": "read the idle editor",
+      "json": "{\"id\":701,\"seq\":null,\"op\":{\"op\":\"editor_draft\",\"live\":{\"key\":\"tmux:8:omp-deck:omp-1a2b\",\"generation\":7}}}",
+      "type": "request"
+    },
+    {
+      "case": "withdrawn prompt with later edits and a desktop image",
+      "json": "{\"id\":701,\"ok\":{\"type\":\"editor_draft\",\"text\":\"Review this\\n  and that\",\"images\":1}}",
+      "type": "reply"
+    }
+  ],
+  "protocol": 1
+}

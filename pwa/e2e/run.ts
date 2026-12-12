@@ -14,7 +14,8 @@ import * as fixtures from '../test/smoke/fixtures.ts';
 
 const OUT = process.env['E2E_OUT'] ?? '/tmp/pwa-smoke/e2e';
 const TIMEOUT = 15_000;
-const treeOnly = process.argv.includes('--tree');
+/** `--tree` / `--draft` run only the scenarios named `tree:` / `draft:`. */
+const only = process.argv.includes('--tree') ? 'tree:' : process.argv.includes('--draft') ? 'draft:' : null;
 mkdirSync(OUT, { recursive: true });
 
 const smoke = await startSmoke();
@@ -33,7 +34,7 @@ async function scenario(
   /** A real (non-incognito) profile: the Push API exists there, as on a phone. */
   realProfile = false,
 ): Promise<void> {
-  if (treeOnly && !name.startsWith('tree:')) return;
+  if (only !== null && !name.startsWith(only)) return;
   const profile = realProfile ? mkdtempSync(join(tmpdir(), 'pwa-e2e-profile-')) : null;
   const context = profile === null ? await phone(browser, blockWorkers) : await persistentPhone(profile);
   context.setDefaultTimeout(TIMEOUT);
@@ -649,6 +650,189 @@ try {
     if (shown !== 1 || all <= 1) throw new Error(`Bookmarked filter shows ${shown} of ${all}`);
     await page.screenshot({ path: join(OUT, 'bookmarks-manager.png') });
   });
+
+  // -- desktop draft recovery (feature editor_draft): `bun run e2e --draft` runs only these --
+  const draftSession = 's-idle';
+  const draftTitle = 'Refactor tmux launcher';
+  const draftConversation = `route=conversation&session=${draftSession}&title=${encodeURIComponent(draftTitle)}`;
+  const copyIcon = (page: Page) => page.locator('.compose-tools button[aria-label="Copy desktop draft"]');
+  const copyOffer = (page: Page) => page.locator('.draft-offer button', { hasText: 'Copy desktop draft' });
+  const resetDraftGateway = (): void => {
+    gw.editorDraft = true;
+    gw.editorDrafts.clear();
+    gw.editorDraftAsks = 0;
+    gw.editorDraftHold = null;
+    gw.awaitingConfirm.clear();
+    gw.confirmAnswers.length = 0;
+    gw.liveOverrides.delete(draftSession);
+    gw.activity.set('s-convo', 'busy');
+    gw.changed('live');
+  };
+
+  await scenario('draft: after Interrupt the copy is offered, exact, merged and non-destructive', 'route=conversation&session=s-convo&title=Ship%20mobile%20relay', async (page) => {
+    resetDraftGateway();
+    try {
+      const desktop = 'Review this\n  and that';
+      gw.editorDrafts.set('s-convo', { text: desktop, images: 1 });
+      const message = page.getByLabel('Message');
+      await message.waitFor();
+      // Busy: the copy is shown but not available, and nothing has been asked.
+      await copyIcon(page).waitFor();
+      if (!(await copyIcon(page).isDisabled())) throw new Error('the copy is available while omp is working');
+      await message.fill('phone draft');
+      await page.locator('.composer input[type=file]:not([capture])').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.alloc(2_000, 'omp ') });
+      await page.locator('.attach-chip.done').waitFor();
+      await page.screenshot({ path: join(OUT, 'draft-1-busy.png') });
+
+      await page.getByRole('button', { name: 'Interrupt', exact: true }).click();
+      await page.locator('.draft-offer').getByText(/Interrupted\. omp may have put your message back/).waitFor();
+      await page.screenshot({ path: join(OUT, 'draft-2-offer-after-interrupt.png') });
+      // Interrupting alone never exposes or asks for the desktop text.
+      const beforeCopy = gw.editorDraftAsks;
+      if (beforeCopy !== 0) throw new Error('the draft was requested without a tap');
+      if ((await message.inputValue()) !== 'phone draft') throw new Error('the composer changed without a tap');
+
+      await copyOffer(page).click();
+      await page.locator('.draft-note.warn').getByText(/Copied the desktop draft \(22 characters\)/).waitFor();
+      const note = await page.locator('.draft-note').innerText();
+      if (!/1 image stays on the desktop/.test(note) || !/confirm clearing it/.test(note)) throw new Error(`images not explained: ${note}`);
+      const merged = await message.inputValue();
+      if (merged !== `${desktop}\n\nphone draft`) throw new Error(`merged composer: ${JSON.stringify(merged)}`);
+      await page.locator('.attach-chip.done').waitFor();
+      const held = gw.editorDrafts.get('s-convo');
+      if (held?.text !== desktop || held.images !== 1) throw new Error('the desktop draft was changed');
+      await page.screenshot({ path: join(OUT, 'draft-3-copied.png') });
+
+      // Tapping again never doubles the text.
+      await copyIcon(page).click();
+      await page.locator('.draft-note').getByText(/already in your message/).waitFor();
+      if ((await message.inputValue()) !== merged) throw new Error('a second copy changed the composer');
+
+      // Reopened later (still idle) it is available on demand, and still does not double.
+      await page.getByRole('button', { name: 'Back', exact: true }).click();
+      await openSession(page, 'Ship mobile relay');
+      await copyIcon(page).click();
+      await page.locator('.draft-note').getByText(/already in your message/).waitFor();
+      if ((await page.getByLabel('Message').inputValue()) !== merged) throw new Error('the reopened composer lost the copy');
+      if (gw.editorDraftAsks !== 3) throw new Error(`expected 3 explicit copies, saw ${gw.editorDraftAsks}`);
+    } finally {
+      resetDraftGateway();
+    }
+  });
+
+  await scenario('draft: a duplicate tap is fenced and a copy finished after leaving still lands', draftConversation, async (page) => {
+    resetDraftGateway();
+    const held = Promise.withResolvers<void>();
+    try {
+      gw.editorDrafts.set(draftSession, { text: 'Late text', images: 0 });
+      gw.editorDraftHold = held.promise;
+      await page.getByLabel('Message').waitFor();
+      await copyIcon(page).click();
+      if (!(await copyIcon(page).isDisabled())) throw new Error('the copy can be tapped again while it runs');
+      await page.getByRole('button', { name: 'Back', exact: true }).click();
+      held.resolve();
+      await page.getByText(/Copied the desktop draft \(9 characters\)/).waitFor();
+      if (gw.editorDraftAsks !== 1) throw new Error(`asked ${gw.editorDraftAsks} times`);
+      await openSession(page, draftTitle);
+      const value = await page.getByLabel('Message').inputValue();
+      if (value !== 'Late text') throw new Error(`reopened composer: ${JSON.stringify(value)}`);
+    } finally {
+      held.resolve();
+      resetDraftGateway();
+    }
+  });
+
+  await scenario('draft: an answer for a session replaced meanwhile is dropped', draftConversation, async (page) => {
+    resetDraftGateway();
+    const held = Promise.withResolvers<void>();
+    try {
+      const original = gw.liveSessions().find((entry) => entry.session === draftSession);
+      if (original === undefined) throw new Error('missing live session');
+      gw.editorDrafts.set(draftSession, { text: 'Old controller text', images: 0 });
+      gw.editorDraftHold = held.promise;
+      await page.getByLabel('Message').waitFor();
+      await copyIcon(page).click();
+      gw.liveOverrides.set(draftSession, { ...original, live: { ...original.live, generation: original.live.generation + 1 } });
+      gw.changed('live');
+      await page.waitForFunction(() => document.querySelector('.compose-tools button[aria-label="Copy desktop draft"]:not([disabled])') !== null);
+      held.resolve();
+      await page.waitForTimeout(300);
+      if ((await page.getByLabel('Message').inputValue()) !== '') throw new Error('a stale answer reached the new controller’s composer');
+      if ((await page.getByText(/Copied the desktop draft/).count()) !== 0) throw new Error('a stale copy was announced');
+    } finally {
+      held.resolve();
+      resetDraftGateway();
+    }
+  });
+
+  await scenario('draft: Terminal copies into the session message and opens it', 'route=terminal&live=tmux%3A8%3Aomp-deck%3Aomp-3c4d&title=Refactor%20tmux%20launcher', async (page) => {
+    resetDraftGateway();
+    try {
+      gw.editorDrafts.set(draftSession, { text: 'From the terminal\nsecond line', images: 2 });
+      await page.getByRole('button', { name: /Observe/ }).click();
+      await page.locator('button.option', { hasText: 'Type into the session' }).click();
+      const esc = page.locator('.keys button', { hasText: 'Esc' });
+      await page.waitForFunction(() => !(document.querySelector('.keys button') as HTMLButtonElement | null)?.disabled);
+      // Visible before any interrupt (on demand), but nothing is asked until the tap.
+      await page.locator('.keys button[aria-label="Copy desktop draft"]').waitFor();
+      if (gw.editorDraftAsks !== 0) throw new Error('asked without a tap');
+      await esc.click();
+      await page.locator('.draft-offer').getByText(/Interrupted\./).waitFor();
+      await page.screenshot({ path: join(OUT, 'draft-4-terminal-offer.png') });
+      await copyOffer(page).click();
+      await page.locator('.draft-note.warn').getByText(/2 images stay on the desktop/).waitFor();
+      await page.screenshot({ path: join(OUT, 'draft-5-terminal-copied.png') });
+      await page.getByRole('button', { name: 'Open message', exact: true }).click();
+      await page.locator('.composer').waitFor();
+      const value = await page.getByLabel('Message').inputValue();
+      if (value !== 'From the terminal\nsecond line') throw new Error(`composer after the terminal copy: ${JSON.stringify(value)}`);
+    } finally {
+      resetDraftGateway();
+    }
+  });
+
+  for (const [why, hash, enabled] of [
+    ['a desktop that does not list editor_draft', draftConversation, false],
+    ['an older desktop without slice 4', `${draftConversation}&gw=v1`, true],
+  ] as const) {
+    gw.editorDraft = enabled;
+    await scenario(`draft: ${why} shows no copy control`, hash, async (page) => {
+      await page.getByLabel('Message').waitFor();
+      await page.waitForTimeout(300);
+      if ((await page.locator('button[aria-label="Copy desktop draft"]').count()) !== 0) throw new Error('the copy control is shown');
+      // A same-document hash change would keep the loaded app: load the terminal route afresh.
+      await page.goto(smoke.url(`route=terminal&live=tmux%3A8%3Aomp-deck%3Aomp-3c4d&title=Refactor${hash.includes('gw=v1') ? '&gw=v1' : ''}`));
+      await page.reload();
+      await page.locator('.keys').waitFor();
+      if ((await page.locator('button[aria-label="Copy desktop draft"]').count()) !== 0) throw new Error('the terminal shows the copy control');
+      await page.screenshot({ path: join(OUT, `draft-6-hidden-${enabled ? 'v1' : 'no-feature'}.png`) });
+    });
+    resetDraftGateway();
+  }
+
+  for (const [button, proceed] of [['Keep draft', false], ['Clear and run', true]] as const) {
+    await scenario(`draft: the clear-draft confirmation ${button === 'Keep draft' ? 'keeps' : 'clears'} on an explicit choice`, draftConversation, async (page) => {
+      resetDraftGateway();
+      try {
+        gw.awaitingConfirm.set(draftSession, { request: 77, seq: 3, label: 'Compact', delivery: { state: 'awaiting_confirm', draft: 'Unsent line one\nline two' } });
+        gw.changed('live');
+        const card = page.locator('section.approval');
+        await card.waitFor();
+        const text = await card.innerText();
+        for (const part of ['CLEAR YOUR UNSENT MESSAGE?', 'including any attachments', 'Compact', 'Unsent line one']) {
+          if (!text.includes(part)) throw new Error(`confirmation lacks ${JSON.stringify(part)}: ${text}`);
+        }
+        if (/Approve|Deny/.test(text)) throw new Error('the generic approval wording is still shown');
+        await card.getByRole('button', { name: 'Clear and run', exact: true }).waitFor();
+        await page.screenshot({ path: join(OUT, 'draft-7-clear-confirmation.png') });
+        await card.getByRole('button', { name: button, exact: true }).click();
+        await card.waitFor({ state: 'detached' });
+        if (JSON.stringify(gw.confirmAnswers) !== JSON.stringify([{ request: 77, proceed }])) throw new Error(`answers: ${JSON.stringify(gw.confirmAnswers)}`);
+      } finally {
+        resetDraftGateway();
+      }
+    });
+  }
 
   await scenario('send a prompt and see the reply', 'route=sessions', async (page) => {
     await openSession(page, 'Refactor tmux launcher');

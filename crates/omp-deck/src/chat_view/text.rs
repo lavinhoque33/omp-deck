@@ -157,20 +157,34 @@ pub fn wrapping(n: &SNode, width: Option<f32>) -> TextWrapping {
 /// Appends `spans` (a TSP span array) to `job`.
 pub fn push_spans(job: &mut LayoutJob, ink: &Ink, base: &Base, spans: &[Value]) {
     for span in spans {
-        let (text, tokens) = match span {
-            Value::String(s) => (s.as_str(), ""),
+        let (text, tokens, fg) = match span {
+            Value::String(s) => (s.as_str(), "", None),
             Value::Object(o) => (
                 o.get("t").and_then(Value::as_str).unwrap_or_default(),
                 o.get("s").and_then(Value::as_str).unwrap_or_default(),
+                o.get("fg").and_then(Value::as_str).and_then(hex_color),
             ),
             _ => continue,
         };
-        let st = span_style(ink, tokens);
+        let mut st = span_style(ink, tokens);
+        if fg.is_some() {
+            st.color = fg;
+        }
         if st.hide || text.is_empty() {
             continue;
         }
         job.append(&clean(text), 0.0, base.format(&st));
     }
+}
+
+/// A span's explicit `fg` (`#rrggbb`, omp's per-attachment chip colours), if well formed.
+pub fn hex_color(s: &str) -> Option<Color32> {
+    let hex = s.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
 /// The text of `spans` without styling (for tooltips, copy, measuring).
@@ -242,6 +256,30 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_span_fg_overrides_its_tokens_and_a_malformed_one_is_ignored() {
+        assert_eq!(
+            hex_color("#ffb366"),
+            Some(Color32::from_rgb(0xff, 0xb3, 0x66))
+        );
+        assert_eq!(hex_color("ffb366"), None);
+        assert_eq!(hex_color("#ffb36"), None);
+        assert_eq!(hex_color("#gg0000"), None);
+        let ink = crate::chat_view::style::test_ink();
+        let base = Base::new(ink.prose(13.0), ink.text(), &ink);
+        let mut job = LayoutJob::default();
+        push_spans(
+            &mut job,
+            &ink,
+            &base,
+            &[json!({"t": "#1", "s": "accent strong", "fg": "#ffb366"})],
+        );
+        assert_eq!(
+            job.sections[0].format.color,
+            Color32::from_rgb(0xff, 0xb3, 0x66)
+        );
+    }
 
     #[test]
     fn private_use_glyphs_are_dropped_everywhere() {

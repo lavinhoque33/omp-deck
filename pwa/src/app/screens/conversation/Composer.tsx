@@ -9,6 +9,7 @@ import { ClientError, composerDraftKey } from '../../client.ts';
 import { upload } from '../../transfer.ts';
 import { UNOBSERVED_TEXT, describeDelivery, perform, succeeded } from '../../ui/format.ts';
 import { useCan, useClient, useClientState } from '../../ui/hooks.ts';
+import { DraftRecoveryBar, useEditorDraft } from '../../ui/draft.tsx';
 import { useS4 } from '../../ui/kit.tsx';
 import {
   type Attachment,
@@ -57,12 +58,16 @@ export function Composer({
   // Identity, not text equality, fences a send from clearing a draft edited while it was in flight.
   const draft = useClientState((state) => state.composerDrafts.get(draftKey));
   const text = draft?.text ?? '';
+  const recovery = useEditorDraft(live);
+  /** The phone interrupted this turn: omp may have restored the prompt into its desktop editor. */
+  const [interrupted, setInterrupted] = useState(false);
   const [sending, setSending] = useState(false);
   const [outcome, setOutcome] = useState<{ text: string; tone: 'ok' | 'warn' } | null>(null);
   const [attachments, dispatch] = useReducer(attachmentsReducer, []);
   const aborts = useRef(new Map<number, AbortController>());
   const nextId = useRef(1);
   const area = useRef<HTMLTextAreaElement>(null);
+  const liveIdentity = `${live.live.generation}:${live.live.key}`;
   const files = useRef<HTMLInputElement>(null);
   const camera = useRef<HTMLInputElement>(null);
 
@@ -71,6 +76,20 @@ export function Composer({
     setMode((current) => followMode(current, lastPhase.current, phase));
     lastPhase.current = phase;
   }, [phase]);
+
+  // An interrupt offer belongs to the session it was made for.
+  useEffect(() => setInterrupted(false), [liveIdentity]);
+
+  // The offer has done its job once a copy answered (the result note takes its place).
+  const copyNote = recovery.note;
+  useEffect(() => {
+    if (copyNote !== null) setInterrupted(false);
+  }, [copyNote]);
+
+  const interrupt = async () => {
+    const view = await perform(client, { op: 'interrupt', live: live.live }, 'Interrupt');
+    if (succeeded(view)) setInterrupted(true);
+  };
 
   // Cancel uploads still running when the composer goes away.
   useEffect(() => () => aborts.current.forEach((controller) => controller.abort()), []);
@@ -167,6 +186,7 @@ export function Composer({
     // Only what was submitted goes: text typed and files attached during the send survive.
     if (client.getState().composerDrafts.get(draftKey) === draft) client.setComposerDraft(live.live, '', epoch);
     dispatch({ type: 'remove_sent', uploads: submittedUploads });
+    setInterrupted(false);
     setOutcome(
       delivery?.state === 'awaiting_confirm'
         ? { text: 'omp holds the draft: confirm it above.', tone: 'warn' }
@@ -224,6 +244,7 @@ export function Composer({
           ))}
         </div>
       )}
+      <DraftRecoveryBar recovery={recovery} interrupted={interrupted} onDismissOffer={() => setInterrupted(false)} />
       <textarea
         ref={area}
         className="compose-text"
@@ -246,6 +267,18 @@ export function Composer({
             <button type="button" className="attach-btn" disabled={exited} onClick={() => camera.current?.click()} aria-label="Take a photo">
               ◉
             </button>
+            {recovery.offered && (
+              <button
+                type="button"
+                className="attach-btn"
+                disabled={!recovery.ready}
+                title={recovery.blocked ?? 'Copy the text omp holds unsent on the desktop into this message'}
+                onClick={recovery.copy}
+                aria-label="Copy desktop draft"
+              >
+                {recovery.copying ? <span className="busy" /> : '✎'}
+              </button>
+            )}
             <input
               ref={files}
               type="file"
@@ -274,7 +307,7 @@ export function Composer({
             type="button"
             className="button danger small-btn"
             disabled={!can({ op: 'interrupt', live: live.live })}
-            onClick={() => void perform(client, { op: 'interrupt', live: live.live }, 'Interrupt')}
+            onClick={() => void interrupt()}
             aria-label="Interrupt"
           >
             ■

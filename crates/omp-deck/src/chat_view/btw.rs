@@ -162,6 +162,17 @@ fn note(cx: &Cx, ui: &mut Ui, n: &SNode, active: bool) {
         10.0,
     );
     painter.add(render::gradient_h(&band, look.head.0, look.head.1));
+    // Since omp 19.5 the heading owns focus, not the whole note. Register it
+    // before the tools so a click on Copy/Fold never retargets the composer.
+    if let Some(h) = head_node
+        && let Some(act) = h.click()
+        && ui
+            .interact(head, id.with("head-click"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+    {
+        cx.click(h, act);
+    }
     let buttons_w = buttons_width(&acts);
     let left = Rect::from_min_max(
         pos2(head.left() + RAIL + 10.0, head.top()),

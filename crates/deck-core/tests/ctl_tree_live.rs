@@ -399,6 +399,32 @@ fn navigate_takes_a_prompt_and_its_images_without_clobbering_existing_text() {
     wait_for("omp's pasted image chip", TURN, || {
         live.peek().to_string().contains("#1").then_some(())
     });
+    let read_draft = || {
+        live.ctl(
+            CtlCommand::EditorDraft {
+                root: Some(live.session_file()),
+            },
+            TURN,
+        )
+    };
+    let copied = read_draft();
+    assert!(copied.ok, "{copied:?}");
+    assert_eq!(copied.value.as_ref().unwrap()["images"], 1);
+    assert!(
+        copied.value.unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .is_empty()
+    );
+    let refused = live.ctl(
+        CtlCommand::EditorDraft {
+            root: Some(live.proj.join("other.jsonl")),
+        },
+        TURN,
+    );
+    assert_eq!(refused.code.as_deref(), Some("root_mismatch"));
+    assert!(refused.value.is_none());
     let native_prompt = "attached prompt (literal [Image #9])";
     composer_pty_input(
         &live,
@@ -447,6 +473,9 @@ fn navigate_takes_a_prompt_and_its_images_without_clobbering_existing_text() {
         oversized.value.is_none(),
         "an oversized prompt must not be truncated for the phone"
     );
+    let refused = read_draft();
+    assert_eq!(refused.code.as_deref(), Some("too_large"));
+    assert!(refused.value.is_none());
     assert_eq!(
         live.ctl(CtlCommand::EditorState, TURN).editor_empty(),
         Some(false),

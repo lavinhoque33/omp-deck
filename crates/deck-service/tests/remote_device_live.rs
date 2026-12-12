@@ -39,61 +39,6 @@ use support::fake_model::{self as fm, FakeModel, Reply};
 use web_push_native::p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use web_push_native::{Auth, p256};
 
-/// A `side`×`side` 8-bit grayscale PNG (stored deflate blocks), a gradient.
-fn gradient_png(side: u32) -> Vec<u8> {
-    fn crc32(bytes: &[u8]) -> u32 {
-        let mut crc = !0u32;
-        for b in bytes {
-            crc ^= u32::from(*b);
-            for _ in 0..8 {
-                crc = if crc & 1 == 1 {
-                    (crc >> 1) ^ 0xEDB8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    }
-    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-        out.extend((data.len() as u32).to_be_bytes());
-        let start = out.len();
-        out.extend(kind);
-        out.extend(data);
-        let crc = crc32(&out[start..]);
-        out.extend(crc.to_be_bytes());
-    }
-    let mut raw = Vec::new();
-    for y in 0..side {
-        raw.push(0); // filter: none
-        raw.extend((0..side).map(|x| ((x + y) % 256) as u8));
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for byte in &raw {
-        a = (a + u32::from(*byte)) % 65521;
-        b = (b + a) % 65521;
-    }
-    let mut zlib = vec![0x78, 0x01];
-    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
-    for (i, block) in blocks.iter().enumerate() {
-        zlib.push(u8::from(i + 1 == blocks.len()));
-        let len = block.len() as u16;
-        zlib.extend(len.to_le_bytes());
-        zlib.extend((!len).to_le_bytes());
-        zlib.extend(*block);
-    }
-    zlib.extend(((b << 16) | a).to_be_bytes());
-    let mut ihdr = Vec::new();
-    ihdr.extend(side.to_be_bytes());
-    ihdr.extend(side.to_be_bytes());
-    ihdr.extend([8, 0, 0, 0, 0]); // 8-bit grayscale, deflate, no filter, no interlace
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    chunk(&mut out, b"IHDR", &ihdr);
-    chunk(&mut out, b"IDAT", &zlib);
-    chunk(&mut out, b"IEND", &[]);
-    out
-}
-
 /// omp passes an image through unchanged when each side is at least 200 px and it is well
 /// under its byte budget (`image-resize.ts`); smaller ones are re-encoded.
 const PNG_SIDE: u32 = 200;
@@ -118,7 +63,7 @@ const ASK_FORM: &str = concat!(
 
 /// Each prompt names its scenario with a marker; a turn's first request gets the scenario's
 /// tool call, every later request (after the tool result, a steer, a follow-up) a short text.
-fn script(notes: PathBuf) -> impl FnMut(&Value) -> Reply + Send + 'static {
+fn script(notes: PathBuf, gate: fm::Gate) -> impl FnMut(&Value) -> Reply + Send + 'static {
     move |req| {
         if !fm::has_tools(req) {
             // A side request (e.g. the session title).
@@ -143,6 +88,9 @@ fn script(notes: PathBuf) -> impl FnMut(&Value) -> Reply + Send + 'static {
                 &json!({ "path": notes.to_string_lossy() }),
                 STEER_STREAM,
             );
+        }
+        if user.contains("WITHDRAW-MARK") {
+            return Reply::text("should never arrive").hold_at_start(&gate);
         }
         if user.contains("FIRST-LONG-MARK") {
             return Reply::slow_text("first turn finished", FIRST_TURN);
@@ -532,7 +480,8 @@ fn interactive_paths_with_a_real_omp() {
     sb.seed_session("seed-device-live");
     let notes = sb.proj().join("notes.txt");
     std::fs::write(&notes, "steer target\n").expect("notes");
-    let model = FakeModel::start(script(notes));
+    let gate = fm::Gate::default();
+    let model = FakeModel::start(script(notes, gate.clone()));
     std::fs::write(sb.agent().join("models.yml"), model.models_yml()).expect("models.yml");
     let pushes = PushService::start();
     let relay = Relay::start(sb.root.join("relay"));
@@ -578,7 +527,11 @@ fn interactive_paths_with_a_real_omp() {
         &relay,
         &phone,
         "Phone",
-        &[api::FEATURE_S4, api::FEATURE_FORM],
+        &[
+            api::FEATURE_S4,
+            api::FEATURE_FORM,
+            api::FEATURE_EDITOR_DRAFT,
+        ],
     );
     let mut seq = a.welcome.next_seq;
 
@@ -636,7 +589,22 @@ fn interactive_paths_with_a_real_omp() {
 
     // -- (f) permissions: View-only refused Control, Control refused Manage --
     {
-        let mut v = Device::connect(&relay, &viewer, "Viewer", true);
+        let mut v = Device::connect_with(
+            &relay,
+            &viewer,
+            "Viewer",
+            &[api::FEATURE_S4, api::FEATURE_EDITOR_DRAFT],
+        );
+        not_allowed(
+            v.call(&mut [&mut a], None, Op::EditorDraft { live: live.clone() }),
+            api::Class::Control,
+        );
+        let mut stale = live.clone();
+        stale.generation += 1;
+        assert!(matches!(
+            a.call(&mut [&mut v], None, Op::EditorDraft { live: stale }),
+            ReplyResult::Err(ApiError::Stale { .. })
+        ));
         let ops = [
             Op::Compose {
                 live: live.clone(),
@@ -709,7 +677,7 @@ fn interactive_paths_with_a_real_omp() {
     w.idle(&mut a);
 
     // -- (c) compose with an image attachment --
-    let png = gradient_png(PNG_SIDE);
+    let png = fm::gradient_png(PNG_SIDE);
     let png_b64 = STANDARD.encode(&png);
     let upload = match a.call(
         &mut [],
@@ -739,7 +707,7 @@ fn interactive_paths_with_a_real_omp() {
         &mut w,
         &mut seq,
         "IMG-MARK what is in this picture",
-        vec![upload],
+        vec![upload.clone()],
         api::ComposeMode::Send,
     );
     eprintln!("(c) compose with attachment: {d:?}");
@@ -1170,6 +1138,85 @@ fn interactive_paths_with_a_real_omp() {
         panic!("a push while the device is visible: {p}");
     }
     eprintln!("(e) no push while visible");
+
+    // A Control device can deliberately copy the editor, never consume it. Before
+    // 19.5.1 Esc aborted normally; use an inserted draft to cover that editor too.
+    let omp = which(if cfg!(windows) { "omp.exe" } else { "omp" }).expect("running omp");
+    let withdraw = fm::omp_withdraws_unstarted_turns(&omp);
+    let read = Op::EditorDraft { live: live.clone() };
+    let text = "WITHDRAW-MARK question\n  second line";
+    let feed = Feed::Transcript {
+        session,
+        agent: None,
+        tail: 50,
+    };
+    let mut items = fresh_transcript(&mut a, &feed, "before withdrawal");
+    let prior = items.clone();
+    assert_eq!(
+        a.call(&mut [], None, Op::Presence { visible: false }),
+        ReplyResult::Ok(Resp::Unit {})
+    );
+    compose(
+        &mut a,
+        &mut w,
+        &mut seq,
+        text,
+        vec![upload],
+        if withdraw {
+            api::ComposeMode::Send
+        } else {
+            api::ComposeMode::Insert
+        },
+    );
+    if withdraw {
+        w.working(&mut a, "withdrawal working");
+        wait_for("model at first byte gate", STEP, || {
+            w.pump(&mut a, SLICE);
+            (gate.arrivals() > 0).then_some(())
+        });
+        assert!(matches!(
+            a.call(&mut [], None, read.clone()),
+            ReplyResult::Err(ApiError::Rejected {
+                reason: api::RejectedView::Busy {}
+            })
+        ));
+        transcript_until(&mut a, &feed, &mut items, "pending prompt", |items, _| {
+            turn_texts(items)
+                .last()
+                .is_some_and(|s| s.contains("WITHDRAW-MARK"))
+        });
+        w.pump(
+            &mut a,
+            deck_service::notifications::tracker::MIN_BUSY + Duration::from_millis(200),
+        );
+        done(journaled(&mut a, &mut w, &mut seq, Op::Interrupt { live }));
+        w.idle(&mut a);
+        gate.open();
+        transcript_until(
+            &mut a,
+            &feed,
+            &mut items,
+            "withdrawal restores the previous branch",
+            |items, reset| reset && items == prior,
+        );
+    }
+    for _ in 0..2 {
+        let response = a.call(&mut [], None, read.clone());
+        let ReplyResult::Ok(Resp::EditorDraft {
+            text: copied,
+            images,
+        }) = response
+        else {
+            panic!("could not read the idle editor: {response:?}");
+        };
+        assert_eq!(images, 1);
+        assert_eq!(copied.trim(), text);
+    }
+    w.pump(&mut a, Duration::from_secs(2));
+    assert!(
+        pushes.got.try_recv().is_err(),
+        "an interrupted turn must not push Finished"
+    );
 }
 
 fn transcript_until(

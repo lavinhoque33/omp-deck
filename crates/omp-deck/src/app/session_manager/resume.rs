@@ -369,8 +369,10 @@ impl App {
                 self.confirm = Some((
                     Confirm {
                         title: "Stop the running turn?".to_owned(),
-                        body: "omp is working in this tab. Resuming another session stops the \
-                               current turn first."
+                        body: "Resuming another session stops the current turn.\n\n\
+                               Before the first output, omp may put your prompt, images and queued \
+                               messages back in the composer. You’ll be asked separately before \
+                               clearing a draft. Keeping it cancels the resume."
                             .to_owned(),
                         confirm_label: "Stop and resume".to_owned(),
                         danger: false,
@@ -380,6 +382,17 @@ impl App {
             }
             Some(ResumeNext::Failed(e)) => self.sessions.view.resume.error = Some(e),
         }
+    }
+
+    /// Whether a draft question in tab `uid` comes from a forced resume into it: the stop it
+    /// started may have put the withdrawn prompt back into the composer.
+    pub(in crate::app) fn forced_resume_into(&self, uid: u64) -> bool {
+        self.sessions.view.resume.flow.forcing()
+            && self
+                .sessions
+                .resume_dest
+                .as_ref()
+                .is_some_and(|d| d.tab == uid)
     }
 
     /// The busy question was answered.

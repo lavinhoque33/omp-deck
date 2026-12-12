@@ -362,6 +362,10 @@ impl Engine {
                 command: deck_core::ctl::CtlCommand::ParkIdle { .. },
                 ..
             } => refused("only the gateway can park a detached session"),
+            Mutation::Ctl {
+                command: deck_core::ctl::CtlCommand::EditorDraft { .. },
+                ..
+            } => refused("editor drafts cannot be journaled"),
             Mutation::Ctl { target, .. } => match managed(target) {
                 Some(m) if m.ctl_key.is_none() => refused("this session runs without live control"),
                 _ => None,

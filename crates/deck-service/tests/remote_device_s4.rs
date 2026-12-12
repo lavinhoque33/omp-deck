@@ -115,6 +115,16 @@ fn slice4_device_ops_through_the_relay() {
 
     // -- a device without `s4`: slice-4 ops and feeds are `unsupported` --
     let mut old = Device::connect(&relay, &plain, "Plain", false);
+    let draft = Op::EditorDraft {
+        live: api::LiveRef {
+            key: "not-a-session".into(),
+            generation: 1,
+        },
+    };
+    assert_eq!(
+        old.call(&mut [], None, draft),
+        ReplyResult::Err(ApiError::Unsupported {})
+    );
     let r = old.call(&mut [], None, Op::Browse { dir: None });
     assert!(
         matches!(r, ReplyResult::Err(ApiError::Unsupported {})),
@@ -144,6 +154,7 @@ fn slice4_device_ops_through_the_relay() {
             api::FEATURE_FORM_CARDS.to_owned(),
             api::FEATURE_UPDATES_V2.to_owned(),
             api::FEATURE_BOOKMARKS.to_owned(),
+            api::FEATURE_EDITOR_DRAFT.to_owned(),
         ]
     );
     assert!(!a.welcome.push_key.is_empty(), "no push key in the welcome");

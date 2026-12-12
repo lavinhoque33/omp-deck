@@ -87,12 +87,9 @@ fn head(cx: &Cx, ui: &mut Ui, n: &SNode) {
 }
 
 /// The questions. omp marks them `drop` while the composer holds a draft whose sending skips
-/// them: they fade behind its warning.
+/// them: they fade behind its warning (`render::node` fades every `drop` node).
 fn body(cx: &Cx, ui: &mut Ui, n: &SNode) {
     ui.scope(|ui| {
-        if n.str("mark") == Some("drop") {
-            ui.multiply_opacity(0.45);
-        }
         ui.spacing_mut().item_spacing.y = 10.0;
         render::children(cx, ui, n);
     });

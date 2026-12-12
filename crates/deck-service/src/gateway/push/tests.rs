@@ -449,6 +449,7 @@ fn one_finished_turn(c: &mut NotificationCenter, key: &SessionTarget) -> Vec<Eff
         project: "proj",
         visible: false,
         omp_title: true,
+        idle_prompt: false,
     };
     let t0 = Instant::now();
     c.tick(t0, &[obs(TabStatus::Busy)], false, &cfg);

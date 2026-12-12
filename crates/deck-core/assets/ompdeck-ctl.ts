@@ -31,6 +31,7 @@ interface ToolClient {
 // Private composer surface used by omp 19's own navigate and clear-editor handlers.
 type DraftComposer = {
   pendingImages: unknown[];
+  richText(): readonly unknown[];
   clearDraft(options: { recall: boolean }): void;
   setDraft(text: string, images?: unknown[]): void;
 };
@@ -39,6 +40,28 @@ type ComposerController = { ctx?: { session?: object; composer?: DraftComposer }
 const MAX_MOVED_TEXT = 64 * 1024;
 // ctl connections share one interactive composer and may dispatch concurrently.
 let navigationInFlight = false;
+
+// The standalone omp binary doesn't export atoms/format. Follow richTextToPlainCopy,
+// never expandedText(): a secret is a reference, not its value, and a paste can
+// itself contain atoms. Refuse unknown chips instead of returning a partial draft.
+function draftText(part: any): string {
+  if (typeof part === "string") return part;
+  if (Array.isArray(part)) {
+    let text = "";
+    for (const child of part) text += draftText(child);
+    return text;
+  }
+  switch (part.type) {
+    case "md": return part.data;
+    case "paste": return draftText(part.content);
+    case "secret": return part.ephemeral || !part.id ? "" : `@s:${part.id}`;
+    case "image": case "video": return "";
+    case "skill": return `/skill:${part.name}`;
+    case "model": return part.selector ? `^${part.selector}` : "";
+    case "mention": return part.url;
+    default: throw new Error("unknown editor chip");
+  }
+}
 
 function withoutAttachmentMarkers(text: string, images: number): string {
   if (images === 0) return text;
@@ -1293,7 +1316,21 @@ export default async function ompdeckCtl(api: any) {
 
       async function handle(cmd: any): Promise<any> {
         if (cmd.t === "list") return { ok: true, snapshot: snapshot() };
-        // Whether omp's own editor buffer is empty: the grid cannot tell a ghost prediction over an empty buffer from a draft with the cursor at its start.
+        if (cmd.t === "editor_draft") {
+          if (cmd.root !== rootFile()) return { ok: false, code: "root_mismatch" };
+          if (mainIdle() !== true || navigationInFlight || pendingUi.size) return { ok: false, code: "busy" };
+          const session = mainSession();
+          const composer: DraftComposer | undefined = G.__ompdeckComposers?.get(session);
+          if (!composer || typeof composer.richText !== "function" || !Array.isArray(composer.pendingImages)) {
+            return { ok: false, error: "editor unavailable" };
+          }
+          const plain = draftText(composer.richText());
+          const mask = session.obfuscator;
+          const text = mask?.obfuscates() ? mask.obfuscate(plain) : plain;
+          if (Buffer.byteLength(text) > MAX_MOVED_TEXT) return { ok: false, code: "too_large" };
+          return { ok: true, value: { text, images: composer.pendingImages.length } };
+        }
+        // The grid cannot tell a ghost prediction over an empty buffer from a draft with the cursor at its start.
         if (cmd.t === "editor_state") {
           if (typeof mainCtx.ui?.getEditorText !== "function") return { ok: false, error: "editor unavailable" };
           return { ok: true, value: { empty: mainCtx.ui.getEditorText() === "" } };
