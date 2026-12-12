@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use deck_core::agents::{AgentStatus, AgentSummary, AgentsSnapshot};
+use deck_core::agents::{AgentRow, AgentStatus, AgentSummary, AgentsSnapshot};
 use deck_core::ctl::{LiveAgent, LiveSnapshot, LiveStatus};
 
 use crate::sidebar::format_age;
@@ -364,19 +364,57 @@ pub struct CardView {
     pub live: Option<LiveStatus>,
 }
 
-/// What a search token is matched against, per agent.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Hay {
-    /// Lowercase `id agent model gist task`.
-    pub text: String,
-    /// Lowercase `id agent`: omp's hub filters fuzzily over id and name.
-    pub name: String,
-}
-
 /// `needle`'s characters appear in `hay` in order (not necessarily adjacent): omp's fuzzy filter.
 pub fn fuzzy(needle: &str, hay: &str) -> bool {
     let mut it = hay.chars();
     needle.chars().all(|c| it.any(|h| h == c))
+}
+
+/// Search a lowercased token without retaining a second assignment. Skip straight to
+/// candidate starts in ASCII; use Unicode lowercasing for mixed-script text and the
+/// standard library's substring search for long pastes (avoid quadratic comparisons).
+fn contains_lower(hay: &str, needle: &str) -> bool {
+    if needle.len() > 64 || !hay.is_ascii() {
+        return hay.to_lowercase().contains(needle);
+    }
+    let Some(&first) = needle.as_bytes().first() else {
+        return true;
+    };
+    let Some(last) = hay.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let bytes = hay.as_bytes();
+    memchr::memchr2_iter(first, first.to_ascii_uppercase(), &bytes[..=last])
+        .any(|i| bytes[i..i + needle.len()].eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Whether one search token (lowercase, no whitespace) hits agent `a`: a substring of its id,
+/// agent name, model, gist or full task, case-insensitively, or with `fuzzy_name` its characters
+/// in order through `id agent` (omp's hub filters fuzzily over id and name).
+///
+/// Nothing is cached per agent: a token holds no whitespace, so it can only match inside one
+/// field, and lowercasing field by field equals lowercasing them joined by whitespace (Unicode's
+/// context-dependent final sigma never looks across whitespace). The full task is scanned last.
+pub fn agent_hit(a: &AgentRow, token: &str, fuzzy_name: bool) -> bool {
+    let agent = a.agent.as_deref().unwrap_or("");
+    contains_lower(&a.id, token)
+        || contains_lower(agent, token)
+        || a.model.as_deref().is_some_and(|m| contains_lower(m, token))
+        || contains_lower(&a.task_gist, token)
+        || (fuzzy_name && name_fuzzy(&a.id, agent, token))
+        || contains_lower(&a.task, token)
+}
+
+/// [`fuzzy`] over lowercase `id agent`; ASCII names are lowercased on the fly.
+fn name_fuzzy(id: &str, agent: &str, needle: &str) -> bool {
+    if id.is_ascii() && agent.is_ascii() {
+        let mut it = id
+            .bytes()
+            .chain(agent.bytes())
+            .map(|b| char::from(b.to_ascii_lowercase()));
+        return needle.chars().all(|c| it.any(|h| h == c));
+    }
+    fuzzy(needle, &format!("{id} {agent}").to_lowercase())
 }
 
 /// The context bar of `a`: its tokens against the window of its model (`windows`: `provider/id`
@@ -494,8 +532,6 @@ pub struct AgentsView {
     /// Bumps on every refresh (snapshot, age or running duration).
     pub tick: u64,
     pub cards: Vec<CardView>,
-    /// What the search box matches, per agent.
-    pub search: Vec<Hay>,
     /// Context window (tokens) per `provider/id`, from omp's model catalogue; refreshed by
     /// [`AgentsView::set_windows`].
     windows: HashMap<String, u64>,
@@ -577,7 +613,7 @@ impl AgentsView {
             };
             self.version += 1;
             self.windows_dirty = false;
-            self.rebuild_all(now, base_same);
+            self.rebuild_all(now);
         }
         if let Some(s) = &self.snap {
             let ages = rebuilt || self.age_bucket != Some(age_bucket);
@@ -599,11 +635,9 @@ impl AgentsView {
         true
     }
 
-    /// `keep_search`: the file-inferred snapshot is unchanged, so the search haystacks still hold.
-    fn rebuild_all(&mut self, now: SystemTime, keep_search: bool) {
+    fn rebuild_all(&mut self, now: SystemTime) {
         let Some(snap) = self.snap.clone() else {
             self.cards.clear();
-            self.search.clear();
             self.metas.clear();
             self.counts = Counts::default();
             self.totals.clear();
@@ -649,23 +683,6 @@ impl AgentsView {
             })
             .collect();
         self.metas = agents.iter().map(crate::chat_view::AgentMeta::of).collect();
-        if !(keep_search && self.search.len() == agents.len()) {
-            self.search = agents
-                .iter()
-                .map(|a| Hay {
-                    text: format!(
-                        "{} {} {} {}\n{}",
-                        a.id,
-                        a.agent.as_deref().unwrap_or(""),
-                        a.model.as_deref().unwrap_or(""),
-                        a.task_gist,
-                        a.task
-                    )
-                    .to_lowercase(),
-                    name: format!("{} {}", a.id, a.agent.as_deref().unwrap_or("")).to_lowercase(),
-                })
-                .collect();
-        }
         self.counts = Counts::of(agents, |i| {
             self.cards
                 .get(i)
@@ -1060,19 +1077,52 @@ mod tests {
     }
 
     #[test]
-    fn search_text_has_model_and_full_task_text() {
+    fn search_hits_model_and_full_task_text() {
         let mut a = agent("X", None, AgentStatus::Done, 1);
-        Arc::make_mut(&mut a).task = Arc::from("Refactor the Frobnicator module");
-        let snap = Arc::new(AgentsSnapshot {
-            agents: Arc::new(vec![a]),
-            ..AgentsSnapshot::default()
-        });
-        let mut v = AgentsView::default();
-        v.update(Some(&snap), None, SystemTime::UNIX_EPOCH);
-        assert_eq!(v.search.len(), 1);
-        assert!(v.search[0].text.contains("frobnicator"));
-        assert!(v.search[0].text.contains("sonnet"));
-        assert!(v.search[0].text.starts_with("x "), "id first");
+        let filler = "lorem ipsum ".repeat(5000);
+        Arc::make_mut(&mut a).task = Arc::from(format!("{filler}Refactor the Frobnicator module"));
+        assert!(agent_hit(&a, "frobnicator", false), "deep in the full task");
+        assert!(agent_hit(&a, "sonnet", false), "model");
+        assert!(agent_hit(&a, "x", false), "id");
+        assert!(agent_hit(&a, "do", false), "gist");
+        assert!(!agent_hit(&a, "frobnicators", false));
+        assert!(!agent_hit(&a, "modulex", false));
+    }
+
+    #[test]
+    fn unicode_task_text_matches_like_lowercasing_the_whole_text() {
+        let mut a = agent("X", None, AgentStatus::Done, 1);
+        Arc::make_mut(&mut a).task = Arc::from("Πήγαινε στην ΟΔΟΣ Straße, \u{212A}elvin ÉCOLE");
+        // Tokens as the dashboard's search box makes them.
+        let hit = |q: &str| {
+            q.split_whitespace()
+                .map(str::to_lowercase)
+                .all(|t| agent_hit(&a, &t, false))
+        };
+        assert!(hit("ΟΔΟΣ"), "final sigma, upper-case query");
+        assert!(hit("οδος"), "final sigma, lower-case query");
+        assert!(hit("straße"));
+        assert!(hit("kelvin"), "Kelvin sign lowercases to ASCII k");
+        assert!(hit("école"));
+        assert!(hit("πήγαινε στην"), "every token");
+        assert!(!hit("strasse"), "no case folding beyond lowercase");
+        assert!(!hit("οδοσ"), "a word-final sigma stays final");
+        // ASCII text never matches a non-ASCII token.
+        let mut b = agent("Y", None, AgentStatus::Done, 1);
+        Arc::make_mut(&mut b).task = Arc::from("plain ascii text");
+        assert!(!agent_hit(&b, "ascìi", false));
+    }
+
+    #[test]
+    fn fuzzy_name_spans_id_and_agent_including_non_ascii() {
+        let a = agent("Scout-3", None, AgentStatus::Done, 1);
+        assert!(agent_hit(&a, "sc3", true));
+        assert!(agent_hit(&a, "stk", true), "id into agent name");
+        assert!(!agent_hit(&a, "sc3", false), "fuzzy only when asked");
+        let mut b = agent("Ärger", None, AgentStatus::Done, 1);
+        Arc::make_mut(&mut b).agent = Some("Ölsucher".to_owned());
+        assert!(agent_hit(&b, "ärö", true));
+        assert!(!agent_hit(&b, "öä", true));
     }
 
     fn live_agent(id: &str, status: LiveStatus, activity: Option<&str>) -> LiveAgent {

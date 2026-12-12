@@ -38,15 +38,15 @@ pub(crate) struct Chunk {
     pub more: bool,
 }
 
-/// Follows an append-only file: file identity + offset + the unterminated last line.
+/// Follows an append-only file. An unterminated line costs two offsets, not its contents:
+/// a stalled writer can leave megabytes of tool output per subagent indefinitely.
 pub(crate) struct LineTail {
     path: PathBuf,
     id: Option<FileId>,
-    /// Bytes consumed from the file (including those still held in `pending`).
+    /// End of the bytes already checked for newlines.
     offset: u64,
-    pending: Vec<u8>,
-    /// Start of an over-long line: drop bytes up to the next newline.
-    skipping: Option<u64>,
+    /// First byte after the last newline, or `offset` if there is no partial line.
+    line_start: u64,
     /// A replacement was observed but has not been reported to the consumer yet.
     reset_pending: bool,
 }
@@ -57,8 +57,7 @@ impl LineTail {
             path,
             id: None,
             offset: 0,
-            pending: Vec::new(),
-            skipping: None,
+            line_start: 0,
             reset_pending: false,
         }
     }
@@ -73,7 +72,7 @@ impl LineTail {
     }
 
     pub(super) fn heap_weight(&self) -> usize {
-        allocation_weight(self.path.capacity()) + allocation_weight(self.pending.capacity())
+        allocation_weight(self.path.capacity())
     }
 
     /// Positions a fresh tail at `max(0, len − window)`, skipping the first partial line so
@@ -98,7 +97,7 @@ impl LineTail {
         let mut one = [0u8; 1];
         if file.read_exact(&mut one).is_err() || one[0] == b'\n' {
             self.id = Some(id);
-            self.offset = len - window;
+            self.rewind(len - window);
             return Ok(());
         }
         let mut pos = len - window;
@@ -115,7 +114,7 @@ impl LineTail {
             pos += n as u64;
         }
         self.id = Some(id);
-        self.offset = pos;
+        self.rewind(pos);
         Ok(())
     }
 
@@ -128,8 +127,7 @@ impl LineTail {
     /// Replay a line and any later bytes from a chunk the consumer could not finish.
     pub(super) fn rewind(&mut self, offset: u64) {
         self.offset = offset;
-        self.pending.clear();
-        self.skipping = None;
+        self.line_start = offset;
     }
 
     /// Poll a file already open for reading; the transcript reader also seeks to entry spans.
@@ -142,9 +140,7 @@ impl LineTail {
             // grows past the old offset before a failed read can be retried.
             self.reset_pending |= self.id.is_some() || self.offset > 0;
             self.id = Some(id);
-            self.offset = 0;
-            self.pending = Vec::new();
-            self.skipping = None;
+            self.rewind(0);
         }
         if len <= self.offset {
             return Ok(Chunk {
@@ -157,55 +153,44 @@ impl LineTail {
         }
         let want = (len - self.offset).min(MAX_READ);
         file.seek(SeekFrom::Start(self.offset))?;
-        let mut fresh = Vec::new();
-        file.take(want).read_to_end(&mut fresh)?;
-        let reset = std::mem::take(&mut self.reset_pending);
-        self.offset += fresh.len() as u64;
-        let more = self.offset < len;
+        let mut data = Vec::with_capacity(want as usize);
+        file.take(want).read_to_end(&mut data)?;
+        let end = self.offset + data.len() as u64;
+        let mut offset = self.line_start;
         let mut skipped = None;
-        if let Some(start) = self.skipping {
-            match memchr(b'\n', &fresh) {
-                Some(i) => {
-                    let end = self.offset - fresh.len() as u64 + i as u64 + 1;
-                    skipped = Some(start..end);
-                    fresh.drain(..=i);
-                    self.skipping = None;
+        if let Some(last) = memchr::memrchr(b'\n', &data) {
+            data.truncate(last + 1);
+            let prefix = self.offset - offset;
+            if prefix > MAX_LINE as u64 {
+                // Descendants can still use the skipped entry's header via a span read.
+                let first = memchr(b'\n', &data).expect("last newline found");
+                let next = self.offset + first as u64 + 1;
+                skipped = Some(offset..next);
+                data.drain(..=first);
+                offset = next;
+            } else if prefix != 0 {
+                // Read a split record's prefix just once, when the newline arrives. Commit
+                // neither cursor until this succeeds (a concurrent truncate can return EOF).
+                file.seek(SeekFrom::Start(offset))?;
+                let mut joined = Vec::with_capacity(prefix as usize + data.len());
+                file.take(prefix).read_to_end(&mut joined)?;
+                if joined.len() as u64 != prefix {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                None => {
-                    return Ok(Chunk {
-                        reset,
-                        data: Vec::new(),
-                        offset: self.offset,
-                        skipped: None,
-                        more,
-                    });
-                }
+                joined.extend_from_slice(&data);
+                data = joined;
             }
+            self.line_start = self.offset + last as u64 + 1;
+        } else {
+            data = Vec::new();
         }
-        self.pending.extend_from_slice(&fresh);
-        let data = match memchr::memrchr(b'\n', &self.pending) {
-            Some(last) => {
-                let rest = self.pending.split_off(last + 1);
-                std::mem::replace(&mut self.pending, rest)
-            }
-            None => Vec::new(),
-        };
-        let offset = self.offset - self.pending.len() as u64 - data.len() as u64;
-        if self.pending.len() > MAX_LINE {
-            log::debug!(
-                "agents: dropping over-long line in {} ({} bytes)",
-                self.path.display(),
-                self.pending.len()
-            );
-            self.skipping = Some(self.offset - self.pending.len() as u64);
-            self.pending = Vec::new();
-        }
+        self.offset = end;
         Ok(Chunk {
-            reset,
+            reset: std::mem::take(&mut self.reset_pending),
             data,
             offset,
             skipped,
-            more,
+            more: end < len,
         })
     }
 }
@@ -314,6 +299,8 @@ pub(crate) fn cap_bytes(mut s: String, max: usize) -> (String, bool) {
         cut -= 1;
     }
     s.truncate(cut);
+    // Truncating alone leaves the entire source allocation in long-lived transcript rows.
+    s.shrink_to_fit();
     (s, true)
 }
 

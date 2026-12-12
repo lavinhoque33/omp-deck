@@ -6,10 +6,11 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use deck_core::agents::AgentSummary;
 use deck_core::fleet::FleetSession;
 use deck_core::sessions::abbreviate_home;
 
-use crate::agent_model::{Hay, fuzzy, short_model};
+use crate::agent_model::{agent_hit, short_model};
 use crate::sidebar::format_age;
 use deck_service::status::TabStatus;
 use deck_service::statusfmt::{
@@ -345,16 +346,14 @@ const FUZZY_MIN: usize = 3;
 
 /// A token hits the title, the project (path or branch), the session id as a prefix, or any
 /// subagent: its `id agent model gist task` text, or (from [`FUZZY_MIN`] characters) fuzzily its
-/// `id agent`.
-pub fn matches(card: &Card, agent_hay: &[Hay], q: &Query, filter: StatusFilter) -> bool {
+/// `id agent`. No precomputed copy of the assignments is kept for search.
+pub fn matches(card: &Card, agents: &[AgentSummary], q: &Query, filter: StatusFilter) -> bool {
     filter.admits(card.status)
         && q.0.iter().all(|t| {
-            card.hay.contains(t.as_str())
-                || card.id_lc.starts_with(t.as_str())
-                || agent_hay.iter().any(|h| {
-                    h.text.contains(t.as_str())
-                        || (t.chars().count() >= FUZZY_MIN && fuzzy(t, &h.name))
-                })
+            card.hay.contains(t.as_str()) || card.id_lc.starts_with(t.as_str()) || {
+                let fuzzy_name = t.chars().count() >= FUZZY_MIN;
+                agents.iter().any(|a| agent_hit(a, t, fuzzy_name))
+            }
         })
 }
 
@@ -364,10 +363,10 @@ pub fn visible<'a>(
     cards: &[Card],
     q: &Query,
     filter: StatusFilter,
-    agent_hay: impl Fn(&Card) -> &'a [Hay],
+    agents: impl Fn(&Card) -> &'a [AgentSummary],
 ) -> Vec<usize> {
     let mut out: Vec<usize> = (0..cards.len())
-        .filter(|&i| matches(&cards[i], agent_hay(&cards[i]), q, filter))
+        .filter(|&i| matches(&cards[i], agents(&cards[i]), q, filter))
         .collect();
     out.sort_by(|&a, &b| {
         let (a, b) = (&cards[a], &cards[b]);
@@ -630,18 +629,40 @@ mod tests {
     #[test]
     fn search_hits_title_project_id_prefix_and_subagents() {
         let c = card(7, "Fix Login Bug", Status::Idle, Some(1));
-        let none: &[Hay] = &[];
-        let hit = |q: &str, hay: &[Hay]| matches(&c, hay, &Query::new(q), StatusFilter::All);
+        let none: &[AgentSummary] = &[];
+        let hit =
+            |q: &str, hay: &[AgentSummary]| matches(&c, hay, &Query::new(q), StatusFilter::All);
         assert!(hit("", none));
         assert!(hit("login", none), "title, case-insensitive");
         assert!(hit("work/proj", none), "project");
         assert!(hit("ABCD7", none), "id prefix");
         assert!(!hit("bcd7", none), "id matches as a prefix only");
         assert!(!hit("refactor", none));
-        let hay = vec![Hay {
-            text: "scout-3 explore the parser\ndetails".to_owned(),
-            name: "scout-3 task".to_owned(),
-        }];
+        let hay = vec![std::sync::Arc::new(deck_core::agents::AgentRow {
+            id: "scout-3".to_owned(),
+            parent_id: None,
+            depth: 0,
+            path: PathBuf::from("/s/scout-3.jsonl"),
+            advisor: false,
+            agent: Some("task".to_owned()),
+            model: None,
+            model_role: None,
+            thinking: None,
+            task_gist: "explore the parser".to_owned(),
+            task: std::sync::Arc::from("details"),
+            status: deck_core::agents::AgentStatus::Done,
+            error: None,
+            current: None,
+            created: None,
+            last_activity: None,
+            duration: None,
+            requests: 0,
+            tool_calls: 0,
+            tokens: 0,
+            cost: 0.0,
+            context_tokens: None,
+            output_path: None,
+        })];
         assert!(hit("parser", &hay), "subagent task");
         assert!(hit("scout-3", &hay), "subagent id");
         assert!(hit("sc3", &hay), "fuzzy over id and name");

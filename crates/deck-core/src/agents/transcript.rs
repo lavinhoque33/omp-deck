@@ -162,9 +162,9 @@ fn structured_args(mut args: Value) -> Option<Value> {
     fn cut(v: &mut Value) {
         match v {
             Value::String(s) if s.len() > MAX_ARG_LEAF => {
-                let (mut c, _) = cap_bytes(std::mem::take(s), MAX_ARG_LEAF);
-                c.push('…');
-                *s = c;
+                s.truncate(s.floor_char_boundary(MAX_ARG_LEAF));
+                s.push('…');
+                s.shrink_to_fit();
             }
             Value::Array(a) => a.iter_mut().for_each(cut),
             Value::Object(o) => o.values_mut().for_each(cut),

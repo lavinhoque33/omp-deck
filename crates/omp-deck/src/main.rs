@@ -156,6 +156,7 @@ fn report_fatal(err: &anyhow::Error) {
 }
 
 fn main() -> anyhow::Result<()> {
+    deck_host::configure_allocator();
     // `omp-deck --gateway <command>`: the gateway command line, used when no `omp-deck-gateway`
     // sits next to this executable. First, before logging and any thread: the gateway sets up
     // its own log and its `serve` forks.

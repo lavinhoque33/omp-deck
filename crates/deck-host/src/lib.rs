@@ -40,3 +40,21 @@ pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Environment override for [`daemon_exe`].
 pub const HOST_EXE_ENV: &str = "OMP_DECK_HOST_EXE";
+
+/// Call at process startup, before creating workers. After a large free, glibc's adaptive
+/// mmap threshold can rise to tens of MiB. Then transient transcript and IPC buffers stay
+/// in thread arenas long after their sessions are closed. Keep large buffers independently
+/// releasable without changing the environment of omp or any of its subprocesses.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none()
+        && !std::env::var_os("GLIBC_TUNABLES").is_some_and(|v| {
+            v.as_encoded_bytes()
+                .split(|&b| b == b':')
+                .any(|s| s.starts_with(b"glibc.malloc.mmap_threshold="))
+        })
+    {
+        // SAFETY: glibc mallopt takes only integers; all callers are still single-threaded.
+        unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 512 * 1024) };
+    }
+}

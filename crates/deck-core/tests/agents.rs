@@ -299,6 +299,31 @@ fn incremental_tail_waits_for_partial_lines_and_survives_inode_replace() {
 }
 
 #[test]
+fn split_assistant_message_counts_only_top_level_tool_calls_once() {
+    let (d, session) = store();
+    let path = d.path().join("sess/Streaming.jsonl");
+    fs::write(&path, br#"{"type":"session_init","task":"Count tools"}
+{"type":"message","message":{"role":"assistant","content":"a plain answer","stopReason":"stop"}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","arguments":{"nested":{"type":"toolCall"},"data":""#).unwrap();
+    let mut scanner = AgentsScanner::new(session);
+    for _ in 0..3 {
+        append(&path, &vec![b'x'; 128 * 1024]);
+        let snap = scanner.scan(true);
+        let row = find(&snap, "Streaming");
+        assert_eq!((row.requests, row.tool_calls), (1, 0));
+    }
+    append(&path, br#""}},{"type":"text","text":"toolCall"},{"type":"toolCall"}],"usage":{"totalTokens":42},"stopReason":"toolUse"}}
+{"type":"message","message":{"role":"toolResult","toolName":"yield","content":[{"type":"text","text":"finished"}],"details":{"status":"success"}}}
+"#);
+    for _ in 0..2 {
+        let snap = scanner.scan(true);
+        let row = find(&snap, "Streaming");
+        assert_eq!((row.requests, row.tool_calls, row.tokens), (2, 2, 42));
+        assert_eq!(row.status, AgentStatus::Done);
+    }
+}
+
+#[test]
 fn unchanged_rows_survive_sidecar_and_lineage_changes() {
     let (d, session) = store();
     let dir = d.path().join("sess");

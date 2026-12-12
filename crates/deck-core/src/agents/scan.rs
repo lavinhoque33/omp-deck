@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
 
 use super::tail::{
     self, LineTail, allocation_weight, cap_bytes, line_timestamp, line_type, one_line, simple_str,
@@ -151,15 +152,13 @@ struct SessionInit {
 }
 
 #[derive(Deserialize)]
-struct MessageEntry<'a> {
-    #[serde(borrow)]
-    message: Message<'a>,
+struct MessageEntry<C> {
+    message: Message<C>,
 }
 
 #[derive(Deserialize)]
-struct Message<'a> {
-    #[serde(borrow, default)]
-    content: Option<ContentLite<'a>>,
+struct Message<C> {
+    content: Option<C>,
     provider: Option<String>,
     model: Option<String>,
     usage: Option<Usage>,
@@ -172,19 +171,58 @@ struct Message<'a> {
     details: Option<Details>,
 }
 
-/// Only the blocks' `type` (tool-call counting) or a plain/part text (first-user fallback).
+/// Only the first user message needs text (for transcripts without a task in session_init).
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum ContentLite<'a> {
-    Parts(#[serde(borrow)] Vec<PartLite<'a>>),
+enum ContentLite {
+    Parts(Vec<PartLite>),
     Text(String),
 }
 
 #[derive(Deserialize)]
-struct PartLite<'a> {
-    #[serde(rename = "type", borrow)]
-    kind: Option<Cow<'a, str>>,
+struct PartLite {
+    #[serde(rename = "type")]
+    kind: Option<String>,
     text: Option<String>,
+}
+
+/// Counting tools must not materialize the answer, thinking, images or tool arguments.
+/// In particular, an untagged enum buffers the entire value before trying each variant.
+struct ToolCalls(u32);
+
+impl<'de> Deserialize<'de> for ToolCalls {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Count;
+
+        impl<'de> Visitor<'de> for Count {
+            type Value = ToolCalls;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("message text or content blocks")
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<ToolCalls, E> {
+                Ok(ToolCalls(0))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut parts: A) -> Result<ToolCalls, A::Error> {
+                #[derive(Deserialize)]
+                struct Part<'a> {
+                    #[serde(rename = "type", borrow)]
+                    kind: Option<Cow<'a, str>>,
+                }
+
+                let mut calls = 0;
+                while let Some(part) = parts.next_element::<Part>()? {
+                    if part.kind.as_deref() == Some("toolCall") {
+                        calls += 1;
+                    }
+                }
+                Ok(ToolCalls(calls))
+            }
+        }
+        d.deserialize_any(Count)
+    }
 }
 
 #[derive(Deserialize)]
@@ -396,7 +434,7 @@ impl Facts {
                     self.exit = None;
                 }
                 if self.task.is_empty()
-                    && let Some(entry) = parse::<MessageEntry>(line, "user")
+                    && let Some(entry) = parse::<MessageEntry<ContentLite>>(line, "user")
                 {
                     self.set_task(content_text(entry.message.content));
                 }
@@ -405,17 +443,13 @@ impl Facts {
     }
 
     fn apply_assistant(&mut self, line: &[u8]) {
-        let Some(entry) = parse::<MessageEntry>(line, "assistant") else {
+        let Some(entry) = parse::<MessageEntry<ToolCalls>>(line, "assistant") else {
             return;
         };
         let m = entry.message;
         self.requests += 1;
-        if let Some(ContentLite::Parts(parts)) = &m.content {
-            let calls = parts
-                .iter()
-                .filter(|p| p.kind.as_deref() == Some("toolCall"))
-                .count();
-            self.tool_calls += u32::try_from(calls).unwrap_or(u32::MAX);
+        if let Some(ToolCalls(calls)) = m.content {
+            self.tool_calls += calls;
         }
         if let Some(u) = &m.usage {
             let (i, o, w) = (num(u.input), num(u.output), num(u.cache_write));
@@ -452,7 +486,7 @@ impl Facts {
         }
         self.last = Last::Open;
         if simple_str(line, "toolName", ROLE_PEEK + 400) == Some("yield")
-            && let Some(entry) = parse::<MessageEntry>(line, "yield")
+            && let Some(entry) = parse::<MessageEntry<IgnoredAny>>(line, "yield")
             && entry.message.is_error != Some(true)
             && entry.message.details.and_then(|d| d.status).as_deref() == Some("success")
         {

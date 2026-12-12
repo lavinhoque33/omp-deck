@@ -335,6 +335,7 @@ fn attach_parent_console() {
 }
 
 fn main() -> ExitCode {
+    deck_host::configure_allocator();
     let args = match parse_args() {
         Ok(args) => args,
         Err(msg) => {

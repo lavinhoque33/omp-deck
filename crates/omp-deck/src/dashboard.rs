@@ -187,9 +187,11 @@ impl DashState {
         }
     }
 
-    /// Hides the dashboard and drops everything derived from the fleet.
+    /// Hides the dashboard and drops everything derived from the fleet, and the Activity tab's
+    /// watcher with what it read (it is only stopped while the dashboard paints another tab).
     pub fn close(&mut self) {
         self.open = false;
+        self.activity.stop();
         self.cards.clear();
         self.sessions.clear();
         self.fleet = None;
@@ -315,7 +317,7 @@ impl DashState {
             c.session
                 .as_deref()
                 .and_then(|p| sessions.get(p))
-                .map_or(&[][..], |s| s.view.search.as_slice())
+                .map_or(&[][..], |s| s.view.agents())
         });
         self.order_key = Some(key);
     }
@@ -1922,6 +1924,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The search reaches the subagents' full task text (Unicode included), follows query
+    /// changes and clearing, and sees new agent data as soon as it arrives.
+    #[test]
+    fn search_follows_query_and_agent_updates() {
+        let session = PathBuf::from("/s/root.jsonl");
+        let now = SystemTime::UNIX_EPOCH;
+        let src = CardSrc {
+            key: CardKey::Tab(1),
+            title: "root",
+            cwd: Path::new("/work"),
+            session: Some(session.as_path()),
+            id: "root",
+            status: Status::Idle,
+            activity_at: None,
+            active: false,
+        };
+        let card = || Card::build(&src, None, &Extra::default(), now);
+        let fleet = |task: &str| {
+            let mut a = agent("Alpha", None, AgentStatus::Done);
+            Arc::make_mut(&mut a).task = Arc::from(format!("{} {task}", "filler ".repeat(9000)));
+            Arc::new(FleetSnapshot {
+                sessions: vec![Arc::new(FleetSession {
+                    session: session.clone(),
+                    agents: Arc::new(vec![a]),
+                    ..FleetSession::default()
+                })],
+            })
+        };
+        let mut st = DashState::default();
+        st.show_with(None, DashTab::Agents);
+        st.set_cards(vec![card()], Some(fleet("Migrate the ΟΔΟΣ parser")), 1);
+        st.update_views(None, &ModelsCache::default(), now);
+        let shown = |st: &mut DashState, q: &str| {
+            st.query = q.to_owned();
+            st.sync_order();
+            !st.order.is_empty()
+        };
+        assert!(shown(&mut st, "PARSER"), "full task, case-insensitive");
+        assert!(shown(&mut st, "οδος"), "Unicode in the full task");
+        assert!(!shown(&mut st, "renderer"), "changed query");
+        assert!(shown(&mut st, ""), "cleared query");
+        // New agent data: the old task no longer matches, the new one does.
+        st.set_cards(vec![card()], Some(fleet("Port the renderer")), 2);
+        st.update_views(None, &ModelsCache::default(), now);
+        assert!(shown(&mut st, "renderer"));
+        assert!(!shown(&mut st, "parser"));
+        // Closing drops the views the search ran over.
+        st.close();
+        assert!(st.sessions.is_empty() && st.order.is_empty());
     }
 
     #[test]

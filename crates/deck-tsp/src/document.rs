@@ -19,7 +19,7 @@
 //!   the node or a descendant, as the spec says; it never changes the tree.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -88,11 +88,33 @@ pub enum OpError {
     Malformed(String),
 }
 
+/// Spare `text` capacity (bytes) a settled node may keep before it is reallocated exactly.
+const TRIM_SLACK: usize = 128;
+
+/// The props every prop-less node shares (an empty map needs no allocation of its own; the first
+/// write copies it, see [`Arc::make_mut`]).
+fn no_props() -> Arc<Map<String, Value>> {
+    static EMPTY: LazyLock<Arc<Map<String, Value>>> = LazyLock::new(Arc::default);
+    Arc::clone(&EMPTY)
+}
+
+/// Never detach props from a renderer snapshot just to reclaim spare capacity.
+fn trim_text(p: &mut Arc<Map<String, Value>>) {
+    if let Some(props) = Arc::get_mut(p)
+        && let Some(Value::String(s)) = props.get_mut("text")
+        && s.capacity() - s.len() > TRIM_SLACK
+    {
+        s.shrink_to_fit();
+    }
+}
+
+/// One node. The id strings and kinds are shared (`Arc<str>`): the arena key is the one copy of a
+/// node's id its children point at as `parent`, and common kinds are shared per surface.
 #[derive(Debug, Clone)]
 struct Entry {
-    k: String,
+    k: Arc<str>,
     p: Arc<Map<String, Value>>,
-    parent: Option<String>,
+    parent: Option<Arc<str>>,
     children: Vec<String>,
     settled: bool,
     /// When the props or text last changed (or the node was added).
@@ -119,7 +141,9 @@ pub struct Surface {
     last_s: Option<u64>,
     focus: Option<String>,
     suspended: bool,
-    nodes: HashMap<String, Entry>,
+    nodes: HashMap<Arc<str>, Entry>,
+    /// Bounded independently of the live tree: arbitrary program-defined kinds are legal.
+    kinds: HashSet<Arc<str>>,
     styles: Vec<Style>,
 }
 
@@ -235,12 +259,14 @@ fn strip_nulls(mut p: Map<String, Value>) -> Map<String, Value> {
 
 impl Surface {
     fn new(open: &Open, now: Instant) -> Surface {
+        let root_kind: Arc<str> = Arc::from("col");
+        let kinds = HashSet::from([Arc::clone(&root_kind)]);
         let mut nodes = HashMap::new();
         nodes.insert(
-            open.id.clone(),
+            Arc::from(open.id.as_str()),
             Entry {
-                k: "col".to_owned(),
-                p: Arc::default(),
+                k: root_kind,
+                p: no_props(),
                 parent: None,
                 children: Vec::new(),
                 settled: false,
@@ -260,6 +286,7 @@ impl Surface {
             focus: None,
             suspended: false,
             nodes,
+            kinds,
             styles: Vec::new(),
         }
     }
@@ -388,9 +415,27 @@ impl Surface {
         let mut cur = self.nodes.get(id)?;
         while let Some(parent) = &cur.parent {
             depth += 1;
-            cur = self.nodes.get(parent)?;
+            cur = self.nodes.get(&**parent)?;
         }
         Some(depth)
+    }
+
+    /// The arena's shared copy of `id` and the node's depth.
+    fn locate(&self, id: &str) -> Option<(Arc<str>, usize)> {
+        let key = Arc::clone(self.nodes.get_key_value(id)?.0);
+        let depth = self.depth_of(&key)?;
+        Some((key, depth))
+    }
+
+    fn intern_kind(&mut self, k: &str) -> Arc<str> {
+        if let Some(shared) = self.kinds.get(k) {
+            return Arc::clone(shared);
+        }
+        let shared: Arc<str> = Arc::from(k);
+        if self.kinds.len() < 64 && k.len() <= 64 {
+            self.kinds.insert(Arc::clone(&shared));
+        }
+        shared
     }
 
     fn height_of(&self, id: &str) -> usize {
@@ -405,14 +450,39 @@ impl Surface {
 
     /// Clears the settle hint on `id` and every ancestor.
     fn touch(&mut self, id: &str) {
-        let mut cur = id.to_owned();
-        while let Some(e) = self.nodes.get_mut(&cur) {
+        let Some(e) = self.nodes.get_mut(id) else {
+            return;
+        };
+        e.settled = false;
+        let mut next = e.parent.clone();
+        while let Some(p) = next {
+            let Some(e) = self.nodes.get_mut(&*p) else {
+                break;
+            };
             e.settled = false;
-            match &e.parent {
-                Some(p) => cur = p.clone(),
-                None => break,
+            next = e.parent.clone();
+        }
+    }
+
+    /// A completed card often owns the streamed text in a descendant. Bound the walk so
+    /// settling a whole conversation after each append cannot rescan the entire history.
+    fn trim_subtree(&mut self, id: &str, remaining: &mut usize) {
+        let Some(e) = self.nodes.get_mut(id) else {
+            return;
+        };
+        trim_text(&mut e.p);
+        if e.children.is_empty() || e.children.len() > *remaining {
+            return;
+        }
+        *remaining -= e.children.len();
+        let children = std::mem::take(&mut e.children);
+        for c in &children {
+            if self.nodes.get(c.as_str()).is_some_and(|n| !n.settled) {
+                self.trim_subtree(c, remaining);
             }
         }
+        // The walk only trims text, never removes nodes.
+        self.nodes.get_mut(id).expect("visited node").children = children;
     }
 
     fn entry_mut(&mut self, id: &str) -> Result<&mut Entry, OpError> {
@@ -433,7 +503,7 @@ impl Surface {
         if depth > MAX_DEPTH {
             return Err(OpError::TooDeep);
         }
-        if self.nodes.contains_key(&node.id) || !seen.insert(node.id.as_str()) {
+        if self.nodes.contains_key(node.id.as_str()) || !seen.insert(node.id.as_str()) {
             return Err(OpError::DuplicateId(node.id.clone()));
         }
         if self.nodes.len() + seen.len() > MAX_NODES {
@@ -445,22 +515,30 @@ impl Surface {
         Ok(())
     }
 
-    fn insert_tree(&mut self, node: Node, parent: &str, now: Instant) {
+    fn insert_tree(&mut self, node: Node, parent: &Arc<str>, now: Instant) {
         let Node { id, k, p, c } = node;
         let children = c.iter().map(|n| n.id.clone()).collect();
+        let key: Arc<str> = Arc::from(id);
+        let p = strip_nulls(p);
+        let p = if p.is_empty() {
+            no_props()
+        } else {
+            Arc::new(p)
+        };
+        let k = self.intern_kind(&k);
         self.nodes.insert(
-            id.clone(),
+            Arc::clone(&key),
             Entry {
                 k,
-                p: Arc::new(strip_nulls(p)),
-                parent: Some(parent.to_owned()),
+                p,
+                parent: Some(Arc::clone(parent)),
                 children,
                 settled: false,
                 changed: now,
             },
         );
         for child in c {
-            self.insert_tree(child, &id, now);
+            self.insert_tree(child, &key, now);
         }
     }
 
@@ -468,12 +546,16 @@ impl Surface {
     fn drop_subtree(&mut self, id: &str) {
         let mut stack = vec![id.to_owned()];
         while let Some(cur) = stack.pop() {
-            if let Some(e) = self.nodes.remove(&cur) {
+            if let Some(e) = self.nodes.remove(cur.as_str()) {
                 stack.extend(e.children);
             }
             if self.focus.as_deref() == Some(cur.as_str()) {
                 self.focus = None;
             }
+        }
+        // A table never shrinks by itself: give back what a big deletion left.
+        if self.nodes.capacity() > 4 * self.nodes.len() + 64 {
+            self.nodes.shrink_to_fit();
         }
     }
 
@@ -509,11 +591,11 @@ impl Surface {
                         node: node.id,
                     });
                 }
-                let parent_depth = self
-                    .depth_of(&parent)
+                let (parent_key, parent_depth) = self
+                    .locate(&parent)
                     .ok_or_else(|| OpError::UnknownId(parent.clone()))?;
                 if let Some(b) = &before
-                    && !self.nodes[&parent].children.iter().any(|c| c == b)
+                    && !self.nodes[parent.as_str()].children.iter().any(|c| c == b)
                 {
                     return Err(OpError::NotAChild {
                         before: b.clone(),
@@ -522,7 +604,7 @@ impl Surface {
                 }
                 self.validate_subtree(&node, parent_depth + 1, &mut HashSet::new())?;
                 self.touch(&parent);
-                self.insert_tree(node, &parent, now);
+                self.insert_tree(node, &parent_key, now);
                 self.link(&id, &parent, before.as_deref());
                 Ok(())
             }
@@ -591,17 +673,17 @@ impl Surface {
                 if id == self.id {
                     return Err(OpError::Root);
                 }
-                if !self.nodes.contains_key(&id) {
+                if !self.nodes.contains_key(id.as_str()) {
                     return Err(OpError::UnknownId(id));
                 }
-                let parent_depth = self
-                    .depth_of(&parent)
+                let (parent_key, parent_depth) = self
+                    .locate(&parent)
                     .ok_or_else(|| OpError::UnknownId(parent.clone()))?;
                 if before.as_deref() == Some(id.as_str()) {
                     return Err(OpError::MoveIntoSelf(id));
                 }
                 if let Some(b) = &before
-                    && !self.nodes[&parent].children.iter().any(|c| c == b)
+                    && !self.nodes[parent.as_str()].children.iter().any(|c| c == b)
                 {
                     return Err(OpError::NotAChild {
                         before: b.clone(),
@@ -619,13 +701,17 @@ impl Surface {
                 if parent_depth + 1 + self.height_of(&id) > MAX_DEPTH {
                     return Err(OpError::TooDeep);
                 }
-                let old_parent = self.nodes[&id].parent.clone().unwrap_or_default();
+                let old_parent = self.nodes[id.as_str()]
+                    .parent
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_owned();
                 self.touch(&old_parent);
                 self.touch(&parent);
                 self.unlink(&id, &old_parent);
                 self.link(&id, &parent, before.as_deref());
-                if let Some(e) = self.nodes.get_mut(&id) {
-                    e.parent = Some(parent);
+                if let Some(e) = self.nodes.get_mut(id.as_str()) {
+                    e.parent = Some(parent_key);
                 }
                 self.touch(&id);
                 Ok(())
@@ -636,23 +722,27 @@ impl Surface {
                 }
                 let parent = self
                     .nodes
-                    .get(&id)
+                    .get(id.as_str())
                     .ok_or_else(|| OpError::UnknownId(id.clone()))?
                     .parent
-                    .clone()
-                    .unwrap_or_default();
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_owned();
                 self.touch(&parent);
                 self.unlink(&id, &parent);
                 self.drop_subtree(&id);
                 Ok(())
             }
             Op::Settle { id } => {
-                self.entry_mut(&id)?.settled = true;
+                let e = self.entry_mut(&id)?;
+                if !std::mem::replace(&mut e.settled, true) {
+                    self.trim_subtree(&id, &mut 256);
+                }
                 Ok(())
             }
             Op::Focus { id } => {
                 if let Some(id) = &id
-                    && !self.nodes.contains_key(id)
+                    && !self.nodes.contains_key(id.as_str())
                 {
                     return Err(OpError::UnknownId(id.clone()));
                 }
@@ -1241,19 +1331,19 @@ impl Document {
                     // omp keeps one `toast` node and only changes its text for the next
                     // toast: every change is a new toast to show.
                     if let Some(id) = retoast.take()
-                        && let Some(e) = surface.nodes.get(&id)
-                        && e.k == "toast"
+                        && let Some(e) = surface.nodes.get(id.as_str())
+                        && e.k.as_ref() == "toast"
                     {
                         let mut p = (*e.p).clone();
                         // The age of a replayed node belongs to its old text.
                         p.remove("age");
                         let node = Node {
                             id: id.clone(),
-                            k: e.k.clone(),
+                            k: (*e.k).to_owned(),
                             p,
                             c: Vec::new(),
                         };
-                        created.push((e.parent.clone().unwrap_or_default(), node));
+                        created.push((e.parent.as_deref().unwrap_or_default().to_owned(), node));
                     }
                     for (parent, node) in created {
                         self.toast_seq += 1;
@@ -1828,6 +1918,68 @@ mod tests {
             matches!(&a.errors[1], Event::Error { op: Some(2), msg, .. } if msg.contains("root"))
         );
         assert!(matches!(&a.errors[2], Event::Error { op: Some(3), .. }));
+    }
+
+    #[test]
+    fn settling_keeps_streamed_text_and_later_edits_work() {
+        let mut doc = Document::new();
+        open_inline(&mut doc, "s1");
+        frame(
+            &mut doc,
+            "s1",
+            2,
+            json!([
+                ["add", "m", "main", null, {"id": "m", "k": "card", "c": [
+                    {"id": "m.t", "k": "md", "p": {"text": ""}},
+                    {"id": "m.u", "k": "md", "p": {"text": "x", "tone": "dim"}},
+                ]}],
+            ]),
+        );
+        let mut want = String::new();
+        for i in 0..200 {
+            let piece = format!("chunk {i} é ");
+            want.push_str(&piece);
+            let ops = json!([["text", "m.t", "append", piece]]);
+            assert!(frame(&mut doc, "s1", 3 + i, ops).errors.is_empty());
+        }
+        let applied = frame(
+            &mut doc,
+            "s1",
+            300,
+            json!([["settle", "m"], ["settle", "m"]]),
+        );
+        assert!(applied.errors.is_empty());
+        let s = doc.surface("s1").unwrap();
+        assert!(s.node("m").unwrap().is_settled());
+        assert!(!s.node("m.t").unwrap().is_settled());
+        assert_eq!(text_of(&doc, "s1", "m.t").as_deref(), Some(want.as_str()));
+        assert_eq!(s.node("m.u").unwrap().str_prop("tone"), Some("dim"));
+        assert_eq!(child_ids(&doc, "s1", "m"), ["m.t", "m.u"]);
+        // Appending after the settle still works and clears the hint up the chain.
+        frame(&mut doc, "s1", 301, json!([["text", "m.t", "append", "!"]]));
+        want.push('!');
+        assert_eq!(text_of(&doc, "s1", "m.t").as_deref(), Some(want.as_str()));
+        assert!(!doc.surface("s1").unwrap().node("m").unwrap().is_settled());
+    }
+
+    #[test]
+    fn a_deleted_kind_can_be_added_again() {
+        let mut doc = Document::new();
+        open_inline(&mut doc, "s1");
+        for (s, op) in [
+            json!(["add", "a", "main", null, {"id": "a", "k": "odd"}]),
+            json!(["del", "a"]),
+            json!(["add", "b", "main", null, {"id": "b", "k": "odd"}]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let a = frame(&mut doc, "s1", 2 + s as u64, json!([op]));
+            assert!(a.errors.is_empty());
+        }
+        let s = doc.surface("s1").unwrap();
+        assert_eq!(s.node("b").unwrap().kind(), "odd");
+        assert!(s.node("a").is_none());
     }
 
     #[test]

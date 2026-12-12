@@ -206,16 +206,40 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn oversized_partial_transcript_is_not_kept_after_switching_tabs() {
+    fn split_record_finishes_after_a_tab_switch_without_pinning_its_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("one.jsonl");
         fs::create_dir(session.with_extension("")).unwrap();
         let mut file = fs::File::create(session.with_extension("").join("worker.jsonl")).unwrap();
         file.write_all(b"{\"type\":\"session_init\",\"task\":\"example\"}\n")
             .unwrap();
-        // Simulate a large tool result whose terminating newline hasn't arrived.
-        file.set_len((WARM_BYTES + 1024) as u64).unwrap();
-        drop(file);
+        file.write_all(br#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":""#).unwrap();
+        file.write_all(&vec![b'x'; WARM_BYTES + 1024]).unwrap();
+
+        let mut scanners = Scanners::default();
+        let current = scanners.follow(&session).scan(true);
+        assert_eq!(current.agents[0].requests, 0);
+        let old_row = Arc::downgrade(&current.agents[0]);
+        drop(current);
+        scanners.follow(&dir.path().join("two.jsonl"));
+        assert!(old_row.upgrade().is_some(), "the summary still fits");
+        writeln!(file, r#""}}],"stopReason":"stop"}}}}"#).unwrap();
+        let next = scanners.follow(&session).scan(true);
+        assert_eq!(next.agents[0].requests, 1);
+        assert_eq!(next.agents[0].status, AgentStatus::Done);
+    }
+
+    #[test]
+    fn oversized_roster_is_not_kept_after_switching_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("one.jsonl");
+        let folder = session.with_extension("");
+        fs::create_dir(&folder).unwrap();
+        let task = "x".repeat(64 * 1024);
+        let init = format!("{{\"type\":\"session_init\",\"task\":\"{task}\"}}\n");
+        for i in 0..=WARM_BYTES / task.len() {
+            fs::write(folder.join(format!("worker{i}.jsonl")), &init).unwrap();
+        }
         let mut scanners = Scanners::default();
         let current = scanners.follow(&session).scan(true);
         let old_row = Arc::downgrade(&current.agents[0]);
@@ -225,6 +249,8 @@ mod tests {
             old_row.upgrade().is_none(),
             "inactive scanner exceeded the warm budget"
         );
-        assert_eq!(scanners.follow(&session).scan(true).agents[0].id, "worker");
+        let reloaded = scanners.follow(&session).scan(true);
+        assert_eq!(reloaded.agents.len(), WARM_BYTES / task.len() + 1);
+        assert!(reloaded.agents.iter().all(|a| *a.task == task));
     }
 }

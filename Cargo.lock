@@ -3614,6 +3614,7 @@ dependencies = [
  "futures-lite",
  "image",
  "log",
+ "memchr",
  "png",
  "pulldown-cmark",
  "qrcodegen",
