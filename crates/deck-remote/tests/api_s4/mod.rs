@@ -1450,6 +1450,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
                         },
                         Item::ToolCall {
                             call_id: s("c2"),
+                            previews: Vec::new(),
                             name: s("edit"),
                             intent: None,
                             summary: s("src/main.rs"),
@@ -2142,6 +2143,7 @@ fn additive_fields_are_omitted_when_empty_and_default_when_absent() {
         item,
         Item::ToolCall {
             call_id: s("c"),
+            previews: Vec::new(),
             name: s("n"),
             intent: None,
             summary: String::new(),

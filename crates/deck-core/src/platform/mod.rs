@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -263,6 +263,89 @@ pub struct FileId(u64, u64);
 /// A symlink or junction at `meta` (from `symlink_metadata`).
 pub fn is_link(meta: &Metadata) -> bool {
     meta.file_type().is_symlink()
+}
+
+/// The MIME type implied by an allowed project image path. This does not access the filesystem
+/// or check the image contents. Both separators and one leading `./` or `.\` are accepted.
+pub fn project_image_mime(relative: &str) -> Option<&'static str> {
+    project_image_path(relative).map(|(_, mime)| mime)
+}
+
+fn project_image_path(relative: &str) -> Option<(&str, &'static str)> {
+    let relative = relative
+        .strip_prefix("./")
+        .or_else(|| relative.strip_prefix(".\\"))
+        .unwrap_or(relative);
+    let mut parts = relative.rsplit(['/', '\\']);
+    let name = parts.next()?;
+    let mime = image_extension_mime(name)?;
+    if project_image_component(name) && parts.all(project_image_component) {
+        Some((relative, mime))
+    } else {
+        None
+    }
+}
+
+fn image_extension_mime(name: &str) -> Option<&'static str> {
+    let (_, ext) = name.rsplit_once('.')?;
+    [
+        ("png", "image/png"),
+        ("jpg", "image/jpeg"),
+        ("jpeg", "image/jpeg"),
+        ("gif", "image/gif"),
+        ("webp", "image/webp"),
+    ]
+    .into_iter()
+    .find_map(|(suffix, mime)| ext.eq_ignore_ascii_case(suffix).then_some(mime))
+}
+
+fn project_image_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.ends_with(['.', ' '])
+        || name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"|?*".contains(c))
+    {
+        return false;
+    }
+    // Use the same path policy everywhere, including DOS devices that retain their meaning
+    // even with an extension, and Windows' superscript-digit device aliases.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    !["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        && !stem.split_at_checked(3).is_some_and(|(prefix, digit)| {
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && matches!(
+                    digit,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+        })
+}
+
+/// Reads an allowed raster image below the trusted project `root`, without following links in
+/// `relative`. Missing or rejected images return `Ok(None)`; unexpected OS failures return an
+/// error. The caller must verify the image signature. Blocking: call off the UI thread.
+/// Linux requires `openat2` (kernel 5.6+) and procfs; Windows requires handle-relative opens.
+pub fn read_project_image(root: &Path, relative: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+    if !root.is_absolute() || root.parent().is_none() {
+        return Ok(None);
+    }
+    let Some((relative, _)) = project_image_path(relative) else {
+        return Ok(None);
+    };
+    let Some(file) = imp::open_project_image(root, relative, max)? else {
+        return Ok(None);
+    };
+    // The file may grow after its length check. Read no more than the limit plus one byte.
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= max).then_some(bytes))
 }
 
 /// Bytes of `path` as the OS stores it (Unix raw bytes; Windows WTF-8): stable, for hashing and

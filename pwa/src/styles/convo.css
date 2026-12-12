@@ -489,6 +489,50 @@
   font-size: 20px;
   color: var(--accent);
 }
+/* An image line of a reply, in place: the thumbnail above its (wrapping, clamped) alt caption. */
+.reply-img {
+  margin: 8px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  max-width: 100%;
+}
+/* A wide image's intrinsic width must not leave an empty strip inside its button. */
+.reply-img .img-thumb:not(.placeholder) {
+  max-width: min(100%, 282px);
+}
+.reply-img figcaption {
+  max-width: 100%;
+  min-width: 0;
+}
+.reply-alt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.reply-alt.open {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+}
+.reply-alt:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
 .img-viewer {
   position: fixed;
   inset: 0;

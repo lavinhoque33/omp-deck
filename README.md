@@ -817,6 +817,11 @@ and talk to your desktop through a **relay you host yourself**; see the [phone s
 The relay only forwards end-to-end encrypted frames (Noise); it never sees your sessions, keys or content,
 and there is no public relay.
 
+On the phone, tap an image in a reply to enlarge it. For a standalone `<img>` line pointing to
+a PNG, JPEG, GIF or WebP inside the session's project, the desktop sends the current file through
+the encrypted connection. The file must still exist. Links, hidden files and paths outside the
+project are not served. Update both OmpDeck and the phone app to see these previews.
+
 Verified end to end on a real Android phone (Chrome): pairing, prompts, attachments, push notifications through
 Google's push service, and reconnects.
 

@@ -32,6 +32,7 @@ None of this ships: `test/build.test.ts` asserts that `dist/` contains no smoke 
 | `bun test/smoke/shoot.ts --out /tmp/pwa-smoke/<agent> [--themes aurora,blueprint] [--wait 1500] [--full] TARGET…` | Builds, starts the harness, and writes `<label>-<theme>.png` at 390×844 per target and theme. |
 | `bun run e2e` | Runs the Playwright end-to-end spec (`e2e/`) against the harness. |
 | `bun run e2e --draft` | Runs only the desktop-draft recovery scenarios (`draft:`), with screenshots `draft-*.png` in `E2E_OUT` (default `/tmp/pwa-smoke/e2e`). `--tree` likewise runs only the `tree:` scenarios. |
+| `bun run e2e --images` | Checks in-place assistant and `out://` previews, escaped code samples and tap to enlarge. Saves `reply-image-preview.png` and `reply-image-zoom.png` in `E2E_OUT`. |
 
 ### Shoot targets
 

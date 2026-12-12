@@ -5988,6 +5988,19 @@ position rules); `deck-service` `device.rs` `transcript_step` tests, `remote_dev
 `a_large_session_opens_from_its_end` (10 MiB session through a real gateway + relay: newest 120, append, tail 500
 reaches position 0); `pwa` `client.test.ts` (older items in front).
 
+## Phone reply image previews
+
+- Assistant text and `write out://` content retain their exact Markdown. Optional `previews`
+  on the existing device items identify up to 16 standalone image lines per block outside
+  code fences. Older clients ignore these fields; without them the phone renders escaped
+  Markdown as before. Both Android and the PWA use the existing thumbnail and zoom viewer.
+- View permission, existing `blob` operation and download limits. No path parameter. The
+  gateway matches each `p-` id against the requesting device's current session/subagent
+  transcript subscription, not the whole store. Only regular, non-hidden PNG/JPEG/GIF/WebP
+  files under the session project are eligible. No links, traversal, URLs or active content.
+  File bytes are read on demand (not archived), at most 32 MiB, and must match the type's
+  signature. Linux requires `openat2` and procfs; unsupported lookups fail closed.
+
 ## omp 19.5 — interrupts and editor drafts
 
 - Stop still sends Escape. Since 19.5.1, before output this can move the live leaf back and restore the prompt,

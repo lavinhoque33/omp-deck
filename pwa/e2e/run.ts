@@ -14,8 +14,14 @@ import * as fixtures from '../test/smoke/fixtures.ts';
 
 const OUT = process.env['E2E_OUT'] ?? '/tmp/pwa-smoke/e2e';
 const TIMEOUT = 15_000;
-/** `--tree` / `--draft` run only the scenarios named `tree:` / `draft:`. */
-const only = process.argv.includes('--tree') ? 'tree:' : process.argv.includes('--draft') ? 'draft:' : null;
+/** `--tree` / `--draft` / `--images` run only the scenarios named `tree:` / `draft:` / `images:`. */
+const only = process.argv.includes('--tree')
+  ? 'tree:'
+  : process.argv.includes('--draft')
+    ? 'draft:'
+    : process.argv.includes('--images')
+      ? 'images:'
+      : null;
 mkdirSync(OUT, { recursive: true });
 
 const smoke = await startSmoke();
@@ -536,6 +542,117 @@ try {
     gw.navigate = null;
     if (extraBeforeTree === undefined) gw.extraItems.delete(treeSession);
     else gw.extraItems.set(treeSession, extraBeforeTree);
+  }
+
+  // -- reply image previews (`bun run e2e --images` runs only these): a gateway that sends `previews`
+  // for a standalone <img> line of an assistant text and of a `write out://` reply --
+  const imagesSession = 's-convo';
+  const imagesConversation = `route=conversation&session=${imagesSession}&title=Ship%20mobile%20relay`;
+  const imagesAlt = 'English and Korean bilingual captions wrapping at sentence boundaries, shown as a long description that must wrap on a phone';
+  const imagesOutAlt = 'Out reply image';
+  const imagesCodeSample = '<img src="sample/in-code.png" alt="code sample">';
+  const imagesInline = 'Inline <img src="inline.png"> stays literal text.';
+  const imagesRawPath = 'A youtube rvx/work/port-out/yt-163-m160/device/caption-pair.png';
+  const imagesOutArgs = {
+    path: 'out://reply.md',
+    content: `Out reply start\n<img src="out/shot.png" alt="${imagesOutAlt}">\nOut reply **tail** text.`,
+  };
+  const extraBeforeImages = gw.extraItems.get(imagesSession);
+  gw.extraItems.set(imagesSession, [
+    {
+      type: 'assistant',
+      text: [
+        'Reply with a preview:',
+        '',
+        `<img src="${imagesRawPath}" alt="${imagesAlt}">`,
+        '',
+        'After the image: **adjacent bold** and a [link](https://example.invalid/x).',
+        '',
+        imagesInline,
+        '',
+        '```html',
+        imagesCodeSample,
+        '```',
+      ].join('\n'),
+      model: 'anthropic/claude-opus-4-5',
+      at_unix_ms: null,
+      previews: [{ line: 2, alt: imagesAlt, image: { blob: 'p-0123456789abcdef', mime: 'image/png', bytes: 0 } }],
+    },
+    {
+      type: 'tool_call',
+      call_id: 'img-out',
+      name: 'write',
+      intent: null,
+      summary: 'write out://reply.md',
+      args: JSON.stringify(imagesOutArgs, null, 2),
+      args_value: imagesOutArgs,
+      previews: [{ line: 1, alt: imagesOutAlt, image: { blob: 'p-fedcba9876543210', mime: 'image/png', bytes: 0 } }],
+    },
+    { type: 'tool_result', call_id: 'img-out', name: 'write', text: 'Wrote out://reply.md', is_error: false, truncated: false },
+  ]);
+  try {
+    await scenario('images: assistant and out:// reply previews in place, tap to zoom, Markdown and code untouched', imagesConversation, async (page) => {
+      const answers = page.locator('.answer:has(.reply-img)');
+      await answers.nth(1).waitFor();
+      if ((await answers.count()) !== 2) throw new Error(`expected 2 answers with a preview, found ${await answers.count()}`);
+      const answer = answers.nth(0);
+      const out = answers.nth(1);
+      const first = answer.locator('.reply-img');
+      const second = out.locator('.reply-img');
+      if ((await first.count()) !== 1 || (await second.count()) !== 1) throw new Error('each reply shows exactly one preview');
+      await first.locator('button.img-thumb img').waitFor();
+      await second.locator('button.img-thumb img').waitFor();
+      await first.scrollIntoViewIfNeeded();
+
+      // The preview stands where the line was: its alt is the caption, the raw tag is not shown, and
+      // the Markdown around it is rendered.
+      if ((await first.locator('.reply-alt').textContent()) !== imagesAlt) throw new Error('the caption is not the alt');
+      if ((await page.getByText(imagesRawPath).count()) !== 0) throw new Error('the previewed <img> line is still shown as text');
+      await answer.getByText('Reply with a preview:').waitFor();
+      await answer.locator('strong', { hasText: 'adjacent bold' }).waitFor();
+      if ((await answer.locator('a[href="https://example.invalid/x"]').count()) !== 1) throw new Error('the adjacent link is not rendered');
+      const order = await answer.evaluate((node) =>
+        ['Reply with a preview:', 'reply-img', 'adjacent bold', 'stays literal'].map((needle) => node.innerHTML.indexOf(needle)),
+      );
+      if (order.some((at) => at < 0) || order.some((at, i) => i > 0 && at < (order[i - 1] ?? 0))) {
+        throw new Error(`the preview is not between the surrounding text: ${order.join(',')}`);
+      }
+
+      // Raw HTML stays escaped text: an inline tag and a code sample are literal, no <img> is parsed.
+      await answer.getByText(imagesInline).waitFor();
+      await answer.locator('pre code', { hasText: imagesCodeSample }).waitFor();
+      if ((await page.locator('.tr-md img').count()) !== 0) throw new Error('raw HTML was parsed into an <img>');
+
+      // The out:// reply: one answer, its image in place between its Markdown lines.
+      await out.getByText('Out reply start').waitFor();
+      await out.locator('strong', { hasText: 'tail' }).waitFor();
+      if ((await second.locator('.reply-alt').textContent()) !== imagesOutAlt) throw new Error('the out:// caption is not its alt');
+      if ((await page.getByText('out/shot.png').count()) !== 0) throw new Error('the out:// <img> line is still shown as text');
+
+      // Fits the phone: nothing overflows the viewport, the long caption wraps.
+      for (const figure of [first, second]) {
+        const box = await figure.boundingBox();
+        const width = page.viewportSize()?.width ?? 390;
+        if (box === null || box.x < 0 || box.x + box.width > width + 0.5) throw new Error(`a preview overflows the viewport: ${JSON.stringify(box)}`);
+      }
+      const caption = first.locator('.reply-alt');
+      if ((await caption.getAttribute('aria-expanded')) !== 'false') throw new Error('the caption starts expanded');
+      await caption.click();
+      if ((await caption.getAttribute('aria-expanded')) !== 'true') throw new Error('a tap does not open the caption');
+      await page.screenshot({ path: join(OUT, 'reply-image-preview.png') });
+
+      // Tap to zoom, then back.
+      await first.locator('button.img-thumb').click();
+      const viewer = page.locator('.img-viewer');
+      await viewer.locator('img').waitFor();
+      if ((await viewer.locator('img').getAttribute('alt')) !== imagesAlt) throw new Error('the viewer image lacks the alt');
+      await page.screenshot({ path: join(OUT, 'reply-image-zoom.png') });
+      await viewer.getByRole('button', { name: 'Close' }).click();
+      await viewer.waitFor({ state: 'detached' });
+    });
+  } finally {
+    if (extraBeforeImages === undefined) gw.extraItems.delete(imagesSession);
+    else gw.extraItems.set(imagesSession, extraBeforeImages);
   }
 
   await scenario('tree: a legacy gateway keeps Go here on the tree', treeConversation, async (page) => {

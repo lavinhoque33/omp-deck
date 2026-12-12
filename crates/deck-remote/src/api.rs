@@ -18,7 +18,7 @@
 //! value or record kind only when [`Welcome::features`] lists [`FEATURE_S4`]; the gateway sends
 //! a new enum variant, `Event` or `Item` type only to a device that announced it. Additive
 //! fields on existing types ([`Welcome::push_key`], [`SessionSummary::stub`],
-//! [`LiveSession::pending_ui`], `images`, `args_value` and `details` of [`Item`],
+//! [`LiveSession::pending_ui`], `images`, `previews`, `args_value` and `details` of [`Item`],
 //! [`RunningView::recent_unix_ms`], [`RunningView::activity`], `chat` of [`Resp::Attached`], and
 //! the additive `tree` request and reply fields) are the exception to "`None` is written as `null`":
 //! they are omitted when empty, absent or `false` (`#[serde(default, skip_serializing_if = …)]`),
@@ -2439,6 +2439,9 @@ pub enum Item {
         text: String,
         model: Option<String>,
         at_unix_ms: Option<u64>,
+        /// Standalone image lines in this reply. Older clients keep the original Markdown.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        previews: Vec<ReplyImage>,
     },
     Thinking {
         text: String,
@@ -2454,6 +2457,9 @@ pub enum Item {
         /// [`MAX_ARGS_VALUE`] bytes serialized.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         args_value: Option<serde_json::Value>,
+        /// As for assistant text, only for the content of an `out://` reply.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        previews: Vec<ReplyImage>,
     },
     ToolResult {
         call_id: String,
@@ -2770,8 +2776,18 @@ pub struct KillResult {
 
 // ---- slice 4: views (gateway → device) ----------------------------------------------------------
 
-/// An image of a transcript message: `blob` (16 hex of SHA-256 over the stored data or
-/// reference) is fetched with [`Op::Blob`]; `bytes` is `0` when unknown.
+/// A standalone image in a reply. `line` is zero-based in the original text; `alt` is plain
+/// text, not HTML. Fetch the image by opaque id, never by submitting its path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyImage {
+    pub line: u32,
+    pub alt: String,
+    pub image: ImageRef,
+}
+
+/// A transcript image fetched with [`Op::Blob`]. `blob` is 16 hex of SHA-256 over stored data
+/// or a reference, or `p-` + 16 hex for a project image in a subscribed reply. `bytes` is
+/// `0` when unknown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRef {
     pub blob: String,

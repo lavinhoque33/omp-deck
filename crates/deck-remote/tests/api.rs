@@ -1046,12 +1046,14 @@ fn feeds() -> Vec<(&'static str, Event)> {
                         },
                         Item::Assistant {
                             text: "hello".into(),
+                            previews: Vec::new(),
                             model: Some("anthropic/claude-sonnet-4".into()),
                             at_unix_ms: None,
                         },
                         Item::Thinking { text: "hm".into() },
                         Item::ToolCall {
                             call_id: "c1".into(),
+                            previews: Vec::new(),
                             name: "bash".into(),
                             intent: Some("Running tests".into()),
                             summary: "cargo test".into(),
@@ -2565,12 +2567,14 @@ variants!(Item, Some("type"), {
         images: vec![],
     },
     Item::Assistant { .. } => Item::Assistant {
+        previews: Vec::new(),
         text: String::new(),
         model: None,
         at_unix_ms: None,
     },
     Item::Thinking { .. } => Item::Thinking { text: String::new() },
     Item::ToolCall { .. } => Item::ToolCall {
+        previews: Vec::new(),
         call_id: String::new(),
         name: String::new(),
         intent: None,

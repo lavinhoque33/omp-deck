@@ -529,17 +529,20 @@ pub fn set_file_mode(_path: &Path, _mode: u32) -> io::Result<()> {
 }
 
 pub fn file_identity(file: &File) -> io::Result<FileId> {
-    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data; all-zero is a valid value.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: the handle belongs to `file`; `info` is a valid out-pointer.
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let info = file_information(file)?;
     Ok(FileId(
         u64::from(info.dwVolumeSerialNumber),
         (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     ))
+}
+
+fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is live; info points to a writable structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
 }
 
 /// Opens a regular file for reading without following a symlink or junction: the link itself is
@@ -557,6 +560,204 @@ pub fn open_regular_file(path: &Path) -> io::Result<File> {
         return Err(not_regular());
     }
     Ok(file)
+}
+
+pub(super) fn open_project_image(
+    root: &Path,
+    relative: &str,
+    max: u64,
+) -> io::Result<Option<File>> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TRAVERSE, FILE_TYPE_DISK, GetFileType,
+    };
+
+    const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    const DIR_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_TRAVERSE;
+    let mut dir = match OpenOptions::new()
+        .access_mode(DIR_ACCESS)
+        .share_mode(SHARE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root)
+    {
+        Ok(dir) => dir,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    // SAFETY: the handle is valid while `dir` is live.
+    if unsafe { GetFileType(dir.as_raw_handle()) } != FILE_TYPE_DISK
+        || file_information(&dir)?.dwFileAttributes
+            & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            != FILE_ATTRIBUTE_DIRECTORY
+    {
+        return Ok(None);
+    }
+
+    // Keep directory handles open without FILE_SHARE_DELETE until the leaf is pinned. Every
+    // child is resolved relative to a held directory, never via a re-opened absolute path.
+    let mut ancestors = Vec::new();
+    let mut name = Vec::new();
+    let mut parts = relative.split(['/', '\\']).peekable();
+    while let Some(part) = parts.next() {
+        name.clear();
+        name.extend(part.encode_utf16());
+        let directory = parts.peek().is_some();
+        let Some(child) = open_project_image_child(&dir, &mut name, directory, SHARE, DIR_ACCESS)?
+        else {
+            return Ok(None);
+        };
+        // SAFETY: the handle is valid while `child` is live.
+        if unsafe { GetFileType(child.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Ok(None);
+        }
+        let info = file_information(&child)?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN) != 0
+            || !project_image_long_name(&child, &name, !directory, part)?
+        {
+            return Ok(None);
+        }
+        if !directory {
+            let len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+            return Ok((info.nNumberOfLinks == 1 && len <= max).then_some(child));
+        }
+        ancestors.push(std::mem::replace(&mut dir, child));
+    }
+    Ok(None)
+}
+
+fn open_project_image_child(
+    dir: &File,
+    name: &mut [u16],
+    directory: bool,
+    share: u32,
+    dir_access: u32,
+) -> io::Result<Option<File>> {
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_FILE_IS_A_DIRECTORY,
+        STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+        STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SUCCESS, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let Ok(len) = u16::try_from(size_of_val(name)) else {
+        return Ok(None);
+    };
+    let name = UNICODE_STRING {
+        Length: len,
+        MaximumLength: len,
+        Buffer: name.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: dir.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: ptr::null(),
+    };
+    let (access, kind) = if directory {
+        (dir_access, FILE_DIRECTORY_FILE)
+    } else {
+        (
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+            FILE_NON_DIRECTORY_FILE,
+        )
+    };
+    let mut handle = ptr::null_mut();
+    // SAFETY: the root handle and name buffer are live; all output pointers are valid. This is a
+    // synchronous open of one validated component, and cannot follow reparse points.
+    let status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &attributes,
+            &mut IO_STATUS_BLOCK::default(),
+            share,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+        )
+    };
+    match status {
+        // SAFETY: success gives us ownership of a new file handle.
+        STATUS_SUCCESS => Ok(Some(unsafe { File::from_raw_handle(handle) })),
+        STATUS_FILE_IS_A_DIRECTORY
+        | STATUS_NOT_A_DIRECTORY
+        | STATUS_OBJECT_NAME_NOT_FOUND
+        | STATUS_OBJECT_PATH_NOT_FOUND
+        | STATUS_REPARSE_POINT_ENCOUNTERED => Ok(None),
+        // SAFETY: conversion takes a status value, not a pointer.
+        _ => Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        )),
+    }
+}
+
+fn project_image_long_name(
+    file: &File,
+    opened: &[u16],
+    leaf: bool,
+    part: &str,
+) -> io::Result<bool> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
+    };
+
+    // An 8.3 alias can mask a dot-prefixed name or a different extension. Inspect the long
+    // basename of the held object, never use the returned path to open anything.
+    let query = |output: &mut [u16]| {
+        // SAFETY: the handle and buffer are live; length includes space for the terminator.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                output.as_mut_ptr(),
+                output.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_NONE,
+            )
+        };
+        len as usize
+    };
+    let mut small = [0; 512];
+    let mut extended;
+    let mut output = small.as_mut_slice();
+    let mut len = query(output);
+    if len >= output.len() {
+        extended = vec![0; len];
+        output = &mut extended;
+        len = query(output);
+    }
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= output.len() {
+        return Ok(false);
+    }
+    let actual = output[..len]
+        .rsplit(|&c| c == u16::from(b'\\'))
+        .next()
+        .unwrap_or_default();
+    if actual == opened {
+        return Ok(true);
+    }
+    let Ok(actual) = String::from_utf16(actual) else {
+        return Ok(false);
+    };
+    Ok(super::project_image_component(&actual)
+        && (!leaf || super::image_extension_mime(&actual) == super::image_extension_mime(part)))
 }
 
 /// Job object that kills everything inside when terminated or when its last handle closes.

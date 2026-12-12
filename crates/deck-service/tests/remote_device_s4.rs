@@ -640,6 +640,154 @@ fn merge_transcript(held: &mut Option<(u64, Vec<String>)>, value: FeedValue) {
     }
 }
 
+#[test]
+fn reply_images_are_scoped_to_the_subscribed_transcript() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
+    use std::io::Write as _;
+
+    if !support::isolated_device_test("reply_images_are_scoped_to_the_subscribed_transcript") {
+        return;
+    }
+    let sb = Sandbox::new("rdimg", OMP_CONFIG);
+    sb.report_failures();
+    sb.seed_session("pictures");
+    sb.seed_session("unrelated");
+    let relative = "A youtube rvx/work/port-out/yt-163-m160/device/caption-pair.png";
+    let path = sb.proj().join(relative);
+    let png = support::fake_model::gradient_png(32);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &png).unwrap();
+    std::fs::write(sb.proj().join("fake.png"), "<html>not a PNG</html>").unwrap();
+    let alt = "English and Korean bilingual captions wrapping at sentence boundaries";
+    let tag = format!(r#"<img src="{relative}" alt="{alt}">"#);
+    let text = format!(
+        "Before\n\n{tag}\n\nAfter\n<img src='fake.png'>\n<img src='missing.jpg'>\n\
+        ```html\n<img src='code.png'>\n```\n<img src='../escape.png'>\n<img src='https://example.org/x.png'>\n<img src='a.svg'>"
+    );
+    let parts = json!([
+        {"type":"text","text":text},
+        {"type":"toolCall","name":"write","id":"out","arguments":{"path":"out://reply.md","content":tag}},
+        {"type":"toolCall","name":"write","id":"file","arguments":{"path":"index.html","content":tag}}
+    ]);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(sb.profile.sessions_root.join("--proj--/pictures.jsonl"))
+        .unwrap();
+    writeln!(file, r#"{{"type":"message","id":"u","parentId":null,"message":{{"role":"user","details":{{"role":"assistant"}},"content":{}}}}}"#, json!(tag)).unwrap();
+    writeln!(file, r#"{{"type":"message","id":"a","parentId":"u","message":{{"role":"assistant","content":{parts}}}}}"#).unwrap();
+    drop(file);
+
+    let relay = Relay::start(sb.root.join("relay"));
+    let client = sb.client();
+    wait_for("gateway", STEP, || {
+        matches!(client.link(), Link::Up(_)).then_some(())
+    });
+    run(
+        &client,
+        Mutation::RelaySet {
+            url: relay.url(),
+            room_key: SecretText::new(relay.key.encode()),
+        },
+    )
+    .unwrap();
+    wait_mobile(&client, "relay", |m| m.link == RelayLink::Up);
+    let phone = pair(&client, &relay, "View phone", Permissions::default());
+    let mut d = Device::connect_with(&relay, &phone, "View phone", &[api::FEATURE_S4]);
+    let feed = Feed::Transcript {
+        session: "pictures".into(),
+        agent: None,
+        tail: 50,
+    };
+    wait_for("session scan", STEP, || {
+        match d.call(&mut [], None, Op::Subscribe { feed: feed.clone() }) {
+            ReplyResult::Ok(Resp::Unit {}) => Some(()),
+            ReplyResult::Err(ApiError::NotFound { .. }) => None,
+            other => panic!("{other:?}"),
+        }
+    });
+    let items = d.take(&mut [], "reply images", STEP, |r| match event(r)? {
+        Event::Feed {
+            value: FeedValue::Transcript { items, .. },
+            ..
+        } if !items.is_empty() => Some(items),
+        _ => None,
+    });
+    let [
+        api::Item::User { .. },
+        api::Item::Assistant {
+            text: sent,
+            previews,
+            ..
+        },
+        api::Item::ToolCall { previews: out, .. },
+        api::Item::ToolCall { previews: file, .. },
+    ] = items.as_slice()
+    else {
+        panic!("{items:?}")
+    };
+    assert_eq!(sent, &text);
+    assert!(file.is_empty());
+    let [image, fake, missing] = previews.as_slice() else {
+        panic!("{previews:?}")
+    };
+    assert_eq!((image.line, image.alt.as_str()), (2, alt));
+    assert_eq!(out[0].line, 0);
+    assert_ne!(image.image.blob, out[0].image.blob);
+    let blob = |session: &str, id: &str| Op::Blob {
+        session: session.into(),
+        agent: None,
+        blob: id.into(),
+    };
+    for reply in [image, &out[0]] {
+        let id = &reply.image.blob;
+        assert!(id.starts_with("p-") && !id.contains(relative));
+        let ReplyResult::Ok(Resp::Download {
+            download,
+            mime,
+            size,
+            ..
+        }) = d.call(&mut [], None, blob("pictures", id))
+        else {
+            panic!("missing {id}")
+        };
+        assert_eq!(mime, "image/png");
+        assert_eq!(size, png.len() as u64);
+        let ReplyResult::Ok(Resp::Chunk { data, eof: true }) = d.call(
+            &mut [],
+            None,
+            Op::Download {
+                download,
+                offset: 0,
+            },
+        ) else {
+            panic!("download failed")
+        };
+        assert_eq!(STANDARD.decode(data).unwrap(), png);
+    }
+    for op in [
+        blob("pictures", relative),
+        blob("pictures", "p-0000000000000000"),
+        blob("pictures", &fake.image.blob),
+        blob("pictures", &missing.image.blob),
+        blob("unrelated", &image.image.blob),
+    ] {
+        assert!(matches!(
+            d.call(&mut [], None, op),
+            ReplyResult::Err(ApiError::BadRequest { .. } | ApiError::NotFound { .. })
+        ));
+    }
+    assert!(matches!(
+        d.call(&mut [], None, Op::Unsubscribe { feed }),
+        ReplyResult::Ok(Resp::Unit {})
+    ));
+    assert!(matches!(
+        d.call(&mut [], None, blob("pictures", &image.image.blob)),
+        ReplyResult::Err(ApiError::NotFound { .. })
+    ));
+    no_paths(&d, &sb.root.to_string_lossy());
+}
+
 /// A large session opens from its end: the phone gets the newest items of a transcript whose
 /// file is too big to index quickly, the older ones the tail asks for follow, a longer tail
 /// reaches the first item at position 0 ("nothing earlier"), and appends keep arriving.

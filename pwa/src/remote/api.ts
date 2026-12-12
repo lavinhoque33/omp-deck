@@ -784,6 +784,17 @@ export interface ImageRef {
   bytes: number;
 }
 
+/**
+ * A standalone `<img>` line of a reply that the gateway resolved to a project image: `line` is the
+ * zero-based line of the reply's exact `text` (an assistant text, or a `write out://` content);
+ * `image.blob` is an opaque reference for the `blob` op, never a path.
+ */
+export interface ReplyImage {
+  line: number;
+  alt: string;
+  image: ImageRef;
+}
+
 export type UiKind = 'select' | 'confirm' | 'input' | 'editor' | 'ask' | 'approve' | 'form';
 
 export type SpanStyle = 'code' | 'strong' | 'em';
@@ -980,7 +991,7 @@ export interface UnknownItem {
 export type Item =
   | UnknownItem
   | { type: 'user'; text: string; from_agent: boolean; at_unix_ms: number | null; images?: ImageRef[] }
-  | { type: 'assistant'; text: string; model: string | null; at_unix_ms: number | null }
+  | { type: 'assistant'; text: string; model: string | null; at_unix_ms: number | null; previews?: ReplyImage[] }
   | { type: 'thinking'; text: string }
   | {
       type: 'tool_call';
@@ -991,6 +1002,8 @@ export type Item =
       args: string;
       /** Slice 4, absent when too large or not recorded. */
       args_value?: JsonValue;
+      /** Image lines of a `write out://` reply's `content`; absent when there are none. */
+      previews?: ReplyImage[];
     }
   | {
       type: 'tool_result';
@@ -1837,6 +1850,7 @@ const syncParts = struct<SyncParts>({ omp: bool, sessions: bool, memory: bool })
 const pushPrefs = struct<PushPrefs>({ turn_finished: bool, attention: bool, ended: bool, show_titles: bool });
 const treeFilter = oneOf<TreeFilter>(['conversation', 'default', 'all', 'labeled']);
 const imageRef = struct<ImageRef>({ blob: str, mime: str, bytes: u64 });
+const replyImage = struct<ReplyImage>({ line: u32, alt: str, image: imageRef });
 const uiOption = struct<UiOption>({ label: str, description: nullable(str) });
 const uiSpan = struct<UiSpan>({ text: str, style: nullable(oneOf<SpanStyle>(['code', 'strong', 'em'])) });
 const uiSpans = list(uiSpan);
@@ -2329,7 +2343,7 @@ const item = tagged<Item, 'type', UnknownItem>(
   'type',
   {
     user: { text: str, from_agent: bool, at_unix_ms: nullable(u64), images: optional(list(imageRef)) },
-    assistant: { text: str, model: nullable(str), at_unix_ms: nullable(u64) },
+    assistant: { text: str, model: nullable(str), at_unix_ms: nullable(u64), previews: optional(list(replyImage)) },
     thinking: { text: str },
     tool_call: {
       call_id: str,
@@ -2338,6 +2352,7 @@ const item = tagged<Item, 'type', UnknownItem>(
       summary: str,
       args: str,
       args_value: optional(jsonValue),
+      previews: optional(list(replyImage)),
     },
     tool_result: {
       call_id: str,

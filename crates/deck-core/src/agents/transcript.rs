@@ -49,7 +49,18 @@ struct MessageEntry {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum MessageRole {
+    User,
+    Assistant,
+    ToolResult,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
 struct Message {
+    role: MessageRole,
     content: Option<Content>,
     attribution: Option<String>,
     timestamp: Option<f64>,
@@ -726,22 +737,22 @@ fn entry_role(line: &[u8]) -> Option<String> {
 fn map_message(line: &[u8], out: &mut Vec<TranscriptItem>) {
     let head = &line[..line.len().min(ROLE_PEEK)];
     let has = |role: &[u8]| memchr::memmem::find(head, role).is_some();
-    let role = if has(b"\"role\":\"assistant\"") {
-        "assistant"
-    } else if has(b"\"role\":\"toolResult\"") {
-        "toolResult"
-    } else if has(b"\"role\":\"user\"") {
-        "user"
-    } else {
-        return; // developer / custom: hidden bookkeeping
-    };
-    let Some(entry) = parse::<MessageEntry>(line, role) else {
+    // The peek only skips hidden bookkeeping. A nested role (e.g. tool details) must
+    // never turn a user message or tool output into an assistant reply.
+    if !has(b"\"role\":\"assistant\"")
+        && !has(b"\"role\":\"toolResult\"")
+        && !has(b"\"role\":\"user\"")
+    {
+        return;
+    }
+    let Some(entry) = parse::<MessageEntry>(line, "message") else {
         return;
     };
     let m = entry.message;
     let at = m.timestamp.and_then(from_epoch_ms);
-    match role {
-        "user" => {
+    match m.role {
+        MessageRole::Other => {}
+        MessageRole::User => {
             let from_agent = m.attribution.as_deref() == Some("agent");
             // Attachments ride on the first item the message yields.
             let images = Cell::new(images_of(m.content.as_ref()));
@@ -756,7 +767,7 @@ fn map_message(line: &[u8], out: &mut Vec<TranscriptItem>) {
                 },
             );
         }
-        "toolResult" => {
+        MessageRole::ToolResult => {
             let images = images_of(m.content.as_ref());
             let (text, truncated) = cap_bytes(text_of(m.content, "\n"), MAX_TOOL_RESULT);
             let details = m
@@ -772,7 +783,7 @@ fn map_message(line: &[u8], out: &mut Vec<TranscriptItem>) {
                 images,
             });
         }
-        _ => {
+        MessageRole::Assistant => {
             let model = match (&m.provider, &m.model) {
                 (Some(p), Some(id)) => Some(format!("{p}/{id}")),
                 (None, Some(id)) => Some(id.clone()),

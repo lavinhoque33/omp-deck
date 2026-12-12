@@ -568,23 +568,80 @@ impl Engine {
                 agent,
                 blob,
             } => {
-                if !views::valid_blob(&blob) {
+                let preview = blob.strip_prefix("p-");
+                if !views::valid_blob(preview.unwrap_or(&blob)) {
                     return Err(bad("not a blob id"));
                 }
                 let s = resolve_session(&groups, &session)?;
-                let transcript = match agent {
+                let transcript = match agent.as_deref() {
                     None => s.path.clone(),
-                    Some(a) if !valid_agent(&a) => return Err(bad("not a subagent id")),
+                    Some(a) if !valid_agent(a) => return Err(bad("not a subagent id")),
                     Some(a) => {
-                        super::agent_transcript(&s.path, &a).ok_or_else(|| not_found("subagent"))?
+                        super::agent_transcript(&s.path, a).ok_or_else(|| not_found("subagent"))?
                     }
+                };
+                let project = if preview.is_some() {
+                    let window = self
+                        .transcript_of(&transcript)
+                        .ok_or_else(|| not_found("image"))?;
+                    let d = self
+                        .device_conn(conn)
+                        .ok_or_else(|| bad("the session ended"))?;
+                    // A desktop reader may keep the *whole* file in the shared window. Only
+                    // search the tails this device has actually received in the current epoch.
+                    let ranges: Vec<_> = d
+                        .feeds
+                        .iter()
+                        .filter_map(|(feed, state)| {
+                            let Feed::Transcript {
+                                session: id,
+                                agent: sub,
+                                tail,
+                            } = feed
+                            else {
+                                return None;
+                            };
+                            let c = state.cursor.as_ref()?;
+                            if id != &session
+                                || sub != &agent
+                                || state.path.as_ref() != Some(&transcript)
+                                || c.epoch != window.epoch
+                            {
+                                return None;
+                            }
+                            let from = c.from.max(c.sent.saturating_sub(u64::from(*tail)));
+                            let start = from.saturating_sub(window.first) as usize;
+                            let end = c.sent.saturating_sub(window.first) as usize;
+                            (start < end && end <= window.items.len()).then_some(start..end)
+                        })
+                        .collect();
+                    if ranges.is_empty() {
+                        return Err(not_found("image"));
+                    }
+                    Some((s.cwd.clone(), window.items, ranges))
+                } else {
+                    None
                 };
                 self.device_mut(conn)
                     .ok_or_else(|| bad("the session ended"))?
                     .transfers
                     .reserve(Slot::Blob, now)?;
                 self.spawn_worker("device-blob", move || {
-                    let result = match deck_core::agents::read_blob(&transcript, &blob, BLOB_MAX) {
+                    let image = match project {
+                        Some((root, items, ranges)) => {
+                            let mut found = Ok(None);
+                            for range in ranges {
+                                found =
+                                    super::previews::read(&root, &items[range], &blob, BLOB_MAX);
+                                if !matches!(found, Ok(None)) {
+                                    break;
+                                }
+                            }
+                            found
+                        }
+                        None => deck_core::agents::read_blob(&transcript, &blob, BLOB_MAX),
+                    };
+                    let result = match image {
                         Ok(Some((mime, bytes))) if !views::raster_image(&mime, &bytes) => {
                             Err(bad("the blob is not a raster image"))
                         }

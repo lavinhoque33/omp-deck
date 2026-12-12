@@ -239,6 +239,89 @@ pub fn open_regular_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn open_project_image(
+    root: &Path,
+    relative: &str,
+    max: u64,
+) -> io::Result<Option<File>> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+
+    fn open_path_at(dir: RawFd, path: &CStr, flags: i32, resolve: u64) -> io::Result<Option<File>> {
+        // SAFETY: the UAPI open_how is plain data; zeros specify no flags, mode or restrictions.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (flags | libc::O_CLOEXEC | libc::O_PATH) as u64;
+        how.resolve = resolve | libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: path is NUL-terminated; how points at a live struct of the specified size.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir,
+                path.as_ptr(),
+                &raw const how,
+                size_of_val(&how),
+            )
+        };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(
+                    libc::ENOENT
+                    | libc::ENOTDIR
+                    | libc::ELOOP
+                    | libc::EXDEV
+                    | libc::EAGAIN
+                    | libc::ENAMETOOLONG,
+                ) => Ok(None),
+                _ => Err(error),
+            };
+        }
+        // SAFETY: the syscall returned a new, owned descriptor.
+        Ok(Some(unsafe { File::from_raw_fd(fd as RawFd) }))
+    }
+
+    let root = CString::new(root.as_os_str().as_encoded_bytes())?;
+    let Some(root) = open_path_at(libc::AT_FDCWD, &root, libc::O_DIRECTORY, 0)? else {
+        return Ok(None);
+    };
+    let name = if relative.contains('\\') {
+        CString::new(relative.replace('\\', "/"))?
+    } else {
+        CString::new(relative)?
+    };
+    // One scoped kernel lookup rejects symlinks, bind mounts and escapes even during renames.
+    let Some(candidate) = open_path_at(
+        root.as_raw_fd(),
+        &name,
+        0,
+        libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV,
+    )?
+    else {
+        return Ok(None);
+    };
+    let meta = candidate.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > max {
+        return Ok(None);
+    }
+
+    // O_PATH never opens a device or FIFO for I/O. Reopen this held, verified inode for reading
+    // via the kernel's descriptor link, not via the project path (which could now name anything).
+    File::open(format!("/proc/self/fd/{}", candidate.as_raw_fd())).map(Some)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn open_project_image(
+    _root: &Path,
+    _relative: &str,
+    _max: u64,
+) -> io::Result<Option<File>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "secure project image opens are unavailable on this platform",
+    ))
+}
+
 /// Process-group handle: the child leads its own group, so its pid is the group id.
 pub struct Tree {
     pgid: i32,

@@ -258,6 +258,160 @@ fn path_bytes_round_trip_utf8_names() {
     assert_eq!(path_bytes(Path::new("/a/ü.jsonl")), "/a/ü.jsonl".as_bytes());
 }
 
+#[test]
+fn project_image_mime_rejects_unsafe_references() {
+    assert_eq!(
+        project_image_mime("./output dir/screens/Captions.JpEg"),
+        Some("image/jpeg")
+    );
+    assert_eq!(
+        project_image_mime(r".\output dir\frame.WeBP"),
+        Some("image/webp")
+    );
+    for relative in [
+        "",
+        "./",
+        "/frame.png",
+        r"\frame.png",
+        r"\\server\share\frame.png",
+        r"\\?\C:\frame.png",
+        "C:frame.png",
+        "C:/frame.png",
+        "https://example.test/frame.png",
+        "data:image/png;base64,frame.png",
+        ".frame.png",
+        ".hidden/frame.png",
+        "../frame.png",
+        r"out\..\frame.png",
+        "out/./frame.png",
+        ".//frame.png",
+        "frame.png/",
+        "out//frame.png",
+        "frame.png:stream.jpg",
+        "NUL.png",
+        "COM¹/frame.png",
+        "out. /frame.png",
+        "frame.svg",
+        "frame\u{0}.gif",
+    ] {
+        assert_eq!(project_image_mime(relative), None, "{relative:?}");
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn project_image_read_preserves_bytes_within_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let output = d.path().join("screens and captions");
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join("example.PNG"), b"raster").unwrap();
+    for relative in [
+        "./screens and captions/example.PNG",
+        r"screens and captions\example.PNG",
+    ] {
+        assert_eq!(
+            read_project_image(d.path(), relative, 6)
+                .unwrap()
+                .as_deref(),
+            Some(b"raster".as_slice())
+        );
+        assert_eq!(read_project_image(d.path(), relative, 5).unwrap(), None);
+    }
+    assert_eq!(
+        read_project_image(d.path(), "missing.jpg", 6).unwrap(),
+        None
+    );
+    fs::create_dir(d.path().join("folder.png")).unwrap();
+    assert_eq!(read_project_image(d.path(), "folder.png", 6).unwrap(), None);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn project_image_read_rejects_hidden_and_outside_files_even_when_present() {
+    let d = tempfile::tempdir().unwrap();
+    let project = d.path().join("project");
+    fs::create_dir_all(project.join(".private")).unwrap();
+    fs::write(project.join(".private/frame.png"), b"secret").unwrap();
+    let outside = d.path().join("outside.png");
+    fs::write(&outside, b"secret").unwrap();
+    fs::hard_link(&outside, project.join("hardlink.png")).unwrap();
+    for relative in [".private/frame.png", "../outside.png", "hardlink.png"] {
+        assert_eq!(
+            read_project_image(&project, relative, 64).unwrap(),
+            None,
+            "{relative}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn project_image_read_rejects_symlinks_and_fifos() {
+    use std::ffi::CString;
+    use std::os::unix::fs::symlink;
+
+    let d = tempfile::tempdir().unwrap();
+    let project = d.path().join("project");
+    let outside = d.path().join("outside");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let outside_file = touch(&outside, "frame.png");
+    symlink(outside_file, project.join("link.png")).unwrap();
+    symlink(&outside, project.join("linked")).unwrap();
+    let fifo = project.join("pipe.png");
+    let fifo = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: fifo is a live NUL-terminated path in our isolated temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    for relative in ["link.png", "linked/frame.png", "pipe.png"] {
+        assert_eq!(
+            read_project_image(&project, relative, 64).unwrap(),
+            None,
+            "{relative}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn project_image_read_rejects_junctions_and_windows_hidden_directories() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+
+    let d = tempfile::tempdir().unwrap();
+    let project = d.path().join("project");
+    let outside = d.path().join("outside");
+    let hidden = project.join("marked hidden");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::create_dir(&outside).unwrap();
+    touch(&outside, "frame.png");
+    touch(&hidden, "frame.png");
+    let name: Vec<_> = hidden.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: name is a live NUL-terminated path.
+    assert_ne!(
+        unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+        0
+    );
+    let junction = Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J", r"project\linked", "outside"])
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    assert!(
+        junction.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&junction.stdout),
+        String::from_utf8_lossy(&junction.stderr)
+    );
+    assert_eq!(fs::read(project.join("linked/frame.png")).unwrap(), b"x");
+    for relative in ["linked/frame.png", "marked hidden/frame.png"] {
+        assert_eq!(
+            read_project_image(&project, relative, 64).unwrap(),
+            None,
+            "{relative}"
+        );
+    }
+}
+
 fn table(edges: &[(u32, &[u32])]) -> HashMap<u32, Vec<u32>> {
     edges.iter().map(|(p, kids)| (*p, kids.to_vec())).collect()
 }

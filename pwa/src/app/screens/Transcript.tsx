@@ -3,16 +3,33 @@
 // Tool output and diffs render as text nodes inside the renderers; only the vendored Markdown's
 // escaped output and highlighter output use innerHTML.
 
-import { type ReactNode, memo, useEffect, useState } from 'react';
+import { type ReactNode, memo, useEffect, useMemo, useState } from 'react';
 import type { ToolRenderHost } from '../../vendor/omp-collab/tool-render/index.ts';
 import { ToolView } from '../../vendor/omp-collab/tool-render/index.ts';
 import { Markdown } from '../../vendor/omp-collab/transcript/Markdown.tsx';
 import '../../vendor/omp-collab/transcript/transcript.css';
 import { highlightReady, loadHighlight, onHighlightReady } from '../highlight.ts';
-import { type TranscriptEntry, outReply } from '../transcript/adapter.ts';
+import { type ReplyImage, type TranscriptEntry, outReply } from '../transcript/adapter.ts';
+import { splitReply } from '../transcript/previews.ts';
 import { age, tokens } from '../ui/format.ts';
-import { type ImageSource, ImageStrip } from './conversation/Images.tsx';
+import { type ImageSource, ImageStrip, ReplyPreview } from './conversation/Images.tsx';
 import { IrcCard, NoticeCard } from './conversation/Notice.tsx';
+
+/**
+ * An answer's Markdown, with the image lines the gateway resolved shown in their place (the rest
+ * of the text, raw HTML included, renders unchanged; without previews it is just the Markdown).
+ */
+function Reply({ text, previews, source }: { text: string; previews: readonly ReplyImage[] | undefined; source: ImageSource | null }): ReactNode {
+  const parts = useMemo(() => source === null || !previews?.length ? null : splitReply(text, previews), [text, previews, source]);
+  if (parts === null) return <Markdown text={text} />;
+  return (
+    <>
+      {parts.map((part, index) =>
+        part.kind === 'text' ? <Markdown key={index} text={part.text} /> : <ReplyPreview key={`${index}:${part.preview.image.blob}`} preview={part.preview} source={source} />,
+      )}
+    </>
+  );
+}
 
 /** Bumps once highlight.js is installed so code blocks render again, highlighted. */
 function useHighlightEpoch(): number {
@@ -92,7 +109,7 @@ const Entry = memo(function Entry({
               case 'text':
                 return (
                   <div className="answer" key={index}>
-                    <Markdown text={block.text} />
+                    <Reply text={block.text} previews={entry.previews.get(index)} source={source} />
                   </div>
                 );
               case 'thinking':
@@ -108,7 +125,7 @@ const Entry = memo(function Entry({
                 if (reply !== null) {
                   return (
                     <div className="answer" key={index}>
-                      <Markdown text={reply} />
+                      <Reply text={reply} previews={entry.previews.get(index)} source={source} />
                     </div>
                   );
                 }

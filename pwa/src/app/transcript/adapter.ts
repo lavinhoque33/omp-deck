@@ -21,6 +21,8 @@ import { isRecord } from '../../vendor/omp-collab/tool-render/util.ts';
 
 /** An image the gateway references but does not inline (fetched with the `blob` op). */
 export type ImageRef = api.ImageRef;
+/** An image line of a reply's text (see previews.ts). */
+export type ReplyImage = api.ReplyImage;
 
 export interface ToolCallInfo {
   /** The gateway's one-line summary of the call. */
@@ -48,6 +50,8 @@ export type TranscriptEntry = EntryBase &
         calls: ReadonlyMap<string, ToolCallInfo>;
         /** Image references per call id's result. */
         images: ReadonlyMap<string, readonly ImageRef[]>;
+        /** Image lines of a reply, per index into `message.content` (a text block, or a `write out://` call). */
+        previews: ReadonlyMap<number, readonly ReplyImage[]>;
       }
     /** A result whose call is outside the loaded window. */
     | { kind: 'tool_result'; result: ToolResultMessage; images: readonly ImageRef[] }
@@ -128,6 +132,7 @@ interface Turn {
   results: Map<string, ToolResultMessage>;
   calls: Map<string, ToolCallInfo>;
   images: Map<string, readonly ImageRef[]>;
+  previews: Map<number, readonly ReplyImage[]>;
   model: string;
   timestamp: number;
 }
@@ -170,6 +175,7 @@ export function adaptTranscript(items: readonly api.Item[], start: number): Tran
       results: turn.results,
       calls: turn.calls,
       images: turn.images,
+      previews: turn.previews,
     });
     turn = null;
   };
@@ -181,6 +187,7 @@ export function adaptTranscript(items: readonly api.Item[], start: number): Tran
       results: new Map(),
       calls: new Map(),
       images: new Map(),
+      previews: new Map(),
       model: '',
       timestamp: lastAt,
     };
@@ -198,7 +205,10 @@ export function adaptTranscript(items: readonly api.Item[], start: number): Tran
           if (current.timestamp === 0) current.timestamp = item.at_unix_ms;
         }
         if (item.model !== null) current.model = item.model;
-        if (item.text.length > 0) current.content.push({ type: 'text', text: item.text });
+        if (item.text.length > 0) {
+          current.content.push({ type: 'text', text: item.text });
+          if (item.previews !== undefined && item.previews.length > 0) current.previews.set(current.content.length - 1, item.previews);
+        }
         return;
       }
       case 'thinking': {
@@ -214,6 +224,7 @@ export function adaptTranscript(items: readonly api.Item[], start: number): Tran
         const block: ToolCallContent = { type: 'toolCall', id: item.call_id, name: item.name, arguments: args };
         if (item.intent !== null) block.intent = item.intent;
         current.content.push(block);
+        if (item.previews !== undefined && item.previews.length > 0) current.previews.set(current.content.length - 1, item.previews);
         current.calls.set(item.call_id, { summary: item.summary, complete });
         owner.set(item.call_id, current);
         return;

@@ -42,6 +42,7 @@ use crate::status::TabStatus;
 use crate::statusfmt::Activity;
 
 mod dirs;
+mod previews;
 mod s4;
 mod transfer;
 mod tree;
@@ -943,6 +944,7 @@ fn item(t: &TranscriptItem) -> api::Item {
             at: when,
         } => api::Item::Assistant {
             text: c(text),
+            previews: previews::project(t),
             model: model.clone(),
             at_unix_ms: at(when),
         },
@@ -956,6 +958,7 @@ fn item(t: &TranscriptItem) -> api::Item {
             args_value,
         } => api::Item::ToolCall {
             call_id: call_id.clone(),
+            previews: previews::project(t),
             name: name.clone(),
             intent: intent.as_deref().map(c),
             summary: c(summary),
