@@ -18,8 +18,8 @@ use crate::icons::{
 use crate::icons::{ICON_FILE_PEN_LINE, ICON_PUZZLE};
 use crate::mobile_view::{self, MobileAction, MobileInput};
 use deck_core::config::{
-    AgentTools, Density, GatewayMode, MAX_UI_SCALE, MIN_UI_SCALE, Theme, UiFont, UiFontKind,
-    UiStyle,
+    AgentTools, Density, GatewayMode, MAX_UI_SCALE, MIN_UI_SCALE, MemoryConfig, MemoryPolicy,
+    MemoryProfile, Theme, UiFont, UiFontKind, UiStyle,
 };
 use deck_core::mux::BackendChoice;
 use deck_core::omp::{Setting, SettingsCatalog};
@@ -374,7 +374,10 @@ impl SettingsState {
 pub struct SettingsInput<'a> {
     pub font_size: f32,
     pub session_view: deck_core::config::SessionView,
-    pub park_idle_sessions: bool,
+    /// OmpDeck's memory profile (`AppConfig.memory`).
+    pub memory: MemoryConfig,
+    /// The gateway reports low memory now (limits that opt in are tightened).
+    pub memory_pressure: bool,
     pub font_range: (f32, f32),
     pub font_default: f32,
     /// App-wide scale (egui zoom, 1.0 = 100 %).
@@ -457,7 +460,8 @@ pub enum SettingsAction {
     /// Where new sessions run (Unix: tmux or the OmpDeck host).
     SessionBackend(BackendChoice),
     SessionView(deck_core::config::SessionView),
-    ParkIdleSessions(bool),
+    /// The whole memory profile after one control changed (`AppConfig.memory`).
+    Memory(MemoryConfig),
     /// The project sync page.
     Sync(SyncAction),
     Notify(NotifyAction),
@@ -1495,17 +1499,6 @@ fn general_cards(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<Setti
                 }
             },
         );
-        setting_row(
-            ui,
-            "Park idle detached sessions",
-            "After 5 minutes detached, park idle saved sessions and skip any doing live work. Reopening starts a fresh process with the saved conversation.",
-            |ui| {
-                let mut on = input.park_idle_sessions;
-                if toggle(ui, &mut on).changed() {
-                    actions.push(SettingsAction::ParkIdleSessions(on));
-                }
-            },
-        );
         if cfg!(windows) {
             setting_row(
                 ui,
@@ -1557,6 +1550,8 @@ fn general_cards(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<Setti
         });
     });
 
+    memory_card(ui, input, actions);
+
     card(ui, "Window", |ui| {
         setting_row(
             ui,
@@ -1572,6 +1567,319 @@ fn general_cards(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<Setti
     });
 
     mobile_card(ui, input, actions);
+}
+
+/// A duration in seconds as people read it: `45 s`, `5 min`, `2 min 30 s`, `1 h`.
+fn fmt_secs(secs: u32) -> String {
+    match secs {
+        s if s >= 3600 && s % 3600 == 0 => format!("{} h", s / 3600),
+        s if s >= 60 && s % 60 == 0 => format!("{} min", s / 60),
+        s if s >= 60 => format!("{} min {} s", s / 60, s % 60),
+        s => format!("{s} s"),
+    }
+}
+
+/// One line on what a profile does, from its own limits.
+fn profile_blurb(profile: MemoryProfile, memory: MemoryConfig) -> String {
+    let p = MemoryConfig { profile, ..memory }.policy(false);
+    if profile == MemoryProfile::Inherit {
+        return "Use omp’s own idle timer and agent target.".to_owned();
+    }
+    let parking = if p.detached_secs == 0 {
+        "never parks detached sessions".to_owned()
+    } else {
+        format!(
+            "parks idle detached sessions after {}",
+            fmt_secs(p.detached_secs)
+        )
+    };
+    if profile == MemoryProfile::Custom {
+        return format!("Your own limits; {parking}.");
+    }
+    format!(
+        "Park after {} idle, target {} idle agents; {parking}.",
+        fmt_secs(p.agent_idle_secs),
+        p.max_idle_agents
+    )
+}
+
+/// The key/value lines of the memory card: what applies now. Values tightened by low memory
+/// show both (`5 min → 15 s`).
+fn memory_facts(
+    memory: MemoryConfig,
+    configured: MemoryPolicy,
+    effective: MemoryPolicy,
+) -> Vec<(&'static str, String)> {
+    let inherit = memory.profile == MemoryProfile::Inherit;
+    let both = |f: fn(MemoryPolicy) -> String| {
+        let (a, b) = (f(configured), f(effective));
+        if a == b { a } else { format!("{a} → {b}") }
+    };
+    let mut facts = Vec::with_capacity(5);
+    if inherit {
+        facts.push(("Idle subagents", "omp's own settings".to_owned()));
+    } else {
+        facts.push((
+            "Idle subagent timer",
+            both(|p| match p.agent_idle_secs {
+                0 => "Off".to_owned(),
+                s => fmt_secs(s),
+            }),
+        ));
+        facts.push((
+            "Idle agent target",
+            both(|p| match p.max_idle_agents {
+                0 => "Unlimited".to_owned(),
+                n => format!("{n} idle"),
+            }),
+        ));
+    }
+    facts.push((
+        "Detached sessions",
+        both(|p| match p.detached_secs {
+            0 => "Never parked".to_owned(),
+            s => format!("Parked after {} idle", fmt_secs(s)),
+        }),
+    ));
+    facts.push((
+        "Hidden chat caches",
+        both(|p| format!("Released after {}", fmt_secs(p.cache_secs))),
+    ));
+    facts.push((
+        "Low memory",
+        if configured.pressure {
+            "Tighten at 10% available RAM; restore at 15%".to_owned()
+        } else {
+            "No change".to_owned()
+        },
+    ));
+    facts
+}
+
+/// A limit that can be switched off (stored as 0): a toggle, and while on a stepper in
+/// `lo..=hi`. Switching on restores `default`. Returns the new value when it changed.
+fn limit_row(
+    ui: &mut Ui,
+    (title, sub, salt): (&str, &str, &str),
+    value: u32,
+    (lo, hi, step): (u32, u32, u32),
+    unit: &str,
+    default: u32,
+) -> Option<u32> {
+    let mut out = None;
+    setting_row(ui, title, sub, |ui| {
+        let mut on = value != 0;
+        if toggle(ui, &mut on).changed() {
+            out = Some(if on { default } else { 0 });
+        }
+        if value != 0
+            && let Some(v) = stepper(
+                ui,
+                salt,
+                value as f32,
+                (lo as f32, hi as f32),
+                step as f32,
+                unit,
+            )
+        {
+            out = Some((v as u32).clamp(lo, hi));
+        }
+    });
+    out.filter(|v| *v != value)
+}
+
+/// A warning under a card's rows.
+fn warn_banner(ui: &mut Ui, text: &str) {
+    let pal = Palette::of_ui(ui);
+    Frame::NONE
+        .fill(pal.warn.gamma_multiply(0.08))
+        .stroke(Stroke::new(1.0, pal.warn.gamma_multiply(0.4)))
+        .corner_radius(theme::rad(8, 12))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(icon_text(ICON_TRIANGLE_ALERT, 18.0, pal.warn));
+                ui.add(
+                    egui::Label::new(RichText::new(text).small().color(pal.text))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            });
+        });
+}
+
+/// Settings → General → Memory management: the profile, what it does now, Custom's limits and
+/// what parking costs. Every change goes out as the whole [`MemoryConfig`].
+fn memory_card(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<SettingsAction>) {
+    let pal = Palette::of_ui(ui);
+    let memory = input.memory;
+    let configured = memory.policy(false);
+    let effective = memory.policy(input.memory_pressure);
+    card(ui, "Memory management", |ui| {
+        let blurb = profile_blurb(memory.profile, memory);
+        setting_row(ui, "Profile", &blurb, |ui| {
+            egui::ComboBox::from_id_salt("memory-profile")
+                .selected_text(memory.profile.label())
+                .width(170.0)
+                .show_ui(ui, |ui| {
+                    for profile in MemoryProfile::ALL {
+                        if ui
+                            .selectable_label(profile == memory.profile, profile.label())
+                            .on_hover_text(profile_blurb(profile, memory))
+                            .clicked()
+                            && profile != memory.profile
+                        {
+                            actions
+                                .push(SettingsAction::Memory(MemoryConfig { profile, ..memory }));
+                        }
+                    }
+                });
+        });
+
+        if memory.profile == MemoryProfile::Inherit {
+            let parked = MemoryConfig {
+                inherit_parking: true,
+                ..memory
+            }
+            .policy(false)
+            .detached_secs;
+            setting_row(
+                ui,
+                "Park idle detached sessions",
+                &format!(
+                    "After {} detached, park idle saved sessions; any doing live work are skipped",
+                    fmt_secs(parked)
+                ),
+                |ui| {
+                    let mut on = memory.inherit_parking;
+                    if toggle(ui, &mut on).changed() {
+                        actions.push(SettingsAction::Memory(MemoryConfig {
+                            inherit_parking: on,
+                            ..memory
+                        }));
+                    }
+                },
+            );
+        }
+
+        if memory.profile == MemoryProfile::Custom {
+            let mut custom = memory.custom;
+            let defaults = MemoryPolicy::default();
+            if let Some(v) = limit_row(
+                ui,
+                (
+                    "Idle subagent timer",
+                    "Park after this much idle time. Off: no timer.",
+                    "memory-agent-idle",
+                ),
+                custom.agent_idle_secs,
+                (1, 86_400, 15),
+                "s",
+                defaults.agent_idle_secs,
+            ) {
+                custom.agent_idle_secs = v;
+            }
+            if let Some(v) = limit_row(
+                ui,
+                (
+                    "Idle agent target",
+                    "omp skips active agents and pending messages. Bursts can exceed this \
+                     until the timer fires. Off: unlimited.",
+                    "memory-agent-cap",
+                ),
+                u32::from(custom.max_idle_agents),
+                (1, 128, 1),
+                "",
+                u32::from(defaults.max_idle_agents),
+            ) {
+                custom.max_idle_agents = u16::try_from(v).unwrap_or(128);
+            }
+            if let Some(v) = limit_row(
+                ui,
+                (
+                    "Park detached sessions",
+                    "Park an idle session detached this long. Off: never.",
+                    "memory-detached",
+                ),
+                custom.detached_secs,
+                (30, 86_400, 30),
+                "s",
+                defaults.detached_secs,
+            ) {
+                custom.detached_secs = v;
+            }
+            setting_row(
+                ui,
+                "Release hidden chat caches",
+                "Free the layout caches of chats off screen this long",
+                |ui| {
+                    if let Some(v) = stepper(
+                        ui,
+                        "memory-cache",
+                        custom.cache_secs as f32,
+                        (15.0, 3600.0),
+                        15.0,
+                        "s",
+                    ) {
+                        custom.cache_secs = (v as u32).clamp(15, 3600);
+                    }
+                },
+            );
+            setting_row(
+                ui,
+                "Tighten under low memory",
+                "Only shorten enabled limits when available RAM is low",
+                |ui| {
+                    toggle(ui, &mut custom.pressure);
+                },
+            );
+            if custom != memory.custom {
+                actions.push(SettingsAction::Memory(
+                    MemoryConfig { custom, ..memory }.normalized(),
+                ));
+            }
+        }
+
+        ui.add_space(8.0);
+        egui::Grid::new("memory-facts")
+            .num_columns(2)
+            .spacing(vec2(18.0, 4.0))
+            .show(ui, |ui| {
+                for (key, value) in memory_facts(memory, configured, effective) {
+                    ui.label(RichText::new(key).small().color(pal.weak));
+                    ui.label(RichText::new(value).small().color(pal.text_strong));
+                    ui.end_row();
+                }
+            });
+        if input.memory_pressure {
+            ui.add_space(6.0);
+            let text = if configured.pressure {
+                "Low memory now: the limits above are tightened for tasks started from now on."
+            } else {
+                "Low memory now; this profile keeps its limits."
+            };
+            ui.label(RichText::new(text).small().color(pal.warn));
+        }
+        ui.add_space(8.0);
+        if configured.detached_secs > 0 {
+            warn_banner(
+                ui,
+                "Parking a detached session ends its process. Reopening restores the conversation, \
+                 not eval variables. Active work, drafts and pending input prevent parking.",
+            );
+            ui.add_space(6.0);
+        }
+        note_banner(
+            ui,
+            if memory.profile == MemoryProfile::Inherit {
+                "OmpDeck leaves omp's subagent settings as they are."
+            } else {
+                "Applies to new tasks in OmpDeck. Existing timers stay in effect. Agents with \
+                 pending messages can exceed the target. Messaging a parked agent revives it."
+            },
+        );
+    });
 }
 
 /// The OmpDeck tools omp agents may call (read when a session starts). Each row names its tool;
@@ -2244,6 +2552,91 @@ mod tests {
 
     fn selected(state: &SettingsState) -> Entry {
         state.selected
+    }
+
+    fn fact(facts: &[(&str, String)], key: &str) -> String {
+        facts
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn durations_read_in_the_largest_whole_unit() {
+        assert_eq!(fmt_secs(59), "59 s");
+        assert_eq!(fmt_secs(60), "1 min");
+        assert_eq!(fmt_secs(90), "1 min 30 s");
+        assert_eq!(fmt_secs(3600), "1 h");
+        assert_eq!(fmt_secs(5400), "90 min");
+    }
+
+    #[test]
+    fn low_memory_shows_the_tightened_limits_beside_the_configured_ones() {
+        let memory = MemoryConfig {
+            profile: MemoryProfile::Balanced,
+            ..MemoryConfig::default()
+        };
+        let facts = memory_facts(memory, memory.policy(false), memory.policy(true));
+        assert_eq!(fact(&facts, "Idle subagent timer"), "1 min → 15 s");
+        assert_eq!(fact(&facts, "Idle agent target"), "3 idle → 1 idle");
+        assert_eq!(
+            fact(&facts, "Detached sessions"),
+            "Parked after 5 min idle → Parked after 1 min idle"
+        );
+        let calm = memory_facts(memory, memory.policy(false), memory.policy(false));
+        assert_eq!(fact(&calm, "Idle subagent timer"), "1 min");
+    }
+
+    #[test]
+    fn disabled_custom_limits_stay_off_under_low_memory() {
+        let memory = MemoryConfig {
+            profile: MemoryProfile::Custom,
+            custom: MemoryPolicy {
+                agent_idle_secs: 0,
+                max_idle_agents: 0,
+                detached_secs: 0,
+                cache_secs: 600,
+                pressure: true,
+            },
+            ..MemoryConfig::default()
+        };
+        let facts = memory_facts(memory, memory.policy(false), memory.policy(true));
+        assert_eq!(fact(&facts, "Idle subagent timer"), "Off");
+        assert_eq!(fact(&facts, "Idle agent target"), "Unlimited");
+        assert_eq!(fact(&facts, "Detached sessions"), "Never parked");
+        assert_eq!(
+            fact(&facts, "Hidden chat caches"),
+            "Released after 10 min → Released after 15 s"
+        );
+    }
+
+    #[test]
+    fn inherit_names_omp_for_subagents_and_follows_the_legacy_parking_switch() {
+        let off = MemoryConfig::default();
+        let facts = memory_facts(off, off.policy(false), off.policy(true));
+        assert_eq!(fact(&facts, "Idle subagents"), "omp's own settings");
+        assert!(fact(&facts, "Idle subagent timer").is_empty());
+        assert_eq!(fact(&facts, "Detached sessions"), "Never parked");
+        let on = MemoryConfig {
+            inherit_parking: true,
+            ..off
+        };
+        let facts = memory_facts(on, on.policy(false), on.policy(true));
+        assert_eq!(fact(&facts, "Detached sessions"), "Parked after 5 min idle");
+        assert_eq!(fact(&facts, "Low memory"), "No change");
+    }
+
+    #[test]
+    fn profile_blurbs_say_which_presets_park_detached_sessions() {
+        let memory = MemoryConfig::default();
+        for p in [MemoryProfile::Balanced, MemoryProfile::Saver] {
+            assert!(
+                profile_blurb(p, memory).contains("parks idle detached sessions after"),
+                "{p:?}"
+            );
+        }
+        assert!(profile_blurb(MemoryProfile::Performance, memory).contains("never parks"));
     }
 
     #[test]

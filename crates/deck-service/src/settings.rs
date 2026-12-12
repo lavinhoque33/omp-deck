@@ -30,9 +30,9 @@ use std::thread::JoinHandle;
 
 use deck_core::backup::Destination;
 use deck_core::config::{
-    AgentTools, AppConfig, Density, FolderTabs, GatewayMode, NotifyConfig, ParkedBranch,
-    RemovedWorktree, SessionView, SplitState, SyncInterval, SyncRow, TabState, Theme, UiFont,
-    UiStyle, WindowGeometry, clamp_ui_scale, config_dir, parse_config,
+    AgentTools, AppConfig, Density, FolderTabs, GatewayMode, MemoryConfig, NotifyConfig,
+    ParkedBranch, RemovedWorktree, SessionView, SplitState, SyncInterval, SyncRow, TabState, Theme,
+    UiFont, UiStyle, WindowGeometry, clamp_ui_scale, config_dir, parse_config,
 };
 use deck_core::mux::BackendChoice;
 use serde::{Deserialize, Serialize};
@@ -293,7 +293,7 @@ settings! {
     ProjectSync(project_sync: Vec<SyncRow>) = Device,
     ProjectSyncInterval(project_sync_interval: SyncInterval) = Shared,
     SessionBackend(session_backend: BackendChoice) = Device,
-    ParkIdleSessions(park_idle_sessions: bool) = Device,
+    Memory(memory: MemoryConfig) = Device,
     WorktreeBases(worktree_bases: BTreeMap<PathBuf, String>) = Device,
     RemovedWorktrees(removed_worktrees: BTreeMap<PathBuf, RemovedWorktree>) = Device,
     ParkedBranches(parked_branches: Vec<ParkedBranch>) = Device,
@@ -664,6 +664,8 @@ fn commit(writer: &Writer, edit: Edit) -> Result<Snapshot, SettingsError> {
     }
     // The app scale is a hard range for every writer (not just this window), kept at the owner.
     merged.ui_scale = clamp_ui_scale(merged.ui_scale);
+    // Likewise the custom memory limits: every writer's values land inside their valid ranges.
+    merged.memory = merged.memory.normalized();
     if merged != stored {
         merged
             .save_to(path)
@@ -802,6 +804,93 @@ mod tests {
             .expect("an unrelated edit merges");
         assert_eq!(merged.config.session_view, SessionView::Terminal);
         assert_eq!(merged.config.font_size, 19.0);
+    }
+
+    #[test]
+    fn the_memory_policy_commits_as_one_device_setting() {
+        use deck_core::config::{MemoryPolicy, MemoryProfile};
+        assert_eq!(Field::Memory.scope(), Scope::Device);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a = open(&dir);
+        let b = open(&dir);
+        let base = a.snapshot().config;
+        // A profile and its custom values are one value: they commit and conflict together.
+        let mut edited = (*base).clone();
+        edited.memory = MemoryConfig {
+            profile: MemoryProfile::Custom,
+            custom: MemoryPolicy {
+                detached_secs: 90,
+                ..base.memory.custom
+            },
+            ..base.memory
+        };
+        let edit = Edit::between(base.clone(), &edited);
+        assert_eq!(edit.changes.len(), 1, "only the memory setting differs");
+        assert_eq!(edit.changes[0].field(), Field::Memory);
+        let snap = a.submit(edit).wait().expect("commits");
+        assert_eq!(snap.config.memory, edited.memory);
+        let stored = AppConfig::load_from(&dir.path().join("state.json"));
+        assert_eq!(stored.memory, edited.memory);
+
+        let mut other = (*base).clone();
+        other.memory.profile = MemoryProfile::Saver;
+        let err = b
+            .submit(Edit::between(base.clone(), &other))
+            .wait()
+            .expect_err("the profile changed since the baseline");
+        let SettingsError::Conflict { fields, current } = err else {
+            panic!("not a conflict: {err}");
+        };
+        assert_eq!(fields, vec![Field::Memory]);
+        assert_eq!(current.config.memory, edited.memory);
+
+        // A window that did not touch the memory setting keeps the committed one.
+        let mut untouched = (*base).clone();
+        rebase(&mut untouched, &base, &snap.config);
+        assert_eq!(untouched.memory, edited.memory);
+        let mut font = (*base).clone();
+        font.font_size = 18.0;
+        let merged = b
+            .submit(Edit::between(base, &font))
+            .wait()
+            .expect("an unrelated edit merges");
+        assert_eq!(merged.config.memory, edited.memory);
+    }
+
+    #[test]
+    fn out_of_range_custom_memory_limits_are_clamped_at_the_owner() {
+        use deck_core::config::{MemoryPolicy, MemoryProfile};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a = open(&dir);
+        let base = a.snapshot().config;
+        let mut edited = (*base).clone();
+        edited.memory = MemoryConfig {
+            profile: MemoryProfile::Custom,
+            custom: MemoryPolicy {
+                agent_idle_secs: u32::MAX,
+                max_idle_agents: u16::MAX,
+                detached_secs: 5,
+                cache_secs: 1,
+                pressure: true,
+            },
+            ..base.memory
+        };
+        let snap = a
+            .submit(Edit::between(base, &edited))
+            .wait()
+            .expect("commits");
+        let memory = snap.config.memory;
+        assert_eq!(memory, edited.memory.normalized());
+        assert_eq!(memory, memory.normalized(), "already inside the ranges");
+        assert!(memory.custom.agent_idle_secs <= 86_400);
+        assert!(memory.custom.max_idle_agents <= 128);
+        assert!(
+            memory.custom.detached_secs >= 30,
+            "1..30 is not a valid limit"
+        );
+        assert!(memory.custom.cache_secs >= 15);
+        let stored = AppConfig::load_from(&dir.path().join("state.json"));
+        assert_eq!(stored.memory, memory);
     }
 
     #[test]

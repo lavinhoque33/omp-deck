@@ -30,6 +30,21 @@ pub use imp::{
 
 // ---- process trees: memory ----------------------------------------------------------------------
 
+/// System-wide available physical RAM, not free pages: reclaimable caches count as available.
+/// Enter at 10% and recover at 15% so short fluctuations don't keep rewriting the overlay.
+pub fn memory_pressure(was_low: bool) -> bool {
+    imp::physical_memory().is_some_and(|(available, total)| low_memory(available, total, was_low))
+}
+
+fn low_memory(available: u64, total: u64, was_low: bool) -> bool {
+    if total == 0 {
+        return false;
+    }
+    let scaled = u128::from(available) * 100;
+    let total = u128::from(total);
+    scaled <= total * 10 || (was_low && scaled < total * 15)
+}
+
 /// Memory of the single process `pid` (no descendants), measured as in [`TreeMemory`]; `None`
 /// when it is gone or the OS cannot tell.
 pub fn process_memory(pid: u32) -> Option<TreeMemory> {

@@ -339,6 +339,27 @@ impl RowGrid {
 const COPIED_KEEP: Duration = Duration::from_secs(30);
 
 impl Local {
+    /// Frees what the view rebuilds from the snapshot the next time it is drawn: parsed and
+    /// laid-out text, highlights, textures, measured heights and scratch buffers (a dropped
+    /// height re-measures as after a resize). The reader's state stays: folds, scroll place and
+    /// following, selections, the composer's selection, diff modes, expanded thinking, picker
+    /// items and bylines.
+    pub fn release(&mut self) {
+        self.heights = HashMap::new();
+        self.estimates = HashMap::new();
+        self.md = Default::default();
+        self.ansi = Default::default();
+        self.hl = Default::default();
+        self.textures = HashMap::new();
+        self.heads = HashMap::new();
+        self.path_dirs = HashMap::new();
+        self.probe = None;
+        self.acts = HashMap::new();
+        self.toast_galleys = HashMap::new();
+        self.offsets = Vec::new();
+        self.copied = HashMap::new();
+    }
+
     /// Forgets what belonged to nodes (and blobs) that are gone from `snap`, so a session that
     /// streams for days keeps these maps bounded by what is on screen's document.
     pub fn prune(&mut self, snap: &Snap, now: Instant) {

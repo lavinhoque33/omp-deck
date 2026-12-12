@@ -417,12 +417,34 @@ On Linux, Settings → OmpDeck → **Session backend** chooses Auto (tmux if ins
 OmpDeck host for new tabs; running sessions keep their backend. If neither is available, omp runs directly in
 the tab, a banner says so, and sessions end with the tab.
 
-**Park idle detached sessions** (Settings → OmpDeck → General → Sessions) is off by default
-and applies only to this device. While the gateway is running, it asks omp to exit normally
-after five minutes detached and idle. Reopening a parked session starts a fresh omp process
-on the same saved conversation; variables held in eval (JS/Python) kernels do not survive it.
-OmpDeck skips sessions with unsaved work, queued input, pending extension dialogs, running
-eval cells, live jobs or child agents (omp keeps a finished subagent live for 7 minutes);
+### Memory management
+
+Settings → OmpDeck → General → **Memory management** applies only to this device. **Use omp
+settings** (default) leaves omp’s subagent settings alone and keeps your existing **Park idle
+detached sessions** switch (off by default; five minutes when enabled).
+
+| Profile | Idle subagent timer | Idle agent target | Park idle detached sessions | Release hidden chat caches | Low-memory response |
+|---|---:|---:|---:|---:|---|
+| Performance | 7 min | 16 | Off | 15 min | Off |
+| Balanced | 1 min | 3 | 5 min | 5 min | On |
+| Memory saver | 15 s | 1 | 2 min | 1 min | On |
+
+**Custom** remembers your limits when you switch profiles. The timer and target can be turned
+off independently. A parked subagent keeps its transcript and revives when messaged. The target
+isn't a hard ceiling: omp skips busy agents and pending messages, so a burst of completions can
+stay above target until another task finishes or the timer fires. Changes apply to new tasks in
+OmpDeck, not existing timers or standalone omp. Releasing chat caches keeps your reading position
+and folds.
+
+With low-memory response on, at 10% available physical RAM or less, enabled limits tighten to
+at most 15 seconds and one idle agent for new tasks, one minute for detached sessions and
+15 seconds for hidden chat caches. Normal limits return at 15%. Changing the delay counts time
+already spent idle. Disabled limits stay off.
+
+**Parking a detached session** asks omp to exit normally while the gateway is running.
+Reopening starts a fresh process on the saved conversation; variables held in eval (JS/Python)
+kernels do not survive it. OmpDeck skips sessions with unsaved work, queued input, pending
+extension dialogs, running eval cells, live jobs or child agents;
 when omp refuses, the session is asked again every minute while it stays idle and detached.
 Sessions without compatible live control keep running. In the sidebar’s **Running** dock, a
 violet LED marks an active countdown. Hover the row to see the time until it is eligible to

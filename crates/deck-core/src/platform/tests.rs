@@ -4,6 +4,15 @@ use std::path::PathBuf;
 
 use super::*;
 
+#[test]
+fn low_memory_requires_recovery_above_the_entry_threshold() {
+    assert!(!low_memory(11, 100, false));
+    assert!(low_memory(10, 100, false));
+    assert!(low_memory(14, 100, true));
+    assert!(!low_memory(15, 100, true));
+    assert!(!low_memory(0, 0, true));
+}
+
 fn touch(dir: &Path, name: &str) -> PathBuf {
     let p = dir.join(name);
     fs::write(&p, "x").unwrap();

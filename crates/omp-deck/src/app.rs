@@ -369,6 +369,7 @@ pub struct App {
     ctx: egui::Context,
     /// This window's working copy of the settings.
     cfg: AppConfig,
+    last_cache_sweep: Option<Instant>,
     /// The committed settings `cfg` was last reconciled with (the baseline of the next edit).
     cfg_base: Arc<AppConfig>,
     /// Settings revision `cfg_base` reflects (0 = the startup read, before the gateway's).
@@ -635,6 +636,7 @@ impl App {
             ctx,
             cfg_base: Arc::new(cfg.clone()),
             cfg_rev: 0,
+            last_cache_sweep: None,
             saving: None,
             tabs_synced: TabsProj::of(&cfg, launch_folder.as_ref()),
             gw,
@@ -2295,7 +2297,8 @@ impl App {
         let input = SettingsInput {
             font_size: self.cfg.font_size,
             session_view: self.cfg.session_view,
-            park_idle_sessions: self.cfg.park_idle_sessions,
+            memory: self.cfg.memory,
+            memory_pressure: gateway.as_deref().is_some_and(|g| g.memory_pressure),
             font_range: (MIN_FONT, MAX_FONT),
             font_default: DEFAULT_FONT,
             ui_scale: self.cfg.ui_scale,
@@ -2376,8 +2379,8 @@ impl App {
                     self.cfg.session_view = v;
                     self.dirty = true;
                 }
-                SettingsAction::ParkIdleSessions(v) => {
-                    self.cfg.park_idle_sessions = v;
+                SettingsAction::Memory(v) => {
+                    self.cfg.memory = v.normalized();
                     self.dirty = true;
                 }
                 SettingsAction::NativeDecorations(v) => self.set_native_decorations(v),
@@ -3550,6 +3553,29 @@ impl App {
         }
     }
 
+    /// Sweep after drawing all panes, or while minimized when no pane is on screen.
+    fn sweep_chat_caches(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if let Some(last) = self.last_cache_sweep {
+            let next = last + Duration::from_secs(1);
+            if now < next {
+                ctx.request_repaint_after(next - now);
+                return;
+            }
+        }
+        self.last_cache_sweep = Some(now);
+        let pressure = self.gw.gateway().is_some_and(|g| g.memory_pressure);
+        let cache = Duration::from_secs(u64::from(self.cfg.memory.policy(pressure).cache_secs));
+        let open = |salt: u64| {
+            self.tabs
+                .iter()
+                .any(|t| crate::chat_view::salt_of(t.uid) == salt)
+        };
+        if let Some(due) = crate::chat_view::sweep(ctx, now, cache, &open) {
+            ctx.request_repaint_after(due);
+        }
+    }
+
     /// One debug line per second with the frame rate and what requested the repaints
     /// (repaint-storm diagnosis: `RUST_LOG=omp_deck::frames=debug`).
     fn count_frame(&mut self, ctx: &egui::Context) {
@@ -3601,6 +3627,9 @@ impl eframe::App for App {
         self.poll_settings();
         self.poll_gateway_mode();
         self.drive_notifications(ctx, frame);
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.sweep_chat_caches(ctx);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3712,6 +3741,7 @@ impl eframe::App for App {
         if !self.cfg.native_decorations {
             titlebar::window_chrome(&ctx, maximized);
         }
+        self.sweep_chat_caches(&ctx);
         self.housekeeping(&ctx);
     }
 

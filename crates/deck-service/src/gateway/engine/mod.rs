@@ -16,6 +16,7 @@ mod deferred;
 mod device;
 mod interest;
 mod lane;
+mod memory;
 mod model_route;
 mod mutate;
 mod notify;
@@ -458,6 +459,8 @@ pub(crate) struct Engine {
     /// The settings overlay every omp session launched here reads (`PI_CONFIG_FILES`), kept in
     /// step with "Let sessions message each other" ([`deck_core::omp::overlay`]).
     omp_overlay: PathBuf,
+    /// Whether the machine is low on memory (sampled only while the memory profile asks).
+    pressure: memory::Pressure,
     /// Backups to every destination (the Drive side is unavailable without OAuth credentials).
     service: Arc<Service>,
     handles: Arc<Handles>,
@@ -552,7 +555,18 @@ impl Engine {
         }
         let omp = super::resolve_omp(context.omp.as_deref());
         let omp_overlay = state_dir.join(deck_core::omp::overlay::FILE_NAME);
-        write_omp_overlay(&omp_overlay, cfg.agent_tools.message_session);
+        let mut pressure = memory::Pressure::default();
+        pressure.poll(
+            Instant::now(),
+            cfg.memory.policy(false).pressure,
+            deck_core::platform::memory_pressure,
+        );
+        write_omp_overlay(
+            &omp_overlay,
+            cfg.agent_tools.message_session,
+            cfg.memory,
+            pressure.low(),
+        );
         // The backup credentials belong to the served profile: `app_root()` is `config_dir()` for
         // the default profile, and an explicit profile (`--settings`) keeps its own on every
         // platform (Windows' config dir ignores the environment).
@@ -583,7 +597,7 @@ impl Engine {
                 move || w(),
             )
         };
-        running.probe_parking(cfg.park_idle_sessions);
+        running.probe_parking(memory::detached_after(cfg.memory, pressure.low()).is_some());
         let status = {
             let w = wake.clone();
             StatusWatcher::spawn(root.agent_dir(), move || w())
@@ -618,6 +632,7 @@ impl Engine {
             ctl_ext,
             omp,
             omp_overlay,
+            pressure,
             service,
             handles: Arc::new(Handles::default()),
             stats: Arc::new(Mutex::new(StatsCache::default())),
@@ -738,6 +753,7 @@ impl Engine {
     fn step(&mut self, now: Instant) {
         self.soon = None;
         self.refresh_settings();
+        self.step_memory(now);
         self.step_sessions(now);
         self.step_deferred(now);
         self.step_interest(now);
@@ -1206,6 +1222,12 @@ impl Engine {
         self.cfg.gateway_mode
     }
 
+    /// How long a detached session idles before it is parked, under the profile and the current
+    /// memory pressure (`None`: parking is off).
+    fn park_after(&self) -> Option<Duration> {
+        memory::detached_after(self.cfg.memory, self.pressure.low())
+    }
+
     fn has_clients(&self) -> bool {
         self.conns.values().any(Conn::is_client)
     }
@@ -1356,6 +1378,7 @@ impl Engine {
             primary_backend: self.backends.primary().map(deck_core::mux::Mux::kind),
             omp_found: self.omp.is_some(),
             live_control: self.ctl_ext.is_some(),
+            memory_pressure: self.pressure.low(),
         }
     }
 
@@ -1407,6 +1430,7 @@ impl Engine {
         if self.published.settings_rev == Some(snap.revision) {
             return;
         }
+        let was_parking = self.park_after().is_some();
         let old = std::mem::replace(&mut self.cfg, snap.config);
         self.published.settings_rev = Some(snap.revision);
         self.status.set_follow_policy(GitFollowPolicy {
@@ -1424,15 +1448,60 @@ impl Engine {
             self.dirty.gateway = true;
             self.registration_at = None;
         }
-        if old.park_idle_sessions != self.cfg.park_idle_sessions {
-            self.running.probe_parking(self.cfg.park_idle_sessions);
+        let memory_changed = old.memory != self.cfg.memory;
+        if memory_changed && !self.cfg.memory.policy(false).pressure {
+            self.pressure.clear();
+        }
+        let parking = self.park_after().is_some();
+        if was_parking != parking {
+            self.running.probe_parking(parking);
+        }
+        if memory_changed || was_parking != parking {
+            // Countdowns are measured against the new idle limit from the same idle start.
             self.dirty.parking = true;
         }
-        if old.agent_tools.message_session != self.cfg.agent_tools.message_session {
-            write_omp_overlay(&self.omp_overlay, self.cfg.agent_tools.message_session);
+        if memory_changed || old.agent_tools.message_session != self.cfg.agent_tools.message_session
+        {
+            self.write_overlay();
         }
         self.sync_mobile_link();
         self.changed(Topic::Settings);
+    }
+
+    /// Samples memory pressure when the profile asks (at most every few seconds). A change
+    /// rewrites omp's overlay for future spawns and moves every countdown to the new limit; the
+    /// saved settings stay as they are.
+    fn step_memory(&mut self, now: Instant) {
+        let enabled = self.cfg.memory.policy(false).pressure;
+        if self
+            .pressure
+            .poll(now, enabled, deck_core::platform::memory_pressure)
+        {
+            log::info!(
+                "memory pressure {}",
+                if self.pressure.low() {
+                    "began"
+                } else {
+                    "ended"
+                }
+            );
+            self.write_overlay();
+            self.dirty.gateway = true;
+            self.dirty.parking = true;
+        }
+        if let Some(due) = self.pressure.next_due(now, enabled) {
+            self.wake_within(due);
+        }
+    }
+
+    /// Rewrites omp's overlay for the current settings and memory pressure; sessions follow it.
+    fn write_overlay(&self) {
+        write_omp_overlay(
+            &self.omp_overlay,
+            self.cfg.agent_tools.message_session,
+            self.cfg.memory,
+            self.pressure.low(),
+        );
     }
 
     fn publish(&mut self) {
@@ -1550,10 +1619,16 @@ impl Engine {
     }
 }
 
-/// Brings the omp session overlay in line with "Let sessions message each other"; running
-/// sessions follow the rewrite. A failed write leaves them on the file's previous value (logged).
-fn write_omp_overlay(path: &Path, allow_messages: bool) {
-    if let Err(e) = deck_core::omp::overlay::write(path, allow_messages) {
+/// Brings the omp session overlay in line with "Let sessions message each other" and the memory
+/// policy; running sessions follow the rewrite. A failed write leaves them on the file's previous
+/// value (logged).
+fn write_omp_overlay(
+    path: &Path,
+    allow_messages: bool,
+    memory: deck_core::config::MemoryConfig,
+    under_pressure: bool,
+) {
+    if let Err(e) = deck_core::omp::overlay::write(path, allow_messages, memory, under_pressure) {
         log::warn!("omp session overlay {}: {e}", path.display());
     }
 }

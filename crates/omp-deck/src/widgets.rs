@@ -829,7 +829,7 @@ pub fn stepper(
                 let mut text = st.text.clone().unwrap_or_else(|| format!("{shown:.0}"));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut text)
-                        .desired_width(40.0)
+                        .desired_width(if hi >= 10_000.0 { 52.0 } else { 40.0 })
                         .align(Align2::CENTER_CENTER)
                         .font(theme::font(13.5)),
                 );

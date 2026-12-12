@@ -851,6 +851,10 @@ pub struct GatewayStatus {
     pub primary_backend: Option<MuxKind>,
     pub omp_found: bool,
     pub live_control: bool,
+    /// The machine is low on memory and the memory profile tightened its limits (an older
+    /// gateway reports `false`).
+    #[serde(default)]
+    pub memory_pressure: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -5292,9 +5292,9 @@ for the sessions OmpDeck launches.
 omp 19.3 made the mesh global (one `agents` unit in the daemon's `global` scope; `agent://peers?all`, `agent://<pid>` reach
 instances of any folder); the setting and the overlay are unchanged, the toggle now keeps sessions out of that wider mesh.
 - Overlay `<gateway state dir>/omp-overlay.yml` (`deck_core::omp::overlay`, per profile so test gateways never touch the
-  user's file): off = `task: {crossInstance: false}`, on = `{}` (the user's own omp setting applies), each with a `#`
-  header. Written atomically (`platform::write_private`) and only when the text differs, at `Engine::new` and in
-  `refresh_settings` when the toggle changes.
+  user's file): off adds `crossInstance: false` to `task`, on omits it (the user's own omp setting applies).
+  Explicit memory profiles add two more keys to the same map. With no overrides the layer is `{}`.
+  Written atomically (`platform::write_private`) only when the text differs, at startup and on policy changes.
 - Every `SessionRole::Session` launch (`sessions.rs` `prepare`) gets `PI_CONFIG_FILES` = the gateway's inherited list
   (empties and the overlay removed) + the overlay last (last layer wins; omp passes it on to child omps). Tool runs get
   none. Headless `--mode rpc` helpers get the static helper overlay instead (omp ≥ 19.4 binds the mesh for rpc too; see
@@ -5305,6 +5305,24 @@ instances of any folder); the setting and the overlay are unchanged, the toggle 
 - omp's `/settings` marks the key "A --config / PI_CONFIG_FILES overlay overrides this value for this process".
 - Gate: `deck-core/tests/cross_instance_live.rs` (real omp; off at launch → 0 leases for 4 s, overlay on → joins, off →
   leaves; `omp ps --json`).
+
+## Device memory profiles
+
+- `AppConfig.memory` (`MemoryConfig`, one Device CAS field) defaults to Inherit. Legacy `park_idle_sessions`
+  migrates to `inherit_parking`; the old five-minute switch remains in Inherit. Presets and pressure never
+  overwrite the remembered Custom values. `policy(false)` is configured, `policy(GatewayStatus.memory_pressure)`
+  effective. `0` independently disables the agent timer, count target or detached-session parking.
+- The interactive overlay alone sets `task.agentIdleTtlMs` and `task.maxIdleAgents`, both omitted in Inherit.
+  omp 19.5.1 captures the limits at task creation. Adoption updates the shared cap, not other timers.
+  While publishing a result an agent can be idle but still owe IRC turns; omp excludes it from the cap and
+  rechecks on adoption/idle transitions, not immediately on every delivery. Never force a park from an
+  OmpDeck snapshot. `deck-core/tests/memory_live.rs` exercises refusal, timer, revival and accounting.
+- Gateway samples available physical memory (`MemAvailable` / `GlobalMemoryStatusEx`) every five seconds only
+  when enabled. Enter at ≤10%, recover at ≥15%. Pressure changes the overlay and the time limits, not the
+  persisted config. A detached countdown stores its original eligible start on both clocks. The changed limit
+  moves the due time relative to that start; readiness, refusal retry and normal omp shutdown still apply.
+- Hidden chat views release layout, markdown, highlight and texture caches. Open tabs keep reader state;
+  closed/superseded views retire. The terminal's document, scrollback and composer aren't evicted.
 
 ## ctl stream integrity + tool-result routing (user, 2026-11-14)
 

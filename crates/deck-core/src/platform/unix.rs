@@ -93,6 +93,19 @@ pub fn process_children() -> HashMap<u32, Vec<u32>> {
     proc_children()
 }
 
+pub(super) fn physical_memory() -> Option<(u64, u64)> {
+    let info = fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |key: &str| {
+        info.lines()
+            .find_map(|line| line.strip_prefix(key))?
+            .split_ascii_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    Some((kb("MemAvailable:")?, kb("MemTotal:")?))
+}
+
 /// Bytes charged to `pid`: `Pss` from `/proc/<pid>/smaps_rollup`, else `VmRSS` from
 /// `/proc/<pid>/status` (smaps_rollup is unreadable for other users' processes). `None` when the
 /// process is gone or has neither (kernel threads, no procfs).

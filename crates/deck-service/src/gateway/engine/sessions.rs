@@ -55,16 +55,28 @@ const LIVE_CWD_EVERY: Duration = Duration::from_secs(3);
 const CRUMB_SLACK: Duration = Duration::from_secs(2);
 /// How often a fresh session's reported (not yet written) file is looked for.
 const FILE_RECHECK: Duration = Duration::from_secs(1);
-const PARK_IDLE_AFTER: Duration = Duration::from_secs(5 * 60);
 const PARK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// After omp refused a park, ask again this often while the session stays idle and detached
 /// (an idle subagent stays live for omp's `task.agentIdleTtlMs`, 7 minutes by default).
 const PARK_RETRY_AFTER_REFUSAL: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy)]
+/// When a ready, detached session's idle countdown began. The idle limit (the memory profile,
+/// tightened under pressure) is applied to this start every time, so a profile or pressure
+/// change moves the deadline without restarting the elapsed idle time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParkDeadline {
-    at: Instant,
-    unix_ms: u64,
+    since: Instant,
+    since_unix_ms: u64,
+}
+
+impl ParkDeadline {
+    fn at(self, after: Duration) -> Instant {
+        self.since + after
+    }
+
+    fn unix_ms(self, after: Duration) -> u64 {
+        self.since_unix_ms + after.as_millis() as u64
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -918,9 +930,10 @@ impl Engine {
                 }
             })
         };
+        let parking_on = self.park_after().is_some();
         let m = &mut self.sess.managed[i];
         m.parking = None;
-        self.dirty.parking |= self.cfg.park_idle_sessions;
+        self.dirty.parking |= parking_on;
         if m.agent_child.take().is_some() {
             self.sess.manifest_dirty = true;
         }
@@ -1019,6 +1032,7 @@ impl Engine {
         };
         if let Some(i) = self.sess.find(&v.target.key) {
             let others = self.views.values().any(|o| o.target.key == v.target.key);
+            let parking_on = self.park_after().is_some();
             let m = &mut self.sess.managed[i];
             if m.controlling == Some(view) {
                 m.controlling = None;
@@ -1026,7 +1040,7 @@ impl Engine {
             }
             if !others {
                 m.ctl.terminal().set_visible(false);
-                if self.cfg.park_idle_sessions {
+                if parking_on {
                     self.dirty.parking = true;
                     if m.supports_parking() {
                         m.parking = Some(Parking::WAITING);
@@ -1339,9 +1353,9 @@ impl Engine {
             .as_deref()
             .cloned()
             .unwrap_or_default();
-        if !self.cfg.park_idle_sessions {
+        let Some(park_after) = self.park_after() else {
             return snap;
-        }
+        };
         snap.parking
             .extend(snap.park_capabilities.drain().map(|(name, supported)| {
                 let status = if supported {
@@ -1372,7 +1386,7 @@ impl Engine {
                         deadline: Some(due),
                         ..
                     } => ParkingStatus::Countdown {
-                        deadline_unix_ms: due.unix_ms,
+                        deadline_unix_ms: due.unix_ms(park_after),
                     },
                     Parking::Detached {
                         deadline: None,
@@ -1393,13 +1407,14 @@ impl Engine {
     }
 
     fn poll_parking(&mut self, now: Instant) {
+        let park_after = self.park_after();
         for i in (0..self.sess.managed.len()).rev() {
             let m = &self.sess.managed[i];
             // Never viewed since it started or was adopted (a gateway restart or update, a
             // restart without a tab): it waits like a session whose last view closed. An agent's
             // child that never had a tab stays up: its opener re-attaches it by backend name.
             if m.parking.is_none()
-                && self.cfg.park_idle_sessions
+                && park_after.is_some()
                 && m.agent_child.is_none()
                 && m.supports_parking()
                 && !self
@@ -1442,12 +1457,12 @@ impl Engine {
                 }
                 Parking::Detached { .. } => {}
             }
-            if !self.cfg.park_idle_sessions {
+            let Some(park_after) = park_after else {
                 // Disabling parking must not cancel work this controller already accepted.
                 self.sess.managed[i].parking = None;
                 self.dirty.parking = true;
                 continue;
-            }
+            };
             let ready = !self.stopping
                 && self.barrier.is_none()
                 && !viewed
@@ -1485,11 +1500,11 @@ impl Engine {
                     continue;
                 }
             } else {
-                let due = deadline.unwrap_or_else(|| ParkDeadline {
-                    at: now + PARK_IDLE_AFTER,
-                    unix_ms: crate::gateway::unix_ms() + PARK_IDLE_AFTER.as_millis() as u64,
+                let due = deadline.unwrap_or(ParkDeadline {
+                    since: now,
+                    since_unix_ms: crate::gateway::unix_ms(),
                 });
-                if now < due.at {
+                if now < due.at(park_after) {
                     if deadline.is_none() {
                         m.parking = Some(Parking::Detached {
                             deadline: Some(due),
@@ -1497,7 +1512,7 @@ impl Engine {
                         });
                         self.dirty.parking = true;
                     }
-                    self.wake_within(due.at - now);
+                    self.wake_within(due.at(park_after) - now);
                     continue;
                 }
             }
@@ -1530,7 +1545,7 @@ impl Engine {
     /// their record (or Cancelled), its views end with `end`.
     fn remove_session(&mut self, i: usize, end: ViewEnd, now: Instant) -> SessionKey {
         let mut m = self.sess.managed.remove(i);
-        self.dirty.parking |= self.cfg.park_idle_sessions;
+        self.dirty.parking |= self.park_after().is_some();
         let target = m.ctl.target().clone();
         let driven = m.ctl.drive(now);
         let delivered = driven
@@ -1603,8 +1618,9 @@ impl Engine {
     /// Begins a journaled close: polled until the controller settled. A direct program is
     /// killed first when asked to.
     pub(super) fn begin_close(&mut self, i: usize, key: RequestKey, kill_direct: bool) {
+        let parking_on = self.park_after().is_some();
         let m = &mut self.sess.managed[i];
-        if self.cfg.park_idle_sessions && m.supports_parking() {
+        if parking_on && m.supports_parking() {
             // The frontend drops its own view. Retain accepted work and any other views.
             m.parking = Some(Parking::WAITING);
             self.dirty.parking = true;
@@ -3172,6 +3188,28 @@ fn agent_child_attach_can_release(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_park_deadline_keeps_the_idle_start_when_the_limit_changes() {
+        use std::time::{Duration, Instant};
+        let since = Instant::now();
+        let start = super::ParkDeadline {
+            since,
+            since_unix_ms: 1_000_000,
+        };
+        let long = Duration::from_secs(300);
+        let short = Duration::from_secs(60);
+        assert_eq!(start.at(long), since + long);
+        assert_eq!(start.unix_ms(long), 1_300_000);
+        // Pressure tightens the limit: the countdown moves up from the same start (not from now),
+        // and 2 minutes of idle time already exceed it.
+        assert_eq!(start.at(short), since + short);
+        assert_eq!(start.unix_ms(short), 1_060_000);
+        assert!(since + Duration::from_secs(120) >= start.at(short));
+        // Recovery moves it back out to the same long deadline.
+        assert_eq!(start.at(long), since + long);
+        assert_eq!(start.unix_ms(long), 1_300_000);
+    }
+
     #[test]
     fn leaf_cache_never_returns_facts_from_another_ctl_connection() {
         let file = tempfile::NamedTempFile::new().unwrap();

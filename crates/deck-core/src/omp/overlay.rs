@@ -6,7 +6,8 @@
 //! It carries what OmpDeck's settings decide for omp: while "Let sessions message each other" is
 //! off, `task.crossInstance` (omp ≥ 19's agent messaging between omp instances, on by default
 //! since 19.2; same-folder up to 19.2, across projects since 19.3)
-//! is off too; while it is on, the file sets nothing and the user's own omp setting applies.
+//! is off too; otherwise the user's own messaging setting applies. Explicit memory profiles
+//! also set the idle lifetime and count limit for newly spawned subagents.
 //!
 //! OmpDeck's headless `--mode rpc` helpers (forks, moves, deletes, logins, session commands) get
 //! a second, static file instead ([`exclude_helper`]): omp ≥ 19.4 binds that messaging for rpc
@@ -18,25 +19,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::Omp;
+use crate::config::{MemoryConfig, MemoryProfile};
 
 /// The overlay's file name in the gateway's state directory.
 pub const FILE_NAME: &str = "omp-overlay.yml";
 
 /// The environment variable omp reads extra settings files from (path-list separated).
 pub const CONFIG_FILES_ENV: &str = "PI_CONFIG_FILES";
-
-const MESSAGES_OFF: &str = concat!(
-    "# Written by OmpDeck. \"Let sessions message each other\" is off: the omp sessions it\n",
-    "# launches stay out of omp's messaging between omp instances.\n",
-    "task:\n",
-    "  crossInstance: false\n",
-);
-
-const MESSAGES_ON: &str = concat!(
-    "# Written by OmpDeck. \"Let sessions message each other\" is on: omp's own\n",
-    "# task.crossInstance setting applies.\n",
-    "{}\n",
-);
 
 /// The helpers' file name in OmpDeck's data directory ([`data_file`]).
 pub const HELPER_FILE_NAME: &str = "omp-helper-overlay.yml";
@@ -48,18 +37,31 @@ const HELPER: &str = concat!(
     "  crossInstance: false\n",
 );
 
-/// Writes the overlay for "Let sessions message each other" (`allow_messages`): atomically, and
-/// only when the file says something else (an unchanged file never wakes omp's watcher).
-pub fn write(path: &Path, allow_messages: bool) -> io::Result<()> {
-    let text = if allow_messages {
-        MESSAGES_ON
+/// Replace the whole layer together so changing one policy never drops the other.
+pub fn write(
+    path: &Path,
+    allow_messages: bool,
+    memory: MemoryConfig,
+    under_pressure: bool,
+) -> io::Result<()> {
+    let mut text = String::from("# Written by OmpDeck for its interactive sessions.\n");
+    if allow_messages && memory.profile == MemoryProfile::Inherit {
+        text.push_str("{}\n");
     } else {
-        MESSAGES_OFF
-    };
-    if std::fs::read_to_string(path).is_ok_and(|t| t == text) {
-        return Ok(());
+        text.push_str("task:\n");
+        if !allow_messages {
+            text.push_str("  crossInstance: false\n");
+        }
+        if memory.profile != MemoryProfile::Inherit {
+            let policy = memory.policy(under_pressure);
+            text.push_str(&format!(
+                "  agentIdleTtlMs: {}\n  maxIdleAgents: {}\n",
+                policy.agent_idle_secs * 1000,
+                policy.max_idle_agents,
+            ));
+        }
     }
-    crate::platform::write_private(path, text.as_bytes())
+    ensure(path, &text)
 }
 
 /// [`CONFIG_FILES_ENV`] for a session: the files this process inherited, then `overlay` last
@@ -131,5 +133,50 @@ pub(crate) fn exclude_helper(omp: &Omp, cmd: &mut Command) {
             cmd.env(CONFIG_FILES_ENV, joined);
         }
         Err(e) => log::warn!("cannot name {} for omp: {e}", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_changes_and_low_memory_do_not_override_messaging_or_leak_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let mut cfg = MemoryConfig {
+            profile: MemoryProfile::Balanced,
+            ..Default::default()
+        };
+        let layer = |memory, enabled, low| {
+            write(&path, enabled, memory, low).unwrap();
+            let yaml = std::fs::read_to_string(&path).unwrap();
+            yaml.lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(
+            layer(cfg, false, false),
+            "task:\n  crossInstance: false\n  agentIdleTtlMs: 60000\n  maxIdleAgents: 3"
+        );
+        assert_eq!(
+            layer(cfg, true, true),
+            "task:\n  agentIdleTtlMs: 15000\n  maxIdleAgents: 1"
+        );
+        assert_eq!(
+            layer(cfg, true, false),
+            "task:\n  agentIdleTtlMs: 60000\n  maxIdleAgents: 3"
+        );
+        cfg.profile = MemoryProfile::Custom;
+        cfg.custom.agent_idle_secs = 0;
+        cfg.custom.max_idle_agents = 0;
+        assert_eq!(
+            layer(cfg, true, true),
+            "task:\n  agentIdleTtlMs: 0\n  maxIdleAgents: 0"
+        );
+        cfg.profile = MemoryProfile::Inherit;
+        assert_eq!(layer(cfg, false, false), "task:\n  crossInstance: false");
+        assert_eq!(layer(cfg, true, false), "{}");
     }
 }

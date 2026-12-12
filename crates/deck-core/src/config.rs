@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::backup::Destination;
 use crate::mux::BackendChoice;
 
+mod memory;
+pub use memory::{MemoryConfig, MemoryPolicy, MemoryProfile};
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("config I/O error at {path}: {source}")]
@@ -37,6 +40,14 @@ fn state_path() -> PathBuf {
 pub fn parse_config(bytes: &[u8]) -> Result<AppConfig, serde_json::Error> {
     let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
     if let Some(map) = value.as_object_mut() {
+        if let Some(park) = map.remove("park_idle_sessions")
+            && !map.contains_key("memory")
+        {
+            map.insert(
+                "memory".into(),
+                serde_json::json!({ "inherit_parking": park }),
+            );
+        }
         let legacy = map.remove("drive_auto_backup");
         if legacy == Some(serde_json::Value::Bool(false))
             && !map.contains_key("drive_backup_interval")
@@ -65,6 +76,7 @@ pub fn parse_config(bytes: &[u8]) -> Result<AppConfig, serde_json::Error> {
     let mut cfg: AppConfig = serde_json::from_value(value)?;
     cfg.plain_folder_paths();
     cfg.ui_scale = clamp_ui_scale(cfg.ui_scale);
+    cfg.memory = cfg.memory.normalized();
     Ok(cfg)
 }
 
@@ -113,8 +125,8 @@ pub struct AppConfig {
     pub project_sync_interval: SyncInterval,
     /// Which session backend new tabs use (live sessions keep theirs until closed).
     pub session_backend: BackendChoice,
-    /// Stop idle, detached omp processes; their saved sessions can be reopened.
-    pub park_idle_sessions: bool,
+    /// Per-device resource policy for OmpDeck sessions and inactive chat views.
+    pub memory: MemoryConfig,
     /// Worktree path → base branch recorded when OmpDeck created / moved a session into it;
     /// pruned when the worktree is removed.
     pub worktree_bases: BTreeMap<PathBuf, String>,
@@ -365,7 +377,7 @@ impl Default for AppConfig {
             project_sync: Vec::new(),
             project_sync_interval: SyncInterval::default(),
             session_backend: BackendChoice::default(),
-            park_idle_sessions: false,
+            memory: MemoryConfig::default(),
             worktree_bases: BTreeMap::new(),
             notify: NotifyConfig::default(),
             agent_tools: AgentTools::default(),

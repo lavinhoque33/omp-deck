@@ -130,30 +130,243 @@ impl Default for Page {
     }
 }
 
-/// How long a chat may go unshown before its state (snapshot, caches, fold flips) is dropped; a
-/// tab that comes back after that rebuilds it from the terminal's mirror.
-const IDLE_EVICT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// When each chat view was last drawn, by view id.
+#[derive(Clone, Copy)]
+struct Seen {
+    at: Instant,
+    /// The view's [`ChatView::id_salt`] (the tab), `None` without one.
+    salt: Option<u64>,
+    /// Its heavy caches were already released since it was last drawn.
+    released: bool,
+}
 
-/// Notes that the view `id` is shown now and drops the state of views unshown for
-/// [`IDLE_EVICT`] (closed tabs would otherwise keep theirs for the life of the app).
-fn evict_idle(ctx: &egui::Context, id: egui::Id, now: Instant) {
-    let key = egui::Id::NULL.with("omp_deck::ChatView::seen");
-    let stale: Vec<egui::Id> = ctx.data_mut(|d| {
-        let seen =
-            d.get_temp_mut_or_insert_with(key, std::collections::HashMap::<egui::Id, Instant>::new);
-        seen.insert(id, now);
-        let stale: Vec<egui::Id> = seen
-            .iter()
-            .filter(|(_, t)| now.saturating_duration_since(**t) > IDLE_EVICT)
-            .map(|(k, _)| *k)
-            .collect();
-        for k in &stale {
-            seen.remove(k);
-        }
-        stale
+type SeenMap = std::collections::HashMap<egui::Id, Seen>;
+
+fn seen_key() -> egui::Id {
+    egui::Id::NULL.with("omp_deck::ChatView::seen")
+}
+
+/// The salt [`ChatView::id_salt`] derives from `salt` (what [`sweep`]'s `open` is asked about).
+pub fn salt_of(salt: impl Hash) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    salt.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Notes that the view `id` is drawn now.
+fn mark_seen(ctx: &egui::Context, id: egui::Id, salt: Option<u64>, now: Instant) {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(seen_key(), SeenMap::new)
+            .insert(
+                id,
+                Seen {
+                    at: now,
+                    salt,
+                    released: false,
+                },
+            );
     });
-    for k in stale {
-        ctx.data_mut(|d| d.remove::<Arc<Mutex<ChatState>>>(k.with("state")));
+}
+
+/// What one view unshown for longer than the cache time loses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// Its tab is still open: the heavy caches go, the reader's state stays.
+    Release,
+    /// Its tab is gone, or another view of the same tab was drawn after it: everything goes.
+    Drop,
+}
+
+/// Decides what the views unshown for longer than `cache` lose, and when the next one is due.
+fn plan_sweep(
+    seen: &SeenMap,
+    now: Instant,
+    cache: std::time::Duration,
+    open: &dyn Fn(u64) -> bool,
+) -> (Vec<(egui::Id, Fate)>, Option<std::time::Duration>) {
+    let mut fates = Vec::new();
+    let mut next: Option<std::time::Duration> = None;
+    for (id, s) in seen {
+        let idle = now.saturating_duration_since(s.at);
+        if idle < cache {
+            let left = cache - idle;
+            next = Some(next.map_or(left, |n| n.min(left)));
+            continue;
+        }
+        let superseded = |salt: u64| {
+            seen.iter()
+                .any(|(other, o)| other != id && o.salt == Some(salt) && o.at > s.at)
+        };
+        // A released view whose tab closes later still goes entirely.
+        let fate = match s.salt {
+            Some(salt) if open(salt) && !superseded(salt) => Fate::Release,
+            Some(_) => Fate::Drop,
+            None => Fate::Release,
+        };
+        if fate == Fate::Release && s.released {
+            continue;
+        }
+        fates.push((*id, fate));
+    }
+    (fates, next)
+}
+
+/// Releases the heavy caches of chat views not drawn for `cache` (parsed markdown, laid-out
+/// text, highlights, textures, measured heights) and forgets the views of closed tabs entirely.
+/// The snapshot, folds, scroll position, selections and other reader state of open tabs stay, so
+/// a tab shown again rebuilds only what it lays out. Call once per frame after every chat view
+/// was drawn (a shown view is never due); `open(salt)` tells whether the tab with that
+/// [`salt_of`] still exists. Returns when the next view becomes due: repaint then, so caches
+/// are released while nothing else draws.
+pub fn sweep(
+    ctx: &egui::Context,
+    now: Instant,
+    cache: std::time::Duration,
+    open: &dyn Fn(u64) -> bool,
+) -> Option<std::time::Duration> {
+    let (fates, next) = ctx.data_mut(|d| {
+        let seen = d.get_temp_mut_or_default::<SeenMap>(seen_key());
+        let (fates, next) = plan_sweep(seen, now, cache, open);
+        for (id, fate) in &fates {
+            match fate {
+                Fate::Drop => {
+                    seen.remove(id);
+                }
+                Fate::Release => {
+                    if let Some(s) = seen.get_mut(id) {
+                        s.released = true;
+                    }
+                }
+            }
+        }
+        (fates, next)
+    });
+    for (id, fate) in fates {
+        let key = id.with("state");
+        match fate {
+            Fate::Drop => {
+                ctx.data_mut(|d| d.remove::<Arc<Mutex<ChatState>>>(key));
+            }
+            Fate::Release => {
+                if let Some(state) = ctx.data(|d| d.get_temp::<Arc<Mutex<ChatState>>>(key)) {
+                    let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.loc.release();
+                    st.page.loc.release();
+                }
+            }
+        }
+    }
+    next
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const CACHE: Duration = Duration::from_secs(60);
+
+    /// A view of tab `salt` drawn at `at`, with reader state and caches filled in.
+    fn drawn(ctx: &egui::Context, view: &str, salt: u64, at: Instant) -> egui::Id {
+        let id = egui::Id::unique(view);
+        mark_seen(ctx, id, Some(salt), at);
+        let mut st = ChatState::default();
+        st.loc.heights.insert("n1".into(), (1, 600, 40.0));
+        st.loc.acts.insert("n1".into(), (1, Arc::default()));
+        st.loc.anchor = Some(("n1".into(), 12.0));
+        st.loc.bylines.insert("n1".into(), "model".into());
+        st.loc.diff_modes.insert("d1".into(), true);
+        st.page.loc.heights.insert("p1".into(), (1, 600, 20.0));
+        ctx.data_mut(|d| d.insert_temp(id.with("state"), Arc::new(Mutex::new(st))));
+        id
+    }
+
+    fn state(ctx: &egui::Context, id: egui::Id) -> Option<Arc<Mutex<ChatState>>> {
+        ctx.data_mut(|d| d.get_temp::<Arc<Mutex<ChatState>>>(id.with("state")))
+    }
+
+    #[test]
+    fn a_view_within_the_cache_time_keeps_its_caches_and_schedules_the_sweep() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let id = drawn(&ctx, "a", 1, t0);
+        let due = sweep(&ctx, t0 + Duration::from_secs(45), CACHE, &|_| true);
+        assert_eq!(due, Some(Duration::from_secs(15)));
+        let st = state(&ctx, id).expect("kept");
+        assert_eq!(st.lock().unwrap().loc.heights.len(), 1);
+    }
+
+    #[test]
+    fn an_open_tab_off_screen_loses_caches_but_keeps_reader_state() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let id = drawn(&ctx, "a", 1, t0);
+        assert_eq!(sweep(&ctx, t0 + CACHE, CACHE, &|_| true), None);
+        let st = state(&ctx, id).expect("an open tab keeps its state");
+        let st = st.lock().unwrap();
+        assert!(st.loc.heights.is_empty() && st.loc.acts.is_empty());
+        assert!(st.page.loc.heights.is_empty());
+        assert_eq!(st.loc.anchor, Some(("n1".to_owned(), 12.0)));
+        assert_eq!(st.loc.bylines.len(), 1);
+        assert_eq!(st.loc.diff_modes.get("d1"), Some(&true));
+    }
+
+    #[test]
+    fn a_shorter_cache_time_applies_to_views_already_off_screen() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let id = drawn(&ctx, "a", 1, t0);
+        let now = t0 + Duration::from_secs(20);
+        assert!(sweep(&ctx, now, Duration::from_secs(900), &|_| true).is_some());
+        assert_eq!(sweep(&ctx, now, Duration::from_secs(15), &|_| true), None);
+        let st = state(&ctx, id).expect("kept");
+        assert!(st.lock().unwrap().loc.heights.is_empty());
+    }
+
+    #[test]
+    fn a_view_drawn_again_is_released_again_after_the_next_interval() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let id = drawn(&ctx, "a", 1, t0);
+        sweep(&ctx, t0 + CACHE, CACHE, &|_| true);
+        let t1 = t0 + CACHE * 2;
+        mark_seen(&ctx, id, Some(1), t1);
+        if let Some(st) = state(&ctx, id) {
+            st.lock()
+                .unwrap()
+                .loc
+                .heights
+                .insert("n1".into(), (1, 600, 40.0));
+        }
+        assert_eq!(sweep(&ctx, t1, CACHE, &|_| true), Some(CACHE));
+        sweep(&ctx, t1 + CACHE, CACHE, &|_| true);
+        let st = state(&ctx, id).expect("kept");
+        assert!(st.lock().unwrap().loc.heights.is_empty());
+    }
+
+    #[test]
+    fn closed_tabs_and_superseded_views_drop_their_whole_state() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let closed = drawn(&ctx, "closed", 1, t0);
+        let old_pane = drawn(&ctx, "pane", 2, t0);
+        let single = drawn(&ctx, "single", 2, t0 + Duration::from_secs(1));
+        sweep(&ctx, t0 + CACHE * 2, CACHE, &|salt| salt == 2);
+        assert!(state(&ctx, closed).is_none());
+        assert!(state(&ctx, old_pane).is_none());
+        assert!(state(&ctx, single).is_some());
+    }
+
+    #[test]
+    fn a_released_view_whose_tab_closes_later_is_dropped() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let id = drawn(&ctx, "a", 1, t0);
+        sweep(&ctx, t0 + CACHE, CACHE, &|_| true);
+        assert!(state(&ctx, id).is_some());
+        sweep(&ctx, t0 + CACHE, CACHE, &|_| false);
+        assert!(state(&ctx, id).is_none());
     }
 }
 
@@ -171,9 +384,7 @@ impl<'a> ChatView<'a> {
 
     /// Separates the state of several chat views (the tab's uid).
     pub fn id_salt(mut self, salt: impl Hash) -> Self {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        salt.hash(&mut hasher);
-        self.id_salt = Some(hasher.finish());
+        self.id_salt = Some(salt_of(salt));
         self
     }
 
@@ -266,7 +477,7 @@ impl<'a> ChatView<'a> {
         // a toast's node a frame after adding it, so the tree alone never shows one).
         let handle = term.tsp();
         let (rev, epoch) = (handle.revision(), handle.epoch());
-        evict_idle(&ctx, id, now);
+        mark_seen(&ctx, id, id_salt, now);
         let state = ctx.data_mut(|d| {
             d.get_temp_mut_or_insert_with(id.with("state"), || {
                 Arc::new(Mutex::new(ChatState::default()))

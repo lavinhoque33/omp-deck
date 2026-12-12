@@ -56,6 +56,17 @@ const SHOW_NORMAL: i32 = 1;
 /// 100 ns ticks between 1601-01-01 (FILETIME epoch) and 1970-01-01.
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 
+pub(super) fn physical_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: status is writable and its size field is initialized as required.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0)
+        .then_some((status.ullAvailPhys, status.ullTotalPhys))
+}
+
 pub fn root_dir() -> PathBuf {
     let drive = std::env::var_os("SystemDrive")
         .filter(|d| !d.is_empty())
