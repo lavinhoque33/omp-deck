@@ -136,6 +136,12 @@ pub fn role_node(cx: &Cx, ui: &mut Ui, n: &SNode) -> bool {
             panel(cx, ui, Panel::Ask, &|ui| ask_body(cx, ui, n));
         }
         "omp.composer.focus" => focus_chip(cx, ui, n),
+        // A pending compaction is an action on the next send, not a prefix of the draft.
+        // Stack it above the full-width editor. Other modes (shell, tangent, skips ask) stay inline.
+        "omp.composer.line" if cx.snap.kids(n).any(pending_compaction) => {
+            render::children(cx, ui, n);
+        }
+        "omp.composer.mode" if pending_compaction(n) => compaction_chip(cx, ui, n),
         "omp.ask.well" | "omp.ask.well.multi" => ask_well(cx, ui, n),
         "omp.hud.pill" => hud_pill(cx, ui, n),
         "omp.btn" => btn(cx, ui, n),
@@ -409,6 +415,35 @@ fn composer(cx: &Cx, ui: &mut Ui, n: &SNode) {
     if ui.is_visible() && !ui.is_sizing_pass() {
         cx.loc(|l| l.composer_rect = Some(rect));
     }
+}
+
+fn pending_compaction(n: &SNode) -> bool {
+    n.role() == "omp.composer.mode" && n.click() == Some("compaction.cancel")
+}
+
+/// Keep omp's method, budget, explanation and cancel action together, separate from editable text.
+fn compaction_chip(cx: &Cx, ui: &mut Ui, n: &SNode) {
+    let ink = cx.ink;
+    let accent = ink.p.accent;
+    render::with_click(cx, ui, n, |ui| {
+        egui::Frame::new()
+            .fill(ink.wash(accent))
+            .stroke(Stroke::new(1.0, ink.edge(accent)))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    glyphs::icon(ui, "x", 13.0, accent, Sense::hover());
+                    ui.label(
+                        RichText::new("Compact on send")
+                            .font(ink.label(12.0))
+                            .color(ink.text()),
+                    );
+                    render::children(cx, ui, n);
+                });
+            });
+    });
 }
 
 /// The context meter as a slim bar with its label at the right.

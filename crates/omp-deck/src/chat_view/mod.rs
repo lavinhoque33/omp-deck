@@ -4453,6 +4453,30 @@ mod tests {
         out.shapes.iter().find_map(|s| walk(&s.shape, text))
     }
 
+    #[test]
+    fn pending_compaction_sits_above_the_draft_and_cancels_without_editing_it() {
+        let ops = serde_json::json!([
+            ["add", "j.line/mode", "j.line", "j.line/input", {
+                "id": "j.line/mode", "k": "row", "p": {
+                    "role": "omp.composer.mode", "actions": {"click": "compaction.cancel"},
+                    "title": "Shake to <64k tokens on send (model switch)"},
+                "c": [{"id": "j.line/mode/label", "k": "text", "p": {
+                    "spans": [{"t": "Shake <64k", "s": "accent strong"}], "wrap": "none"}}]
+            }],
+            ["set", "j.line/input", {"text": "Keep this draft", "cursor": 0}]
+        ]);
+        let mut h = ready("pending-compaction", "idle", &[ops]);
+        let out = h.settle();
+        let (_, chip) = drawn(&out, "Shake <64k").expect("pending method and budget");
+        let (_, draft) = drawn(&out, "Keep this draft").expect("draft");
+        assert!(chip.bottom() < draft.top() && chip.bottom() < h.caret().top());
+        assert!((draft.left() - h.caret().left()).abs() < 1.0);
+        click_at(&mut h, chip.center());
+        let typed = h.typed(b"compaction.cancel");
+        assert_eq!(acts_for(&typed, "j.line/mode"), ["compaction.cancel"]);
+        assert!(edits(&typed).is_empty() && sent(&typed, "send").is_empty());
+    }
+
     /// omp leads a draft that skips the ask with a `skips ask` chip on the composer's line. The
     /// editor beside it measured as wide as the whole line, so the two shrank in proportion and
     /// the chip lost its end (`skips a…`).

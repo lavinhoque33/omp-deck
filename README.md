@@ -123,6 +123,9 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   Changing the model or thinking effort from the picker, the palette or the phone leaves a half-typed message in omp's
   composer untouched (no "discard draft?" question) for tabs running with live control; only a switch that first needs
   compaction still goes through omp's `/switch`.
+  If omp plans to compact the conversation on the next send, chat view shows **Compact on send**
+  above the draft. `Shake <64k` means a target of fewer than 64,000 tokens, not text in your message.
+  Click the chip or press Backspace at the start of the draft to cancel that compaction.
   The model picker shows IQ, output tokens/sec, context size and token rates where available.
   Hover a model for output limits, cache-read pricing, input modalities, reasoning support and
   speed measurement details. Locally measured speed takes precedence over catalog estimates (`~`).

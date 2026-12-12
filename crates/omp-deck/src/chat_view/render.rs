@@ -147,7 +147,7 @@ pub fn note_pick(last: &mut Option<String>, id: &str) -> bool {
 /// `select`/`activate`, which belong to the row or tab under the pointer (a wrapper would take
 /// the click and address it to the whole node, which omp ignores). A node with `actions.menu`
 /// takes a right click over it: the chat's context menu then lists omp's entries.
-fn with_click(cx: &Cx, ui: &mut Ui, n: &SNode, add: impl FnOnce(&mut Ui)) {
+pub(super) fn with_click(cx: &Cx, ui: &mut Ui, n: &SNode, add: impl FnOnce(&mut Ui)) {
     let click = n.click();
     let own = (matches!(
         n.kind.as_str(),
