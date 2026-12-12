@@ -387,6 +387,24 @@ fn risk_reports_note_both_shortened_and_omitted_paths() {
 }
 
 #[test]
+fn a_configured_filter_only_warns_for_paths_that_use_it() {
+    let repo = Repo::new();
+    let child = repo.child("filter-scope");
+    fs::write(child.join(".gitattributes"), "legacy.txt filter=fixture\n").unwrap();
+    git(&child, &["config", "filter.fixture.process", "exit 1"]);
+    git(&child, &["config", "filter.fixture.required", "true"]);
+    edit(&child, 2, "ordinary edit");
+    assert_eq!(scan(&[&child])[&child], Risk::default());
+    fs::write(child.join("legacy.txt"), "filtered edit\n").unwrap();
+    let result = scan(&[&child]);
+    let warning = result[&child].warning.as_deref().unwrap();
+    assert!(
+        warning.contains("External Git filters were skipped"),
+        "{warning}"
+    );
+}
+
+#[test]
 fn inspecting_a_checkout_does_not_invoke_its_external_clean_filter() {
     let repo = Repo::new();
     let child = repo.child("filter-child");

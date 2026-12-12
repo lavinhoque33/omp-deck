@@ -263,11 +263,11 @@ impl Dirty {
 }
 
 /// External clean/process filters may run even on status or diff; don't run repository commands.
-/// Merge drivers are never loaded in the scratch repo. Note the limitation when either is set.
+/// Merge drivers are never loaded in the scratch repo.
 #[derive(Default)]
 struct Policy {
     overrides: Vec<String>,
-    filters: bool,
+    filters: BTreeSet<String>,
     custom_merge: bool,
 }
 
@@ -290,8 +290,10 @@ impl Policy {
         let mut policy = Self::default();
         for key in nul_records(&out.stdout)?.collect::<BTreeSet<_>>() {
             let key = std::str::from_utf8(key).map_err(|_| "unsupported Git config key")?;
-            if key.starts_with("filter.") {
-                policy.filters = true;
+            if let Some(filter) = key.strip_prefix("filter.") {
+                if let Some((driver, _)) = filter.rsplit_once('.') {
+                    policy.filters.insert(driver.to_owned());
+                }
                 let disabled = if key.ends_with(".required") {
                     "false"
                 } else {
@@ -305,6 +307,43 @@ impl Policy {
             }
         }
         Ok(policy)
+    }
+
+    /// A configured driver (often global Git LFS) doesn't mean these edits use it.
+    /// Only a worktree-to-index comparison needs clean filters; staged and committed
+    /// blobs are already in Git's object store. Keep argv bounded on Windows.
+    fn skipped_filter(&self, budget: &Budget, root: &Path, dirty: &Dirty) -> ScanResult<bool> {
+        if self.filters.is_empty() {
+            return Ok(false);
+        }
+        let mut paths = dirty.unstaged.iter().peekable();
+        while paths.peek().is_some() {
+            let mut cmd = self.command(root, &["check-attr", "-z", "filter", "--"]);
+            let mut bytes = 0;
+            while let Some(path) = paths.peek() {
+                if bytes > 0 && bytes + path.len() > 8192 {
+                    break;
+                }
+                bytes += path.len() + 3;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    cmd.arg(std::ffi::OsStr::from_bytes(path));
+                }
+                #[cfg(not(unix))]
+                cmd.arg(std::str::from_utf8(path).map_err(|_| "Invalid Git attribute path")?);
+                paths.next();
+            }
+            let out = budget.checked(cmd, LIST_BYTES)?;
+            // -z returns triples of path, attribute and value.
+            for value in nul_records(&out)?.skip(2).step_by(3) {
+                let driver = std::str::from_utf8(value).map_err(|_| "Invalid Git filter name")?;
+                if self.filters.contains(driver) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn command(&self, root: &Path, args: &[&str]) -> Command {
@@ -604,7 +643,14 @@ impl Scan {
             .as_ref()
             .and_then(|policy| record(&mut warnings, Dirty::scan(budget, &repo.root, policy)));
         let policy = policy.unwrap_or_default();
-        if policy.filters {
+        let skipped_filter = dirty.as_ref().is_some_and(|changes| {
+            record(
+                &mut warnings,
+                policy.skipped_filter(budget, &repo.root, changes),
+            )
+            .unwrap_or(true)
+        });
+        if skipped_filter {
             warnings.push("External Git filters were skipped; dirty changes may differ".into());
         }
         if policy.custom_merge || repo.primary.join(".git/info/attributes").is_file() {
@@ -629,7 +675,7 @@ impl Scan {
         if linked && repo.branch.is_none() {
             warnings.push("Detached HEAD; check the branch before finishing".into());
         }
-        let preview_incomplete = policy.filters
+        let preview_incomplete = skipped_filter
             || policy.custom_merge
             || dirty.as_ref().is_none_or(|dirty| {
                 !dirty.unresolved.is_empty() || !dirty.staged.is_disjoint(&dirty.unstaged)
