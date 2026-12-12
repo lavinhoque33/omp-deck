@@ -5323,6 +5323,25 @@ instances of any folder); the setting and the overlay are unchanged, the toggle 
   moves the due time relative to that start; readiness, refusal retry and normal omp shutdown still apply.
 - Hidden chat views release layout, markdown, highlight and texture caches. Open tabs keep reader state;
   closed/superseded views retire. The terminal's document, scrollback and composer aren't evicted.
+- **Idle runtime trim** (`MemoryPolicy.trim_secs`, 0 = off; Performance 0, Balanced 90, Saver 30, pressure
+  `min(·, 20)`, Custom 0 or 15..=3600, Inherit always 0). Transport: `overlay::write` adds the comment line
+  `overlay::RUNTIME_TRIM` + seconds to the interactive overlay; no ctl op, env var or omp setting. `ompdeck-ctl.ts`
+  acts only when the last `PI_CONFIG_FILES` entry is `omp-overlay.yml` and `Bun.shrink` exists; it reads the line at
+  start and when a quiet period ends (≤ 60 s apart while waiting), so a running session follows a rewrite. Work
+  (main `agent_end`/`turn_end`/`session_compact`/`session_switch`, registry `registered`/`status_changed`/
+  `removed`) marks the runtime dirty and starts the quiet period; one `Bun.shrink()` per quiet period, only when
+  the main session is idle, not streaming/compacting/running bash or eval, no async job is `running` and no agent
+  is `running`. A clean runtime has no timer. Never substitute `Bun.gc`: measured, it only brings forward by
+  ≤ 30 s what omp's own collector does and leaves process memory where it was.
+- With the line present the extension also replaces a disposed subagent's `agent.logContext.sessionId` getter by
+  its value (inside `session.addRetainedMemoryRelease`, guarded: configurable getter, no setter, string id). omp's
+  logger keeps that context in async frames; the getter otherwise pins the disposed `AgentSession`, its
+  `SessionManager` and one job row per park/revival.
+- Measured and rejected (omp 19.5.1, isolated scripted runs): in-memory packing of task results/`custom_message`
+  (turns live journal properties into accessors; live sessions gain nothing because other holders keep the
+  strings), Python `kernel.memory({releaseAboveBytes})` (clears `functools` caches and weakrefs), thinning job
+  rows or wake sinks (few KiB each, have consumers). Each batch of main-thread subagents also leaves
+  ~13–16 MiB per subagent in one native allocator arena that no extension call returns (upstream).
 
 ## ctl stream integrity + tool-result routing (user, 2026-11-14)
 

@@ -423,11 +423,11 @@ Settings → OmpDeck → General → **Memory management** applies only to this 
 settings** (default) leaves omp’s subagent settings alone and keeps your existing **Park idle
 detached sessions** switch (off by default; five minutes when enabled).
 
-| Profile | Idle subagent timer | Idle agent target | Park idle detached sessions | Release hidden chat caches | Low-memory response |
-|---|---:|---:|---:|---:|---|
-| Performance | 7 min | 16 | Off | 15 min | Off |
-| Balanced | 1 min | 3 | 5 min | 5 min | On |
-| Memory saver | 15 s | 1 | 2 min | 1 min | On |
+| Profile | Idle subagent timer | Idle agent target | Park idle detached sessions | Release hidden chat caches | Trim idle omp runtime | Low-memory response |
+|---|---:|---:|---:|---:|---:|---|
+| Performance | 7 min | 16 | Off | 15 min | Off | Off |
+| Balanced | 1 min | 3 | 5 min | 5 min | 1 min 30 s | On |
+| Memory saver | 15 s | 1 | 2 min | 1 min | 30 s | On |
 
 **Custom** remembers your limits when you switch profiles. The timer and target can be turned
 off independently. A parked subagent keeps its transcript and revives when messaged. The target
@@ -436,9 +436,17 @@ stay above target until another task finishes or the timer fires. Changes apply 
 OmpDeck, not existing timers or standalone omp. Releasing chat caches keeps your reading position
 and folds.
 
+**Trim idle omp runtime** returns memory a session no longer uses to the system. After a session
+has worked and then stayed quiet for the set time (no turn, subagent, job or command running),
+omp frees its unused memory and compiled code. Nothing is removed from the conversation, parked
+subagents or eval kernels. The trim pauses omp for about a tenth of a second, and the next turn
+starts slightly slower while code is compiled again. A session that has done nothing since its
+last trim isn't trimmed again. Running sessions follow a profile change; **Use omp settings** and
+Performance never trim.
+
 With low-memory response on, at 10% available physical RAM or less, enabled limits tighten to
-at most 15 seconds and one idle agent for new tasks, one minute for detached sessions and
-15 seconds for hidden chat caches. Normal limits return at 15%. Changing the delay counts time
+at most 15 seconds and one idle agent for new tasks, one minute for detached sessions,
+15 seconds for hidden chat caches and 20 seconds for the runtime trim. Normal limits return at 15%. Changing the delay counts time
 already spent idle. Disabled limits stay off.
 
 **Parking a detached session** asks omp to exit normally while the gateway is running.

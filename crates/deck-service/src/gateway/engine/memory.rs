@@ -78,6 +78,7 @@ mod tests {
                 max_idle_agents: 3,
                 detached_secs,
                 cache_secs: 300,
+                trim_secs: 90,
                 pressure,
             },
             ..MemoryConfig::default()

@@ -52,6 +52,8 @@ pub struct MemoryPolicy {
     /// Zero disables parking whole detached sessions.
     pub detached_secs: u32,
     pub cache_secs: u32,
+    /// Quiet time after which an idle session's omp runtime is trimmed; zero never trims.
+    pub trim_secs: u32,
     pub pressure: bool,
 }
 
@@ -67,13 +69,16 @@ impl MemoryPolicy {
         max_idle_agents: 16,
         detached_secs: 0,
         cache_secs: 900,
+        trim_secs: 0,
         pressure: false,
     };
+    // A trim follows the idle subagent timer, so one pass also frees what parking released.
     const BALANCED: Self = Self {
         agent_idle_secs: 60,
         max_idle_agents: 3,
         detached_secs: 300,
         cache_secs: 300,
+        trim_secs: 90,
         pressure: true,
     };
     const SAVER: Self = Self {
@@ -81,6 +86,7 @@ impl MemoryPolicy {
         max_idle_agents: 1,
         detached_secs: 120,
         cache_secs: 60,
+        trim_secs: 30,
         pressure: true,
     };
 }
@@ -94,11 +100,14 @@ impl MemoryConfig {
             m.detached_secs = m.detached_secs.clamp(30, 86400);
         }
         m.cache_secs = m.cache_secs.clamp(15, 3600);
+        if m.trim_secs != 0 {
+            m.trim_secs = m.trim_secs.clamp(15, 3600);
+        }
         self
     }
 
-    /// Inherit does not emit either subagent key. Pressure may shorten a positive limit,
-    /// never enable a disabled limit or lengthen an already shorter time.
+    /// Inherit does not emit either subagent key and never trims omp's runtime. Pressure may
+    /// shorten a positive limit, never enable a disabled limit or lengthen an already shorter time.
     pub fn policy(self, under_pressure: bool) -> MemoryPolicy {
         let mut policy = match self.profile {
             MemoryProfile::Inherit => MemoryPolicy {
@@ -115,6 +124,7 @@ impl MemoryConfig {
             policy.max_idle_agents = policy.max_idle_agents.min(1);
             policy.detached_secs = policy.detached_secs.min(60);
             policy.cache_secs = 15;
+            policy.trim_secs = policy.trim_secs.min(20);
         }
         policy
     }
@@ -152,6 +162,11 @@ mod tests {
         let normal = memory.policy(false);
         let low = memory.policy(true);
         assert!(low.detached_secs < normal.detached_secs && low.cache_secs < normal.cache_secs);
+        assert!(low.trim_secs > low.agent_idle_secs && low.trim_secs < normal.trim_secs);
+        for profile in [MemoryProfile::Inherit, MemoryProfile::Performance] {
+            let untouched = MemoryConfig { profile, ..memory };
+            assert_eq!(untouched.policy(true).trim_secs, 0, "{profile:?}");
+        }
         assert!(
             low.agent_idle_secs < normal.agent_idle_secs
                 && low.max_idle_agents < normal.max_idle_agents
@@ -162,6 +177,7 @@ mod tests {
             max_idle_agents: 0,
             detached_secs: 0,
             cache_secs: 15,
+            trim_secs: 0,
             pressure: true,
         };
         assert_eq!(memory.policy(true), memory.custom);

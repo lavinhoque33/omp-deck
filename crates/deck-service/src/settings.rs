@@ -871,6 +871,7 @@ mod tests {
                 max_idle_agents: u16::MAX,
                 detached_secs: 5,
                 cache_secs: 1,
+                trim_secs: 5,
                 pressure: true,
             },
             ..base.memory
@@ -889,6 +890,7 @@ mod tests {
             "1..30 is not a valid limit"
         );
         assert!(memory.custom.cache_secs >= 15);
+        assert!(memory.custom.trim_secs >= 15, "1..15 is not a valid limit");
         let stored = AppConfig::load_from(&dir.path().join("state.json"));
         assert_eq!(stored.memory, memory);
     }

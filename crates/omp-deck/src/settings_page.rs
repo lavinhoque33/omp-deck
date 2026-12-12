@@ -1615,7 +1615,7 @@ fn memory_facts(
         let (a, b) = (f(configured), f(effective));
         if a == b { a } else { format!("{a} → {b}") }
     };
-    let mut facts = Vec::with_capacity(5);
+    let mut facts = Vec::with_capacity(6);
     if inherit {
         facts.push(("Idle subagents", "omp's own settings".to_owned()));
     } else {
@@ -1644,6 +1644,13 @@ fn memory_facts(
     facts.push((
         "Hidden chat caches",
         both(|p| format!("Released after {}", fmt_secs(p.cache_secs))),
+    ));
+    facts.push((
+        "Idle omp runtime",
+        both(|p| match p.trim_secs {
+            0 => "Not trimmed".to_owned(),
+            s => format!("Trimmed after {} quiet", fmt_secs(s)),
+        }),
     ));
     facts.push((
         "Low memory",
@@ -1826,6 +1833,21 @@ fn memory_card(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<Setting
                     }
                 },
             );
+            if let Some(v) = limit_row(
+                ui,
+                (
+                    "Trim idle omp runtime",
+                    "After this much quiet time, omp frees unused memory and compiled code; \
+                     its next turn starts slightly slower. Off: never.",
+                    "memory-trim",
+                ),
+                custom.trim_secs,
+                (15, 3600, 15),
+                "s",
+                defaults.trim_secs,
+            ) {
+                custom.trim_secs = v;
+            }
             setting_row(
                 ui,
                 "Tighten under low memory",
@@ -2584,6 +2606,10 @@ mod tests {
             fact(&facts, "Detached sessions"),
             "Parked after 5 min idle → Parked after 1 min idle"
         );
+        assert_eq!(
+            fact(&facts, "Idle omp runtime"),
+            "Trimmed after 1 min 30 s quiet → Trimmed after 20 s quiet"
+        );
         let calm = memory_facts(memory, memory.policy(false), memory.policy(false));
         assert_eq!(fact(&calm, "Idle subagent timer"), "1 min");
     }
@@ -2597,6 +2623,7 @@ mod tests {
                 max_idle_agents: 0,
                 detached_secs: 0,
                 cache_secs: 600,
+                trim_secs: 0,
                 pressure: true,
             },
             ..MemoryConfig::default()
@@ -2609,6 +2636,7 @@ mod tests {
             fact(&facts, "Hidden chat caches"),
             "Released after 10 min → Released after 15 s"
         );
+        assert_eq!(fact(&facts, "Idle omp runtime"), "Not trimmed");
     }
 
     #[test]
@@ -2624,6 +2652,7 @@ mod tests {
         };
         let facts = memory_facts(on, on.policy(false), on.policy(true));
         assert_eq!(fact(&facts, "Detached sessions"), "Parked after 5 min idle");
+        assert_eq!(fact(&facts, "Idle omp runtime"), "Not trimmed");
         assert_eq!(fact(&facts, "Low memory"), "No change");
     }
 

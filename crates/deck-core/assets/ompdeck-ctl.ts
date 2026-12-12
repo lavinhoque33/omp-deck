@@ -402,7 +402,96 @@ export default async function ompdeckCtl(api: any) {
       const rootFile = (): string | null => { try { return mainCtx.sessionManager.getSessionFile?.() ?? null; } catch { return null; } };
       const mainIdle = (): boolean | null => { try { return typeof mainCtx.isIdle === "function" ? !!mainCtx.isIdle() : null; } catch { return null; } };
       const mainLeaf = (): string | null => { try { return mainCtx.sessionManager.getLeafId?.() ?? null; } catch { return null; } };
-      const mainTail = (): string | null => { try { return mainCtx.sessionManager.getEntries?.()?.at(-1)?.id ?? null; } catch { return null; } };
+      // `getEntries()` copies the whole journal; the live view (never mutated here) only needs its last element read.
+      const mainTail = (): string | null => {
+        try {
+          const sm = mainCtx.sessionManager;
+          const entries = typeof sm.getEntriesView === "function" ? sm.getEntriesView() : sm.getEntries?.();
+          return entries?.at(-1)?.id ?? null;
+        } catch { return null; }
+      };
+
+      // ---- memory profiles: idle runtime trim ----
+      // OmpDeck's settings overlay (named last in PI_CONFIG_FILES) carries `# ompdeck-runtime: trim=<seconds>` when the
+      // device's memory profile trims idle runtimes (deck_core::omp::overlay). Without the line (Use omp settings,
+      // Performance, an older OmpDeck, standalone omp) nothing below changes the runtime. The file is read once at start
+      // and once per quiet period, never on a clock of its own, so a running session follows a profile change.
+      const overlayFile = (() => {
+        const last = (process.env.PI_CONFIG_FILES ?? "").split(path.delimiter).filter(Boolean).at(-1);
+        return last && path.basename(last) === "omp-overlay.yml" ? last : null;
+      })();
+      const shrink: (() => void) | undefined = typeof (globalThis as any).Bun?.shrink === "function" ? () => (globalThis as any).Bun.shrink() : undefined;
+      const TRIM_RECHECK_MS = 60_000; // a waiting trim re-reads the policy at least this often (low memory shortens it)
+      const TRIM_OFF_CHECK_S = 30; // quiet time before a session without the line looks again
+      let trimSecs = 0, trimTimer: any, trimDirty = false, lastWork = 0, trimClosed = false;
+      const readTrimSecs = async (): Promise<number> => {
+        let secs = 0;
+        try {
+          const m = /^# ompdeck-runtime: trim=(\d{1,5})\s*$/m.exec(await fs.promises.readFile(overlayFile!, "utf8"));
+          if (m) secs = Math.min(Math.max(Number(m[1]), 1), 86_400);
+        } catch {}
+        return (trimSecs = secs);
+      };
+      const runtimeBusy = (): boolean => {
+        try {
+          if (mainIdle() !== true) return true;
+          const sess = mainSession();
+          if (!sess || sess.isStreaming !== false || sess.isCompacting === true || sess.isBashRunning === true || sess.isEvalRunning === true) return true;
+          if ((sess.asyncJobManager?.getAllJobs?.() ?? []).some((job: any) => job?.status === "running")) return true;
+          return (registry.list() as AgentRef[]).some(ref => ref.kind !== "main" && ref.status === "running");
+        } catch { return true; }
+      };
+      const armTrim = (ms: number) => { trimTimer = setTimeout(trimCheck, Math.min(Math.max(ms, 250), TRIM_RECHECK_MS)); trimTimer.unref?.(); };
+      async function trimCheck() {
+        trimTimer = undefined;
+        const secs = await readTrimSecs();
+        if (trimClosed || trimTimer) return;
+        // Off: stay as omp runs on its own; the next finished work looks again after its quiet period.
+        if (!secs || !trimDirty) return;
+        const wait = lastWork + secs * 1000 - Date.now();
+        if (wait > 0) return armTrim(wait);
+        // Still working (a long job or subagent raises no event of its own while it runs): look again later.
+        if (runtimeBusy()) return armTrim(secs * 1000);
+        trimDirty = false;
+        // JavaScriptCore runs this when the event loop is next idle: a full collection, dropping compiled code (rebuilt on
+        // use), and returning freed pages to the OS. No object a live or parked agent can reach is touched.
+        shrink!();
+        log(`runtime trimmed after ${secs}s quiet`);
+      }
+      // Work that leaves garbage behind: a main turn or compaction ended, an agent started, stopped or parked.
+      const trimTouch = () => {
+        if (!overlayFile || !shrink || trimClosed) return;
+        lastWork = Date.now();
+        trimDirty = true;
+        if (!trimTimer) armTrim((trimSecs || TRIM_OFF_CHECK_S) * 1000);
+      };
+      if (overlayFile) void readTrimSecs();
+
+      // A disposed subagent session stays reachable through its agent's log context: logger's AsyncLocalStorage frames
+      // keep that object, whose `sessionId` getter closes over the session manager (and through it the session and its
+      // last job row). Once omp has released the session's retained memory its id can no longer change, so the getter
+      // is replaced in place by its final value. Only while a memory profile trims; anything unexpected is left alone.
+      const logContextSeen = new WeakSet<object>();
+      const releaseLogContext = (ref: any) => {
+        const sess = ref?.session;
+        if (!overlayFile || ref.kind !== "sub" || typeof sess !== "object" || sess === null || logContextSeen.has(sess)) return;
+        logContextSeen.add(sess);
+        const ctx = sess.agent?.logContext;
+        if (typeof ctx !== "object" || ctx === null || typeof sess.addRetainedMemoryRelease !== "function") return;
+        sess.addRetainedMemoryRelease(() => {
+          if (!trimSecs) return;
+          try {
+            const d = Object.getOwnPropertyDescriptor(ctx, "sessionId");
+            if (!d || typeof d.get !== "function" || d.set || !d.configurable) return;
+            const id = ctx.sessionId;
+            if (typeof id === "string") Object.defineProperty(ctx, "sessionId", { value: id, enumerable: d.enumerable, configurable: true, writable: false });
+          } catch (e) { log("log context release failed: " + e); }
+        });
+      };
+      const onRegistry = (ev: any) => {
+        try { if (ev?.ref) { releaseLogContext(ev.ref); if (ev.type !== "metadata_changed") trimTouch(); } } catch (e) { log("registry observer failed: " + e); }
+        schedule();
+      };
 
       const MAX_BACKLOG = 64 * 1024 * 1024;
       const disconnect = (s: ToolClient) => {
@@ -763,6 +852,8 @@ export default async function ompdeckCtl(api: any) {
         } catch (e) { log("context compute failed: " + e); contextCache = null; }
         finally { schedule(); }
       };
+      // Main-session work ended (agent_end, turn_end, session_compact, session_switch; also model_select, harmless).
+      const workEnded = () => { trimTouch(); recompute(); };
 
       const unreadOf = (id: string): number | null => {
         try {
@@ -1929,14 +2020,14 @@ export default async function ompdeckCtl(api: any) {
       close = () => {
         try { if (typeof offRegistry === "function") offRegistry(); } catch {}
         try { if (typeof offProgress === "function") offProgress(); } catch {}
-        try { clearInterval(tick); clearTimeout(pending); } catch {}
+        try { clearInterval(tick); clearTimeout(pending); trimClosed = true; clearTimeout(trimTimer); } catch {}
         for (const entry of pendingTools.values()) entry.finish(toolResult("OmpDeck disconnected", true));
         try { server.stop(); } catch {}
         releaseEndpoint();
       };
       try {
         try { wrapUi(ctx.ui); } catch (e) { log("ui hook failed: " + e); uiState.hook = false; }
-        offRegistry = registry.onChange(schedule); // registered/status_changed/metadata_changed(activity)/removed
+        offRegistry = registry.onChange(onRegistry); // registered/status_changed/metadata_changed(activity)/removed
         tick = setInterval(() => { if (!clients.size) return; if (modelKey() !== contextKey) recompute(); schedule(); }, 1000); // safety net for isStreaming/mainIdle and progress changes without events
         try { offProgress = api.events.on("task:subagent:progress", schedule); } catch (e) { log("progress listener failed: " + e); }
         G.__ompdeckCtl = {
@@ -1945,7 +2036,7 @@ export default async function ompdeckCtl(api: any) {
             try { wrapUi(c.ui); } catch (e) { log("ui hook failed: " + e); uiState.hook = false; }
             schedule();
           },
-          recompute,
+          recompute: workEnded,
           schedule,
           close,
         };

@@ -9,6 +9,11 @@
 //! is off too; otherwise the user's own messaging setting applies. Explicit memory profiles
 //! also set the idle lifetime and count limit for newly spawned subagents.
 //!
+//! A profile that trims idle runtimes adds the comment line [`RUNTIME_TRIM`]`<seconds>`. omp
+//! ignores it; OmpDeck's control extension (`assets/ompdeck-ctl.ts`) reads it from this file
+//! after each quiet period, so a running session follows a rewrite and a session without the
+//! line keeps a stock runtime.
+//!
 //! OmpDeck's headless `--mode rpc` helpers (forks, moves, deletes, logins, session commands) get
 //! a second, static file instead ([`exclude_helper`]): omp ≥ 19.4 binds that messaging for rpc
 //! runs too, and a short-lived helper is never a peer, whatever the toggle says.
@@ -26,6 +31,10 @@ pub const FILE_NAME: &str = "omp-overlay.yml";
 
 /// The environment variable omp reads extra settings files from (path-list separated).
 pub const CONFIG_FILES_ENV: &str = "PI_CONFIG_FILES";
+
+/// Start of the comment line that opts a session's runtime into idle trimming, followed by the
+/// quiet time in seconds.
+pub const RUNTIME_TRIM: &str = "# ompdeck-runtime: trim=";
 
 /// The helpers' file name in OmpDeck's data directory ([`data_file`]).
 pub const HELPER_FILE_NAME: &str = "omp-helper-overlay.yml";
@@ -45,6 +54,10 @@ pub fn write(
     under_pressure: bool,
 ) -> io::Result<()> {
     let mut text = String::from("# Written by OmpDeck for its interactive sessions.\n");
+    let trim_secs = memory.policy(under_pressure).trim_secs;
+    if memory.profile != MemoryProfile::Inherit && trim_secs != 0 {
+        text.push_str(&format!("{RUNTIME_TRIM}{trim_secs}\n"));
+    }
     if allow_messages && memory.profile == MemoryProfile::Inherit {
         text.push_str("{}\n");
     } else {
@@ -148,9 +161,15 @@ mod tests {
             profile: MemoryProfile::Balanced,
             ..Default::default()
         };
+        let trim = std::cell::Cell::new(None);
         let layer = |memory, enabled, low| {
             write(&path, enabled, memory, low).unwrap();
             let yaml = std::fs::read_to_string(&path).unwrap();
+            trim.set(
+                yaml.lines()
+                    .find_map(|line| line.strip_prefix(RUNTIME_TRIM))
+                    .map(|secs| secs.parse::<u32>().unwrap()),
+            );
             yaml.lines()
                 .filter(|line| !line.starts_with('#'))
                 .collect::<Vec<_>>()
@@ -160,10 +179,12 @@ mod tests {
             layer(cfg, false, false),
             "task:\n  crossInstance: false\n  agentIdleTtlMs: 60000\n  maxIdleAgents: 3"
         );
+        assert_eq!(trim.get(), Some(90));
         assert_eq!(
             layer(cfg, true, true),
             "task:\n  agentIdleTtlMs: 15000\n  maxIdleAgents: 1"
         );
+        assert_eq!(trim.get(), Some(20), "low memory shortens the quiet time");
         assert_eq!(
             layer(cfg, true, false),
             "task:\n  agentIdleTtlMs: 60000\n  maxIdleAgents: 3"
@@ -171,12 +192,23 @@ mod tests {
         cfg.profile = MemoryProfile::Custom;
         cfg.custom.agent_idle_secs = 0;
         cfg.custom.max_idle_agents = 0;
+        cfg.custom.trim_secs = 0;
         assert_eq!(
             layer(cfg, true, true),
             "task:\n  agentIdleTtlMs: 0\n  maxIdleAgents: 0"
         );
+        assert_eq!(
+            trim.get(),
+            None,
+            "a disabled trim stays off under low memory"
+        );
+        cfg.profile = MemoryProfile::Performance;
+        layer(cfg, true, false);
+        assert_eq!(trim.get(), None);
         cfg.profile = MemoryProfile::Inherit;
+        cfg.custom.trim_secs = 600;
         assert_eq!(layer(cfg, false, false), "task:\n  crossInstance: false");
+        assert_eq!(trim.get(), None, "Use omp settings never trims");
         assert_eq!(layer(cfg, true, false), "{}");
     }
 }
