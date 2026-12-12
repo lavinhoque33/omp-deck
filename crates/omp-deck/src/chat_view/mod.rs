@@ -259,117 +259,6 @@ pub fn sweep(
     next
 }
 
-#[cfg(test)]
-mod sweep_tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    const CACHE: Duration = Duration::from_secs(60);
-
-    /// A view of tab `salt` drawn at `at`, with reader state and caches filled in.
-    fn drawn(ctx: &egui::Context, view: &str, salt: u64, at: Instant) -> egui::Id {
-        let id = egui::Id::unique(view);
-        mark_seen(ctx, id, Some(salt), at);
-        let mut st = ChatState::default();
-        st.loc.heights.insert("n1".into(), (1, 600, 40.0));
-        st.loc.acts.insert("n1".into(), (1, Arc::default()));
-        st.loc.anchor = Some(("n1".into(), 12.0));
-        st.loc.bylines.insert("n1".into(), "model".into());
-        st.loc.diff_modes.insert("d1".into(), true);
-        st.page.loc.heights.insert("p1".into(), (1, 600, 20.0));
-        ctx.data_mut(|d| d.insert_temp(id.with("state"), Arc::new(Mutex::new(st))));
-        id
-    }
-
-    fn state(ctx: &egui::Context, id: egui::Id) -> Option<Arc<Mutex<ChatState>>> {
-        ctx.data_mut(|d| d.get_temp::<Arc<Mutex<ChatState>>>(id.with("state")))
-    }
-
-    #[test]
-    fn a_view_within_the_cache_time_keeps_its_caches_and_schedules_the_sweep() {
-        let ctx = egui::Context::default();
-        let t0 = Instant::now();
-        let id = drawn(&ctx, "a", 1, t0);
-        let due = sweep(&ctx, t0 + Duration::from_secs(45), CACHE, &|_| true);
-        assert_eq!(due, Some(Duration::from_secs(15)));
-        let st = state(&ctx, id).expect("kept");
-        assert_eq!(st.lock().unwrap().loc.heights.len(), 1);
-    }
-
-    #[test]
-    fn an_open_tab_off_screen_loses_caches_but_keeps_reader_state() {
-        let ctx = egui::Context::default();
-        let t0 = Instant::now();
-        let id = drawn(&ctx, "a", 1, t0);
-        assert_eq!(sweep(&ctx, t0 + CACHE, CACHE, &|_| true), None);
-        let st = state(&ctx, id).expect("an open tab keeps its state");
-        let st = st.lock().unwrap();
-        assert!(st.loc.heights.is_empty() && st.loc.acts.is_empty());
-        assert!(st.page.loc.heights.is_empty());
-        assert_eq!(st.loc.anchor, Some(("n1".to_owned(), 12.0)));
-        assert_eq!(st.loc.bylines.len(), 1);
-        assert_eq!(st.loc.diff_modes.get("d1"), Some(&true));
-    }
-
-    #[test]
-    fn a_shorter_cache_time_applies_to_views_already_off_screen() {
-        let ctx = egui::Context::default();
-        let t0 = Instant::now();
-        let id = drawn(&ctx, "a", 1, t0);
-        let now = t0 + Duration::from_secs(20);
-        assert!(sweep(&ctx, now, Duration::from_secs(900), &|_| true).is_some());
-        assert_eq!(sweep(&ctx, now, Duration::from_secs(15), &|_| true), None);
-        let st = state(&ctx, id).expect("kept");
-        assert!(st.lock().unwrap().loc.heights.is_empty());
-    }
-
-    #[test]
-    fn a_view_drawn_again_is_released_again_after_the_next_interval() {
-        let ctx = egui::Context::default();
-        let t0 = Instant::now();
-        let id = drawn(&ctx, "a", 1, t0);
-        sweep(&ctx, t0 + CACHE, CACHE, &|_| true);
-        let t1 = t0 + CACHE * 2;
-        mark_seen(&ctx, id, Some(1), t1);
-        if let Some(st) = state(&ctx, id) {
-            st.lock()
-                .unwrap()
-                .loc
-                .heights
-                .insert("n1".into(), (1, 600, 40.0));
-        }
-        assert_eq!(sweep(&ctx, t1, CACHE, &|_| true), Some(CACHE));
-        sweep(&ctx, t1 + CACHE, CACHE, &|_| true);
-        let st = state(&ctx, id).expect("kept");
-        assert!(st.lock().unwrap().loc.heights.is_empty());
-    }
-
-    #[test]
-    fn closed_tabs_and_superseded_views_drop_their_whole_state() {
-        let ctx = egui::Context::default();
-        let t0 = Instant::now();
-        let closed = drawn(&ctx, "closed", 1, t0);
-        let old_pane = drawn(&ctx, "pane", 2, t0);
-        let single = drawn(&ctx, "single", 2, t0 + Duration::from_secs(1));
-        sweep(&ctx, t0 + CACHE * 2, CACHE, &|salt| salt == 2);
-        assert!(state(&ctx, closed).is_none());
-        assert!(state(&ctx, old_pane).is_none());
-        assert!(state(&ctx, single).is_some());
-    }
-
-    #[test]
-    fn a_released_view_whose_tab_closes_later_is_dropped() {
-        let ctx = egui::Context::default();
-        let t0 = Instant::now();
-        let id = drawn(&ctx, "a", 1, t0);
-        sweep(&ctx, t0 + CACHE, CACHE, &|_| true);
-        assert!(state(&ctx, id).is_some());
-        sweep(&ctx, t0 + CACHE, CACHE, &|_| false);
-        assert!(state(&ctx, id).is_none());
-    }
-}
-
 impl<'a> ChatView<'a> {
     pub fn new(term: &'a mut Terminal) -> Self {
         ChatView {
@@ -5119,5 +5008,118 @@ mod tests {
             );
             assert!(plain_input(&typed).contains('z'), "{name}: {typed:?}");
         }
+    }
+}
+
+// Kept last: `tests` above is Unix-only, so on Windows any item after this module trips clippy's
+// `items_after_test_module`.
+#[cfg(test)]
+mod sweep_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const CACHE: Duration = Duration::from_secs(60);
+
+    /// A view of tab `salt` drawn at `at`, with reader state and caches filled in.
+    fn drawn(ctx: &egui::Context, view: &str, salt: u64, at: Instant) -> egui::Id {
+        let id = egui::Id::unique(view);
+        mark_seen(ctx, id, Some(salt), at);
+        let mut st = ChatState::default();
+        st.loc.heights.insert("n1".into(), (1, 600, 40.0));
+        st.loc.acts.insert("n1".into(), (1, Arc::default()));
+        st.loc.anchor = Some(("n1".into(), 12.0));
+        st.loc.bylines.insert("n1".into(), "model".into());
+        st.loc.diff_modes.insert("d1".into(), true);
+        st.page.loc.heights.insert("p1".into(), (1, 600, 20.0));
+        ctx.data_mut(|d| d.insert_temp(id.with("state"), Arc::new(Mutex::new(st))));
+        id
+    }
+
+    fn state(ctx: &egui::Context, id: egui::Id) -> Option<Arc<Mutex<ChatState>>> {
+        ctx.data_mut(|d| d.get_temp::<Arc<Mutex<ChatState>>>(id.with("state")))
+    }
+
+    #[test]
+    fn a_view_within_the_cache_time_keeps_its_caches_and_schedules_the_sweep() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let id = drawn(&ctx, "a", 1, t0);
+        let due = sweep(&ctx, t0 + Duration::from_secs(45), CACHE, &|_| true);
+        assert_eq!(due, Some(Duration::from_secs(15)));
+        let st = state(&ctx, id).expect("kept");
+        assert_eq!(st.lock().unwrap().loc.heights.len(), 1);
+    }
+
+    #[test]
+    fn an_open_tab_off_screen_loses_caches_but_keeps_reader_state() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let id = drawn(&ctx, "a", 1, t0);
+        assert_eq!(sweep(&ctx, t0 + CACHE, CACHE, &|_| true), None);
+        let st = state(&ctx, id).expect("an open tab keeps its state");
+        let st = st.lock().unwrap();
+        assert!(st.loc.heights.is_empty() && st.loc.acts.is_empty());
+        assert!(st.page.loc.heights.is_empty());
+        assert_eq!(st.loc.anchor, Some(("n1".to_owned(), 12.0)));
+        assert_eq!(st.loc.bylines.len(), 1);
+        assert_eq!(st.loc.diff_modes.get("d1"), Some(&true));
+    }
+
+    #[test]
+    fn a_shorter_cache_time_applies_to_views_already_off_screen() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let id = drawn(&ctx, "a", 1, t0);
+        let now = t0 + Duration::from_secs(20);
+        assert!(sweep(&ctx, now, Duration::from_secs(900), &|_| true).is_some());
+        assert_eq!(sweep(&ctx, now, Duration::from_secs(15), &|_| true), None);
+        let st = state(&ctx, id).expect("kept");
+        assert!(st.lock().unwrap().loc.heights.is_empty());
+    }
+
+    #[test]
+    fn a_view_drawn_again_is_released_again_after_the_next_interval() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let id = drawn(&ctx, "a", 1, t0);
+        sweep(&ctx, t0 + CACHE, CACHE, &|_| true);
+        let t1 = t0 + CACHE * 2;
+        mark_seen(&ctx, id, Some(1), t1);
+        if let Some(st) = state(&ctx, id) {
+            st.lock()
+                .unwrap()
+                .loc
+                .heights
+                .insert("n1".into(), (1, 600, 40.0));
+        }
+        assert_eq!(sweep(&ctx, t1, CACHE, &|_| true), Some(CACHE));
+        sweep(&ctx, t1 + CACHE, CACHE, &|_| true);
+        let st = state(&ctx, id).expect("kept");
+        assert!(st.lock().unwrap().loc.heights.is_empty());
+    }
+
+    #[test]
+    fn closed_tabs_and_superseded_views_drop_their_whole_state() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let closed = drawn(&ctx, "closed", 1, t0);
+        let old_pane = drawn(&ctx, "pane", 2, t0);
+        let single = drawn(&ctx, "single", 2, t0 + Duration::from_secs(1));
+        sweep(&ctx, t0 + CACHE * 2, CACHE, &|salt| salt == 2);
+        assert!(state(&ctx, closed).is_none());
+        assert!(state(&ctx, old_pane).is_none());
+        assert!(state(&ctx, single).is_some());
+    }
+
+    #[test]
+    fn a_released_view_whose_tab_closes_later_is_dropped() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let id = drawn(&ctx, "a", 1, t0);
+        sweep(&ctx, t0 + CACHE, CACHE, &|_| true);
+        assert!(state(&ctx, id).is_some());
+        sweep(&ctx, t0 + CACHE, CACHE, &|_| false);
+        assert!(state(&ctx, id).is_none());
     }
 }
