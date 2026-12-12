@@ -22,7 +22,27 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A tag is released only from code whose CI run passed (packaging/release-gate.sh): 0.36.14 was
+  # tagged while CI was red on Windows. Dry runs build without it.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The gate may read the tagged commit's parent.
+          fetch-depth: 2
+      - name: Require a green CI run for the tagged code
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/release-gate.sh "$GITHUB_SHA"
+
   linux:
+    needs: gate
     # ubuntu-22.04 keeps the glibc requirement (2.35) low for the prebuilt binaries.
     runs-on: ubuntu-22.04
     steps:
@@ -139,6 +159,7 @@ jobs:
             dist/omp-deck-*.rpm.sha256
 
   android:
+    needs: gate
     if: github.event_name != 'workflow_dispatch' || !inputs.linux_only
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -214,6 +235,7 @@ jobs:
 
   windows:
     name: windows-${{ matrix.arch }}
+    needs: gate
     if: github.event_name != 'workflow_dispatch' || !inputs.linux_only
     runs-on: ${{ matrix.runner }}
     # The arm64 runner/build is best effort: a failure there must not block the release.
