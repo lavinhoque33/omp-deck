@@ -3,6 +3,19 @@
 OmpDeck runs on your computer and, optionally, your phone. The companion uses a relay you host yourself;
 OmpDeck operates no public relay and collects no analytics or telemetry.
 
+## Session orchestration
+
+To recover work after a gateway restart, OmpDeck keeps local records of session links, dependencies,
+waits and worktree finish stages. The records can contain file paths, prompts needed to launch or
+recognize pending work, child reports and reply excerpts. They are stored in private files on the
+desktop, not encrypted with a separate key.
+
+The dashboard compares worktrees locally. If a parent agent uses **Inspect changes** (`ompdeck_child_changes`),
+the file list and bounded diff become a tool result in the parent's conversation, including changes made
+by other people or agents in that checkout. Like other tool results, this can reach the configured model
+provider and be saved with the transcript. Untracked files are listed by name, not content. Disable this
+tool under Settings → Agent tools to prevent new inspections.
+
 ## Google Drive backup
 
 If you sign in with Google (Settings → Backup → Back up to Google Drive), OmpDeck requests:

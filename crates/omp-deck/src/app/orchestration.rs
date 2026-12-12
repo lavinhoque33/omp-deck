@@ -1,6 +1,6 @@
 //! App-side glue of the dashboard's Orchestration tab: follows `Topic::Orchestration` only while
 //! the tab is on screen and carries out what its cards and rows ask for (open, split, finish,
-//! stop).
+//! finish again after a restart, stop, answer in Needs you).
 
 use std::path::Path;
 
@@ -59,8 +59,13 @@ impl App {
                     .toasts
                     .info(&self.ctx, "That session is not running anymore."),
             },
+            // Keep the saved branch and primary. The gateway checks that the directory
+            // still denotes this worktree rather than a new checkout at the same path.
+            OrchAction::FinishInterrupted(wt) => self.request_finish(wt),
             OrchAction::StopAll(nodes) => self.confirm_stop_children(nodes),
             OrchAction::StopWatch { id, title } => self.stop_watch(id, title),
+            // Answered in place in the title bar's inbox; the dashboard stays.
+            OrchAction::NeedsYou => self.open_needs_you(),
         }
     }
 

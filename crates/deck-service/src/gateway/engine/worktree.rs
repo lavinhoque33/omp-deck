@@ -22,6 +22,8 @@ use deck_core::worktree::{
     self, BranchState, MergeTarget, Removal, Removed, RepoInfo, TabCwd, Worktree, WorktreeStatus,
 };
 
+mod recovery;
+
 use super::mutate::Post;
 use super::sessions::{LaunchJob, Owner, omp_argv};
 use super::{Engine, Fin, JobState};
@@ -66,6 +68,7 @@ type BranchKey = (PathBuf, String);
 
 /// A worker's result for the worktree flows.
 pub(crate) enum WtFin {
+    FinishSaved(std::io::Result<()>),
     Looked {
         dir: PathBuf,
         look: Look,
@@ -626,6 +629,7 @@ struct PendingMove {
 
 #[derive(Default)]
 pub(super) struct Worktrees {
+    ledger: recovery::Ledger,
     finishing: HashMap<PathBuf, Finish>,
     lanes: HashMap<PathBuf, MergeLane>,
     child_outcomes: HashMap<String, OrchFinish>,
@@ -1097,6 +1101,9 @@ impl Engine {
     }
 
     fn wt_stage(&mut self, key: &RequestKey, stage: String) {
+        if let Some(finish) = self.worktree.finishing.values().find(|f| &f.key == key) {
+            self.remember_finish(key, finish.wt.clone(), finish.state.clone());
+        }
         self.job_progress(
             key.clone(),
             Progress {
@@ -1427,6 +1434,7 @@ impl Engine {
         for k in keys {
             self.drive_continue(&k, now);
         }
+        self.save_finish_updates();
         if self.worktree.busy() {
             self.wake_within(FLOW_TICK);
         }
@@ -1465,6 +1473,7 @@ impl Engine {
     pub(super) fn on_worktree_fin(&mut self, fin: WtFin) {
         let now = Instant::now();
         match fin {
+            WtFin::FinishSaved(result) => self.worktree.ledger.saved(result),
             WtFin::Looked { dir, look } => {
                 let Some(s) = self.worktree.looks.get_mut(&dir) else {
                     return;
@@ -1798,10 +1807,18 @@ impl Engine {
         self.worktree.child_outcomes.get(handle).cloned()
     }
 
-    fn record_finish_outcome(&mut self, key: &RequestKey, result: &Result<Done, GatewayError>) {
-        let Some(handles) = self.worktree.finish_children.remove(key) else {
+    fn record_finish_outcome(
+        &mut self,
+        key: &RequestKey,
+        wt: Worktree,
+        result: &Result<Done, GatewayError>,
+    ) {
+        if !self.worktree.finish_children.contains_key(key) {
+            if result.is_ok() {
+                self.worktree.ledger.dismiss(&wt.path);
+            }
             return;
-        };
+        }
         let outcome = match result {
             Ok(Done::Retired { parked: true, .. }) => "parked".to_owned(),
             Ok(Done::Retired { .. }) => "removed".to_owned(),
@@ -1809,13 +1826,12 @@ impl Engine {
             Err(GatewayError::Cancelled) => "cancelled".to_owned(),
             Err(error) => format!("failed: {error}"),
         };
-        for handle in handles {
-            self.worktree.child_outcomes.insert(
-                handle,
-                OrchFinish::Done {
-                    outcome: outcome.clone(),
-                },
-            );
+        let phase = OrchFinish::Done { outcome };
+        self.remember_finish(key, wt, phase.clone());
+        if let Some(handles) = self.worktree.finish_children.remove(key) {
+            for handle in handles {
+                self.worktree.child_outcomes.insert(handle, phase.clone());
+            }
         }
         self.changed(Topic::Orchestration);
     }
@@ -2112,7 +2128,12 @@ impl Engine {
         for (path, key, retry, asked, label) in workers {
             let recorded = self.cfg.worktree_bases.get(&path).cloned();
             self.wt_worker("worktree-finish", move || {
-                let result = inspect(&asked, recorded)
+                let result = worktree::resolve(&asked.path)
+                    .filter(|current| current == &asked)
+                    .ok_or_else(|| {
+                        "The worktree or its branch changed. Review it before finishing.".to_owned()
+                    })
+                    .and_then(|_| inspect(&asked, recorded))
                     .map_err(|e| format!("Worktree “{label}”: {e}"))
                     .and_then(|(base, _)| {
                         worktree::find_merge_target(&asked.primary, &base)
@@ -2189,6 +2210,14 @@ impl Engine {
         }
         if matches!(f.state, OrchFinish::Queued { .. }) {
             return;
+        }
+        // An uncertain restart must leave a visible review item before any prompt can go out.
+        if !f.injected {
+            match self.worktree.ledger.ready() {
+                Ok(false) => return,
+                Err(error) => return self.end_finish(path, Err(failed(error))),
+                Ok(true) => {}
+            }
         }
         let label = f.label.clone();
         // The release clock includes inspection and session launch, but never queue time.
@@ -2385,7 +2414,7 @@ impl Engine {
                 }
                 self.dirty.controllers = true;
             }
-            self.record_finish_outcome(&f.key, &result);
+            self.record_finish_outcome(&f.key, f.wt, &result);
             self.child_finish_done(&f.key, &result);
             self.job_finished(f.key, result);
             self.wt_views_changed();
@@ -2883,7 +2912,7 @@ impl Engine {
 
     fn end_retire(&mut self, path: &Path, result: Result<Done, GatewayError>) {
         if let Some(r) = self.worktree.retiring.remove(path) {
-            self.record_finish_outcome(&r.key, &result);
+            self.record_finish_outcome(&r.key, r.wt, &result);
             self.child_finish_done(&r.key, &result);
             self.job_finished(r.key, result);
             self.wt_views_changed();

@@ -277,6 +277,9 @@ impl App {
         if let (Some(side), Some(uid), Some(name)) = (side, opener_uid, mux_name.clone()) {
             self.reserve_split_beside(uid, side, name);
         }
+        // A prerequisite can finish while the user is answering a decision or reading
+        // the plan. Open its next tab without navigating away from Orchestration.
+        let keep_plan = self.dash.open && self.dash.tab == crate::dashboard::DashTab::Orchestration;
         let mut req = SpawnReq::session(
             mux_name,
             cwd,
@@ -288,12 +291,18 @@ impl App {
                 opener: opener.clone(),
                 text,
             },
-            Focus::Claim,
+            if keep_plan {
+                Focus::Never
+            } else {
+                Focus::Claim
+            },
         );
         req.argv = tabs::agent_omp_argv(model.as_deref(), prompt.as_deref());
         req.agent_child = true;
         self.spawn_tab_post(req);
-        self.raise_window(None);
+        if !keep_plan {
+            self.raise_window(None);
+        }
         self.ctx.request_repaint();
     }
 

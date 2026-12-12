@@ -238,6 +238,8 @@ pub struct AgentTools {
     pub watch_session: bool,
     pub message_session: bool,
     pub follow_worktree: bool,
+    /// Read-only change inspection of a Git checkout used by a session the agent opened.
+    pub child_changes: bool,
 }
 
 impl Default for AgentTools {
@@ -257,6 +259,7 @@ impl Default for AgentTools {
             watch_session: true,
             message_session: true,
             follow_worktree: false,
+            child_changes: true,
         }
     }
 }
@@ -280,6 +283,7 @@ impl AgentTools {
             (self.watch_session, "watch_session"),
             (self.message_session, "message_session"),
             (self.follow_worktree, "follow_worktree"),
+            (self.child_changes, "child_changes"),
         ] {
             if enabled {
                 if !value.is_empty() {
@@ -1323,13 +1327,14 @@ mod tests {
         assert!(old.agent_tools.message_session);
         assert!(!old.agent_tools.follow_worktree);
         assert!(!old.follow_agent_worktree);
+        assert!(old.agent_tools.child_changes);
         assert_eq!(
             old.agent_tools.env_value().as_deref(),
             Some(
-                "open_session,notify,sessions,send_prompt,wait_session,answer_question,finish_worktree,report,fan_out,watch_session,message_session"
+                "open_session,notify,sessions,send_prompt,wait_session,answer_question,finish_worktree,report,fan_out,watch_session,message_session,child_changes"
             )
         );
-        let partial = load_str(r#"{"agent_tools":{"notify":false}}"#);
+        let partial = load_str(r#"{"agent_tools":{"notify":false,"child_changes":false}}"#);
         assert_eq!(
             partial.agent_tools.env_value().as_deref(),
             Some(
@@ -1337,7 +1342,7 @@ mod tests {
             )
         );
         let disabled = load_str(
-            r#"{"checkpoints":false,"notify":{"agent_messages":false},"agent_tools":{"open_session":false,"notify":false,"show_changes":false,"request_review":false,"sessions":false,"send_prompt":false,"wait_session":false,"answer_question":false,"finish_worktree":false,"report":false,"fan_out":false,"watch_session":false,"message_session":false,"follow_worktree":false}}"#,
+            r#"{"checkpoints":false,"notify":{"agent_messages":false},"agent_tools":{"open_session":false,"notify":false,"show_changes":false,"request_review":false,"sessions":false,"send_prompt":false,"wait_session":false,"answer_question":false,"finish_worktree":false,"report":false,"fan_out":false,"watch_session":false,"message_session":false,"follow_worktree":false,"child_changes":false}}"#,
         );
         assert_eq!(disabled.agent_tools.env_value(), None);
         assert!(!disabled.notify.agent_messages);
@@ -1362,7 +1367,7 @@ mod tests {
                 .agent_tools
                 .env_value()
                 .unwrap()
-                .ends_with(",fan_out,message_session,follow_worktree")
+                .ends_with(",fan_out,message_session,follow_worktree,child_changes")
         );
         configured.agent_tools.watch_session = true;
         assert!(
@@ -1370,7 +1375,7 @@ mod tests {
                 .agent_tools
                 .env_value()
                 .unwrap()
-                .ends_with(",fan_out,watch_session,message_session,follow_worktree")
+                .ends_with(",fan_out,watch_session,message_session,follow_worktree,child_changes")
         );
         let back: AppConfig =
             serde_json::from_str(&serde_json::to_string(&configured).unwrap()).unwrap();

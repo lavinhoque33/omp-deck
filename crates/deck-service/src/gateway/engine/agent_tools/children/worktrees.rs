@@ -7,7 +7,8 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 
 #[derive(Deserialize)]
-struct FinishArgs {
+#[serde(deny_unknown_fields)]
+struct ChildWorktreeArgs {
     session: String,
 }
 
@@ -80,6 +81,29 @@ impl Registry {
             .ok_or_else(|| "Worktree finish sequence exhausted".to_owned())?;
         Ok(finish_request_key(epoch, self.finish_sequence))
     }
+}
+
+fn inspect_changes(
+    file: &Path,
+    cwd: &Path,
+    bases: &std::collections::BTreeMap<PathBuf, String>,
+) -> Result<String, String> {
+    let check = || {
+        let header_cwd = session_cwd(file).ok_or(STALE)?;
+        if std::fs::canonicalize(&header_cwd).map_err(|_| STALE)?
+            != std::fs::canonicalize(cwd).map_err(|_| STALE)?
+        {
+            return Err(STALE.to_owned());
+        }
+        worktree::checkout_of(cwd).ok_or_else(|| "The child is not in a Git checkout".to_owned())
+    };
+    let wt = check()?;
+    let diff =
+        deck_core::orchestration::child_changes(cwd, bases.get(&wt.root).map(String::as_str))?;
+    if wt != check()? {
+        return Err(STALE.to_owned());
+    }
+    Ok(diff)
 }
 
 fn finish_worktree(cwd: &Path) -> Result<worktree::Worktree, String> {
@@ -178,6 +202,89 @@ impl ChildSession {
 }
 
 impl Engine {
+    /// Resolve only a child handle. Inspection must never attach, launch, or focus a session.
+    fn inspection_target(
+        &mut self,
+        request: u64,
+        handle: &str,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        if !self.cfg.agent_tools.child_changes {
+            return Err("Child changes are disabled in Settings → Agent tools".into());
+        }
+        if !self.agent_tool_current(request) {
+            return Err(STALE.into());
+        }
+        let pending = &self.agent_tools.pending[&request];
+        let root = canonical(pending.root.as_deref().ok_or(UNKNOWN)?);
+        let child = self.agent_tools.children.owned(handle, &root)?;
+        if child.key == pending.target.key || child.relocation.is_some() {
+            return Err(STALE.into());
+        }
+        // A restored link may not yet have been bound to its new controller key.
+        let managed = self.sess.find(&child.key);
+        let cwd = if let Some(index) = managed {
+            self.validate_child_identity(handle, index)?;
+            self.sess.managed[index].current_cwd()
+        } else {
+            &self.agent_tools.children.entries[handle].attach.cwd
+        };
+        let child = &self.agent_tools.children.entries[handle];
+        let file = child
+            .file
+            .as_ref()
+            .ok_or("The child has no session file yet")?;
+        if cwd != child.attach.cwd || file == &root {
+            return Err(STALE.into());
+        }
+        Ok((file.clone(), cwd.to_path_buf()))
+    }
+
+    pub(in crate::gateway::engine) fn begin_child_changes(
+        &mut self,
+        request: u64,
+        args: serde_json::Value,
+    ) -> Result<(), String> {
+        let ChildWorktreeArgs { session: handle } =
+            serde_json::from_value(args).map_err(|e| e.to_string())?;
+        let (file, cwd) = self.inspection_target(request, &handle)?;
+        let cfg = self.cfg.clone();
+        self.spawn_worker("child-changes", move || {
+            let result = inspect_changes(&file, &cwd, &cfg.worktree_bases);
+            Fin::ChildChanges {
+                request,
+                handle,
+                file,
+                cwd,
+                result,
+            }
+        });
+        Ok(())
+    }
+
+    pub(in crate::gateway::engine) fn on_child_changes(
+        &mut self,
+        request: u64,
+        handle: &str,
+        file: &Path,
+        cwd: &Path,
+        result: Result<String, String>,
+    ) {
+        // A cancellation, tool toggle, conversation switch or /move while Git was reading
+        // invalidates the result, even if the worker succeeded.
+        let result = self
+            .inspection_target(request, handle)
+            .and_then(|(current, dir)| {
+                if current != file || dir != cwd {
+                    return Err(STALE.to_owned());
+                }
+                result
+            });
+        match result {
+            Ok(text) => self.finish_agent_tool(request, true, text, None),
+            Err(text) => self.finish_agent_tool(request, false, text, None),
+        }
+    }
+
     /// Capture links at admission, before retire moves their sessions out of the worktree.
     /// The worktree engine owns the outcomes; child watches may be removed after delivery.
     pub(in crate::gateway::engine) fn child_worktree_handles(
@@ -205,7 +312,7 @@ impl Engine {
         args: serde_json::Value,
         now: Instant,
     ) -> Result<(), String> {
-        let args: FinishArgs = serde_json::from_value(args).map_err(|e| e.to_string())?;
+        let args: ChildWorktreeArgs = serde_json::from_value(args).map_err(|e| e.to_string())?;
         let pending = &self.agent_tools.pending[&request];
         let root = canonical(pending.root.as_deref().ok_or_else(|| UNKNOWN.to_owned())?);
         let child = self.agent_tools.children.owned(&args.session, &root)?;
@@ -767,6 +874,25 @@ mod tests {
             STALE
         );
     }
+    #[test]
+    fn inspection_requires_the_original_session_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("child.jsonl");
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let header = serde_json::json!({"type":"session","cwd":other});
+        std::fs::write(&file, header.to_string()).unwrap();
+        assert_eq!(
+            inspect_changes(&file, tmp.path(), &Default::default()).unwrap_err(),
+            STALE
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            inspect_changes(&file, &other, &Default::default()).unwrap_err(),
+            STALE
+        );
+    }
+
     #[test]
     fn finishing_a_primary_or_nonrepository_is_refused() {
         let root = tempfile::tempdir().unwrap();

@@ -4,8 +4,11 @@ use super::*;
 use crate::gateway::protocol::{GatewayError, OrchEnd, OrchWatch};
 use crate::status::TabStatus;
 use deck_core::ctl::{CtlClient, CtlCommand, LiveSnapshot};
+use serde::Serialize;
 use std::io::{BufReader, Read};
 use std::sync::Arc;
+
+use super::background::HeldRecord;
 
 const CANNOT_MESSAGE: &str = "That session can't receive messages";
 const WATCH_OFF: &str = "Watching was turned off";
@@ -18,6 +21,53 @@ pub(in crate::gateway::engine) struct State {
     watches: HashMap<u64, Watch>,
     messages: HashMap<u64, Message>,
     rates: HashMap<(String, String), Rate>,
+    /// Persisted background watches waiting for both sessions to be resolvable again.
+    restoring: Vec<WatchRecord>,
+    restore_busy: bool,
+}
+
+/// How a watch's turn scanner was created; enough to rebuild the identical scanner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::gateway) enum SpecRecord {
+    Any {
+        from: u64,
+    },
+    Next {
+        from: u64,
+        first_start_pending: bool,
+    },
+}
+fn turn_watch(spec: &SpecRecord, file: PathBuf) -> TurnWatch {
+    match *spec {
+        SpecRecord::Any { from } => TurnWatch::any_turn(file, from),
+        SpecRecord::Next {
+            from,
+            first_start_pending,
+        } => TurnWatch::next_turn(file, from, first_start_pending),
+    }
+}
+
+/// A durable background watch. A result whose delivery frame was already sent is never kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::gateway) struct WatchRecord {
+    pub(super) id: u64,
+    pub(super) sender_path: PathBuf,
+    pub(super) sender_id: String,
+    pub(super) watched_path: PathBuf,
+    pub(super) watched_id: String,
+    pub(super) since_unix_ms: u64,
+    pub(super) next_turn: bool,
+    pub(super) seconds: Option<u64>,
+    pub(super) deadline_unix_ms: Option<u64>,
+    pub(super) spec: SpecRecord,
+    pub(super) file_seen: bool,
+    pub(super) initial_busy: bool,
+    pub(super) read_end: u64,
+    /// Not yet armed: the first observation still decides idle/next-turn semantics.
+    pub(super) arming: bool,
+    /// An idle watch whose trailing custom entry may start a turn once the target goes busy.
+    pub(super) next_candidate: Option<u64>,
+    pub(super) held: Option<HeldRecord>,
 }
 
 impl Drop for State {
@@ -90,8 +140,97 @@ struct Watch {
     file_seen: bool,
     initial_busy: bool,
     next_candidate: Option<u64>,
+    spec: SpecRecord,
+    /// Set once a held result is about to be sent; see `Store::write_ahead`.
+    send_gate: Option<u64>,
 }
 impl Watch {
+    fn record(&self, id: u64) -> Option<WatchRecord> {
+        if !self.background
+            || self.delivery_sent.is_some()
+            || self.send_gate.is_some()
+            || self.sender.id.is_empty()
+            || self.watched.id.is_empty()
+        {
+            return None;
+        }
+        Some(WatchRecord {
+            id,
+            sender_path: self.sender.end.session_path.clone(),
+            sender_id: self.sender.id.clone(),
+            watched_path: self.watched.end.session_path.clone(),
+            watched_id: self.watched.id.clone(),
+            since_unix_ms: self.since_unix_ms,
+            next_turn: self.next_turn,
+            seconds: self.waiter.seconds,
+            deadline_unix_ms: self.waiter.until_unix_ms,
+            spec: self.spec,
+            file_seen: self.file_seen,
+            initial_busy: self.initial_busy,
+            read_end: self.read_end,
+            arming: self.arming,
+            next_candidate: self.next_candidate,
+            held: self.result.as_ref().map(|result| HeldRecord {
+                ok: result.ok,
+                text: result.text.clone(),
+                status: result.status.to_owned(),
+            }),
+        })
+    }
+
+    fn restore(
+        record: &WatchRecord,
+        sender: Endpoint,
+        watched: Endpoint,
+        now: Instant,
+        now_unix_ms: u64,
+    ) -> Self {
+        let file = watched.end.session_path.clone();
+        let until = super::plans::restored_deadline(record.deadline_unix_ms, now_unix_ms, now);
+        let mut waiter = Waiter::from_file(
+            String::new(),
+            Some(file.clone()),
+            None,
+            record.seconds,
+            until,
+            false,
+            now,
+        );
+        waiter.until_unix_ms = record.deadline_unix_ms;
+        waiter.watch = Some(turn_watch(&record.spec, file));
+        waiter.fallback = false;
+        Self {
+            sender,
+            watched,
+            since_unix_ms: record.since_unix_ms,
+            background: true,
+            next_turn: record.next_turn,
+            waiter,
+            client: None,
+            subscribed: false,
+            result: record.held.as_ref().map(|held| {
+                WaitResult::new(
+                    held.ok,
+                    held.text.clone(),
+                    super::plans::static_wait_status(&held.status),
+                )
+            }),
+            delivery_client: None,
+            delivery_subscribed: false,
+            delivery_sent: None,
+            attention_until: None,
+            // The recorded scanner starts at the offset taken when the watch was armed, so a
+            // reply that already existed then can never satisfy it.
+            arming: record.arming,
+            read_end: record.read_end,
+            file_seen: record.file_seen,
+            initial_busy: record.initial_busy,
+            next_candidate: record.next_candidate,
+            spec: record.spec,
+            send_gate: None,
+        }
+    }
+
     fn new(
         resolved: Resolved,
         next: bool,
@@ -114,13 +253,17 @@ impl Watch {
         let initial_busy = resolved.other.end.status == TabStatus::Busy;
         let next_candidate =
             (next && !resolved.turn_active && resolved.trailing_custom).then_some(resolved.offset);
-        waiter.watch = Some(
-            if next && (resolved.turn_active || resolved.missing && initial_busy) {
-                TurnWatch::next_turn(file, resolved.offset, resolved.missing)
-            } else {
-                TurnWatch::any_turn(file, resolved.offset)
-            },
-        );
+        let spec = if next && (resolved.turn_active || resolved.missing && initial_busy) {
+            SpecRecord::Next {
+                from: resolved.offset,
+                first_start_pending: resolved.missing,
+            }
+        } else {
+            SpecRecord::Any {
+                from: resolved.offset,
+            }
+        };
+        waiter.watch = Some(turn_watch(&spec, file));
         waiter.fallback = false;
         waiter.scan = resolved.reply;
         waiter.scanned = !next && !resolved.missing;
@@ -143,6 +286,8 @@ impl Watch {
             file_seen: !resolved.missing,
             initial_busy,
             next_candidate,
+            spec,
+            send_gate: None,
         }
     }
 
@@ -200,10 +345,13 @@ impl Watch {
         if let Some(from) = self.next_candidate.take()
             && activity == Activity::Busy
         {
-            self.waiter.watch = Some(TurnWatch::next_turn(
-                self.watched.end.session_path.clone(),
+            self.spec = SpecRecord::Next {
                 from,
-                false,
+                first_start_pending: false,
+            };
+            self.waiter.watch = Some(turn_watch(
+                &self.spec,
+                self.watched.end.session_path.clone(),
             ));
         }
     }
@@ -235,9 +383,12 @@ impl Watch {
                     && !self.initial_busy
                     && self.waiter.scan.end.is_some()
                 {
-                    self.waiter.watch = Some(TurnWatch::any_turn(
+                    self.spec = SpecRecord::Any {
+                        from: self.read_end,
+                    };
+                    self.waiter.watch = Some(turn_watch(
+                        &self.spec,
                         self.watched.end.session_path.clone(),
-                        self.read_end,
                     ));
                     self.waiter.scan = empty_scan();
                     self.waiter.scanned = false;
@@ -399,6 +550,26 @@ impl State {
                 && (w.delivery_sent.is_some() || (!ack_only && w.background && w.result.is_some()))
         })
     }
+    /// Everything a restart must bring back, including watches not resolved again yet.
+    pub(super) fn records(&self) -> Vec<WatchRecord> {
+        let mut records: Vec<_> = self
+            .watches
+            .iter()
+            .filter_map(|(id, watch)| watch.record(*id))
+            .chain(self.restoring.iter().cloned())
+            .collect();
+        records.sort_by_key(|record| record.id);
+        records
+    }
+    pub(super) fn restore(&mut self, records: Vec<WatchRecord>) {
+        self.restoring = records;
+    }
+    pub(super) fn restoring(&self) -> bool {
+        !self.restoring.is_empty() || self.restore_busy
+    }
+    pub(super) fn has_watches(&self) -> bool {
+        !self.watches.is_empty()
+    }
     fn projection(&self) -> Vec<OrchWatch> {
         let mut watches: Vec<_> = self
             .watches
@@ -540,6 +711,11 @@ pub(in crate::gateway) enum Update {
         watch: TurnWatch,
         result: Result<Option<TurnScan>, String>,
     },
+    Restored(Vec<RestoredWatch>),
+}
+pub(in crate::gateway) struct RestoredWatch {
+    record: WatchRecord,
+    result: Result<Box<(Endpoint, Endpoint)>, String>,
 }
 pub(in crate::gateway) struct Resolved {
     sender: Endpoint,
@@ -888,6 +1064,29 @@ fn prepare_watch(
     Ok(resolved)
 }
 
+fn restore_endpoints(
+    record: &WatchRecord,
+    candidates: &[Endpoint],
+) -> Result<Box<(Endpoint, Endpoint)>, String> {
+    let find = |path: &Path, id: &str, role: &str| -> Result<Endpoint, String> {
+        let mut endpoint = candidates
+            .iter()
+            .find(|c| c.end.session_path == path)
+            .cloned()
+            .ok_or_else(|| format!("The {role} session is not open"))?;
+        endpoint.id = endpoint_id(&endpoint)?;
+        if endpoint.id != id {
+            return Err(format!("The {role} session switched conversations"));
+        }
+        endpoint.end.ref_ = session_ref(&endpoint.id);
+        Ok(endpoint)
+    };
+    Ok(Box::new((
+        find(&record.sender_path, &record.sender_id, "watching")?,
+        find(&record.watched_path, &record.watched_id, "watched")?,
+    )))
+}
+
 fn result_text(watch: &Watch, status: &str, text: &str) -> String {
     with_reply(
         format!(
@@ -1220,7 +1419,8 @@ impl Engine {
                                 .watches
                                 .insert(request, watch);
                             if background {
-                                self.finish_agent_tool(request, true, label, None);
+                                // Answered once the watch would survive a restart.
+                                self.durable_ack(request, None, label);
                             }
                         }
                         Kind::Message { text, wake } => {
@@ -1252,6 +1452,48 @@ impl Engine {
                 })();
                 if let Err(error) = outcome {
                     self.finish_agent_tool(request, false, error, None);
+                }
+            }
+            Update::Restored(done) => {
+                self.agent_tools.cross_sessions.restore_busy = false;
+                let now = Instant::now();
+                let now_unix = crate::gateway::unix_ms();
+                for RestoredWatch { record, result } in done {
+                    self.agent_tools
+                        .cross_sessions
+                        .restoring
+                        .retain(|pending| pending.id != record.id);
+                    let (sender, watched) = match result {
+                        Ok(ends) => *ends,
+                        Err(error) => {
+                            log::info!("Dropping restored watch {:016x}: {error}", record.id);
+                            continue;
+                        }
+                    };
+                    if !self.cross_endpoint_current(&sender)
+                        || !self.cross_endpoint_current(&watched)
+                    {
+                        log::info!(
+                            "Dropping restored watch {:016x}: a session changed",
+                            record.id
+                        );
+                        continue;
+                    }
+                    let mut taken = std::collections::HashSet::new();
+                    let id = if self.agent_tools.pending.contains_key(&record.id)
+                        || self.agent_tools.background_request(record.id)
+                    {
+                        match self.fresh_request_id(&mut taken) {
+                            Ok(id) => id,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        record.id
+                    };
+                    self.agent_tools
+                        .cross_sessions
+                        .watches
+                        .insert(id, Watch::restore(&record, sender, watched, now, now_unix));
                 }
             }
             Update::Scan {
@@ -1517,7 +1759,53 @@ impl Engine {
             })
     }
 
+    /// Starts resolving persisted watches whose watching session is open again. Both ids are
+    /// re-read from the session headers on a worker; any mismatch drops the watch.
+    fn step_cross_restore(&mut self) {
+        let now_unix = crate::gateway::unix_ms();
+        let state = &mut self.agent_tools.cross_sessions;
+        if state.restoring.is_empty() || state.restore_busy {
+            return;
+        }
+        state.restoring.retain(|record| {
+            now_unix.saturating_sub(record.since_unix_ms) <= super::plans::MAX_AGE_MS
+        });
+        self.wake_within(Duration::from_secs(1));
+        if self.running.latest().is_none() || self.sessions_watch.latest().is_none() {
+            return;
+        }
+        let candidates = self.cross_candidates();
+        let ready: Vec<WatchRecord> = self
+            .agent_tools
+            .cross_sessions
+            .restoring
+            .iter()
+            .filter(|record| {
+                candidates
+                    .iter()
+                    .any(|c| c.end.session_path == record.sender_path && c.end.live)
+            })
+            .cloned()
+            .collect();
+        if ready.is_empty() {
+            return;
+        }
+        self.agent_tools.cross_sessions.restore_busy = true;
+        self.spawn_worker("cross-watch-restore", move || {
+            let done = ready
+                .into_iter()
+                .map(|record| RestoredWatch {
+                    result: restore_endpoints(&record, &candidates),
+                    record,
+                })
+                .collect();
+            Fin::CrossSession(Update::Restored(done))
+        });
+        self.wake_within(POLL);
+    }
+
     pub(in crate::gateway::engine) fn step_cross_sessions(&mut self, now: Instant) {
+        self.step_cross_restore();
         let ids: Vec<_> = self
             .agent_tools
             .cross_sessions
@@ -1613,6 +1901,7 @@ impl Engine {
                                 && l.client.features().iter().any(|f| f == "deliver")
                         })
                 }) && !self.cross_restore_busy(&w.sender)
+                    && self.agent_tools.fan_out.store.write_ahead(&mut w.send_gate)
                 {
                     self.deliver_child_message(index, CtlCommand::Deliver { root: w.sender.end.session_path.clone(),
                         kind: deck_core::ctl::DeliverKind::Watch,
@@ -1640,6 +1929,7 @@ impl Engine {
                         && let Some(snapshot) = client.latest()
                         && snapshot.session_file.as_deref()
                             == Some(w.sender.end.session_path.as_path())
+                        && self.agent_tools.fan_out.store.write_ahead(&mut w.send_gate)
                     {
                         let rid = client.send(CtlCommand::Deliver { root: w.sender.end.session_path.clone(),
                             kind: deck_core::ctl::DeliverKind::Watch,
@@ -1894,6 +2184,149 @@ mod tests {
             !w.file_seen,
         );
         w.accept_scan(watch, result);
+    }
+
+    #[test]
+    fn a_restored_idle_next_watch_ignores_the_old_reply_and_reports_only_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let resolved = prepared(dir.path(), true, false);
+        let original = Watch::new(resolved, true, true, Some(600), now, None);
+        let record = original.record(7).expect("background watches are recorded");
+        assert_eq!(record.id, 7);
+        assert!(record.next_turn && record.held.is_none());
+        let json = serde_json::to_string(&record).unwrap();
+        let record: WatchRecord = serde_json::from_str(&json).unwrap();
+        // A new gateway epoch: both sessions are re-resolved with fresh targets.
+        let mut ends = pair(dir.path());
+        for end in &mut ends {
+            end.end.target = Some(SessionTarget {
+                key: SessionKey::direct(),
+                epoch: crate::controller::ServiceEpoch([9; 16]),
+                generation: 3,
+            });
+        }
+        let rebound = restore_endpoints(&record, &ends).expect("same conversations");
+        let (sender, watched) = *rebound;
+        assert_eq!(watched.end.target.as_ref().unwrap().generation, 3);
+        assert_eq!(watched.end.ref_, session_ref(B));
+        let mut watch = Watch::restore(&record, sender, watched, now, 1);
+        assert!(watch.background && watch.next_turn);
+        assert_eq!(
+            watch.record(7).as_ref(),
+            Some(&record),
+            "restoring changes nothing"
+        );
+        watch.observe(now, true, None);
+        poll(&mut watch);
+        watch.observe(now, true, None);
+        assert!(
+            watch.result.is_none(),
+            "the reply from before the watch is never reported"
+        );
+        let path = watch.watched.end.session_path.clone();
+        append(
+            &path,
+            json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"new question"}]}}),
+        );
+        watch.watched.end.status = TabStatus::Busy;
+        watch.observe(now, true, None);
+        append(
+            &path,
+            json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"new answer"}],"stopReason":"stop"}}),
+        );
+        watch.watched.end.status = TabStatus::Idle;
+        watch.observe(now, true, None);
+        poll(&mut watch);
+        watch.observe(now, true, None);
+        let result = watch.result.as_ref().expect("the new turn finished");
+        assert!(result.text.contains("new answer") && !result.text.contains("old answer"));
+    }
+
+    #[test]
+    fn restore_rejects_missing_or_switched_conversations_and_keeps_deadlines_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let mut original = Watch::new(
+            prepared(dir.path(), false, true),
+            false,
+            true,
+            Some(600),
+            now,
+            None,
+        );
+        original.waiter.until_unix_ms = Some(5_000_600);
+        let record = original.record(8).unwrap();
+        assert_eq!(record.deadline_unix_ms, Some(5_000_600));
+        assert!(matches!(record.spec, SpecRecord::Any { .. }));
+        let ends = pair(dir.path());
+        assert!(restore_endpoints(&record, &ends).is_ok());
+        assert!(
+            restore_endpoints(&record, &ends[..1]).is_err(),
+            "watched session is gone"
+        );
+        assert!(
+            restore_endpoints(&record, &ends[1..]).is_err(),
+            "watching session is gone"
+        );
+        let mut switched = record.clone();
+        switched.watched_id = "cccccccc-3333-4333-8333-3333cccccccc".into();
+        assert!(
+            restore_endpoints(&switched, &ends).is_err(),
+            "same file, different conversation"
+        );
+        let (sender, watched) = *restore_endpoints(&record, &ends).unwrap();
+        let restored = Watch::restore(&record, sender, watched, now, 5_000_000);
+        assert_eq!(restored.waiter.until_unix_ms, Some(5_000_600));
+        let left = restored.waiter.until.unwrap().duration_since(now);
+        assert_eq!(left, Duration::from_millis(600));
+        let expired = Watch::restore(
+            &record,
+            restored.sender.clone(),
+            restored.watched.clone(),
+            now,
+            9_000_000,
+        );
+        assert_eq!(
+            expired.waiter.until,
+            Some(now),
+            "an expired deadline is not extended"
+        );
+    }
+
+    #[test]
+    fn only_undelivered_background_watches_with_a_pending_send_unmade_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let make = |background| {
+            Watch::new(
+                prepared(dir.path(), true, false),
+                true,
+                background,
+                None,
+                now,
+                None,
+            )
+        };
+        assert!(
+            make(false).record(1).is_none(),
+            "a foreground watch belongs to a live tool call"
+        );
+        let mut watch = make(true);
+        watch.result = Some(WaitResult::new(true, "finished".into(), "completed"));
+        let held = watch.record(1).expect("a held result survives a restart");
+        assert_eq!(
+            held.held.as_ref().map(|h| h.text.as_str()),
+            Some("finished")
+        );
+        watch.send_gate = Some(4);
+        assert!(
+            watch.record(1).is_none(),
+            "once the send is decided it is never stored"
+        );
+        watch.send_gate = None;
+        watch.delivery_sent = Some((9, now));
+        assert!(watch.record(1).is_none(), "a sent result is never stored");
     }
 
     #[test]

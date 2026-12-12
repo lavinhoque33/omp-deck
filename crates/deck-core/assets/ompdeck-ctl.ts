@@ -20,7 +20,7 @@ import type { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings"
 // file may be replaced while this process is still serving the older build.
 const EXTENSION_REVISION: string | undefined = undefined /* ompdeck-revision */;
 
-type ToolName = "open_session" | "notify" | "show_changes" | "request_review" | "sessions" | "send_prompt" | "wait_session" | "answer_question" | "finish_worktree" | "report" | "fan_out" | "watch_session" | "message_session" | "follow_worktree";
+type ToolName = "open_session" | "notify" | "show_changes" | "request_review" | "sessions" | "send_prompt" | "wait_session" | "answer_question" | "finish_worktree" | "report" | "fan_out" | "watch_session" | "message_session" | "follow_worktree" | "child_changes";
 type ToolResult = { content: { type: "text"; text: string }[]; details?: Record<string, unknown>; isError?: boolean };
 type OutgoingLine = { bytes: Buffer; offset: number };
 type ClientWriter = { queue: OutgoingLine[]; bytes: number; closed: boolean; snapshot?: OutgoingLine };
@@ -76,7 +76,7 @@ function withoutAttachmentMarkers(text: string, images: number): string {
   return text.replace(/\[(?:Image|Video) #([1-9]\d*)(?:,[^\]\n]*)?\](?: attachment:\/\/\1(?!\d))? ?/g,
     (marker, index: string) => Number(index) <= images ? "" : marker).replace(/^ /, "");
 }
-const TOOL_NAMES: ToolName[] = ["open_session", "notify", "show_changes", "request_review", "sessions", "send_prompt", "wait_session", "answer_question", "finish_worktree", "report", "fan_out", "watch_session", "message_session", "follow_worktree"];
+const TOOL_NAMES: ToolName[] = ["open_session", "notify", "show_changes", "request_review", "sessions", "send_prompt", "wait_session", "answer_question", "finish_worktree", "report", "fan_out", "watch_session", "message_session", "follow_worktree", "child_changes"];
 const toolProcess = globalThis as typeof globalThis & { __ompdeckTools?: string[] };
 const toolResult = (text: string, isError = false, details?: Record<string, unknown>): ToolResult =>
   ({ content: [{ type: "text", text }], ...(isError ? { isError: true } : {}), ...(details ? { details } : {}) });
@@ -118,10 +118,15 @@ function toolArgError(name: ToolName, args: Record<string, unknown>): string | u
     if (args.timeout_seconds !== undefined && (typeof args.timeout_seconds !== "number" || !Number.isInteger(args.timeout_seconds) || args.timeout_seconds < 1 || args.timeout_seconds > 86400)) return "timeout_seconds must be an integer from 1 to 86400";
     const baseError = chars("base", 200);
     if (baseError) return baseError;
-    for (const task of args.tasks) {
+    const count = args.tasks.length;
+    for (const [i, task] of args.tasks.entries()) {
       if (!object(task) || typeof task.prompt !== "string" || Buffer.byteLength(task.prompt) < 1 || Buffer.byteLength(task.prompt) > 16384) return "each task prompt must contain 1 to 16384 bytes";
       const error = chars("task title", 80, task.title) ?? chars("task branch", 200, task.branch);
       if (error) return error;
+      if (task.after !== undefined && (!Array.isArray(task.after) || task.after.length > count ||
+          !task.after.every((n: unknown) => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= count && n !== i + 1))) {
+        return `task after must be an array of at most ${count} prerequisite task numbers from 1 to ${count}, excluding itself`;
+      }
     }
   }
   if (name === "notify") return chars("title", 120) ?? bytes("body", 2 * 1024);
@@ -137,6 +142,11 @@ function toolArgError(name: ToolName, args: Record<string, unknown>): string | u
     if (name === "send_prompt") {
       if (typeof args.prompt !== "string" || Buffer.byteLength(args.prompt) === 0) return "prompt must contain 1 to 16384 bytes";
       return bytes("prompt", 16 * 1024);
+    }
+  }
+  if (name === "child_changes") {
+    if (typeof args.session !== "string" || !/^s-[0-9a-f]{8}$/.test(args.session) || Object.keys(args).length !== 1) {
+      return "session must be the handle of a child you opened; no path or other argument is accepted";
     }
   }
   if (name === "watch_session" || name === "message_session") {
@@ -661,13 +671,14 @@ export default async function ompdeckCtl(api: any) {
           },
           fan_out: {
             label: "Fan out OmpDeck sessions", approval: "exec",
-            description: "Open up to 8 parallel interactive sessions in one call (each like ompdeck_open_session in a tab), each in its own worktree by default. Returns handles for the child-session tools; one combined result message arrives when every child has finished its first turn (for later prompts use ompdeck_wait_session). forward_questions defaults to true; timeout_seconds optionally limits each child's initial turn to one day.",
+            description: "Schedule up to 8 interactive sessions in one call (each like ompdeck_open_session in a tab), each in its own worktree by default. Tasks without prerequisites start in parallel and return child handles. A task with after waits for all its prerequisite tasks' first turns to succeed; it does not start if any prerequisite fails. One combined result message arrives when the group settles (for later prompts use ompdeck_wait_session). forward_questions defaults to true; timeout_seconds optionally limits each child's initial turn to one day.",
             parameters: Type.Object({
               tasks: Type.Array(Type.Object({
                 prompt: Type.String({ description: "Task prompt, 1 byte to 16 KiB." }),
                 title: Type.Optional(Type.String({ description: "Child title, at most 80 characters." })),
                 model: Type.Optional(Type.String()),
                 branch: Type.Optional(Type.String({ maxLength: 200, description: "New worktree branch, at most 200 characters; otherwise generated." })),
+                after: Type.Optional(Type.Array(Type.Integer({ minimum: 1, maximum: 8 }), { maxItems: 8, description: "1-based numbers of prerequisite tasks in this call (must be within the tasks array; no cycles). Omit or use [] to start independently." })),
               }), { minItems: 1, maxItems: 8 }),
               worktree: Type.Optional(Type.Boolean({ description: "Give each child a new git worktree; default true." })),
               base: Type.Optional(Type.String({ maxLength: 200, description: "Worktree base ref; defaults to the primary checkout's current branch." })),
@@ -699,6 +710,11 @@ export default async function ompdeckCtl(api: any) {
             label: "Follow worktree in OmpDeck", approval: "read",
             description: "Point OmpDeck's git chip and Changes panel for this session at another git worktree of this repository, e.g. one you created with `git worktree add` to work in parallel. Display only: the session does not move and omp and your tools still run in this session's folder, so keep using `cd <worktree> && …` and absolute paths. Call without path to show this session's own folder again. Returns the folder now shown and its branch.",
             parameters: Type.Object({ path: Type.Optional(Type.String({ description: "Absolute folder inside another git worktree of this repository; omit to show this session's own folder." })) }),
+          },
+          child_changes: {
+            label: "Inspect OmpDeck child changes", approval: "read",
+            description: "Inspect the git checkout of a session you opened. Returns changed paths and a bounded patch without modifying the checkout. For linked worktrees, includes committed changes since the merge base. In a shared checkout, shows only staged and unstaged edits and does not attribute them to the child. Untracked paths are listed without contents. Pass only the child handle returned by ompdeck_open_session or ompdeck_fan_out, never a directory or another session's ref.",
+            parameters: Type.Object({ session: Type.String({ description: "Handle of a child session you opened (s- followed by eight lowercase hex digits)." }) }),
           },
         } as const;
         const registered: string[] = [];

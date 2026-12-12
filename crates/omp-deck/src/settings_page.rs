@@ -1933,7 +1933,7 @@ fn agent_tools_cards(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<S
         );
         ui.add_space(10.0);
         type Field = fn(&mut AgentTools) -> &mut bool;
-        let rows: [(&str, &str, &str, Field); 14] = [
+        let rows: [(&str, &str, &str, Field); 15] = [
             (
                 "Open sessions",
                 "open_session",
@@ -1997,8 +1997,14 @@ fn agent_tools_cards(ui: &mut Ui, input: &SettingsInput<'_>, actions: &mut Vec<S
             (
                 "Let agents fan out parallel sessions",
                 "fan_out",
-                "Lets the agent start up to 8 parallel sessions at once (each in its own worktree by default) and collect their results",
+                "Lets the agent start up to 8 parallel sessions at once (each in its own worktree by default) and collect their results. A task may list others to run after (after: [1, 2]); it starts once they all succeeded and is marked blocked when one fails. Agents → Orchestration shows the plan",
                 |t| &mut t.fan_out,
+            ),
+            (
+                "Inspect changes of sessions it opened",
+                "child_changes",
+                "Lets the agent read which files a session it opened changed in its worktree, which of them other sessions change too and which likely conflict on merge; read-only",
+                |t| &mut t.child_changes,
             ),
             (
                 "Let agents watch any session",

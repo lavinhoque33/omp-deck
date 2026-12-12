@@ -476,7 +476,14 @@ impl Engine {
                         paths,
                     })
                 }
+                "child_changes" => {
+                    self.begin_child_changes(request, req.args)?;
+                    None
+                }
                 "fan_out" => {
+                    if !self.cfg.agent_tools.fan_out {
+                        return Err("Fan-out is disabled in Settings → Agent tools".into());
+                    }
                     self.begin_fan_out(request, req.args, cwd)?;
                     None
                 }

@@ -608,6 +608,11 @@ impl Sessions {
         self.launching.is_some() || !self.launches.is_empty()
     }
 
+    /// Fresh conversations can be announced by a surviving host before omp writes a header.
+    pub(super) fn manifest_attached(&self) -> bool {
+        self.restored && !self.launch_pending()
+    }
+
     /// The manifest is written again (a session's re-launch folder changed).
     pub(super) fn touch_manifest(&mut self) {
         self.manifest_dirty = true;

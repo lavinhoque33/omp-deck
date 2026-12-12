@@ -192,6 +192,31 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
 
   </details>
 
+- **Orchestration**: Plan dependent sessions, review their results together and spot worktree conflicts before merging.
+
+  <details><summary>More</summary>
+
+  Open **Agents → Orchestration** (Ctrl+Shift+A) or search the palette for “Orchestration”.
+  Ask the parent agent to run a fan-out, for example: “Start backend and desktop in parallel.
+  After both finish, start an integration review; verify only after the review succeeds.”
+  With `ompdeck_fan_out`, the review task specifies `"after": [1, 2]` and verification specifies
+  `"after": [3]`. Numbers refer to the original task list, starting at 1. The dashboard shows
+  which steps are waiting, running or blocked, the replies, costs and decisions that need you.
+  Success means omp completed the requested turn normally, not that the code passed tests.
+  Each worktree starts from the selected base, not an automatic merge of its prerequisites.
+
+  A shared file is a reason to coordinate, not necessarily a conflict. Check the separate
+  conflict warnings before using **Finish**. The parent can use `ompdeck_child_changes` with
+  its child's handle to read a bounded diff without opening a tab. A linked worktree includes
+  branch changes; a shared checkout shows local edits only. Both include work by anyone
+  editing that checkout. Turn the tool off in **Settings → Agent tools**.
+
+  If the gateway restarts, it recovers plans and background waits. A launch or delivery whose
+  outcome is unknown is not repeated. Interrupted finishes show their last stage; inspect the
+  branch and running session before asking to finish again. Restart older sessions to load the new tools.
+
+  </details>
+
 - **Split view**: Arrange two to four sessions side by side, stacked or in a grid.
 
   <details><summary>More</summary>

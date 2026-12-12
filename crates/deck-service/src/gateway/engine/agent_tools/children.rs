@@ -28,6 +28,7 @@ mod reports;
 use reports::{ReportDelivery, ReportRate};
 pub(in crate::gateway::engine) mod fanout;
 pub(in crate::gateway::engine) mod orchestration;
+mod plans;
 mod worktrees;
 use worktrees::{ChildFinish, ChildRelocation};
 
@@ -249,6 +250,8 @@ pub(super) struct Waiter {
     baseline: Option<Baseline>,
     background: bool,
     background_watch: bool,
+    /// The same deadline as `until`, in wall-clock time, so it can outlive a restart.
+    until_unix_ms: Option<u64>,
     status: &'static str,
     next: Instant,
     watch: Option<TurnWatch>,
@@ -306,9 +309,11 @@ impl Waiter {
         let watch = file.as_ref().zip(baseline.as_ref()).map(|(file, last)| {
             TurnWatch::new(file.clone(), last.offset, Some(last.prompt.clone()))
         });
+        let until_unix_ms = plans::unix_deadline(until, now, crate::gateway::unix_ms());
         Self {
             handle,
             until,
+            until_unix_ms,
             seconds,
             background,
             background_watch: false,
@@ -377,6 +382,11 @@ pub(crate) enum WorkerResult {
     Reply {
         request: u64,
         result: Result<(String, usize), String>,
+    },
+    PlansLoaded(Result<plans::Persisted, String>),
+    PlansSaved {
+        generation: u64,
+        result: Result<(), String>,
     },
 }
 
@@ -562,6 +572,24 @@ impl Engine {
                 .as_deref()
                 .ok_or_else(|| "The opener has no session file".to_owned())?,
         );
+        let (opener, prompt, forward) =
+            (p.target.clone(), p.open_prompt.clone(), p.forward_questions);
+        self.register_child(&opener, root, prompt, forward, opened)
+    }
+
+    /// Registers a session the GUI opened for `opener`, with or without a pending tool call
+    /// (a dependent fan-out task opens long after its tool returned).
+    pub(in crate::gateway::engine) fn register_child(
+        &mut self,
+        opener: &SessionTarget,
+        root: PathBuf,
+        open_prompt: Option<String>,
+        forward_questions: bool,
+        opened: &SessionTarget,
+    ) -> Result<Option<String>, String> {
+        if opener == opened {
+            return Ok(None);
+        }
         let i = self.check_target(opened).map_err(|_| STALE.to_owned())?;
         let m = &self.sess.managed[i];
         let child = ChildSession {
@@ -569,18 +597,15 @@ impl Engine {
             opener: OpenerSource::from_managed(
                 &self.sess.managed[self
                     .sess
-                    .find(&p.target.key)
+                    .find(&opener.key)
                     .ok_or_else(|| UNKNOWN.to_owned())?],
             ),
             key: opened.key.clone(),
             file: m.ctl.session_path().map(ToOwned::to_owned),
-            last: p
-                .open_prompt
-                .clone()
-                .map(|prompt| Baseline { offset: 0, prompt }),
+            last: open_prompt.map(|prompt| Baseline { offset: 0, prompt }),
             background: None,
             background_call: None,
-            forward_questions: p.forward_questions,
+            forward_questions,
             questions: QuestionWatch::new(m.ctl_key.clone()),
             attach: LaunchSpec {
                 agent_child: false,
@@ -607,7 +632,7 @@ impl Engine {
         };
         let enabled = self
             .sess
-            .find(&p.target.key)
+            .find(&opener.key)
             .and_then(|i| self.sess.managed[i].live.as_ref())
             .is_some_and(|link| {
                 link.client.tools().iter().any(|name| {
@@ -618,6 +643,7 @@ impl Engine {
                             | "ompdeck_answer_question"
                             | "ompdeck_finish_worktree"
                             | "ompdeck_fan_out"
+                            | "ompdeck_child_changes"
                     )
                 })
             });
@@ -1205,6 +1231,18 @@ impl Engine {
                     }
                 }
             }
+            WorkerResult::PlansLoaded(result) => {
+                self.agent_tools
+                    .fan_out
+                    .store
+                    .loaded(result, Instant::now());
+            }
+            WorkerResult::PlansSaved { generation, result } => {
+                self.agent_tools
+                    .fan_out
+                    .store
+                    .saved(generation, result, Instant::now());
+            }
             WorkerResult::Reply { request, result } => {
                 let Some(waiter) = self.agent_tools.waiter_mut(request) else {
                     return;
@@ -1292,6 +1330,15 @@ impl Engine {
                         child.attach.label,
                         waiter.seconds.unwrap_or_default()
                     ),
+                ));
+            }
+            // Recovery is observation, not authority to resume a stopped session. Only an
+            // explicit child tool may use the resume path for a restored link.
+            if waiter.background_watch && child.restored {
+                waiter.status = "exited";
+                return Some((
+                    false,
+                    "The child is no longer attached after restart".into(),
                 ));
             }
             return self
@@ -1695,6 +1742,7 @@ impl Engine {
                 self.finish_agent_tool(request, ok, text, None);
             }
         }
+        self.step_restored_waits(now);
         self.step_background_waits(now);
         self.step_fan_outs(now);
         self.deliver_child_questions();

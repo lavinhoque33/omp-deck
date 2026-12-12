@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use support::fake_model::{self as fm, Reply};
 use support::{Live, TURN, wait_for};
 
-const ALL: &str = "open_session,notify,show_changes,request_review,sessions,send_prompt,wait_session,answer_question,finish_worktree,report,fan_out,watch_session,message_session,follow_worktree";
+const ALL: &str = "open_session,notify,show_changes,request_review,sessions,send_prompt,wait_session,answer_question,finish_worktree,report,fan_out,watch_session,message_session,follow_worktree,child_changes";
 const RESULT: &str = "Posted: verified round trip";
 const DELIVERED_IDLE: &str = "DELIVERED-IDLE: the child finished.";
 const DELIVERED_BUSY: &str = "DELIVERED-BUSY: the child finished during this tool.";
@@ -1524,7 +1524,7 @@ fn fan_out_is_gated_and_forwards_tasks_and_group_options() {
         json!({"tasks":[{"prompt":"One independent task"}]}),
         json!({"tasks":[
             {"prompt":"Implement backend","title":"Backend","model":"fake/fake-1","branch":"wt/backend"},
-            {"prompt":"Implement frontend","title":"Frontend","branch":"wt/frontend"}
+            {"prompt":"Implement frontend","title":"Frontend","branch":"wt/frontend","after":[1]}
         ],"worktree":true,"base":"main","cwd":live.proj,"forward_questions":false,"timeout_seconds":86400}),
         json!({"tasks":vec![json!({"prompt":"Independent task"});8],"worktree":false}),
     ] {
@@ -1577,6 +1577,20 @@ fn fan_out_rejects_task_and_group_limits_without_dispatching() {
         (json!({"tasks":[]}), "tasks"),
         (json!({"tasks":vec![json!({"prompt":"task"});9]}), "tasks"),
         (json!({"tasks":[{"prompt":""}]}), "each task prompt"),
+        (json!({"tasks":[{"prompt":"task","after":1}]}), "task after"),
+        (
+            json!({"tasks":[{"prompt":"task","after":["1"]}]}),
+            "task after",
+        ),
+        (
+            json!({"tasks":[{"prompt":"task","after":[1.5]}]}),
+            "integer",
+        ),
+        (json!({"tasks":[{"prompt":"task","after":[0]}]}), "after"),
+        (
+            json!({"tasks":[{"prompt":"task","after":[2]}]}),
+            "task after",
+        ),
         (
             json!({"tasks":[{"prompt":"é".repeat(8193)}]}),
             "each task prompt",
@@ -1719,6 +1733,7 @@ fn tool_short_names_gate_each_tool_independently() {
         ("peer-watch", "watch_session", "ompdeck_watch_session"),
         ("peer-msg", "message_session", "ompdeck_message_session"),
         ("follow-wt", "follow_worktree", "ompdeck_follow_worktree"),
+        ("child-changes", "child_changes", "ompdeck_child_changes"),
     ] {
         let Some(live) = start(tag, Some(policy)) else {
             return;
@@ -1738,6 +1753,55 @@ fn tool_short_names_gate_each_tool_independently() {
             live.main_idle().then_some(())
         });
     }
+}
+
+#[test]
+fn child_changes_forwards_a_child_handle_but_not_a_directory_or_session_ref() {
+    let Some(live) = start("inspect-child", Some("child_changes")) else {
+        return;
+    };
+    subscribe(&live, true);
+    for args in [
+        json!({"session":live.proj}),
+        json!({"session":"01234567"}),
+        json!({"session":"s-1234abcd","path":live.proj}),
+    ] {
+        let start = live.entries().len();
+        live.send(&format!(
+            "agent-tool {}",
+            json!({"name":"ompdeck_child_changes","args":args})
+        ));
+        let result = tool_result(&live, "ompdeck_child_changes", start);
+        assert_eq!(result["isError"], true, "{result}");
+        wait_for("the refused inspection", TURN, || {
+            live.main_idle().then_some(())
+        });
+        assert!(live.client().take_tool_requests().is_empty(), "{args}");
+    }
+    let args = json!({"session":"s-1234abcd"});
+    let before = live.model.count();
+    live.send(&format!(
+        "agent-tool {}",
+        json!({"name":"ompdeck_child_changes","args":args})
+    ));
+    let request = request(live.client());
+    assert_eq!(request.name, "child_changes");
+    assert_eq!(request.args, args);
+    assert_eq!(request.root, Some(live.session_file()));
+    let text = "Committed, relative to merge base: src/lib.rs";
+    assert!(
+        live.ctl(
+            CtlCommand::ToolResult {
+                id: request.id,
+                ok: true,
+                text: text.into(),
+                details: None
+            },
+            TURN
+        )
+        .ok
+    );
+    next_model_result(&live, before, text);
 }
 
 #[test]

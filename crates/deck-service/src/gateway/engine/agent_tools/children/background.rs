@@ -1,5 +1,6 @@
 //! Detached turn watches: no tool request or cancellation owns a registered watch.
 use deck_core::ctl::CtlCommand;
+use serde::Serialize;
 
 use super::*;
 use crate::gateway::engine::sessions::Managed;
@@ -49,6 +50,29 @@ pub(super) struct BackgroundWatch {
     pub(super) id: u64,
     title: String,
     state: WatchState,
+    /// Set once a held result is about to be sent; see `Store::write_ahead`.
+    pub(super) send_gate: Option<u64>,
+}
+
+/// A durable background wait: enough to resume the same turn watch, or to hand over a result
+/// that was held but never sent. A result already sent is never recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::gateway) struct WaitRecord {
+    pub(super) handle: String,
+    pub(super) opener_root: PathBuf,
+    pub(super) child_file: PathBuf,
+    pub(super) title: String,
+    pub(super) armed_unix_ms: u64,
+    pub(super) baseline: Option<(u64, String)>,
+    pub(super) seconds: Option<u64>,
+    pub(super) deadline_unix_ms: Option<u64>,
+    pub(super) held: Option<HeldRecord>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::gateway) struct HeldRecord {
+    pub(super) ok: bool,
+    pub(super) text: String,
+    pub(super) status: String,
 }
 enum WatchState {
     // None only while the engine steps the waiter; ownership stays visible to
@@ -65,7 +89,75 @@ impl BackgroundWatch {
             id,
             title,
             state: WatchState::Watching(Some(waiter)),
+            send_gate: None,
         }
+    }
+    pub(super) fn is_held(&self) -> bool {
+        matches!(self.state, WatchState::Held(_))
+    }
+    /// A watch restored from disk: still watching its recorded turn, or holding its result.
+    pub(super) fn restored(
+        id: u64,
+        title: String,
+        waiter: Option<Box<Waiter>>,
+        held: Option<WaitResult>,
+    ) -> Option<Self> {
+        match (waiter, held) {
+            (_, Some(result)) => Some(Self {
+                id,
+                title,
+                state: WatchState::Held(result),
+                send_gate: None,
+            }),
+            (Some(waiter), None) => Some(Self::new(id, title, waiter)),
+            (None, None) => None,
+        }
+    }
+    pub(super) fn record(
+        &self,
+        handle: &str,
+        child: &ChildSession,
+        armed_unix_ms: u64,
+    ) -> Option<WaitRecord> {
+        if self.send_gate.is_some() {
+            // The send was decided; a restored copy could duplicate it.
+            return None;
+        }
+        let child_file = child.file.clone().filter(|_| !child.invalidated)?;
+        let (baseline, seconds, deadline_unix_ms, held) = match &self.state {
+            WatchState::Watching(Some(waiter)) => (
+                waiter
+                    .baseline
+                    .as_ref()
+                    .map(|b| (b.offset, b.prompt.clone())),
+                waiter.seconds,
+                waiter.until_unix_ms,
+                None,
+            ),
+            WatchState::Held(result) => (
+                None,
+                None,
+                None,
+                Some(HeldRecord {
+                    ok: result.ok,
+                    text: result.text.clone(),
+                    status: result.status.to_owned(),
+                }),
+            ),
+            // Mid-step, or already sent: an uncertain delivery is never replayed.
+            WatchState::Watching(None) | WatchState::Sent => return None,
+        };
+        Some(WaitRecord {
+            handle: handle.to_owned(),
+            opener_root: child.opener_root.clone(),
+            child_file,
+            title: self.title.clone(),
+            armed_unix_ms,
+            baseline,
+            seconds,
+            deadline_unix_ms,
+            held,
+        })
     }
     fn finish(&mut self, result: WaitResult) {
         if matches!(self.state, WatchState::Watching(_)) {
@@ -192,9 +284,132 @@ impl Engine {
             self.release_idle_child_attachment(&key);
             return;
         }
-        self.finish_agent_tool(request, true, format!(
-            "Watching {title} ({handle}) in the background; its result will arrive as a message."
-        ), None);
+        // The acknowledgment waits until this watch survives a restart.
+        self.durable_ack(
+            request,
+            Some(handle.clone()),
+            format!(
+                "Watching {title} ({handle}) in the background; its result will arrive as a message."
+            ),
+        );
+    }
+
+    /// Points the plan store at this profile's state directory (idempotent). It is called from
+    /// every entry point that may create durable state, so no explicit hook is required.
+    pub(in crate::gateway::engine) fn init_plan_store(&mut self) {
+        let store = &mut self.agent_tools.fan_out.store;
+        if !store.is_configured() {
+            store.configure(self.profile.state_dir().join(super::plans::FILE));
+        }
+    }
+
+    /// Answers `request` once the state it created is on disk (or storage keeps failing).
+    /// `handle` names a child whose session file must be announced before the state counts.
+    pub(in crate::gateway::engine) fn durable_ack(
+        &mut self,
+        request: u64,
+        handle: Option<String>,
+        text: String,
+    ) {
+        self.init_plan_store();
+        let store = &mut self.agent_tools.fan_out.store;
+        store.acks.push(super::plans::Ack {
+            request,
+            handle,
+            gate: None,
+            ok: true,
+            text,
+            until: Instant::now() + super::plans::DEGRADE,
+        });
+        self.waker.now();
+    }
+
+    /// Arms persisted waits once their opener conversation is open again; a wait whose child
+    /// or opener link no longer matches is dropped, never re-pointed.
+    pub(super) fn step_restored_waits(&mut self, now: Instant) {
+        if self.agent_tools.fan_out.restoring_waits.is_empty() {
+            return;
+        }
+        let now_unix = crate::gateway::unix_ms();
+        let pending = std::mem::take(&mut self.agent_tools.fan_out.restoring_waits);
+        let mut later = Vec::new();
+        for record in pending {
+            if now_unix.saturating_sub(record.armed_unix_ms) > super::plans::MAX_AGE_MS {
+                continue;
+            }
+            let Some(child) = self.agent_tools.children.entries.get(&record.handle) else {
+                log::info!(
+                    "Dropping restored wait {}: the child is gone",
+                    record.handle
+                );
+                continue;
+            };
+            if child.invalidated
+                || child.opener_root != record.opener_root
+                || child.file.as_ref() != Some(&record.child_file)
+            {
+                log::info!("Dropping restored wait {}: the link changed", record.handle);
+                continue;
+            }
+            let opener_open = self.sess.managed.iter().any(|m| {
+                !m.exited()
+                    && m.ctl.session_path().is_some_and(|p| {
+                        p == record.opener_root || canonical(p) == record.opener_root
+                    })
+            });
+            if !opener_open {
+                later.push(record);
+                continue;
+            }
+            let mut taken = std::collections::HashSet::new();
+            let Ok(id) = self.fresh_request_id(&mut taken) else {
+                later.push(record);
+                continue;
+            };
+            let child = &self.agent_tools.children.entries[&record.handle];
+            let held = record.held.as_ref().map(|held| {
+                WaitResult::new(
+                    held.ok,
+                    held.text.clone(),
+                    super::plans::static_wait_status(&held.status),
+                )
+            });
+            let waiter = held.is_none().then(|| {
+                let baseline = record
+                    .baseline
+                    .clone()
+                    .map(|(offset, prompt)| Baseline { offset, prompt });
+                let until = super::plans::restored_deadline(record.deadline_unix_ms, now_unix, now);
+                let mut waiter = Waiter::from_file(
+                    record.handle.clone(),
+                    child.file.clone(),
+                    baseline,
+                    record.seconds,
+                    until,
+                    false,
+                    now,
+                );
+                waiter.until_unix_ms = record.deadline_unix_ms;
+                Box::new(waiter)
+            });
+            let Some(watch) = BackgroundWatch::restored(id, record.title.clone(), waiter, held)
+            else {
+                continue;
+            };
+            if let Err(error) = self
+                .agent_tools
+                .children
+                .arm_background(&record.handle, watch)
+            {
+                log::info!("Dropping restored wait {}: {error}", record.handle);
+            } else {
+                self.agent_tools
+                    .fan_out
+                    .arm_times
+                    .insert(record.handle.clone(), record.armed_unix_ms);
+            }
+        }
+        self.agent_tools.fan_out.restoring_waits = later;
     }
 
     pub(in crate::gateway::engine) fn drop_background_waits(&mut self) {
@@ -412,6 +627,12 @@ impl Engine {
                 .expect("background watch");
             let root = &self.agent_tools.children.entries[&handle].opener_root;
             if let Some(index) = self.background_delivery_target(root)
+                && (!watch.is_held()
+                    || self
+                        .agent_tools
+                        .fan_out
+                        .store
+                        .write_ahead(&mut watch.send_gate))
                 && let Some(command) = watch.take_command(&handle, root, true)
             {
                 self.deliver_child_message(index, command);
@@ -787,6 +1008,84 @@ mod tests {
                 .take_command("s-00000001", &child.opener_root, true)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_watching_wait_round_trips_through_its_record_with_a_stable_deadline() {
+        let mut registry = Registry::default();
+        let handle = insert(&mut registry, 1);
+        let child = &registry.entries[&handle];
+        let mut waiter = Waiter::new(
+            handle.clone(),
+            child,
+            Some(Baseline {
+                offset: 7,
+                prompt: "build".into(),
+            }),
+            Some(60),
+            Some(Instant::now() + Duration::from_secs(60)),
+            true,
+            Instant::now(),
+        );
+        waiter.until_unix_ms = Some(1_060_000);
+        let watch = BackgroundWatch::new(5, "Build".into(), Box::new(waiter));
+        let record = watch.record(&handle, child, 1_000_000).expect("recordable");
+        assert_eq!(record.baseline, Some((7, "build".into())));
+        assert_eq!(record.deadline_unix_ms, Some(1_060_000));
+        assert_eq!(record.child_file, PathBuf::from("child.jsonl"));
+        assert_eq!(record.opener_root, child.opener_root);
+        assert_eq!(
+            watch.record(&handle, child, 1_000_000).as_ref(),
+            Some(&record),
+            "unchanged state records identically, so nothing is rewritten"
+        );
+        let json = serde_json::to_string(&record).unwrap();
+        assert_eq!(serde_json::from_str::<WaitRecord>(&json).unwrap(), record);
+    }
+
+    #[test]
+    fn held_results_are_kept_until_their_send_is_decided_and_never_after() {
+        let mut registry = Registry::default();
+        let handle = insert(&mut registry, 1);
+        let child = &registry.entries[&handle];
+        let mut watch = BackgroundWatch::restored(
+            9,
+            "Build".into(),
+            None,
+            Some(WaitResult::new(true, "built".into(), "completed")),
+        )
+        .expect("held result restores");
+        assert!(watch.is_held());
+        let record = watch.record(&handle, child, 1).expect("held is stored");
+        assert_eq!(record.held.as_ref().map(|h| h.text.as_str()), Some("built"));
+        assert!(record.baseline.is_none() && record.deadline_unix_ms.is_none());
+        // Once the send is decided, a restored copy could deliver twice: nothing is stored.
+        watch.send_gate = Some(3);
+        assert!(watch.record(&handle, child, 1).is_none());
+        let Some(CtlCommand::Deliver { text, .. }) =
+            watch.take_command(&handle, &child.opener_root, true)
+        else {
+            panic!("restored held result delivers");
+        };
+        assert_eq!(text, "built");
+        assert!(
+            watch.record(&handle, child, 1).is_none(),
+            "sent is never stored"
+        );
+        assert!(BackgroundWatch::restored(1, "x".into(), None, None).is_none());
+    }
+
+    #[test]
+    fn a_wait_on_a_child_without_a_session_file_or_with_a_stale_link_is_not_stored() {
+        let mut registry = Registry::default();
+        let handle = insert(&mut registry, 1);
+        let watch = watch(1, &handle, &registry.entries[&handle]);
+        let child = registry.entries.get_mut(&handle).unwrap();
+        child.file = None;
+        assert!(watch.record(&handle, child, 1).is_none());
+        child.file = Some(PathBuf::from("child.jsonl"));
+        child.invalidated = true;
+        assert!(watch.record(&handle, child, 1).is_none());
     }
 
     #[test]

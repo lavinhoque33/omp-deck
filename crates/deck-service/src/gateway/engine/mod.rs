@@ -146,6 +146,13 @@ pub(crate) enum ViewOp {
 pub(crate) enum Fin {
     Auth(auth::AuthFin),
     AgentChildren(agent_tools::children::WorkerResult),
+    ChildChanges {
+        request: u64,
+        handle: String,
+        file: PathBuf,
+        cwd: PathBuf,
+        result: Result<String, String>,
+    },
     OrchestrationStats(agent_tools::children::orchestration::StatsUpdate),
     Checkpoints(checkpoints::Update),
     CrossSession(agent_tools::children::cross_sessions::Update),
@@ -677,6 +684,7 @@ impl Engine {
             soon: None,
         };
         engine.barrier = super::maintenance_active(&engine.profile.app_root());
+        engine.restore_finish_state();
         engine.start_background_work();
         Ok(engine)
     }
@@ -808,6 +816,15 @@ impl Engine {
         match fin {
             Fin::Auth(fin) => self.on_auth_fin(fin),
             Fin::AgentChildren(result) => self.on_child_worker(result),
+            Fin::ChildChanges {
+                request,
+                handle,
+                file,
+                cwd,
+                result,
+            } => {
+                self.on_child_changes(request, &handle, &file, &cwd, result);
+            }
             Fin::OrchestrationStats(update) => self.on_orchestration_stats(update),
             Fin::Checkpoints(update) => self.on_checkpoint_update(update),
             Fin::CrossSession(update) => self.on_cross_session_update(update),
@@ -1389,6 +1406,7 @@ impl Engine {
     /// keep running (their clients detach); the manifest lets the next owner re-attach them.
     fn shutdown(mut self) -> i32 {
         self.stopping = true;
+        self.flush_finish_state();
         self.stop_agent_tools();
         self.stop_mobile();
         for (_, v) in self.views.drain() {

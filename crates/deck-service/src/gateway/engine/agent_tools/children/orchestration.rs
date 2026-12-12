@@ -3,10 +3,37 @@
 use super::*;
 use crate::gateway::protocol::{OrchNode, OrchReport, OrchWorktree, OrchestrationView, Topic};
 use crate::status::TabStatus;
+use deck_core::orchestration::Risk;
 use deck_core::status::SessionStats;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
+
+/// Don't retain another copy of the reader's full (up to 256 KiB) assistant message.
+pub(in crate::gateway) struct Summary {
+    title: Option<String>,
+    model: Option<String>,
+    thinking: Option<String>,
+    result: Option<String>,
+    cost: f64,
+}
+impl From<&SessionStats> for Summary {
+    fn from(stats: &SessionStats) -> Self {
+        Self {
+            title: stats.title.clone(),
+            model: stats.model.clone(),
+            thinking: stats.thinking.clone(),
+            result: stats.last_assistant_text.as_deref().map(|s| {
+                if s.len() <= 2048 {
+                    s.to_owned()
+                } else {
+                    format!("{}…", utf8_prefix(s, 2045))
+                }
+            }),
+            cost: stats.cost,
+        }
+    }
+}
 
 const INTERVAL: Duration = Duration::from_secs(5);
 const MAX_AGE: u64 = 14 * 24 * 60 * 60 * 1000;
@@ -26,7 +53,7 @@ pub(in crate::gateway) struct Link {
 pub(in crate::gateway) struct Restored {
     link: Link,
     cwd: PathBuf,
-    id: String,
+    name: String,
     opener: Option<(PathBuf, SessionKey)>,
 }
 #[derive(Default)]
@@ -41,10 +68,12 @@ pub(in crate::gateway::engine) struct State {
     next_stats: Option<Instant>,
     stats_busy: bool,
     readers: HashMap<PathBuf, SessionStatsReader>,
-    stats: HashMap<PathBuf, SessionStats>,
+    stats: HashMap<PathBuf, Summary>,
+    risks: HashMap<PathBuf, Risk>,
     repos: HashMap<PathBuf, Option<OrchWorktree>>,
     cwds: HashMap<PathBuf, PathBuf>,
     published: Option<OrchestrationView>,
+    next_publish: Option<Instant>,
 }
 impl State {
     fn loaded(&mut self, success: bool, now: Instant) {
@@ -90,7 +119,8 @@ pub(in crate::gateway) enum StatsUpdate {
     },
     Refreshed {
         readers: HashMap<PathBuf, SessionStatsReader>,
-        stats: HashMap<PathBuf, SessionStats>,
+        stats: HashMap<PathBuf, Summary>,
+        risks: HashMap<PathBuf, Risk>,
         repos: HashMap<PathBuf, Option<OrchWorktree>>,
         cwds: HashMap<PathBuf, PathBuf>,
     },
@@ -114,17 +144,21 @@ fn header(file: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
-fn load_registry(path: &Path, openers: &[(PathBuf, SessionKey)]) -> Result<Vec<Restored>, String> {
+struct Attached {
+    file: PathBuf,
+    key: SessionKey,
+    cwd: PathBuf,
+    name: Option<String>,
+}
+
+fn load_registry(path: &Path, attached: &[Attached]) -> Result<Vec<Restored>, String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.to_string()),
     };
     let links: Vec<Link> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let openers: Vec<_> = openers
-        .iter()
-        .map(|(path, source)| (canonical(path), path, source))
-        .collect();
+    let live: HashMap<_, _> = attached.iter().map(|m| (canonical(&m.file), m)).collect();
     Ok(links
         .into_iter()
         .filter_map(|mut link| {
@@ -134,17 +168,30 @@ fn load_registry(path: &Path, openers: &[(PathBuf, SessionKey)]) -> Result<Vec<R
             {
                 return None;
             }
-            let (cwd, id) = header(&link.child_file)?;
             link.opener_root = canonical(&link.opener_root);
             link.child_file = canonical(&link.child_file);
-            let opener = openers
-                .iter()
-                .find(|(path, _, _)| path == &link.opener_root)
-                .map(|(_, original, source)| ((*original).clone(), (*source).clone()));
+            let child = live.get(&link.child_file);
+            let (cwd, name) = if let Some((cwd, id)) = header(&link.child_file) {
+                link.file_seen = true;
+                (
+                    cwd,
+                    child
+                        .and_then(|m| m.name.clone())
+                        .unwrap_or_else(|| deck_core::mux::session_name_for(&id)),
+                )
+            } else {
+                // An initial turn may still be streaming or asking a question. Only a
+                // surviving attached host claiming this exact file can stand in for a header.
+                let m = child?;
+                (m.cwd.clone(), m.name.clone()?)
+            };
+            let opener = live
+                .get(&link.opener_root)
+                .map(|m| (m.file.clone(), m.key.clone()));
             Some(Restored {
                 link,
                 cwd,
-                id,
+                name,
                 opener,
             })
         })
@@ -208,6 +255,37 @@ impl Link {
 }
 
 impl Engine {
+    pub(in crate::gateway::engine) fn child_registry_loaded(&self) -> bool {
+        self.agent_tools.orchestration.loaded
+    }
+
+    /// Never acknowledge a recoverable plan against a child link that only exists in RAM.
+    /// `saved` is the handle-sorted, retained set from the last successful atomic write.
+    pub(in crate::gateway::engine) fn child_links_durable(&self) -> bool {
+        let state = &self.agent_tools.orchestration;
+        (state.loaded
+            && self
+                .agent_tools
+                .children
+                .entries
+                .iter()
+                .all(|(handle, child)| {
+                    let Some(file) = child.file.as_ref().filter(|_| !child.invalidated) else {
+                        return true;
+                    };
+                    state
+                        .saved
+                        .binary_search_by(|link| link.handle.cmp(handle))
+                        .is_ok_and(|i| {
+                            let link = &state.saved[i];
+                            link.opener_root == child.opener_root
+                                && link.child_file == *file
+                                && link.fan_out == child.fan_out
+                        })
+                }))
+            || storage().is_none()
+    }
+
     fn child_link_live(&self, handle: &str, now_unix_ms: u64) -> bool {
         let Some(child) = self.agent_tools.children.entries.get(handle) else {
             return false;
@@ -277,7 +355,7 @@ impl Engine {
     pub(in crate::gateway::engine) fn step_child_persistence(&mut self, now: Instant) {
         let state = &mut self.agent_tools.orchestration;
         if !state.loaded {
-            if state.io_busy {
+            if state.io_busy || !self.sess.manifest_attached() {
                 return;
             }
             if let Some(next) = state.next_load
@@ -291,10 +369,14 @@ impl Engine {
                 .sess
                 .managed
                 .iter()
+                .filter(|m| !m.exited())
                 .filter_map(|m| {
-                    m.ctl
-                        .session_path()
-                        .map(|path| (path.to_owned(), m.ctl.target().key.clone()))
+                    Some(Attached {
+                        file: m.ctl.session_path()?.to_owned(),
+                        key: m.ctl.target().key.clone(),
+                        cwd: m.current_cwd().to_owned(),
+                        name: m.mux_name.clone(),
+                    })
                 })
                 .collect();
             self.spawn_worker("child-registry-load", move || {
@@ -434,7 +516,7 @@ impl Engine {
                         for Restored {
                             link,
                             cwd,
-                            id,
+                            name,
                             opener,
                         } in links
                         {
@@ -446,7 +528,6 @@ impl Engine {
                             {
                                 continue;
                             }
-                            let name = deck_core::mux::session_name_for(&id);
                             let backend = self.backends.for_launch(None, self.cfg.session_view);
                             let key = SessionKey::direct();
                             let opener = opener
@@ -495,7 +576,7 @@ impl Engine {
                                     last_report: link.last_report,
                                     title: link.title,
                                     opened_at_unix_ms: link.opened_at_unix_ms,
-                                    file_seen: true,
+                                    file_seen: link.file_seen,
                                     fan_out: link.fan_out,
                                     restored: true,
                                     relocation: None,
@@ -554,13 +635,19 @@ impl Engine {
             StatsUpdate::Refreshed {
                 readers,
                 stats,
+                risks,
                 repos,
                 cwds,
             } => {
                 let state = &mut self.agent_tools.orchestration;
                 state.stats_busy = false;
+                // Slow Git scans still leave a quiet interval before the next worker.
+                if state.next_stats.is_some() {
+                    state.next_stats = Some(Instant::now() + INTERVAL);
+                }
                 state.readers = readers;
                 state.stats = stats;
+                state.risks = risks;
                 state.repos = repos;
                 state.cwds = cwds;
             }
@@ -570,9 +657,25 @@ impl Engine {
 
     pub(in crate::gateway::engine) fn step_orchestration(&mut self, wanted: bool, now: Instant) {
         if !wanted {
-            self.agent_tools.orchestration.next_stats = None;
+            let state = &mut self.agent_tools.orchestration;
+            state.next_stats = None;
+            state.next_publish = None;
+            state.published = None;
+            // Release the incremental readers' large reply buffers when the dashboard closes.
+            if !state.readers.is_empty() {
+                state.readers = HashMap::new();
+            }
             return;
         }
+        // Terminal output can wake the actor hundreds of times per second. Do not rebuild the
+        // whole forest and clone its reply previews on each wake.
+        if let Some(next) = self.agent_tools.orchestration.next_publish
+            && now < next
+        {
+            self.wake_within(next.duration_since(now));
+            return;
+        }
+        self.agent_tools.orchestration.next_publish = Some(now + Duration::from_millis(250));
         let view = self.orchestration_value();
         if self.agent_tools.orchestration.view_changed(view) {
             self.changed(Topic::Orchestration);
@@ -628,25 +731,31 @@ impl Engine {
                     .entry(path.clone())
                     .or_insert_with(|| SessionStatsReader::new(path.clone()));
                 if reader.refresh().is_ok() {
-                    stats.insert(path.clone(), reader.stats().clone());
+                    stats.insert(path.clone(), Summary::from(reader.stats()));
                 }
                 let cwd = cwd.or_else(|| header(&path).map(|h| h.0));
                 if let Some(cwd) = cwd {
                     cwds.insert(path.clone(), cwd.clone());
-                    let repo = deck_core::worktree::repo_info(&cwd)
-                        .ok()
-                        .filter(|r| r.root != r.primary)
-                        .map(|r| OrchWorktree {
-                            base: bases.get(&r.root).cloned(),
-                            path: r.root,
-                            branch: r.current_branch,
-                        });
+                    let repo = deck_core::worktree::resolve(&cwd).map(|r| OrchWorktree {
+                        base: bases.get(&r.path).cloned(),
+                        path: r.path,
+                        branch: r.branch,
+                    });
                     repos.insert(path, repo);
                 }
             }
+            let mut checkouts: Vec<_> = repos
+                .values()
+                .flatten()
+                .map(|r| (r.path.clone(), r.base.clone()))
+                .collect();
+            checkouts.sort_unstable();
+            checkouts.dedup();
+            let risks = deck_core::orchestration::risks(&checkouts);
             Fin::OrchestrationStats(StatsUpdate::Refreshed {
                 readers,
                 stats,
+                risks,
                 repos,
                 cwds,
             })
@@ -674,6 +783,8 @@ impl Engine {
                 .map(|path| self.orchestration_node(&path, None, &mut HashSet::new()))
                 .collect(),
             watches: self.cross_session_watches(),
+            plans: self.orchestration_plans(),
+            interrupted: self.interrupted_finishes(),
         }
     }
     fn orchestration_node(
@@ -742,7 +853,7 @@ impl Engine {
                 .and_then(|s| s.model.as_ref())
                 .map(|m| m.thinking.clone())
                 .or_else(|| stats.and_then(|s| s.thinking.clone())),
-            progress: snapshot.and_then(|s| s.progress.clone()),
+            progress: snapshot.as_ref().and_then(|s| s.progress.clone()),
             last_report: child.and_then(|c| c.last_report.clone()),
             worktree: self
                 .agent_tools
@@ -753,6 +864,21 @@ impl Engine {
                 .flatten(),
             finish: handle.and_then(|h| self.child_finish_view(h)),
             fan_out: child.and_then(|c| c.fan_out.clone()),
+            result: stats.and_then(|s| s.result.clone()),
+            decisions: managed
+                .filter(|m| !m.exited())
+                .and_then(|m| m.live.as_ref())
+                .filter(|link| link.client.connected() && link.client.ui_hook())
+                .and(snapshot.as_ref())
+                .map_or(0, |s| s.pending_ui.len().min(8)),
+            risk: self
+                .agent_tools
+                .orchestration
+                .repos
+                .get(path)
+                .and_then(Option::as_ref)
+                .and_then(|r| self.agent_tools.orchestration.risks.get(&r.path))
+                .cloned(),
             cost: stats.map(|s| s.cost),
             opened_at_unix_ms: child.map_or(0, |c| c.opened_at_unix_ms),
             children: Vec::new(),
@@ -832,6 +958,9 @@ mod tests {
             worktree: None,
             finish: None,
             fan_out: None,
+            result: None,
+            decisions: 0,
+            risk: None,
             cost: None,
             opened_at_unix_ms: 0,
             children: Vec::new(),

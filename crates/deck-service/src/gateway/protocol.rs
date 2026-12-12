@@ -691,6 +691,47 @@ pub struct OrchestrationView {
     pub roots: Vec<OrchNode>,
     #[serde(default)]
     pub watches: Vec<OrchWatch>,
+    #[serde(default)]
+    pub plans: Vec<OrchPlan>,
+    #[serde(default)]
+    pub interrupted: Vec<OrchInterrupted>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrchInterrupted {
+    pub worktree: deck_core::worktree::Worktree,
+    pub reason: String,
+}
+
+/// Dependency indices are one-based, in the original tool argument order.
+/// Waiting steps have no session yet. No prompt text crosses this topic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrchPlan {
+    pub id: String,
+    pub opener: PathBuf,
+    pub tasks: Vec<OrchTask>,
+    pub updated_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrchTask {
+    pub title: String,
+    pub handle: Option<String>,
+    pub after: Vec<usize>,
+    pub state: OrchTaskState,
+    pub result: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrchTaskState {
+    Waiting,
+    Opening,
+    Running,
+    Attention,
+    Succeeded,
+    Failed,
+    Blocked,
+    Interrupted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -733,6 +774,12 @@ pub struct OrchNode {
     pub worktree: Option<OrchWorktree>,
     pub finish: Option<OrchFinish>,
     pub fan_out: Option<String>,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub decisions: usize,
+    #[serde(default)]
+    pub risk: Option<deck_core::orchestration::Risk>,
     pub cost: Option<f64>,
     pub opened_at_unix_ms: u64,
     pub children: Vec<OrchNode>,
@@ -2450,6 +2497,7 @@ mod tests {
         let old: OrchestrationView =
             serde_json::from_value(serde_json::json!({"roots": []})).unwrap();
         assert!(old.watches.is_empty());
+        assert!(old.plans.is_empty() && old.interrupted.is_empty());
         let end = OrchEnd {
             session_path: PathBuf::from("/session.jsonl"),
             title: "Session".into(),

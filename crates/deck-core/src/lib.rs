@@ -15,6 +15,7 @@ pub mod inventory;
 pub mod model_order;
 pub mod mux;
 pub mod omp;
+pub mod orchestration;
 pub mod pins;
 pub mod platform;
 pub mod selfupdate;

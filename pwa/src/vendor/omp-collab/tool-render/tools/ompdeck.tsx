@@ -124,6 +124,12 @@ const openSessionRenderer: ToolRenderer = {
 	},
 };
 
+function prerequisites(after: unknown): ReactNode {
+	if (!Array.isArray(after)) return null;
+	const tasks = after.filter(n => Number.isInteger(n) && n >= 1 && n <= 8);
+	return tasks.length ? <Badge tone="accent">after #{tasks.join(", #")}</Badge> : null;
+}
+
 const fanOutRenderer: ToolRenderer = {
 	Summary: ({ args }: ToolRenderProps) => {
 		const tasks = Array.isArray(args.tasks) ? args.tasks.filter(isRecord) : [];
@@ -157,6 +163,7 @@ const fanOutRenderer: ToolRenderer = {
 								<Inline
 									items={[
 										str(t.title),
+										prerequisites(t.after),
 										str(t.branch) && <Badge>⎇ {str(t.branch)}</Badge>,
 										str(t.model) && <Badge>{str(t.model)}</Badge>,
 									]}
@@ -206,7 +213,7 @@ const watchSessionRenderer: ToolRenderer = {
 	Body: ReplyBody,
 };
 
-const finishWorktreeRenderer: ToolRenderer = {
+const childWorktreeRenderer: ToolRenderer = {
 	Summary: ({ args }: ToolRenderProps) => <Target args={args} />,
 	Body: ReplyBody,
 };
@@ -385,7 +392,8 @@ export const ompdeckRenderers: Record<string, ToolRenderer> = {
 	ompdeck_wait_session: waitSessionRenderer,
 	ompdeck_watch_session: watchSessionRenderer,
 	ompdeck_answer_question: answerQuestionRenderer,
-	ompdeck_finish_worktree: finishWorktreeRenderer,
+	ompdeck_finish_worktree: childWorktreeRenderer,
+	ompdeck_child_changes: childWorktreeRenderer,
 	ompdeck_report: reportRenderer,
 	ompdeck_notify: notifyRenderer,
 	ompdeck_request_review: requestReviewRenderer,

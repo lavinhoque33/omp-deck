@@ -1828,6 +1828,14 @@ fn orchestration_script(req: &Value, primary: &Path, markers: &Path) -> Reply {
                 "timeout_seconds": 120
             }),
         )
+    } else if prompt.contains("FAN-INSPECT") {
+        if !results.is_empty() {
+            return Reply::text("Inspection returned.");
+        }
+        (
+            "ompdeck_child_changes",
+            json!({"session": session_handle(req)}),
+        )
     } else if prompt.contains("FAN-PARENT-FINISH") {
         let handles = session_handles(req);
         assert_eq!(handles.len(), 2, "each fan-out child has its own handle");
@@ -2101,6 +2109,62 @@ fn exercise_fan_out_merge_queue_and_checkpoints() {
         .iter()
         .map(|(_, _, cwd)| fixture_git(cwd, &["rev-parse", "HEAD"]))
         .collect();
+    // The same file in different linked checkouts; neither change is in the index or HEAD.
+    for (index, _, cwd) in &children {
+        std::fs::write(cwd.join("initial.txt"), format!("variant {index}\n")).unwrap();
+    }
+    wait_for(
+        "orchestration warns about conflicting local edits before Finish",
+        TURN,
+        || {
+            let Ok(Answer::Topic(value)) =
+                gui.query(Query::Topic(Topic::Orchestration)).wait(STEP)?
+            else {
+                return None;
+            };
+            let TopicValue::Orchestration(view) = *value else {
+                return None;
+            };
+            let tree = view
+                .roots
+                .iter()
+                .find(|node| node.target.as_ref() == Some(&opener))?;
+            for (_, child, _) in &children {
+                let node = tree
+                    .children
+                    .iter()
+                    .find(|node| node.target.as_ref() == Some(child))?;
+                let risk = node.risk.as_ref()?;
+                if !risk.conflicts.iter().any(|s| s.contains("initial.txt")) {
+                    return None;
+                }
+            }
+            Some(())
+        },
+    );
+    for (_, _, cwd) in &children {
+        std::fs::write(cwd.join("initial.txt"), "initial\n").unwrap();
+    }
+    prompt(&gui, &opener, "FAN-INSPECT-ON");
+    let inspection = result(&model, "FAN-INSPECT-ON");
+    assert!(
+        inspection.contains("fan-a.txt") && inspection.contains("+isolated a"),
+        "{inspection}"
+    );
+    assert!(!inspection.contains("fan-b.txt"));
+    assert_eq!(fixture_git(&children[0].2, &["status", "--porcelain"]), "");
+    assert_eq!(
+        fixture_git(&children[0].2, &["rev-parse", "HEAD"]),
+        child_tips[0]
+    );
+    // An already running extension still advertises the tool after its switch is flipped.
+    edit_settings(&gui, |c| c.agent_tools.child_changes = false);
+    prompt(&gui, &opener, "FAN-INSPECT-OFF");
+    let denied = result(&model, "FAN-INSPECT-OFF");
+    assert!(
+        denied.contains("disabled") && !denied.contains("isolated a"),
+        "{denied}"
+    );
     prompt(&gui, &opener, "FAN-PARENT-FINISH");
     wait_for("first finish actually owns the merge lane", TURN, || {
         markers.join("first-entered").is_file().then_some(())
@@ -2454,6 +2518,201 @@ const CROSS_WATCH_REPLY: &str = "CROSS-B-FINAL: first complete reply line.\nSeco
 const CROSS_MESSAGE: &str = "CROSS-MESSAGE-BODY: please write the message receipt marker.";
 const CROSS_DISABLED_MESSAGE: &str = "CROSS-DISABLED-BODY: this must never reach A.";
 
+fn restart_gateway(gui: GatewayClient, sb: &Sandbox) -> GatewayClient {
+    let pid = sb.owner_pid().expect("running gateway");
+    let previous = gui.epoch().unwrap();
+    drop(gui);
+    support::device::kill_process(pid);
+    wait_for("old owner gone", STEP, || {
+        (sb.owner_pid() != Some(pid)).then_some(())
+    });
+    let gui = sb.client();
+    let epoch = wait_for("replacement GUI", STEP, || gui.epoch());
+    assert_ne!(epoch, previous);
+    gui.subscribe(Topic::Orchestration);
+    gui
+}
+
+/// Crash the owner while an initial turn is still streaming. A surviving child has to be
+/// re-adopted, not re-created. One failed sibling must block only its own dependent.
+#[test]
+fn dependency_recovery() {
+    use deck_service::gateway::protocol::OrchTaskState;
+    if !support::isolated_device_test("dependency_recovery") {
+        return;
+    }
+    let _omp_override = support::test_omp_override();
+    if which(if cfg!(windows) { "omp.exe" } else { "omp" }).is_none() {
+        return;
+    }
+    let config = format!("{OMP_CONFIG}modelRoles:\n  default: {}\n", fm::MODEL);
+    let sb = Sandbox::new("dag", &config);
+    sb.report_failures();
+    let gate = fm::Gate::default();
+    let hold = gate.clone();
+    let model = FakeModel::start(move |req| {
+        if !fm::has_tools(req) {
+            return Reply::text("Title");
+        }
+        let prompt = fm::last_user_text(req);
+        if prompt.contains("PLAN-START") && !conversation_text(req).contains("Background wait:") {
+            match tool_texts(req).len() {
+                0 => {
+                    return Reply::tool_call(
+                        "ompdeck_fan_out",
+                        &json!({
+                            "worktree": false, "tasks": [
+                                {"title":"Build", "prompt":"PLAN-BUILD"},
+                                {"title":"Refused", "prompt":"PLAN-REFUSED"},
+                                {"title":"Check", "prompt":"PLAN-CHECK", "after":[1]},
+                                {"title":"Blocked", "prompt":"PLAN-BLOCKED", "after":[1,2]}
+                            ]
+                        }),
+                    );
+                }
+                1 => {
+                    return Reply::tool_call(
+                        "ompdeck_wait_session",
+                        &json!({
+                            "session":session_handle(req), "background":true
+                        }),
+                    );
+                }
+                _ => return Reply::text("Watching the build."),
+            }
+        }
+        if prompt.contains("PLAN-BUILD") {
+            return Reply::text("Build passed.").hold_before_text(1, &hold);
+        }
+        Reply::text("Check passed.")
+    });
+    std::fs::write(sb.agent().join("models.yml"), model.models_yml()).unwrap();
+    let gui = sb.client();
+    wait_for("plan GUI", STEP, || gui.epoch());
+    gui.subscribe(Topic::Orchestration);
+    let parent = launch(&gui, &sb, "dag-parent", "PLAN-START");
+    let mut opened = Vec::new();
+    let consume = |gui: &GatewayClient, opened: &mut Vec<String>, released: bool| {
+        for event in gui.events() {
+            let ClientEvent::AgentOpenSession {
+                request,
+                opener,
+                prompt,
+                title,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            let title = title.unwrap();
+            assert!(!opened.contains(&title), "duplicate launch: {title}");
+            assert!(
+                matches!(title.as_str(), "Build" | "Refused") || (title == "Check" && released),
+                "unexpected launch: {title}"
+            );
+            assert_eq!(Some(opener.epoch), gui.epoch());
+            let child = (title != "Refused").then(|| launch(gui, &sb, &title, &prompt.unwrap()));
+            run(
+                gui,
+                Mutation::AgentToolDone {
+                    request,
+                    target: opener,
+                    ok: child.is_some(),
+                    text: format!("Open: {title}"),
+                    opened: child,
+                },
+            )
+            .expect("return a launch decision");
+            opened.push(title);
+        }
+    };
+    wait_for("only independent tasks open", TURN, || {
+        consume(&gui, &mut opened, false);
+        (opened.len() == 2 && gate.arrivals() == 1).then_some(())
+    });
+    let parent_file = session_file(&gui, &parent);
+    wait_for(
+        "fan-out returns before its dependent; secondary wait armed",
+        TURN,
+        || {
+            model.find(0, |req| {
+                tool_texts(req)
+                    .iter()
+                    .any(|s| s.contains("in the background"))
+            })
+        },
+    );
+    idle(&gui, &parent);
+    let plan = |gui: &GatewayClient| {
+        let Ok(Answer::Topic(value)) = gui.query(Query::Topic(Topic::Orchestration)).wait(STEP)?
+        else {
+            return None;
+        };
+        let TopicValue::Orchestration(view) = *value else {
+            return None;
+        };
+        view.plans.into_iter().find(|p| p.opener == parent_file)
+    };
+    let before = wait_for("waiting dependent before restart", TURN, || {
+        consume(&gui, &mut opened, false);
+        plan(&gui).filter(|p| p.tasks[2].state == OrchTaskState::Waiting)
+    });
+    let gui = restart_gateway(gui, &sb);
+    wait_for("adopt plan in new epoch", TURN, || {
+        consume(&gui, &mut opened, false);
+        let restored = plan(&gui)?;
+        assert_eq!(restored.id, before.id);
+        assert_eq!(
+            restored.tasks[0].state,
+            OrchTaskState::Running,
+            "{restored:?}"
+        );
+        Some(())
+    });
+    gate.open();
+    let after = wait_for(
+        "successful prerequisite releases only its dependent",
+        TURN,
+        || {
+            consume(&gui, &mut opened, true);
+            let p = plan(&gui)?;
+            assert!(
+                !matches!(
+                    p.tasks[2].state,
+                    OrchTaskState::Blocked | OrchTaskState::Interrupted | OrchTaskState::Failed
+                ),
+                "{p:?}"
+            );
+            (p.tasks[2].state == OrchTaskState::Succeeded).then_some(p)
+        },
+    );
+    assert_eq!(after.tasks[3].state, OrchTaskState::Blocked);
+    assert_eq!(after.tasks[0].handle, before.tasks[0].handle);
+    assert_eq!(after.tasks[2].after, [1]);
+    assert_eq!(gate.arrivals(), 1);
+    wait_for(
+        "both the restored wait and the combined result arrive exactly once",
+        TURN,
+        || {
+            let entries = session_entries(&parent_file);
+            let count = |prefix: &str| {
+                entries
+                    .iter()
+                    .filter(|e| {
+                        e["customType"] == "ompdeck-wait"
+                            && e["details"]["title"]
+                                .as_str()
+                                .is_some_and(|s| s.starts_with(prefix))
+                    })
+                    .count()
+            };
+            (count("Background wait:") == 1
+                && count(&format!("Fan-out {} finished", after.id)) == 1)
+                .then_some(())
+        },
+    );
+}
+
 fn cross_session_script(req: &Value) -> Reply {
     if !fm::has_tools(req) {
         return Reply::text("Fake title");
@@ -2575,7 +2834,12 @@ fn cross_session_orchestration(
     view
 }
 
-fn exercise_unrelated_session_watch_and_messages() {
+#[test]
+fn unrelated_session_watch_and_messages() {
+    if !support::isolated_device_test("unrelated_session_watch_and_messages") {
+        return;
+    }
+    let _omp_override = support::test_omp_override();
     if which(if cfg!(windows) { "omp.exe" } else { "omp" }).is_none() {
         eprintln!("skipped: omp is not installed");
         return;
@@ -2873,19 +3137,85 @@ fn exercise_unrelated_session_watch_and_messages() {
             .any(|event| matches!(event, ClientEvent::AgentOpenSession { .. })),
         "cross-session tools must not request GUI opens or opener links"
     );
+    // A next-turn watch must retain its original boundary through a gateway restart. The
+    // preceding turn was a tool call; do not deliver its reply as the next turn.
+    cross_session_settings(&gui, true, false);
+    prompt(&gui, &a, &format!("CROSS-A-WATCH-RESTART {b_ref}"));
+    let registered = result(&model, "CROSS-A-WATCH-RESTART");
+    assert!(
+        registered.to_lowercase().contains("background"),
+        "{registered}"
+    );
+    idle(&gui, &a);
+    let gui = restart_gateway(gui, &sb);
+    let (a, b) = wait_for("restored next-turn watch", TURN, || {
+        let view = cross_session_orchestration(&gui);
+        let watch = view.watches.first()?;
+        assert!(watch.next && watch.background);
+        let a = watch.watcher.target.clone()?;
+        let b = watch.watched.target.clone()?;
+        (Some(a.epoch) == gui.epoch() && Some(b.epoch) == gui.epoch()).then_some((a, b))
+    });
+    // Control reconnects before the initial host replay. Wait for omp's composer and
+    // send as the chat client does; a restored TSP host need not enable terminal paste.
+    wait_for("B's restored composer", TURN, || {
+        cross_session_controllers(&gui)
+            .iter()
+            .any(|c| {
+                c.target == b
+                    && c.live_control
+                    && c.activity == deck_service::statusfmt::Activity::Idle
+                    && !c.busy
+            })
+            .then_some(())
+    });
+    let mark = model.count();
+    let done = run(
+        &gui,
+        Mutation::Submit {
+            target: b.clone(),
+            command: Command::Compose {
+                attachments: vec![],
+                text: "CROSS-B-TURN-RESTART".into(),
+                mode: deck_service::inject::ComposeMode::Send,
+            },
+        },
+    )
+    .expect("send B's next turn in chat");
+    assert!(
+        matches!(&done, Done::Submitted(record) if record.delivery == Delivery::Delivered),
+        "{done:?}"
+    );
+    wait_for("restored watch delivers the new reply", TURN, || {
+        model.find(mark, |req| {
+            let text = fm::last_user_text(req);
+            fm::has_tools(req) && text.contains("Watch:") && text.contains(CROSS_WATCH_REPLY)
+        })
+    });
+    idle(&gui, &a);
     run(&gui, Mutation::Kill(b)).expect("stop unrelated B");
     run(&gui, Mutation::Kill(a)).expect("stop unrelated A");
 }
 
 #[test]
+fn fan_out_inspection_merge_queue_and_checkpoints() {
+    if !support::isolated_device_test("fan_out_inspection_merge_queue_and_checkpoints") {
+        return;
+    }
+    let _omp_override = support::test_omp_override();
+    exercise_fan_out_merge_queue_and_checkpoints();
+}
+
+#[test]
 fn real_agent_tools_notify_list_review_and_require_a_window() {
-    // Sandbox owns process-wide HOME/XDG variables: keep all scenarios in one test.
+    // Each test runs in its own process because Sandbox replaces HOME/XDG.
+    if !support::isolated_device_test("real_agent_tools_notify_list_review_and_require_a_window") {
+        return;
+    }
     let _omp_override = support::test_omp_override();
     exercise_notify_list_review_and_require_a_window();
     exercise_open_wait_send_follow_up_draft_and_stale_handle();
     exercise_background_wait_idle_and_busy_delivery();
     exercise_forwarded_child_questions();
     exercise_worktree_report_progress_and_finish();
-    exercise_fan_out_merge_queue_and_checkpoints();
-    exercise_unrelated_session_watch_and_messages();
 }

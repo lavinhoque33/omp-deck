@@ -389,7 +389,7 @@ pub fn show(ui: &mut Ui, st: &mut DashState, input: &DashInput<'_>) -> Vec<DashA
                 st.activity.stop();
             }
             if st.tab == DashTab::Orchestration {
-                orchestration::show(ui, &st.orch, &mut out);
+                orchestration::show(ui, &mut st.orch, &mut out);
             } else if st.tab == DashTab::Activity {
             } else if st.cards.is_empty() {
                 empty_state(

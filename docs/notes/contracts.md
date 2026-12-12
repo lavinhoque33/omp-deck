@@ -4830,7 +4830,7 @@ path): injected at the next step boundary without interrupting the in-flight too
   attention, exited, timeout), titled "Background wait: <title> (s-…)". A handle that becomes invalid before the turn
   ends (child exited / switched conversation) fires once with that status text.
 - Dropped (no message) when the opener's session ends (its process exits or its conversation switches away from
-  `opener_root`) or the gateway restarts.
+  `opener_root`). Background waits can survive a gateway restart (see Orchestration command center).
 
 ### ctl: `deliver` op (deck-core)
 - Client op `{"t":"deliver","root":str,"title":str ≤ 200,"text":str ≤ 40 KiB,"details"?:obj}` on the existing
@@ -5167,7 +5167,7 @@ No phone/protocol change in this wave (deck-remote/pwa untouched).
   kind, text, at_unix_ms }> }`; restored at gateway start as registry entries (handles valid only after the normal
   identity validation, child file must exist; unmanaged restored children attach through a resume launch of their file
   like opening the session); pruned when the child file is gone or the link is older than 14 days with no live
-  session. Fan-out groups / background waits / finish state are NOT persisted.
+  session. The command center also keeps restart state for plans, waits and finishes (below).
 - `Topic::Orchestration` (interest-driven) → `TopicValue::Orchestration(OrchestrationView { roots: Vec<OrchNode> })`;
   roots = sessions that opened children and are not themselves children (nesting = children of children);
   `OrchNode { handle: Option<String>, target: Option<SessionTarget>, session_path: PathBuf, title: String, cwd: PathBuf,
@@ -5216,6 +5216,31 @@ No phone/protocol change in this wave (deck-remote/pwa untouched).
   visible), `deck-service/tests/agent_tools_live.rs` (fan-out of worktree children → one combined message; two
   finishes serialized through the queue with the second shown queued; checkpoint restore).
 
+## Orchestration command center
+
+- `ompdeck_fan_out.tasks[].after` is an optional list of **one-based** task numbers in this call.
+  Reject invalid graphs before starting any child. The tool returns after the initial opens with queued tasks listed;
+  downstream opens use the same desktop launcher, permission and conversation fences. Only a normal end of every
+  prerequisite's initial prompt turn releases a task. Attention keeps it waiting. A failed open, error, abort,
+  timeout or lost child blocks that path, not unrelated paths. This is ordering, not a merge or a test assertion.
+- `Topic::Orchestration` adds `plans` (task titles, edges, states, optional handles and bounded results) and
+  `interrupted` (worktree, last phase and review guidance). Nodes add latest reply preview, decision count and
+  worktree risk. No queued prompt bodies or patches on the topic. The dashboard keeps its parent tree and cost
+  roll-ups; Needs you is still the single in-place dialog-answering flow.
+- Worktree warnings compare linked checkouts within a primary repo, including committed and local edits.
+  Same-path overlap, conflict risk and incomplete inspection are distinct. `ompdeck_child_changes {session}`
+  is an independently gated, handle-only read of the child checkout, with identity checks before and after the
+  worker. No attachment, terminal input or tab activation. A patch describes the checkout, not authorship.
+- Private `agent-plans.json` contains the pending graph, turn baselines and background waits, not an instruction to
+  reissue a tool call. Pending prompts are needed for later launches and to recognize the matching turn. Completed
+  task previews are capped; retain up to eight recent finished plans. Rebinding a waiter requires the original
+  conversation, not just a matching title, tab number or folder. Blocking tools remain connection-bound.
+- Recovery does not replay uncertain commands. The private `finish-state.json` beside the gateway journal records
+  the last phase and child handles, including queued positions, across desktop, phone and agent finishes.
+  Journaled final outcomes override older in-flight snapshots. Interrupted jobs become review items, not live
+  journal entries; only a new Finish may enqueue a new prompt. No automatic retry of a merge, move or removal on
+  startup. History is kept for up to 14 days across restarts.
+
 ## Cross-session watch + messages (user, 2026-11-14)
 Two independently running sessions (no opener/child link) can observe and talk to each other. User decisions: session
 messages default **off**; watching default **on** and shown in the Orchestration tab; every OmpDeck agent tool has its
@@ -5255,7 +5280,7 @@ own Settings toggle.
 - **Orchestration view**: `OrchestrationView.watches: Vec<OrchWatch { id: String, watcher: OrchEnd, watched: OrchEnd,
   since_unix_ms: u64, background: bool, next: bool }>` with `OrchEnd { session_path, title, target: Option<SessionTarget>,
   model: Option<String>, thinking: Option<String>, status: TabStatus, live: bool, ref_: String }` (serde name `ref`).
-  Not persisted (like background waits). `Mutation::StopWatch { id }` ends a watch; the watcher gets the result
+  Background watches participate in restart recovery. `Mutation::StopWatch { id }` ends a watch; the watcher gets the result
   "Stopped by the user" (blocking call returns that text; background delivers it).
 - **UI**: Orchestration tab gains a **Watches** card above the trees (only when ≥ 1): one row per watch, watcher (title
   + model/thinking) → eye glyph → watched (title + model/thinking + status marker), since, Background/Waiting badge;
