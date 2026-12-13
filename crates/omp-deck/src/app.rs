@@ -2713,9 +2713,30 @@ impl App {
                 v.inner_rect,
                 v.outer_rect,
                 i.viewport_rect().size(),
-                v.maximized.unwrap_or(false),
+                v.maximized,
             )
         });
+        // Next frame's viewport rects are gathered with the zoom this pass settled on.
+        self.viewport_zoom = ctx.zoom_factor();
+        // eframe shows the window after painting frame zero. X11 window managers can
+        // ignore the builder's maximize request while hidden. Keep the saved normal
+        // bounds until we can send it once after mapping, then honor user restores.
+        if self.cfg.window.is_some_and(|w| w.maximized) && maximized != Some(true) {
+            match ctx.cumulative_frame_nr() {
+                0 => {
+                    ctx.request_repaint();
+                    return;
+                }
+                1 => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(maximized) = maximized else {
+            return;
+        };
         let inner = inner.map(|r| native_points(r, viewport_zoom));
         let outer = outer.map(|r| native_points(r, viewport_zoom));
         let g = update_geometry(
@@ -2725,8 +2746,6 @@ impl App {
             size * ctx.zoom_factor(),
             maximized,
         );
-        // Next frame's viewport rects are gathered with the zoom this pass settled on.
-        self.viewport_zoom = ctx.zoom_factor();
         if self.cfg.window != Some(g) {
             self.cfg.window = Some(g);
             self.dirty = true;
