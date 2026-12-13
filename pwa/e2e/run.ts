@@ -14,14 +14,8 @@ import * as fixtures from '../test/smoke/fixtures.ts';
 
 const OUT = process.env['E2E_OUT'] ?? '/tmp/pwa-smoke/e2e';
 const TIMEOUT = 15_000;
-/** `--tree` / `--draft` / `--images` run only the scenarios named `tree:` / `draft:` / `images:`. */
-const only = process.argv.includes('--tree')
-  ? 'tree:'
-  : process.argv.includes('--draft')
-    ? 'draft:'
-    : process.argv.includes('--images')
-      ? 'images:'
-      : null;
+const group = ['tree', 'draft', 'images', 'agents'].find((name) => process.argv.includes(`--${name}`));
+const only = group ? `${group}:` : null;
 mkdirSync(OUT, { recursive: true });
 
 const smoke = await startSmoke();
@@ -79,6 +73,31 @@ try {
     // The harness approves after ~1 s; the app lands on the session list, online.
     await page.getByText('Refactor tmux launcher').first().waitFor();
     await page.getByText(/Connected/).first().waitFor();
+  });
+
+  await scenario('agents: long nested tasks stay inside the accordion', 'route=agents', async (page) => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.getByRole('button', { name: /6 subagents/ }).click();
+    const row = page.locator('.agent-row', { hasText: 'phone-dashboard-expanded-02.png' });
+    const button = row.locator('.subagent');
+    await button.waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    const checkBounds = async () => {
+      const overflow = await page.locator('.accordion.open, .agent-row, .subagent, .agent-meta, .agent-panel').evaluateAll((items) =>
+        items.filter((item) => item.scrollWidth > item.clientWidth + 1).map((item) => item.className),
+      );
+      if (overflow.length) throw new Error(`Overflowing subagent content: ${overflow.join(', ')}`);
+    };
+    await checkBounds();
+    await button.click();
+    await row.getByRole('button', { name: 'Transcript' }).waitFor();
+    await checkBounds();
+    const title = row.locator('.agent-name b');
+    if (await title.evaluate((el) => el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight)) {
+      throw new Error('Expanded task title is clipped');
+    }
+    await button.click();
+    await checkBounds();
   });
 
   // -- several desktops: one pairing each, one live connection (the active desktop's) --

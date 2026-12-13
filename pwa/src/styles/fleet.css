@@ -612,10 +612,12 @@ select.input.slim {
 }
 .agent-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   margin-top: 8px;
 }
 .agent-row {
+  overflow-wrap: anywhere;
   border: 1px solid color-mix(in oklab, var(--accent) 35%, var(--border));
   border-radius: calc(var(--r) * 0.7);
   background: color-mix(in oklab, var(--bg) 55%, transparent);
@@ -639,14 +641,27 @@ select.input.slim {
   font-size: 11px;
   font-weight: 600;
   color: var(--strong);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .agent-name small {
   font-size: 9px;
   color: var(--muted);
   flex: none;
+}
+.agent-row:not(.open) .agent-name :is(b, small) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-row:not(.open) .agent-name small {
+  max-width: 40%;
+}
+.agent-row.open .agent-name {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  row-gap: 2px;
+}
+.agent-row.open .agent-name small {
+  grid-column: 2;
 }
 .agent-dot {
   width: 8px;
@@ -679,7 +694,8 @@ select.input.slim {
 }
 .agent-meta {
   display: flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 2px 10px;
   font-size: 9.5px;
   color: var(--muted);
   margin-top: 3px;
@@ -693,6 +709,9 @@ select.input.slim {
   border-top: 1px dashed var(--border);
   margin-top: 7px;
   padding-top: 4px;
+}
+.agent-panel .facts {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 66px), 1fr));
 }
 .agent-panel .facts dd {
   font-size: 10.5px;

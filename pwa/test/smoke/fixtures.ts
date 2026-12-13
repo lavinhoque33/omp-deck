@@ -433,7 +433,7 @@ export function agents(now: number, session: string): api.AgentView[] {
   return [
     agent('PwaCore', null, 0, 'PWA foundation', 'done', { agent: 'implement-heavy', cost: 6.12, tokens: 2_400_000 }),
     agent('PwaHarness', null, 0, 'Smoke harness + plumbing', 'running', { agent: 'implement-heavy' }),
-    agent('PwaHarness.Scout', 'PwaHarness', 1, 'Find feed wiring', 'done', { agent: 'scout', model: 'anthropic/claude-haiku-4-5', cost: 0.07 }),
+    agent('PwaHarness.Scout', 'PwaHarness', 1, 'Read /tmp/screenshots/phone-dashboard-expanded-01.png and /tmp/screenshots/phone-dashboard-expanded-02.png', 'done', { agent: 'scout', model: 'anthropic/claude-haiku-4-5', cost: 0.07 }),
     agent('PwaConvo', null, 0, 'Conversation screens', 'running', { agent: 'implement-heavy' }),
     agent('GwPush', null, 0, 'Gateway push', 'failed', { error: 'cargo test: 2 failures in push::tests', cost: 2.31 }),
     agent('GwDevice', null, 0, 'Device ops', 'parked', { current: null }),
