@@ -808,7 +808,8 @@ rules: vectors `api-treenav.json` (pinned in `wire_freeze.rs`), earlier vector f
 - **Phone:** the tree opens around "you are here" and pages both ways; Go here returns to the live conversation,
   puts a re-edited prompt's text into the phone composer (an existing phone draft is kept below it) and names
   dropped images; a transcript `reset` replaces the list; both fork actions chain `resume` and open the live
-  conversation (the stopped one with the error when the start fails).
+  conversation (the stopped one with the error when the start fails). A successful fork also opens in a desktop
+  tab so it stays attached during idle periods. Ordinary Resume and Copy to project do not open desktop tabs.
 - **Accepted limits:** images of a re-edited prompt are not carried to the phone composer. A prompt longer than
   64 KiB stays in omp's editor on the desktop (the phone says so). A session launched before this version keeps its
   old extension in memory: jumps made from OmpDeck are followed (reply anchor), jumps made in omp's own `/tree` show

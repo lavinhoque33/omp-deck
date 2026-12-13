@@ -30,7 +30,12 @@ export async function resumeFork(
   onStarting();
   const view = await perform(client, op, 'Start the fork');
   const result = doneResult(view);
-  if (result?.type === 'session') return { session, liveKey: result.live.key };
+  if (result?.type === 'session') {
+    // Attach the already-running fork so it isn't parked as a detached session.
+    // A failed or delayed desktop open must not block the phone conversation.
+    void perform(client, { op: 'open_on_desktop', session, split: 'none' }, 'Open the fork on desktop');
+    return { session, liveKey: result.live.key };
+  }
   if (succeeded(view)) client.notify('Could not start the fork: the desktop did not return a live session.', 'error');
   return { session, liveKey: null };
 }

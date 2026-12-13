@@ -5633,8 +5633,9 @@ omp's memory only, so the phone kept showing abandoned branches and appended new
   "N image(s) of that prompt were not carried over" when `dropped_images > 0`. The prompt text goes into the phone's
   composer; an existing phone draft is kept below it.
 - Fork (tree "Fork here" and conversation "Fork session"): after the fork, the phone sends `resume` for the new
-  session and opens its live conversation; if the start fails the stopped conversation opens with its Resume button
-  and the error is shown.
+  session, opens its live conversation and requests a desktop tab for the same fork. A desktop-open failure
+  leaves the phone conversation live. If the start fails the stopped conversation opens with its Resume button
+  and the error is shown; no desktop open is requested.
 - A request that finishes after the user left its screen (Go here, both forks) still reports its outcome and still
   prefills the composer, but changes the route only while the originating screen is mounted and on top.
 - Composer drafts and the tree's prefill are keyed by the whole `LiveRef` (key + generation) within one gateway

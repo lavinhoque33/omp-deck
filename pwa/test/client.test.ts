@@ -496,8 +496,11 @@ describe('requests', () => {
 });
 
 describe('starting a fork', () => {
-  test('resumes the new session and returns the exact live key', async () => {
-    const entry = await connected();
+  test('opens the resumed fork in a desktop tab without blocking or losing the phone session on desktop failure', async () => {
+    await client.start();
+    await settle();
+    const entry = last();
+    welcome(entry, { features: ['s4'] });
     let starting = false;
     const result = resumeFork(client, 'forked', () => { starting = true; });
     expect(starting).toBe(true);
@@ -505,15 +508,24 @@ describe('starting a fork', () => {
     expect(request?.op).toEqual({ op: 'resume', session: 'forked' });
     event(entry, { type: 'outcome', seq: request?.seq, outcome: { state: 'done', result: { type: 'session', live: LIVE } } });
     expect(await result).toEqual({ session: 'forked', liveKey: LIVE.key });
+    const opens = requests(entry).filter(({ op }) => op.op === 'open_on_desktop');
+    expect(opens.map(({ op }) => op)).toEqual([{ op: 'open_on_desktop', session: 'forked', split: 'none' }]);
+    event(entry, { type: 'outcome', seq: opens[0]?.seq, outcome: { state: 'failed', message: 'needs desktop' } });
+    await settle();
+    expect(client.getState().notices.at(-1)).toMatchObject({ tone: 'error', text: 'Open the fork on desktop failed: needs desktop' });
   });
 
   test('opens the stopped fork and reports a start failure', async () => {
-    const entry = await connected();
+    await client.start();
+    await settle();
+    const entry = last();
+    welcome(entry, { features: ['s4'] });
     const result = resumeFork(client, 'forked', () => undefined);
     const seq = requests(entry).at(-1)?.seq;
     event(entry, { type: 'outcome', seq, outcome: { state: 'failed', message: 'omp could not start' } });
     expect(await result).toEqual({ session: 'forked', liveKey: null });
     expect(client.getState().notices.at(-1)).toMatchObject({ tone: 'error', text: 'Start the fork failed: omp could not start' });
+    expect(requests(entry).some(({ op }) => op.op === 'open_on_desktop')).toBe(false);
   });
 
   test('does not try to resume without a session id or the required permission', async () => {

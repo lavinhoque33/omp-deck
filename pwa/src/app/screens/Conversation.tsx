@@ -577,7 +577,7 @@ function ActionSheet({
           {live !== null && (
             <>
               <button type="button" className="button" disabled={!allowed({ op: 'restart', live: live.live })} onClick={() => setMode('restart')}>
-                ⟲ Restart omp
+                ⟲ Restart session
               </button>
               <button type="button" className="button" disabled={!allowed({ op: 'stop', live: live.live })} onClick={() => setMode('stop')}>
                 ■ Stop session
@@ -620,7 +620,7 @@ function ActionSheet({
       )}
       {mode === 'fork' && (
         <>
-          <p>A full copy of “{title}” starts as a new session in its project. The original stays as it is.</p>
+          <p>A full copy of “{title}” opens here and in a new desktop tab. The original stays as it is.</p>
           <dl className="kv">
             <dt>Session</dt>
             <dd>{title}</dd>

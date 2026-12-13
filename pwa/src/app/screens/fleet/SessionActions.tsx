@@ -257,7 +257,7 @@ export function SessionActionsSheet({
           ) : (
             <>
               <button type="button" className="button" disabled={!can({ op: 'restart', live: live.live })} onClick={() => setMode('restart')}>
-                ↻ Restart
+                ↻ Restart session
               </button>
               <button type="button" className="button" disabled={!can({ op: 'stop', live: live.live })} onClick={() => setMode('stop')}>
                 ■ Stop <span className="hint">this session only</span>
