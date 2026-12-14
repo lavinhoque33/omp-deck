@@ -832,6 +832,11 @@ impl Draw<'_> {
         part: &Range<usize>,
         line: usize,
     ) -> Spans {
+        if crate::live::diff_language(language) {
+            let mut spans = Vec::new();
+            crate::live::highlight_diff(text, part.clone(), 0, &mut spans);
+            return spans;
+        }
         if language.is_empty() || part.is_empty() || line >= 3000 {
             return Vec::new();
         }

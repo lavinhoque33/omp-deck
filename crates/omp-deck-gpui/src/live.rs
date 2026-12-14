@@ -24,7 +24,9 @@ mod table;
 pub(crate) use menu::{ChatMenu, action_glyph, action_label, offered_actions};
 mod text;
 use interaction::Selection;
-pub(crate) use text::{ansi, ansi_source, diff_rows, markdown, spans};
+pub(crate) use text::{
+    ansi, ansi_source, diff_language, diff_rows, highlight_diff, markdown, spans,
+};
 
 pub(super) const DANGER: u32 = 0xff8f8f;
 pub(super) const VIOLET: u32 = 0xb79cff;

@@ -408,6 +408,45 @@ pub(crate) fn diff_rows(n: &SNode, emit: impl FnMut(DiffRow, &str)) {
     DiffInput::of(n).visit(0..usize::MAX, emit);
 }
 
+pub(crate) fn diff_language(language: &str) -> bool {
+    language.eq_ignore_ascii_case("diff") || language.eq_ignore_ascii_case("patch")
+}
+
+/// Keep the Markdown bytes intact. Classify from the start of the fence so a
+/// transcript fragment starting inside a hunk still handles `---` and `+++`.
+pub(crate) fn highlight_diff(
+    text: &str,
+    part: Range<usize>,
+    offset: usize,
+    spans: &mut Highlights,
+) {
+    let mut start = 0;
+    DiffInput::Unified(&text[..part.end]).visit(0..usize::MAX, |row, line| {
+        let end = start + line.len();
+        let from = start.max(part.start);
+        start = end + 1 + usize::from(text.as_bytes().get(end) == Some(&b'\r'));
+        if from >= end {
+            return;
+        }
+        let Some(token) = row.accent().or(match row.kind {
+            DiffKind::Meta | DiffKind::NoEol => Some(MUTED),
+            _ => None,
+        }) else {
+            return;
+        };
+        let color = rgb(token);
+        spans.push((
+            offset + (from - part.start)..offset + (end - part.start),
+            HighlightStyle {
+                color: Some(color.into()),
+                background_color: matches!(row.kind, DiffKind::Add | DiffKind::Del)
+                    .then(|| color.alpha(0.10).into()),
+                ..Default::default()
+            },
+        ));
+    });
+}
+
 impl<'a> DiffInput<'a> {
     pub(super) fn of(n: &'a SNode) -> Self {
         let hunks = n.arr("hunks");
@@ -845,6 +884,7 @@ pub(super) fn parse_markdown(
     let mut italic = false;
     let mut strike = false;
     let mut code_block = false;
+    let mut diff_start = None;
     let mut code = None;
     let mut table = None;
     let mut cell = 0;
@@ -918,20 +958,22 @@ pub(super) fn parse_markdown(
             Event::Start(Tag::CodeBlock(kind)) => {
                 block(&mut out);
                 code_block = true;
+                let language = match &kind {
+                    CodeBlockKind::Indented => "",
+                    CodeBlockKind::Fenced(spec) => {
+                        spec.split_whitespace().next().unwrap_or_default()
+                    }
+                };
+                diff_start = diff_language(language).then_some(out.len());
                 if blocks.is_some() {
-                    let language = match kind {
-                        CodeBlockKind::Indented => String::new(),
-                        CodeBlockKind::Fenced(spec) => spec
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    };
-                    code = Some((out.len(), language));
+                    code = Some((out.len(), language.to_owned()));
                 }
             }
             Event::End(TagEnd::CodeBlock) => {
                 code_block = false;
+                if let Some(from) = diff_start.take() {
+                    highlight_diff(&out[from..], 0..out.len() - from, from, &mut spans);
+                }
                 if let Some(blocks) = &mut blocks
                     && let Some((start, language)) = code.take()
                 {
@@ -1007,7 +1049,7 @@ pub(super) fn parse_markdown(
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => out.push_str(&s),
             _ => {}
         }
-        if out.len() > start {
+        if out.len() > start && diff_start.is_none() {
             let mut st = HighlightStyle::default();
             if bold > 0 {
                 st.font_weight = Some(FontWeight::BOLD);
@@ -1058,6 +1100,30 @@ pub(super) fn parse_markdown(
 mod tests {
     use super::{Clamp, DiffInput, DiffKind};
     use serde_json::json;
+
+    #[test]
+    fn markdown_diff_preserves_copy_and_colors_only_changed_lines() {
+        let raw = "-old α\n+new β\n keep\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- old\n+++ new";
+        let source = format!("Intro\n\n```diff x\n{raw}\n```\n\n```js\n-x\n```");
+        let (text, spans) = super::markdown(&source);
+        assert_eq!(text, format!("Intro\n\n{raw}\n\n-x"));
+        let color = |needle: &str| {
+            let at = text.find(needle).unwrap();
+            spans
+                .iter()
+                .find(|(r, _)| r.contains(&at))
+                .and_then(|(_, s)| s.color)
+        };
+        let red = Some(super::rgb(super::DANGER).into());
+        let green = Some(super::rgb(super::TEAL).into());
+        assert_eq!(color("-old"), red);
+        assert_eq!(color("+new"), green);
+        assert_eq!(color(" keep"), None);
+        assert_eq!(color("--- a/x"), color("+++ b/x"));
+        assert_eq!(color("--- old"), red);
+        assert_eq!(color("+++ new"), green);
+        assert_eq!(color("-x"), green);
+    }
 
     #[test]
     fn structured_edit_preview_and_copy_use_the_same_rows_and_gutter_numbers() {
