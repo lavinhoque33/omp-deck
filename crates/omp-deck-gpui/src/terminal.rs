@@ -20,15 +20,19 @@ use std::{
 
 use deck_term::{
     Terminal,
-    input::MouseButton,
-    native::{self, Edge},
+    input::{Mods, MouseButton},
+    native::{self, Edge, KeyEvent},
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, ExternalPaths, FocusHandle, Font, FontFeatures, FontStyle,
     FontWeight, SharedString, Task, Window, div, prelude::*, px,
 };
 
-use crate::Deck;
+use crate::{
+    Deck,
+    chrome::{BLUE, GOLD, INK, LINE, MUTED, PANEL, SELECT, button, ink as rgb},
+    context_menu::Popup,
+};
 use grid::GridElement;
 use menu::{Menu, Pick};
 use state::{Metrics, Ptr, Queued, Shared, State};
@@ -122,6 +126,29 @@ impl View {
     }
 }
 
+fn release_keys(term: &mut Terminal, keyboard: &mut native::Keyboard, st: &mut State) {
+    if !st.input_enabled && st.marked.is_none() && st.held_keys.is_empty() {
+        return;
+    }
+    let mut events = Vec::with_capacity(st.held_keys.len() + 1);
+    if term.accepts_input() && !term.is_exited() {
+        events.extend(st.held_keys.iter().map(|k| KeyEvent::Key {
+            name: &k.name,
+            physical: k.physical,
+            pressed: false,
+            repeat: false,
+            mods: Mods::NONE,
+            text: None,
+        }));
+    }
+    events.push(KeyEvent::Preedit(""));
+    keyboard.route(term, &events, Mods::NONE);
+    st.held_keys.clear();
+    st.input_enabled = false;
+    st.altgr = false;
+    st.marked = None;
+}
+
 /// The terminal views of the shown tabs, by tab uid.
 #[derive(Default)]
 pub(crate) struct TerminalPane {
@@ -129,8 +156,60 @@ pub(crate) struct TerminalPane {
 }
 
 impl TerminalPane {
+    pub(super) fn blur(&mut self, uid: u64, desktop: &mut desktop::Desktop, w: &mut Window) {
+        desktop.blur_terminal(uid, |term| {
+            let Some(v) = self.views.get_mut(&uid) else {
+                return;
+            };
+            let mut st = v.shared.borrow_mut();
+            v.pointer.cancel(term);
+            st.cancel_drag(w);
+            st.keys.clear();
+            st.pointer.clear();
+            st.focused = false;
+            v.menu = None;
+            st.menu_open = false;
+            v.blink_task = None;
+            v.blink_due = None;
+            release_keys(term, &mut v.keyboard, &mut st);
+        });
+    }
+
+    pub(super) fn sweep(&mut self, desktop: &mut desktop::Desktop, w: &mut Window, hidden: bool) {
+        let now = Instant::now();
+        let mut next = None;
+        self.views.retain(|uid, v| {
+            if !hidden
+                && (desktop.active() == Some(*uid)
+                    || desktop.split().is_some_and(|s| s.slot_of(*uid).is_some()))
+                && desktop.tsp(*uid).is_none_or(|handle| !handle.live())
+            {
+                return true;
+            }
+            let age = now.duration_since(v.last_used);
+            if age < IDLE_DROP {
+                next = Some(next.map_or(IDLE_DROP - age, |other: Duration| {
+                    other.min(IDLE_DROP - age)
+                }));
+                return true;
+            }
+            for (_, image) in v.shared.borrow_mut().textures.drain() {
+                let _ = w.drop_image(image);
+            }
+            false
+        });
+        if let Some(delay) = next {
+            desktop.wake_after(delay);
+        }
+    }
+
     pub(crate) fn focused(&self, window: &Window) -> bool {
-        self.views.values().any(|v| v.focus.is_focused(window))
+        self.views.values().any(|v| {
+            v.focus.is_focused(window)
+                || v.menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.popup.is_focused(window))
+        })
     }
     /// Applies the input queued since the last frame to `term` and returns the view of it.
     /// `focus` takes keyboard focus for the view (a tab was just shown or clicked).
@@ -144,33 +223,28 @@ impl TerminalPane {
         cx: &mut Context<Deck>,
     ) -> AnyElement {
         let now = Instant::now();
-        self.views.retain(|id, v| {
-            if *id == uid || now.duration_since(v.last_used) < IDLE_DROP {
-                return true;
-            }
-            for (_, image) in v.shared.borrow_mut().textures.drain() {
-                let _ = window.drop_image(image);
-            }
-            false
-        });
         let entity = cx.entity_id();
         let view = self.views.entry(uid).or_insert_with(|| View::new(cx));
         view.last_used = now;
-        if focus {
+        let active = window.is_window_active();
+        if view
+            .menu
+            .as_ref()
+            .is_some_and(|menu| !active || !menu.popup.is_focused(window))
+            && let Some(menu) = view.menu.take()
+        {
+            view.shared.borrow_mut().menu_open = false;
+            menu.popup.restore_focus(window, cx);
+        }
+        if focus && view.menu.is_none() {
             window.focus(&view.focus, cx);
         }
-        let focused = view.focus.is_focused(window);
+        let mut focused = active && view.focus.is_focused(window);
         term.set_focused(focused);
+        let writable = term.accepts_input() && !term.is_exited();
 
         let shared = view.shared.clone();
         let mut st = shared.borrow_mut();
-        if focused != st.focused {
-            st.focused = focused;
-            st.blink_epoch = now;
-        }
-        if std::mem::take(&mut st.menu_close) {
-            view.menu = None;
-        }
 
         let scale = window.scale_factor();
         let cached = st
@@ -191,64 +265,92 @@ impl TerminalPane {
         }
 
         // Keys, text and IME, in arrival order, through the terminal's own hold-aware path.
-        if !st.keys.is_empty() || st.mods_dirty {
-            let mut queued = std::mem::take(&mut st.keys);
-            let events: Vec<_> = queued.iter().map(Queued::event).collect();
-            view.keyboard.route(term, &events, st.mods);
-            drop(events);
-            queued.clear();
-            st.keys = queued;
-            st.mods_dirty = false;
+        if writable && focused && (!st.keys.is_empty() || st.mods_dirty || !st.input_enabled) {
+            let mods = if st.input_enabled {
+                input::keyboard_mods(&st)
+            } else {
+                input::mods_of(&window.modifiers())
+            };
+            let events: Vec<_> = st.keys.iter().map(Queued::event).collect();
+            view.keyboard.route(term, &events, mods);
         }
+        st.keys.clear();
+        st.mods_dirty = false;
 
-        let mut open = None;
+        // A closed window or a different focus owner can end a gesture without a mouse-up.
+        if (st.focused && !focused) || (!active && st.down.is_some()) {
+            view.pointer.cancel(term);
+            st.cancel_drag(window);
+            st.hover_pos = None;
+            st.pointer.retain(|e| matches!(e, Ptr::Wheel { .. }));
+        }
+        if !active {
+            st.pointer.clear();
+        }
+        let mut open_menu = None;
         let mut queue = std::mem::take(&mut st.pointer);
-        for event in &queue {
+        for event in queue.drain(..) {
             match event {
                 Ptr::Down {
+                    hit,
                     pos,
                     button,
                     mods,
                     clicks,
                 } => {
-                    let Some((hit, _)) = st.locate(*pos) else {
-                        continue;
-                    };
-                    if let Some(url) = view.pointer.press(term, *button, *mods, hit, *clicks) {
-                        open = Some(url);
+                    if button == MouseButton::Right {
+                        view.pointer.cancel(term);
+                        st.cancel_drag(window);
                     }
-                    view.menu = (*button == MouseButton::Right).then(|| Menu {
-                        pos: *pos,
-                        link: view.pointer.menu_link().map(str::to_owned),
-                    });
+                    if let Some(url) = view.pointer.press(term, button, mods, hit, clicks)
+                        && openable(&url)
+                    {
+                        cx.defer_in(window, move |deck, _, cx| {
+                            deck.desktop.open_terminal_link(&url);
+                            cx.notify();
+                        });
+                    }
+                    if button == MouseButton::Right {
+                        open_menu = Some(pos);
+                        focused = false;
+                    }
                     st.drag = None;
                 }
-                Ptr::Up { pos, button, mods } => {
-                    if let Some((hit, _)) = st.locate(*pos) {
-                        view.pointer.release(term, *button, *mods, hit);
-                    }
+                Ptr::Up { hit, button, mods } => {
+                    view.pointer.release(term, button, mods, hit);
                     st.drag = None;
                 }
-                Ptr::Move { pos, mods } => {
-                    if let Some((hit, edge)) = st.locate(*pos) {
-                        st.drag = Some((hit, edge));
-                        let over = st.bounds.contains(pos);
-                        view.pointer.motion(term, *mods, hit, edge, over);
-                    }
+                Ptr::Move {
+                    hit,
+                    edge,
+                    over,
+                    mods,
+                } => {
+                    st.drag = st.down.is_some().then_some((hit, edge));
+                    view.pointer.motion(term, mods, hit, edge, over);
                 }
-                Ptr::Wheel { pos, lines, mods } => {
-                    if let Some((hit, _)) = st.locate(*pos) {
-                        view.pointer.wheel(term, *lines, *mods, hit);
-                    }
+                Ptr::Wheel {
+                    hit,
+                    lines,
+                    detents,
+                    mods,
+                } => {
+                    view.pointer.wheel(term, lines, detents, mods, hit);
                 }
             }
         }
-        queue.clear();
         st.pointer = queue;
-        if let Some(url) = open
-            && openable(&url)
-        {
-            cx.open_url(&url);
+        let input_enabled = writable && focused;
+        if !input_enabled {
+            release_keys(term, &mut view.keyboard, &mut st);
+        }
+        st.input_enabled = input_enabled;
+        st.menu_open = open_menu.is_some() || view.menu.is_some();
+        if focused != st.focused {
+            st.focused = focused;
+            st.mods = input::mods_of(&window.modifiers());
+            st.blink_epoch = now;
+            term.set_focused(focused);
         }
 
         // A selection drag resting outside the view keeps scrolling.
@@ -290,17 +392,10 @@ impl TerminalPane {
             st.preedit.clear();
             st.preedit.push_str(term.preedit());
         }
-        match (term.native_banner(), &mut st.banner) {
-            (Some(text), Some(old)) => {
-                if text != old {
-                    old.clear();
-                    old.push_str(text);
-                }
-            }
-            (text, banner) => *banner = text.map(str::to_owned),
-        }
         st.hover = native::Hover::default();
-        if st.mods.ctrl
+        if active
+            && !st.menu_open
+            && st.mods.ctrl
             && let Some(pos) = st.hover_pos
             && let Some((hit, _)) = st.locate(pos)
         {
@@ -329,9 +424,46 @@ impl TerminalPane {
             view.blink_task = None;
         }
 
-        st.menu_open = view.menu.is_some();
-        let has_selection = view.menu.is_some() && term.has_selection();
+        let offset = st.snap.display_offset();
+        let history = st.snap.history_size();
         drop(st);
+
+        if let Some(pos) = open_menu {
+            let popup = Popup::open(
+                pos,
+                Some(view.focus.clone()),
+                window,
+                cx,
+                move |deck, _, w, cx| {
+                    if deck
+                        .terminal
+                        .views
+                        .get(&uid)
+                        .and_then(|v| v.menu.as_ref())
+                        .is_some_and(|m| !m.popup.is_focused(w))
+                    {
+                        deck.terminal.dismiss_menu(uid, w, cx);
+                        cx.notify();
+                    }
+                },
+            );
+            view.menu = Some(Menu {
+                popup,
+                link: view.pointer.menu_link().map(str::to_owned),
+            });
+        }
+        let status = term
+            .native_banner()
+            .map(|s| s.trim_matches(['[', ']']))
+            .or_else(|| {
+                if term.is_stale() || (!term.is_read_only() && !writable) {
+                    Some("Disconnected")
+                } else if term.is_read_only() {
+                    Some("Read-only")
+                } else {
+                    None
+                }
+            });
 
         let mut root = div()
             .id(("terminal", uid))
@@ -341,64 +473,157 @@ impl TerminalPane {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .drag_over::<ExternalPaths>(|style, _, _, _| {
-                style
-                    .border_1()
-                    .border_color(crate::chrome::ink(crate::chrome::BLUE))
+            .when(writable, |d| {
+                d.drag_over::<ExternalPaths>(|s, _, _, _| s.border_1().border_color(rgb(BLUE)))
+                    .on_drop(cx.listener(move |deck, paths: &ExternalPaths, w, cx| {
+                        deck.drop_paths(uid, paths, w, cx);
+                    }))
             })
-            .on_drop(cx.listener(move |deck, paths: &ExternalPaths, w, cx| {
-                deck.drop_paths(uid, paths, w, cx);
-            }))
             .child(GridElement {
                 state: shared,
                 focus: view.focus.clone(),
                 view: entity,
             });
+        if offset != 0 || status.is_some() {
+            root = root.child(indicators(uid, offset, history, status, cx));
+        }
         if let Some(menu) = &view.menu {
-            root = root.child(menu::render(uid, menu, has_selection, cx));
+            root = root.child(menu.render(term.has_selection(), writable, offset != 0, window, cx));
         }
         root.into_any_element()
     }
 
-    fn close_menu(&mut self, uid: u64) {
-        if let Some(view) = self.views.get_mut(&uid) {
-            view.menu = None;
+    fn dismiss_menu(
+        &mut self,
+        uid: u64,
+        window: &mut Window,
+        cx: &mut Context<Deck>,
+    ) -> Option<Menu> {
+        let view = self.views.get_mut(&uid)?;
+        let menu = view.menu.take()?;
+        view.shared.borrow_mut().menu_open = false;
+        menu.popup.restore_focus(window, cx);
+        Some(menu)
+    }
+}
+
+impl Deck {
+    fn shown_terminal(&mut self, uid: u64) -> Option<&mut Terminal> {
+        if self.desktop.split().is_some() {
+            self.desktop.pane_terminal(uid)
+        } else {
+            self.desktop.terminal_mut(uid)
         }
     }
 
-    /// A menu entry was chosen; `term` is the tab's terminal while it is still shown.
-    fn pick(
+    fn pick_terminal_menu(
         &mut self,
-        uid: u64,
-        pick: Pick,
-        term: Option<&mut Terminal>,
+        pick: Option<Pick>,
         window: &mut Window,
-        cx: &mut Context<Deck>,
+        cx: &mut Context<Self>,
     ) {
-        if let Some(view) = self.views.get_mut(&uid) {
-            view.menu = None;
-            window.focus(&view.focus, cx);
-        }
-        if let Some(term) = term {
-            match &pick {
-                Pick::Copy => {
-                    term.copy_selection();
+        let Some(uid) = self.terminal.views.iter().find_map(|(&uid, v)| {
+            v.menu
+                .as_ref()
+                .is_some_and(|m| m.popup.is_focused(window))
+                .then_some(uid)
+        }) else {
+            return;
+        };
+        let Some(menu) = self.terminal.dismiss_menu(uid, window, cx) else {
+            return;
+        };
+        cx.notify();
+        let (Some(pick), Some(term)) = (pick, self.shown_terminal(uid)) else {
+            return;
+        };
+        match pick {
+            Pick::Copy => {
+                term.copy_selection();
+            }
+            Pick::Paste if term.accepts_input() && !term.is_exited() => term.paste_clipboard(),
+            Pick::Paste => {}
+            Pick::SelectAll => term.select_all(),
+            Pick::ReturnToLive => term.return_to_live(),
+            Pick::OpenLink => {
+                if let Some(url) = menu.link.filter(|url| openable(url)) {
+                    self.desktop.open_terminal_link(&url);
                 }
-                // The click lands while the desktop's modal hold may still be up: that hold
-                // ends first, a hold the gateway publishes for an injected command stays.
-                Pick::Paste => {
-                    term.hold_input_until(Instant::now());
-                    term.paste_clipboard();
+            }
+            Pick::CopyLink => {
+                if let Some(url) = menu.link {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url));
+                    self.desktop.terminal_link_copied();
                 }
-                Pick::SelectAll => term.select_all(),
-                Pick::OpenLink(_) | Pick::CopyLink(_) => {}
             }
         }
-        match pick {
-            Pick::OpenLink(url) if openable(&url) => cx.open_url(&url),
-            Pick::CopyLink(url) => cx.write_to_clipboard(ClipboardItem::new_string(url)),
-            _ => {}
-        }
-        cx.notify();
     }
+}
+
+fn indicators(
+    uid: u64,
+    offset: usize,
+    history: usize,
+    status: Option<&str>,
+    cx: &Context<Deck>,
+) -> gpui::Div {
+    let badge = || {
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .shadow_sm()
+            .text_size(gpui::rems(0.76))
+            .text_color(rgb(MUTED))
+    };
+    div()
+        .absolute()
+        .left_2()
+        .right_2()
+        .bottom_2()
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .items_center()
+        .gap_1p5()
+        .children(status.map(|text| {
+            badge()
+                .border_color(rgb(GOLD))
+                .text_color(rgb(GOLD))
+                .child(text.to_owned())
+        }))
+        .when(offset != 0, |d| {
+            d.child(
+                badge()
+                    .py_0()
+                    .pr_0()
+                    .child(format!("{offset} / {history} lines back"))
+                    .child(
+                        button(("terminal-return-live", uid))
+                            .occlude()
+                            .px_1p5()
+                            .py_1()
+                            .rounded_md()
+                            .border_color(rgb(BLUE))
+                            .bg(rgb(SELECT))
+                            .text_color(rgb(INK))
+                            .child("Return to live")
+                            .on_click(cx.listener(move |deck, _, window, cx| {
+                                if let Some(term) = deck.shown_terminal(uid) {
+                                    term.return_to_live();
+                                    if let Some(view) = deck.terminal.views.get(&uid) {
+                                        window.focus(&view.focus, cx);
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+        })
 }

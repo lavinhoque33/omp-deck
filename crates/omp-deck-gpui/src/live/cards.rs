@@ -220,7 +220,11 @@ fn pulse(id: impl Into<ElementId>, el: Div) -> AnyElement {
     .into_any_element()
 }
 
-fn toggler(p: &Pass, id: &str) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+pub(crate) fn spinner(id: impl Into<ElementId>) -> AnyElement {
+    pulse(id, glyph("\u{e296}", 14., tint(BLUE)))
+}
+
+fn toggler(p: &Pass, id: &str) -> impl Fn(&Point<Pixels>, &mut Window, &mut App) + 'static {
     let deck = p.deck.clone();
     let uid = p.uid;
     let id = id.to_owned();
@@ -244,7 +248,7 @@ fn more_lines(p: &Pass, ord: u32, owner: &str, hidden: usize) -> AnyElement {
             "{hidden} more line{} · expand",
             if hidden == 1 { "" } else { "s" }
         ))
-        .on_click(toggler(p, owner))
+        .on_navigate(toggler(p, owner))
         .into_any_element()
 }
 
@@ -275,16 +279,15 @@ fn counts(phases: &[Value]) -> (usize, usize) {
 // ---- rows ----------------------------------------------------------------------------------------
 
 impl Conversation {
-    pub(super) fn row(&self, n: &SNode, i: usize, deck: &Entity<Deck>, cx: &App) -> AnyElement {
-        let owner = deck.read(cx);
-        let p = Pass {
-            deck,
-            cx,
-            uid: owner
-                .desktop
-                .active()
-                .filter(|_| std::ptr::eq(self, &owner.live)),
-        };
+    pub(super) fn row(
+        &self,
+        n: &SNode,
+        i: usize,
+        uid: Option<u64>,
+        deck: &Entity<Deck>,
+        cx: &App,
+    ) -> AnyElement {
+        let p = Pass { deck, cx, uid };
         // The first answer of a turn carries the byline; later segments after tools do not.
         let first_answer = || {
             self.rows[..i]
@@ -581,215 +584,257 @@ impl Conversation {
         if blank(&self.snap, n) {
             return None;
         }
-        let body = match n.kind.as_str() {
-            "tool" => Some(self.tool(n, p, f)),
-            "agent" => Some(self.agent(n, p, f)),
-            "checklist" => self.checklist(n, p),
-            "diff" | "json" => Some(self.text_block(n, p, f)),
-            "item" if n.get("label").is_some() && n.click().is_none() => {
-                Some(self.text_block(n, p, f))
-            }
-            "col" if n.role() == "omp.job.tile" => {
-                let deck = p.deck.read(p.cx);
-                let meta = p
-                    .uid
-                    .and(deck.active)
-                    .and_then(|i| deck.tabs[i].path.as_deref())
-                    .and_then(|path| deck.desktop.chat_agent(path, &self.snap, n));
-                let mut tile = column()
-                    .id(("job-tile", n.ord as usize))
-                    .w_full()
-                    .gap_1()
-                    .p_2()
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .rounded_md()
-                    .bg(rgb(PANEL))
-                    .when_some(n.str("title"), |d, title| {
-                        d.tooltip(crate::inventory::tip(title))
-                    });
-                if n.click().is_some() {
-                    let target = p.deck.clone();
-                    let uid = p.uid;
-                    let id = n.id.clone();
-                    let stamp = n.gen_;
-                    tile = tile
-                        .cursor_pointer()
-                        .hover(|s| lift(s).bg(rgb(SELECT)))
-                        .on_click(move |_, _, cx| {
-                            target.update(cx, |d, cx| d.chat_click(uid, &id, stamp, cx))
-                        });
-                }
-                for child in self.snap.kids(n) {
-                    if let Some(content) = self.node(child, p, f) {
-                        tile = tile.child(content);
-                        if child.role() == "omp.job.tile.head"
-                            && let Some(meta) = meta
-                        {
-                            tile = tile.child(
-                                row()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .when_some(meta.agent.as_deref(), |r, s| {
-                                        r.child(pill(s.to_owned(), VIOLET))
-                                    })
-                                    .when_some(meta.model.as_deref(), |r, s| {
-                                        r.child(label(s.to_owned()).truncate())
-                                    })
-                                    .when_some(meta.thinking.as_deref(), |r, s| {
-                                        r.child(pill(s.to_owned(), BLUE))
-                                    }),
-                            );
-                        }
-                    }
-                }
-                Some(tile.into_any_element())
-            }
-            "row" if n.role_under("omp.notice") => {
-                let tone = n.role().strip_prefix("omp.notice.").or(n.tone());
-                let color = tint(tone_token(tone));
-                let icon = self.snap.kids(n).find(|c| c.kind == "icon");
-                let code = match tone {
-                    Some("success") => "\u{e076}",
-                    _ => desktop::chat_glyph(icon.and_then(|c| c.str("name")).unwrap_or("info")),
-                };
-                let lines = self
-                    .snap
-                    .kids(n)
-                    .filter(|c| c.kind != "icon")
-                    .filter_map(|c| self.node(c, p, f));
-                Some(
+        let body = if let Some((caption, tone)) = side::note_kind(n) {
+            Some(self.side_card(n, p, f, caption, tone))
+        } else if matches!(n.role(), "omp.btw.question" | "omp.btw.followup") && n.kind == "md" {
+            Some(
+                row()
+                    .items_start()
+                    .child(pill("Q", VIOLET))
+                    .child(div().flex_1().min_w_0().child(self.text_block(n, p, f)))
+                    .into_any_element(),
+            )
+        } else {
+            match n.kind.as_str() {
+                "spinner" => Some(
                     row()
-                        .items_start()
-                        .gap_2()
-                        .py_1()
-                        .child(div().mt(px(3.)).flex_none().child(glyph(code, 14., color)))
-                        .child(column().flex_1().gap_1().children(lines))
+                        .child(spinner(("live-spinner", n.ord as usize)))
+                        .when_some(n.str("label").or_else(|| n.str("title")), |r, text| {
+                            r.child(label(text.to_owned()))
+                        })
                         .into_any_element(),
-                )
-            }
-            "meter" => {
-                let v = n.num("value")?.clamp(0., 1.) as f32;
-                let label = n
-                    .str("label")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{:.0}%", v * 100.));
-                Some(
-                    row()
-                        .id(("meter", n.ord as usize))
+                ),
+                "tool" => Some(self.tool(n, p, f)),
+                "agent" => Some(self.agent(n, p, f)),
+                "editor" | "input" => p.uid.map(|uid| {
+                    p.deck
+                        .read(p.cx)
+                        .remote_editor_for(self, uid, &self.snap, n, p.deck.downgrade())
+                        .into_any_element()
+                }),
+                "list"
+                    if n.role() == "omp.ask.options"
+                        && self.snap.kids(n).all(|c| c.kind == "item") =>
+                {
+                    Some(
+                        p.deck
+                            .read(p.cx)
+                            .remote_list_for(self, p.uid, &self.snap, n, p.deck.downgrade())
+                            .into_any_element(),
+                    )
+                }
+                "checklist" => self.checklist(n, p),
+                "diff" | "json" => Some(self.text_block(n, p, f)),
+                "item" if n.get("label").is_some() && n.click().is_none() => {
+                    Some(self.text_block(n, p, f))
+                }
+                "col" if n.role() == "omp.job.tile" => {
+                    let deck = p.deck.read(p.cx);
+                    let meta = p
+                        .uid
+                        .and_then(|uid| {
+                            deck.tabs.iter().find(|tab| tab.uid == uid)?.path.as_deref()
+                        })
+                        .and_then(|path| deck.desktop.chat_agent(path, &self.snap, n));
+                    let mut tile = column()
+                        .id(("job-tile", n.ord as usize))
+                        .w_full()
                         .gap_1()
-                        .child(progress_ring(v, tint(BLUE)))
-                        .child(div().text_size(px(11.5)).child(label))
+                        .p_2()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .rounded_md()
+                        .bg(rgb(PANEL))
                         .when_some(n.str("title"), |d, title| {
                             d.tooltip(crate::inventory::tip(title))
-                        })
-                        .into_any_element(),
-                )
-            }
-            "chart" if n.str("kind") == Some("bars") => {
-                let low = n.num("min").unwrap_or_default();
-                let range = (n.num("max").unwrap_or(1.) - low).max(f64::EPSILON);
-                let bars = n.arr("series").iter().filter_map(|s| {
-                    let height = ((s.get("value")?.as_f64()? - low) / range).clamp(0., 1.);
+                        });
+                    if n.click().is_some() {
+                        let target = p.deck.clone();
+                        let uid = p.uid;
+                        let id = n.id.clone();
+                        let stamp = n.gen_;
+                        tile = tile
+                            .cursor_pointer()
+                            .hover(|s| lift(s).bg(rgb(SELECT)))
+                            .on_click(move |_, _, cx| {
+                                target.update(cx, |d, cx| d.chat_click(uid, &id, stamp, cx))
+                            });
+                    }
+                    for child in self.snap.kids(n) {
+                        if let Some(content) = self.node(child, p, f) {
+                            tile = tile.child(content);
+                            if child.role() == "omp.job.tile.head"
+                                && let Some(meta) = meta
+                            {
+                                tile = tile.child(
+                                    row()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .when_some(meta.agent.as_deref(), |r, s| {
+                                            r.child(pill(s.to_owned(), VIOLET))
+                                        })
+                                        .when_some(meta.model.as_deref(), |r, s| {
+                                            r.child(label(s.to_owned()).truncate())
+                                        })
+                                        .when_some(meta.thinking.as_deref(), |r, s| {
+                                            r.child(pill(s.to_owned(), BLUE))
+                                        }),
+                                );
+                            }
+                        }
+                    }
+                    Some(tile.into_any_element())
+                }
+                "row" if n.role_under("omp.notice") => {
+                    let tone = n.role().strip_prefix("omp.notice.").or(n.tone());
+                    let color = tint(tone_token(tone));
+                    let icon = self.snap.kids(n).find(|c| c.kind == "icon");
+                    let code = match tone {
+                        Some("success") => "\u{e076}",
+                        _ => {
+                            desktop::chat_glyph(icon.and_then(|c| c.str("name")).unwrap_or("info"))
+                        }
+                    };
+                    let lines = self
+                        .snap
+                        .kids(n)
+                        .filter(|c| c.kind != "icon")
+                        .filter_map(|c| self.node(c, p, f));
+                    Some(
+                        row()
+                            .items_start()
+                            .gap_2()
+                            .py_1()
+                            .child(div().mt(px(3.)).flex_none().child(glyph(code, 14., color)))
+                            .child(column().flex_1().gap_1().children(lines))
+                            .into_any_element(),
+                    )
+                }
+                "meter" => {
+                    let v = n.num("value")?.clamp(0., 1.) as f32;
+                    let label = n
+                        .str("label")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{:.0}%", v * 100.));
+                    Some(
+                        row()
+                            .id(("meter", n.ord as usize))
+                            .gap_1()
+                            .child(progress_ring(v, tint(BLUE)))
+                            .child(div().text_size(px(11.5)).child(label))
+                            .when_some(n.str("title"), |d, title| {
+                                d.tooltip(crate::inventory::tip(title))
+                            })
+                            .into_any_element(),
+                    )
+                }
+                "chart" if n.str("kind") == Some("bars") => {
+                    let low = n.num("min").unwrap_or_default();
+                    let range = (n.num("max").unwrap_or(1.) - low).max(f64::EPSILON);
+                    let bars = n.arr("series").iter().filter_map(|s| {
+                        let height = ((s.get("value")?.as_f64()? - low) / range).clamp(0., 1.);
+                        Some(
+                            div()
+                                .flex_1()
+                                .h(px(2. + 20. * height as f32))
+                                .bg(tint(BLUE)),
+                        )
+                    });
+                    Some(
+                        row()
+                            .id(("chart", n.ord as usize))
+                            .items_end()
+                            .gap(px(2.))
+                            .h(px(22.))
+                            .w_full()
+                            .children(bars)
+                            .when_some(n.str("summary"), |d, text| {
+                                d.tooltip(crate::inventory::tip(text))
+                            })
+                            .into_any_element(),
+                    )
+                }
+                "section" => self.section(n, p, f),
+                "card" => self.panel(n, p, f),
+                "badge" => {
+                    Some(pill(desktop::node_plain(n), tone_token(n.tone())).into_any_element())
+                }
+                "icon" => Some(self.icon_button(n, p)),
+                "elapsed" => {
+                    if f.tool {
+                        return None;
+                    }
+                    let ms = n.num("age")?;
+                    let live = if n.num("stopped").is_some() || n.flag("stopped") {
+                        ms
+                    } else {
+                        ms + n.changed.elapsed().as_secs_f64() * 1000.0
+                    };
                     Some(
                         div()
-                            .flex_1()
-                            .h(px(2. + 20. * height as f32))
-                            .bg(tint(BLUE)),
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(fmt_ms(live))
+                            .into_any_element(),
                     )
-                });
-                Some(
-                    row()
-                        .id(("chart", n.ord as usize))
-                        .items_end()
-                        .gap(px(2.))
-                        .h(px(22.))
-                        .w_full()
-                        .children(bars)
-                        .when_some(n.str("summary"), |d, text| {
-                            d.tooltip(crate::inventory::tip(text))
-                        })
-                        .into_any_element(),
-                )
-            }
-            "section" => self.section(n, p, f),
-            "card" => self.panel(n, p, f),
-            "badge" => Some(pill(desktop::node_plain(n), tone_token(n.tone())).into_any_element()),
-            "icon" => Some(self.icon_button(n, p)),
-            "elapsed" => {
-                if f.tool {
-                    return None;
                 }
-                let ms = n.num("age")?;
-                let live = if n.num("stopped").is_some() || n.flag("stopped") {
-                    ms
-                } else {
-                    ms + n.changed.elapsed().as_secs_f64() * 1000.0
-                };
-                Some(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(MUTED))
-                        .child(fmt_ms(live))
-                        .into_any_element(),
-                )
-            }
-            "rule" => {
-                let label = n.get("label").map(prop_value).filter(|s| !s.is_empty());
-                let line = || div().flex_1().h(px(1.)).bg(rgb(LINE));
-                Some(
-                    row()
-                        .w_full()
-                        .gap_2()
-                        .child(line())
-                        .when_some(label, |r, l| {
-                            r.child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(l))
-                                .child(line())
-                        })
-                        .into_any_element(),
-                )
-            }
-            "progress" => {
-                let label = n.get("label").map(prop_value).filter(|s| !s.is_empty());
-                Some(
-                    row()
-                        .gap_2()
-                        .child(bar(n.num("value").unwrap_or(0.) as f32, 140., BLUE))
-                        .when_some(label, |r, l| {
-                            r.child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(l))
-                        })
-                        .into_any_element(),
-                )
-            }
-            "kv" => {
-                let items = n.arr("items");
-                if items.is_empty() {
-                    return None;
+                "rule" => {
+                    let label = n.get("label").map(prop_value).filter(|s| !s.is_empty());
+                    let line = || div().flex_1().h(px(1.)).bg(rgb(LINE));
+                    Some(
+                        row()
+                            .w_full()
+                            .gap_2()
+                            .child(line())
+                            .when_some(label, |r, l| {
+                                r.child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(l))
+                                    .child(line())
+                            })
+                            .into_any_element(),
+                    )
                 }
-                Some(
-                    column()
-                        .gap(px(2.))
-                        .children(items.iter().map(|it| {
-                            let k = it.get("k").map(prop_value).unwrap_or_default();
-                            let v = it.get("v").map(prop_value).unwrap_or_default();
-                            row()
-                                .items_start()
-                                .gap(px(10.))
-                                .text_size(px(12.5))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .min_w(px(70.))
-                                        .text_color(rgb(MUTED))
-                                        .child(k),
-                                )
-                                .child(div().min_w_0().flex_1().child(v))
-                        }))
-                        .into_any_element(),
-                )
+                "progress" => {
+                    let label = n.get("label").map(prop_value).filter(|s| !s.is_empty());
+                    Some(
+                        row()
+                            .gap_2()
+                            .child(bar(n.num("value").unwrap_or(0.) as f32, 140., BLUE))
+                            .when_some(label, |r, l| {
+                                r.child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(l))
+                            })
+                            .into_any_element(),
+                    )
+                }
+                "kv" => {
+                    let items = n.arr("items");
+                    if items.is_empty() {
+                        return None;
+                    }
+                    Some(
+                        column()
+                            .gap(px(2.))
+                            .children(items.iter().map(|it| {
+                                let k = it.get("k").map(prop_value).unwrap_or_default();
+                                let v = it.get("v").map(prop_value).unwrap_or_default();
+                                row()
+                                    .items_start()
+                                    .gap(px(10.))
+                                    .text_size(px(12.5))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .min_w(px(70.))
+                                            .text_color(rgb(MUTED))
+                                            .child(k),
+                                    )
+                                    .child(div().min_w_0().flex_1().child(v))
+                            }))
+                            .into_any_element(),
+                    )
+                }
+                "shell" => self.command_block(n, p),
+                _ => self.generic(n, p, f),
             }
-            "shell" => self.command_block(n, p),
-            _ => self.generic(n, p, f),
         }?;
         if let Some(uid) = p.uid
             && !matches!(n.kind.as_str(), "tool" | "agent" | "section")
@@ -849,7 +894,11 @@ impl Conversation {
 
     fn generic(&self, n: &SNode, p: &Pass, f: Flow) -> Option<AnyElement> {
         let mut parts: Vec<AnyElement> = Vec::new();
-        if let Some(action) = n.click().filter(|_| n.kind != "image") {
+        let question = matches!(
+            n.role(),
+            "omp.ask.fold" | "omp.ask.well" | "omp.ask.well.multi"
+        ) && n.click().is_some();
+        if let Some(action) = n.click().filter(|_| n.kind != "image" && !question) {
             let id = n.id.clone();
             let name = n
                 .str("label")
@@ -865,8 +914,14 @@ impl Conversation {
             let b = button(("chat-action", n.ord as usize))
                 .when(toggle, |b| b.child(chevron(!collapsed, rgb(MUTED))))
                 .child(name.to_owned())
-                .on_click(move |_, _, cx| {
-                    target.update(cx, |d, cx| d.chat_click(uid, &id, stamp, cx));
+                .on_click(move |e, w, cx| {
+                    cx.stop_propagation();
+                    target.update(cx, |d, cx| {
+                        if uid == d.desktop.active() {
+                            d.return_to_omp(e, w, cx);
+                            d.chat_click(uid, &id, stamp, cx);
+                        }
+                    });
                 })
                 .into_any_element();
             if n.kind == "button" || collapsed {
@@ -915,6 +970,32 @@ impl Conversation {
                 parts.push(e);
             }
         }
+        if question {
+            let (uid, id, stamp) = (p.uid, n.id.clone(), n.gen_);
+            let deck = p.deck.clone();
+            return Some(
+                column()
+                    .id(("ask-question", n.ord as usize))
+                    .w_full()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .cursor_pointer()
+                    .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)))
+                    .children(parts)
+                    .on_click(move |e, w, cx| {
+                        deck.update(cx, |d, cx| {
+                            if d.desktop.active() == uid && !d.was_modal && !d.questions.open {
+                                d.return_to_omp(e, w, cx);
+                                d.chat_click(uid, &id, stamp, cx);
+                            }
+                        });
+                    })
+                    .into_any_element(),
+            );
+        }
         match parts.len() {
             0 => None,
             1 if n.kind != "row" => parts.pop(),
@@ -954,8 +1035,11 @@ impl Conversation {
             Some("muted" | "dim") => line = line.text_color(rgb(MUTED)).text_size(px(12.)),
             _ => {}
         }
+        if n.kind == "md" {
+            return self.semantic_markdown(n, line, p).into_any_element();
+        }
         if !mono {
-            return self.selectable(n, line, p.deck, p.cx).0.into_any_element();
+            return self.selectable(n, line, p).0.into_any_element();
         }
         let scroll = n.get("wrap") == Some(&Value::Bool(false));
         let line = if scroll {
@@ -976,7 +1060,7 @@ impl Conversation {
             }
             (line.unwrap_or_else(div), hidden)
         } else {
-            self.selectable(n, line, p.deck, p.cx)
+            self.selectable(n, line, p)
         };
         let body = div().px_3().py(px(7.));
         let body = if scroll {
@@ -1019,7 +1103,7 @@ impl Conversation {
         } else {
             13. + digits as f32 * 8.
         });
-        let (line, layout) = self.select_shown(n, line.pl(gutter), shown, p.deck);
+        let (line, layout) = self.select_shown(n, line.pl(gutter), shown, p);
         let art = canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
@@ -1191,7 +1275,7 @@ impl Conversation {
                 .id(("fold", n.ord as usize))
                 .py(px(2.))
                 .when(can_fold, |d| d.cursor_pointer())
-                .on_click(toggler(p, &n.id))
+                .on_navigate(toggler(p, &n.id))
                 .child(head)
                 .into_any_element();
         }
@@ -1357,7 +1441,7 @@ impl Conversation {
             .pl(px(14.))
             .pr_3()
             .when(can_fold, |h| {
-                h.on_click(toggler(p, &n.id))
+                h.on_navigate(toggler(p, &n.id))
                     .cursor_pointer()
                     .hover(|s| s.bg(wash(accent, 0.07)))
             })
@@ -1716,7 +1800,7 @@ impl Conversation {
             .pl(px(14.))
             .pr_3()
             .when(can_fold, |h| {
-                h.on_click(toggler(p, &n.id))
+                h.on_navigate(toggler(p, &n.id))
                     .cursor_pointer()
                     .hover(|s| s.bg(wash(accent, 0.07)))
             })

@@ -114,9 +114,17 @@ impl Conversation {
         let mut node = n;
         loop {
             if node.hidden()
+                || self.replaced_ask.borrow().as_deref() == Some(node.id.as_str())
                 || matches!(
                     node.kind.as_str(),
-                    "button" | "spacer" | "icon" | "shell" | "badge" | "elapsed"
+                    "button"
+                        | "spacer"
+                        | "icon"
+                        | "shell"
+                        | "badge"
+                        | "elapsed"
+                        | "editor"
+                        | "input"
                 )
                 || node.role() == "omp.run.foot"
                 || node.role() == "omp.turn.usage"
@@ -231,42 +239,28 @@ impl Conversation {
     }
     /// The text of `n` as a line that selects, copies and opens its links, and the number of
     /// lines a folded preview left out.
-    pub(super) fn selectable(
-        &self,
-        n: &SNode,
-        line: Div,
-        deck: &Entity<Deck>,
-        cx: &App,
-    ) -> (Div, usize) {
-        let shown = self.shown(n, Some((deck, cx)));
+    pub(super) fn selectable(&self, n: &SNode, line: Div, p: &cards::Pass) -> (Div, usize) {
+        let shown = self.shown(n, Some((p.deck, p.cx)));
         let hidden = shown.hidden;
-        (self.select_shown(n, line, shown, deck).0, hidden)
+        (self.select_shown(n, line, shown, p).0, hidden)
     }
 
-    /// Keeps the same text layout for hit testing, selection and line decoration.
-    pub(super) fn select_shown(
+    fn decorate(
         &self,
         n: &SNode,
-        line: Div,
-        shown: Shown,
-        deck: &Entity<Deck>,
-    ) -> (Div, TextLayout) {
-        let Shown {
-            text,
-            mut spans,
-            links,
-            ..
-        } = shown;
+        text: &str,
+        mut spans: text::Highlights,
+    ) -> (text::Highlights, Option<(u64, explorer::Place)>) {
         let finder = self.finder.borrow();
         let part = finder.painting().then(|| self.place_of(n, 0)).flatten();
         if let Some(at) = part {
-            let clipped = self.clamp_of(n).is_some().then_some(text.as_str());
+            let clipped = self.clamp_of(n).is_some().then_some(text);
             spans = combine_highlights(spans, finder.highlights(at, text.len(), clipped)).collect();
         }
         if let Some(r) = self
             .selection
             .as_ref()
-            .and_then(|s| s.range(&self.snap, n, &text))
+            .and_then(|s| s.range(&self.snap, n, text))
         {
             spans = combine_highlights(
                 spans,
@@ -280,6 +274,63 @@ impl Conversation {
             )
             .collect();
         }
+        (spans, part.and_then(|at| finder.pending(at)))
+    }
+
+    pub(super) fn semantic_markdown(&self, n: &SNode, line: Div, p: &cards::Pass) -> Div {
+        let mut markdown = rich_markdown::Markdown::new(n.text());
+        let (spans, pending) = self.decorate(n, &markdown.text, markdown.spans);
+        markdown.spans = spans;
+        line.child(markdown.render(n.ord, |line, text, spans, links, range| {
+            let pending =
+                pending
+                    .filter(|(_, at)| range.contains(&at.start))
+                    .map(|(stamp, mut at)| {
+                        at.start -= range.start;
+                        (stamp, at)
+                    });
+            self.select_fragment(
+                n,
+                line,
+                Shown {
+                    text,
+                    spans,
+                    links,
+                    hidden: 0,
+                },
+                range.start,
+                pending,
+                p,
+            )
+            .0
+        }))
+    }
+
+    /// Keeps the same text layout for hit testing, selection and line decoration.
+    pub(super) fn select_shown(
+        &self,
+        n: &SNode,
+        line: Div,
+        mut shown: Shown,
+        p: &cards::Pass,
+    ) -> (Div, TextLayout) {
+        let (spans, pending) = self.decorate(n, &shown.text, shown.spans);
+        shown.spans = spans;
+        self.select_fragment(n, line, shown, 0, pending, p)
+    }
+
+    fn select_fragment(
+        &self,
+        n: &SNode,
+        line: Div,
+        shown: Shown,
+        offset: usize,
+        pending: Option<(u64, explorer::Place)>,
+        p: &cards::Pass,
+    ) -> (Div, TextLayout) {
+        let Shown {
+            text, spans, links, ..
+        } = shown;
         let len = text.len();
         let styled = StyledText::new(text).with_highlights(spans);
         let layout = styled.layout().clone();
@@ -290,6 +341,10 @@ impl Conversation {
             self.layouts.borrow_mut().push(layout.clone());
             self.layout_bytes.set(bytes);
         }
+        let Some(uid) = p.uid else {
+            return (line.child(styled), layout);
+        };
+        let deck = p.deck;
         let first_hit = layout.clone();
         let hit = layout.clone();
         let click = layout.clone();
@@ -302,12 +357,16 @@ impl Conversation {
             .cursor(CursorStyle::IBeam)
             .child(styled)
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                first.read(cx).workspace_focus.clone().focus(window, cx);
-                window.prevent_default();
                 let pos = first_hit
                     .index_for_position(ev.position)
-                    .unwrap_or_else(|i| i);
+                    .unwrap_or_else(|i| i)
+                    + offset;
                 first.update(cx, |d, cx| {
+                    if d.desktop.active() != Some(uid) || d.was_modal || d.questions.open {
+                        return;
+                    }
+                    d.workspace_focus.focus(window, cx);
+                    window.prevent_default();
                     d.live.dragging = true;
                     let mark = |index| Mark {
                         node: start.clone(),
@@ -318,7 +377,7 @@ impl Conversation {
                     {
                         s.1 = mark(pos);
                     } else if ev.click_count >= 2 {
-                        d.live.selection = Some(Selection(mark(0), mark(len)));
+                        d.live.selection = Some(Selection(mark(offset), mark(offset + len)));
                     } else {
                         d.live.selection = Some(Selection(mark(pos), mark(pos)));
                     }
@@ -329,9 +388,10 @@ impl Conversation {
                 if ev.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
-                let index = hit.index_for_position(ev.position).unwrap_or_else(|i| i);
+                let index = hit.index_for_position(ev.position).unwrap_or_else(|i| i) + offset;
                 last.update(cx, |d, cx| {
-                    if d.live.dragging
+                    if d.desktop.active() == Some(uid)
+                        && d.live.dragging
                         && let Some(s) = &mut d.live.selection
                         && (s.1.index != index || s.1.node != end)
                     {
@@ -347,6 +407,7 @@ impl Conversation {
             line
         } else {
             // A press that selected nothing is a click: open the link under it.
+            let node = n.id.clone();
             line.on_mouse_up(MouseButton::Left, move |ev, _, cx| {
                 let Ok(pos) = click.index_for_position(ev.position) else {
                     return;
@@ -354,28 +415,21 @@ impl Conversation {
                 let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&pos)) else {
                     return;
                 };
-                if !(url.starts_with("https://")
-                    || url.starts_with("http://")
-                    || url.starts_with("mailto:"))
-                {
+                if !rich_markdown::web_link(url) {
                     return;
                 }
-                let plain = open
-                    .read(cx)
-                    .live
-                    .selection
-                    .as_ref()
-                    .is_none_or(|s| s.0.index == s.1.index);
+                let d = open.read(cx);
+                let plain = d.desktop.active() == Some(uid)
+                    && !d.was_modal
+                    && d.live.selection.as_ref().is_some_and(|s| {
+                        s.0.node == node && s.1.node == node && s.0.index == s.1.index
+                    });
                 if plain {
                     cx.open_url(url);
                 }
             })
         };
-        let line = if let Some(at) = part {
-            self.match_position(line, &finder, at, layout.clone(), deck)
-        } else {
-            line
-        };
+        let line = explorer::reveal_layout(line, None, pending, layout.clone(), deck.downgrade());
         (line, layout)
     }
 }

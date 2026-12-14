@@ -17,13 +17,14 @@ use tips::{StatusTip, dock_tip};
 fn dock_glyph(glyph: &'static str, color: u32) -> Div {
     icon(glyph)
         .flex_shrink_0()
-        .text_size(px(14.))
+        .text_size(rems(1.))
         .text_color(rgb(color))
 }
 
 fn dock_chip(id: impl Into<ElementId>, glyph: &'static str, color: u32) -> Stateful<Div> {
     button(id)
-        .h(px(26.))
+        .h(rems(1.86))
+        .flex_shrink_0()
         .min_w_0()
         .max_w_full()
         .px(px(6.))
@@ -40,7 +41,8 @@ fn dock_chip(id: impl Into<ElementId>, glyph: &'static str, color: u32) -> State
 fn readout(id: &'static str) -> Stateful<Div> {
     row()
         .id(id)
-        .h(px(26.))
+        .h(rems(1.86))
+        .flex_shrink_0()
         .min_w_0()
         .max_w_full()
         .px(px(6.))
@@ -339,7 +341,7 @@ fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Statefu
             BoxShadow::new(px(0.), px(1.), rgb(INK).alpha(0.09).into()).inset(),
             BoxShadow::new(px(0.), px(2.), gpui::black().alpha(0.22)).blur_radius(px(3.)),
         ])
-        .text_size(px(12.))
+        .text_size(rems(12. / 14.))
         .text_color(rgb(INK))
         .child(dock_glyph(action.glyph, tone))
         .w(px(105.))
@@ -347,7 +349,11 @@ fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Statefu
         .px_2()
         .child(div().min_w_0().flex_1().truncate().child(action.title))
         .when(matches!(action.pick, DockPick::Menu(_)), |b| {
-            b.child(icon("\u{e06d}").text_size(px(11.)).text_color(rgb(MUTED)))
+            b.child(
+                icon("\u{e06d}")
+                    .text_size(rems(11. / 14.))
+                    .text_color(rgb(MUTED)),
+            )
         })
         .when(disabled.is_some(), |b| b.cursor_not_allowed().opacity(0.48))
         .when(disabled.is_none(), |b| {
@@ -652,7 +658,7 @@ impl DockActions {
                 .p_1()
                 .gap(px(1.))
                 .shadow_lg()
-                .text_size(px(12.))
+                .text_size(rems(12. / 14.))
                 .on_key_down(move |event, window, cx| {
                     if event.keystroke.key == "escape" {
                         escape.update(cx, |popup, cx| popup.close(window, cx));
@@ -676,7 +682,7 @@ impl DockActions {
                 let disabled = action.disabled(&context);
                 let item = dock_action_tip(
                     button(("dock-menu-action", i))
-                        .h(px(26.))
+                        .h(rems(1.86))
                         .py_0()
                         .gap_1()
                         .child(dock_glyph(action.glyph, BLUE))
@@ -735,7 +741,7 @@ impl DockActions {
             .flex_shrink_0()
             .bg(rgb(PANEL))
             .border_color(rgb(LINE))
-            .child(dock_glyph("\u{e1b4}", BLUE).text_size(px(18.)))
+            .child(dock_glyph("\u{e1b4}", BLUE).text_size(rems(18. / 14.)))
             .when(!open, |b| {
                 b.tooltip(crate::inventory::tip("Session actions"))
             });
@@ -877,7 +883,9 @@ impl DockActions {
                 .when(nested, |r| r.bg(rgb(SELECT)))
                 .when(selected == i && pinned, |r| r.border_color(rgb(BLUE)))
                 .when(disabled.is_none(), |r| r.hover(|s| lift(s).bg(rgb(SELECT))))
-                .child(dock_glyph(glyph, if nested { INK } else { tone }).text_size(px(16.)))
+                .child(
+                    dock_glyph(glyph, if nested { INK } else { tone }).text_size(rems(16. / 14.)),
+                )
                 .when_some(menu, |r, group| {
                     r.child(
                         div()
@@ -996,10 +1004,10 @@ impl RenderOnce for DockActions {
 
 fn picker_option(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
     button(id)
-        .h(px(26.))
+        .h(rems(1.86))
         .gap(px(5.))
         .flex_shrink_0()
-        .text_size(px(12.))
+        .text_size(rems(12. / 14.))
         .border_color(rgb(LINE))
         .bg(rgb(0x0b1523))
         .when(selected, |b| {
@@ -1055,6 +1063,13 @@ impl Deck {
                 cx.notify();
             }
             cx.stop_propagation();
+            return;
+        }
+        if self.desktop.login_open() {
+            if k.key == "escape" {
+                self.close_provider_login(window, cx);
+                cx.stop_propagation();
+            }
             return;
         }
         if self.questions.open {
@@ -1166,7 +1181,12 @@ impl Deck {
             self.inventory_key(ev, window, cx);
             return;
         }
-        if self.desktop.changes().is_some() {
+        if self.desktop.changes().is_some()
+            && self.picker.is_none()
+            && !self.desktop.detail_open()
+            && (self.review.owns_keys(window, cx)
+                || k.modifiers.control && k.modifiers.shift && k.key == "g")
+        {
             self.review_key(k, window, cx);
             return;
         }
@@ -1178,8 +1198,9 @@ impl Deck {
             return;
         }
         if self.desktop.detail_open() {
-            self.detail_key(k, cx);
-            cx.stop_propagation();
+            if self.detail_key(k, window, cx) {
+                cx.stop_propagation();
+            }
             return;
         }
         if self.live.zoom.is_some() {
@@ -1208,7 +1229,12 @@ impl Deck {
         }
         if k.modifiers.control
             && k.key == "c"
-            && !self.live.interactive()
+            && !self.raw_fallback
+            && self
+                .live
+                .remote_focus
+                .as_ref()
+                .is_none_or(|f| !f.is_focused(window))
             && self.active.is_some_and(|i| {
                 !self.tabs[i].terminal
                     && self
@@ -1269,7 +1295,11 @@ impl Deck {
             (true, true, false, "b") => self.command(Tree, cx),
             (true, true, false, "a") => self.command(Agents, cx),
             (true, true, false, "s") => self.command(Sessions, cx),
-            (false, false, true, "p") => self.command(Models, cx),
+            (false, false, true, "p")
+                if !self.raw_fallback && !self.active.is_some_and(|i| self.tabs[i].terminal) =>
+            {
+                self.command(Models, cx)
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -1324,7 +1354,8 @@ impl Deck {
         let mut details = row()
             .min_w(px(112.))
             .flex_1()
-            .flex_wrap()
+            .id("metrics-scroll")
+            .overflow_x_scroll()
             .gap(px(5.))
             .child(dock_tip(
                 dock_chip(
@@ -1377,6 +1408,15 @@ impl Deck {
                     )
                 },
             ));
+        if let Some((label, url)) = git.and_then(|g| g.pr.as_ref()) {
+            let url = url.clone();
+            details = details.child(
+                dock_chip("pull-request", "\u{e0e4}", TEAL)
+                    .child(label.clone())
+                    .tooltip(crate::inventory::tip(&url))
+                    .on_click(cx.listener(move |d, _, _, _| d.desktop.open_terminal_link(&url))),
+            );
+        }
         if self.active.is_some_and(|i| self.tabs[i].terminal) && !b.model_name.is_empty() {
             details = details.child(
                 dock_chip("terminal-model", "\u{e0a9}", BLUE)
@@ -1467,10 +1507,9 @@ impl Deck {
                 |_| String::new(),
             ));
         }
-        details = details
-            .children(metric("cost", "Cost", "\u{e097}", GOLD, &b.cost))
-            .child(quota);
+        details = details.children(metric("cost", "Cost", "\u{e097}", GOLD, &b.cost));
         let tools = row()
+            .child(quota)
             .flex_shrink_0()
             .gap(px(5.))
             .children(metric(
@@ -1510,7 +1549,7 @@ impl Deck {
                     .flex_wrap()
                     .justify_between()
                     .gap(px(5.))
-                    .text_size(px(12.))
+                    .text_size(rems(12. / 14.))
                     .text_color(rgb(INK))
                     .child(details)
                     .child(tools),
@@ -1677,7 +1716,7 @@ impl Deck {
                     .child(
                         column()
                             .flex_1()
-                            .child(heading("Model Explorer").text_size(px(16.)))
+                            .child(heading("Model Explorer").text_size(rems(16. / 14.)))
                             .child(label(if tasks {
                                 self.desktop.task_model_blocked().map(str::to_owned).unwrap_or_else(|| {
                                     self.desktop.effective_task_model().map_or_else(
@@ -1864,11 +1903,11 @@ impl Deck {
             .child(
                 column()
                     .flex_1()
-                    .child(heading(name).text_size(px(13.)).text_color(rgb(if enabled {
-                        INK
-                    } else {
-                        MUTED
-                    })))
+                    .child(
+                        heading(name)
+                            .text_size(rems(13. / 14.))
+                            .text_color(rgb(if enabled { INK } else { MUTED })),
+                    )
                     .child(label(detail).truncate()),
             )
             .when_some(capacity, |d, w| {
@@ -1908,7 +1947,11 @@ impl Deck {
                 .border_color(rgb(LINE))
                 .bg(rgb(if on { SELECT } else { PANEL }))
                 .text_color(rgb(if on { GOLD } else { MUTED }))
-                .child(div().text_size(px(17.)).child(if on { "★" } else { "☆" }))
+                .child(
+                    div()
+                        .text_size(rems(17. / 14.))
+                        .child(if on { "★" } else { "☆" }),
+                )
                 .hoverable_tooltip(move |_, cx| {
                     cx.new(|_| StatusTip("Favorites", action.into())).into()
                 })

@@ -921,7 +921,9 @@ shares its gateway, sessions and settings with the stable desktop. Use **Tools**
 for commands and the gear for preferences and full settings. Tabs follow their projects; selecting
 a project lets you browse without switching tabs. Hover over the project rail for names, session totals,
 bookmarks and running counts. Star projects to keep them first in the preview. Click the project header
-to search or hide the rail. Running lists sessions across projects. Closing a tab detaches it.
+to search or hide the rail. Filter sessions by title, folder, branch or ID across the current scope.
+Opening a tab outside that scope leaves the folder filter in place. Running shows detached sessions
+and their parking status. Closing a tab detaches it.
 Drag tabs to reorder them, or drop a tab on a split pane to move it there. Dropping on another
 visible session swaps their panes. Ctrl+Alt+Arrow moves pane focus. Drop files on a conversation
 to insert quoted paths into its draft, or on the composer to attach the files.
@@ -942,19 +944,25 @@ Hover the lightning bolt to the right of the composer for a vertical shortcut ba
 for the same actions with labels. Right-click the conversation or composer for selection and editing
 commands. The Agents heading in Details folds the list. **Agents** on the session bar opens
 the dashboard with the current session expanded first. Choose **Orchestration** to follow child
-sessions and dependencies. Only linked worktree sessions show branch badges in the sidebar.
+sessions, dependencies and worktree risks. The agent reader opens in the tab area. Move between
+agents or follow a parent or child without losing your choice of Transcript, Output or Task.
+Use **Open in chat** to return to the live conversation. If chat is unavailable, use the
+interactive terminal or choose **History** to read the saved conversation.
 
 Drag the right edge of Projects to resize it, or double-click the divider to reset. Hover a tab
 for session details and bookmark controls. **Needs You** (Ctrl+Shift+I) keeps pending decisions
-together; the bell groups activity by event type. In the agent reader, use Ctrl+A and Ctrl+C to
+together; the bell opens **Activity** for notifications, pairing requests and backup progress.
+In the agent reader, use Ctrl+A and Ctrl+C to
 select and copy across the document. Open **Mobile access** from the command palette to manage
 paired devices. Compare the phone fingerprint with the one on the phone before approving access.
 
 The command center (Ctrl+Shift+K) and quick switcher (Ctrl+Shift+E) show a preview of the
 highlighted result. F1 folds the preview. In **Agents** or an expanded inspector card, use
 **Open in chat** to work with an agent, or **Read transcript**, **Output** or **Task** to
-inspect its work. The session tree (Ctrl+Shift+B) has a resizable reading pane. In **Changes**
-(Ctrl+Shift+G), search for a file, choose unified or side-by-side review, drag across code to
+inspect its work. The session tree (Ctrl+Shift+B) has a resizable reading pane. **Changes**
+(Ctrl+Shift+G) opens beside the conversation so you can keep typing. Drag its edge to resize it
+or expand it for a full-width review. Right-click a file or press Shift+F10 for file actions.
+Search for a file, choose unified or side-by-side review, drag across code to
 copy it, or use line numbers to comment. **Checkpoints** previews what a rollback would change.
 Open **Settings → Updates → Software updates** to compare versions, track a download, or
 open **Health** for diagnostics.
@@ -966,6 +974,11 @@ or output. Search navigation changes the reading position, not the conversation 
 Ctrl+Shift+S opens the **Session Library**. Choose cards or a table and adjust its columns on
 this device. Ctrl+, opens **Configuration Studio** to find preferences, omp settings and agent
 definitions. Check the scope before changing a setting.
+
+**Usage → Accounts** groups saved credentials and externally configured accounts by provider.
+Choose global or project routing before saving changes. A preference is not a session pin.
+**Add account** opens a separate sign-in window within the app; you can copy a device code
+or paste an authorization response without replacing another pending answer.
 
 The preview is not part of the release build.
 

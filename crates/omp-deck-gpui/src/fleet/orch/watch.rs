@@ -14,6 +14,7 @@ pub(super) fn end_ref(e: &WatchEnd) -> NodeRef {
 /// only through the usual gated Finish.
 pub(super) fn interrupted(
     list: &[OrchInterrupted],
+    roots: &[RootCard],
     f: &Fleet,
     cx: &Context<Deck>,
 ) -> Stateful<Div> {
@@ -25,7 +26,7 @@ pub(super) fn interrupted(
         "Interrupted finishes",
         list.len(),
         GOLD,
-        "An OmpDeck restart cut these worktree finishes off. Nothing is retried on its own: review each worktree, then finish it again.",
+        "OmpDeck did not retry these worktree finishes after restarting. Review the worktree before finishing it again.",
         open,
         cx,
     ));
@@ -39,6 +40,11 @@ pub(super) fn interrupted(
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
         });
+        let current_risk = roots
+            .iter()
+            .flat_map(|root| std::iter::once(&root.root).chain(root.rows.iter().map(|r| &r.node)))
+            .find(|n| n.worktree.as_ref().is_some_and(|tree| tree.path == w.path))
+            .and_then(|n| n.risk_note.as_deref());
         c = c.child(
             column()
                 .id(("interrupted", i))
@@ -69,7 +75,10 @@ pub(super) fn interrupted(
                             cx,
                         )),
                 )
-                .child(quote(&it.reason, DANGER, 4)),
+                .child(notice(g::PAUSE, "Previous attempt interrupted", GOLD, &it.reason))
+                .when_some(current_risk, |d, why| {
+                    d.child(notice(g::ALERT, "Current merge risk", DANGER, why))
+                }),
         );
     }
     c

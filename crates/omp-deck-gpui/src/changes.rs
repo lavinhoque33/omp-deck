@@ -23,8 +23,14 @@ const RED: u32 = 0xff8f8f;
 const SURFACE: u32 = 0x101d30;
 const CANVAS: u32 = 0x0e1724;
 
+type FileMenu = (crate::context_menu::Popup, Option<u64>, u64, Section, usize);
+
 #[derive(Default)]
 pub(super) struct ReviewPanel {
+    pub(super) expanded: bool,
+    width: Option<Pixels>,
+    pub(super) resize: Option<(Pixels, Pixels)>,
+    pub(super) menu: Option<FileMenu>,
     drafts: HashMap<PathBuf, Draft>,
     focus: Option<FocusHandle>,
     scope: Option<(Option<u64>, Option<PathBuf>)>,
@@ -62,14 +68,26 @@ fn card_surface() -> Div {
 fn control(id: impl Into<ElementId>) -> Stateful<Div> {
     button(id)
         .flex_none()
+        .px(px(6.))
+        .py(px(3.))
         .border_color(rgb(LINE))
         .bg(rgb(SURFACE))
         .shadow_sm()
 }
 
-fn quick(title: &'static str, action: Act, cx: &Context<Deck>) -> Stateful<Div> {
+fn quick(title: &'static str, action: Act, compact: bool, cx: &Context<Deck>) -> Stateful<Div> {
+    let glyph = match action {
+        Act::Refresh => "\u{e145}",
+        Act::CopyDiff => "\u{e09e}",
+        Act::Close => "\u{e1b2}",
+        _ if title == "Files" => "\u{e0c0}",
+        _ => "\u{e1f5}",
+    };
     control(title)
-        .child(title)
+        .when(compact, |b| {
+            b.child(icon(glyph)).tooltip(crate::inventory::tip(title))
+        })
+        .when(!compact, |b| b.child(title))
         .on_click(cx.listener(move |d, _, _, cx| {
             if action == Act::Close {
                 d.close_changes(cx);
@@ -93,6 +111,29 @@ fn listen<E>(
 }
 
 impl ReviewPanel {
+    pub(super) fn owns_keys(&self, w: &Window, cx: &App) -> bool {
+        self.expanded
+            || self
+                .focus
+                .as_ref()
+                .is_some_and(|f| f.contains_focused(w, cx))
+    }
+
+    pub(super) fn extent(&self, window: Pixels) -> Pixels {
+        self.width
+            .unwrap_or(window * 0.43)
+            .clamp(px(476.), (window - px(410.)).max(px(476.)))
+    }
+
+    pub(super) fn drag(&mut self, x: Pixels, window: Pixels) -> bool {
+        if let Some((start, width)) = self.resize {
+            self.width =
+                Some((width + start - x).clamp(px(476.), (window - px(410.)).max(px(476.))));
+            true
+        } else {
+            false
+        }
+    }
     fn end_drag(&mut self) -> bool {
         self.diff.end_drag();
         self.tree.divider_drag.take().is_some()
@@ -104,6 +145,9 @@ impl Deck {
         self.review.end_drag();
         self.review.diff.clear_selection();
         self.review.focus = None;
+        self.review.menu = None;
+        self.review.expanded = false;
+        self.review.resize = None;
         self.desktop.changes_action(Act::Close);
         self.request_focus = true;
         cx.notify();
@@ -147,7 +191,16 @@ impl Deck {
                     search.update(cx, |s, cx| s.focus(window, cx));
                 }
             }
-            "enter" | "up" | "down" if searching && !primary && plain => {
+            _ if crate::context_menu::keyboard_open(k) && !view.show_checkpoints && !editing => {
+                if let Some(key) = &view.selected
+                    && let Some(i) = view.files.iter().position(|f| f.path == key.path)
+                {
+                    self.open_file_menu(key.section, i, window.viewport_size().width, window, cx);
+                }
+            }
+            "enter" | "up" | "down"
+                if (searching || !editing) && !view.show_checkpoints && !primary && plain =>
+            {
                 self.select_tree_file(&k.key, window, cx);
             }
             "c" | "a"
@@ -327,16 +380,12 @@ impl Deck {
             .child(op("Copy path", Act::CopyPath(i)))
             .child(op("Open folder", Act::OpenFolder(i)));
         if v.busy.is_none() {
-            ops = match section {
-                Section::Staged => ops.child(op("Unstage", Act::Unstage(vec![i]))),
-                Section::Conflicted => ops.child(op("Stage", Act::Stage(vec![i]))),
-                Section::Untracked => ops
-                    .child(op("Stage", Act::Stage(vec![i])))
-                    .child(op("Delete…", Act::DeleteUntracked(vec![i])).text_color(rgb(RED))),
-                Section::Changes => ops
-                    .child(op("Stage", Act::Stage(vec![i])))
-                    .child(op("Discard…", Act::Discard(vec![i])).text_color(rgb(RED))),
-            };
+            for (title, action) in files::file_ops(section) {
+                ops = ops.child(
+                    op(title, action(vec![i]))
+                        .when(title.ends_with('…'), |b| b.text_color(rgb(RED))),
+                );
+            }
         }
         let name = row()
             .id("review-current-path")
@@ -355,7 +404,12 @@ impl Deck {
         Some(header)
     }
 
-    pub(super) fn changes_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn changes_panel(
+        &mut self,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(v) = self.desktop.changes() else {
             return div();
         };
@@ -373,8 +427,10 @@ impl Deck {
             self.review.jump = None;
             self.review.checkpoint_hidden = None;
         }
-        let compact = window.viewport_size().width < px(970.);
+        let expanded = self.review.expanded;
+        let compact = width < px(970.);
         let short = window.viewport_size().height < px(760.);
+        let tight = width / window.rem_size() < 30. && short;
         let checkpoints = v.show_checkpoints;
         let search = self
             .review
@@ -395,7 +451,7 @@ impl Deck {
             .focus
             .get_or_insert_with(|| {
                 let focus = cx.focus_handle();
-                if self.desktop.confirmation().is_none() {
+                if expanded && self.desktop.confirmation().is_none() {
                     focus.focus(window, cx);
                 }
                 focus
@@ -406,7 +462,7 @@ impl Deck {
             .flex_wrap()
             .child(icon("\u{e0e4}").text_color(rgb(BLUE)))
             .child(heading("Changes"))
-            .when_some(v.branch.clone(), |r, branch| {
+            .when_some(v.branch.clone().filter(|_| !tight), |r, branch| {
                 r.child(
                     pill(branch.clone(), BLUE)
                         .max_w(px(if compact { 144. } else { 300. }))
@@ -416,16 +472,29 @@ impl Deck {
                 )
             })
             .child(div().flex_1())
-            .child(quick("Refresh", Act::Refresh, cx))
+            .child(quick("Refresh", Act::Refresh, compact, cx))
             .when(v.load == ChangesLoad::Ready && v.busy.is_none(), |r| {
-                r.child(quick("Copy diff", Act::CopyDiff, cx))
+                r.child(quick("Copy diff", Act::CopyDiff, compact, cx))
             })
             .child(quick(
                 if checkpoints { "Files" } else { "Checkpoints" },
                 Act::ToggleCheckpoints,
+                tight,
                 cx,
             ))
-            .child(quick("Close", Act::Close, cx));
+            .child(
+                control("review-expand")
+                    .child(if expanded { "Dock" } else { "Expand" })
+                    .on_click(cx.listener(move |d, _, w, cx| {
+                        d.review.expanded = !expanded;
+                        if !expanded && let Some(f) = &d.review.focus {
+                            f.focus(w, cx);
+                        }
+                        d.request_focus = expanded;
+                        cx.notify();
+                    })),
+            )
+            .child(quick("Close", Act::Close, compact, cx));
         if !compact && let Some(root) = &v.root {
             header = header.child(label(root.display().to_string()).w_full().truncate().pl_1());
         }
@@ -435,7 +504,13 @@ impl Deck {
             .gap_2()
             .p_2()
             .shadow_lg()
-            .child(card_surface().px_3().py_2().flex_shrink_0().child(header));
+            .child(
+                card_surface()
+                    .px(px(5.))
+                    .py(px(4.))
+                    .flex_shrink_0()
+                    .child(header),
+            );
         if let Some(status) = &v.busy {
             shell = shell.child(
                 row()
@@ -460,7 +535,7 @@ impl Deck {
         if checkpoints {
             shell = shell.child(self.checkpoint_timeline(compact, cx));
         } else {
-            let available = window.viewport_size().width - px(if compact { 36. } else { 60. });
+            let available = width - px(if expanded { 60. } else { 24. });
             let tree = self.changed_files(search, available, cx);
             let mut content = column().h_full().min_w_0().flex_1().gap_1();
             if let Some(toolbar) = self.change_file_toolbar(compact, cx) {
@@ -483,11 +558,16 @@ impl Deck {
             }
         }
         div()
-            .absolute()
-            .inset_0()
+            .when(expanded, |v| {
+                v.absolute()
+                    .inset_0()
+                    .p(px(if compact { 9. } else { 20. }))
+                    .bg(rgb(CANVAS).alpha(0.78))
+            })
+            .when(!expanded, |v| {
+                v.relative().flex_none().h_full().w(width).pl(px(6.))
+            })
             .occlude()
-            .p(px(if compact { 9. } else { 20. }))
-            .bg(rgb(CANVAS).alpha(0.78))
             .capture_any_mouse_down(cx.listener(|d, e: &MouseDownEvent, _, cx| {
                 if e.button == MouseButton::Left
                     && !e.modifiers.shift
@@ -525,5 +605,34 @@ impl Deck {
                 }),
             )
             .child(shell)
+            .when(!expanded, |v| {
+                v.child(
+                    div()
+                        .id("review-grip")
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(7.))
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .hover(|s| s.bg(rgb(BLUE).alpha(0.5)))
+                        .tooltip(crate::inventory::tip(
+                            "Drag to resize review · double-click to reset",
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |d, e: &MouseDownEvent, _, cx| {
+                                if e.click_count == 2 {
+                                    d.review.width = None;
+                                    d.review.resize = None;
+                                } else {
+                                    d.review.resize = Some((e.position.x, width));
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
     }
 }

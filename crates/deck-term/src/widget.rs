@@ -495,7 +495,7 @@ impl<'a> TerminalView<'a> {
     }
 }
 
-fn after_input(term: &mut Terminal) {
+pub(crate) fn after_input(term: &mut Terminal) {
     term.view.blink_epoch = Some(Instant::now());
     term.scroll_keep.cancel();
     let mut t = term.term.lock();
@@ -609,8 +609,12 @@ impl Terminal {
 }
 
 /// Link under viewport cell (`row`, `col`): its OSC 8 target, else a plain URL in the text.
-fn link_at(term: &Terminal, row: usize, col: usize) -> Option<String> {
+pub(crate) fn link_at(term: &Terminal, row: usize, col: usize) -> Option<String> {
     let t = term.term.lock();
+    // The gateway may have resized the live grid since the presented frame.
+    if row >= t.screen_lines() || col >= t.columns() {
+        return None;
+    }
     let point = viewport_to_point(t.grid().display_offset(), Point::new(row, Column(col)));
     t.grid()[point]
         .hyperlink()

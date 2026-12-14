@@ -41,7 +41,7 @@ impl Deck {
                     .bg(rgb(SELECT))
                     .child(icon(BELL).text_color(rgb(BLUE))),
             )
-            .child(heading("Activity inbox").flex_1())
+            .child(heading("Activity").flex_1())
             .when(count > 0, |d| d.child(pill(count.to_string(), BLUE)))
             .child(
                 button("inbox-clear")
@@ -73,7 +73,9 @@ impl Deck {
                     .child(icon(CLOSE))
                     .on_click(cx.listener(|d, _, _, cx| d.close_commands(cx))),
             );
-        let body = if rows.is_empty() {
+        let job = self.desktop.backup_badge();
+        let pairing = self.desktop.pairing_badge();
+        let body = if rows.is_empty() && job.is_none() && pairing.is_none() {
             column()
                 .id("empty-inbox")
                 .items_center()
@@ -88,6 +90,98 @@ impl Deck {
                 .p_3()
                 .gap_2()
                 .bg(rgb(0x09111d));
+            if let Some(p) = pairing {
+                list = list.child(
+                    panel()
+                        .flex_none()
+                        .p_3()
+                        .gap_1()
+                        .border_color(rgb(GOLD))
+                        .child(
+                            row()
+                                .child(heading(p.label).flex_1().text_color(rgb(GOLD)))
+                                .child(button("resume-pairing").child("Review").on_click(
+                                    cx.listener(|d, _, _, cx| {
+                                        d.close_commands(cx);
+                                        d.desktop.mobile_restore();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .when_some(p.device, |card, (name, platform)| {
+                            card.child(label(format!("{name} · {platform} · {} left", p.expires)))
+                        }),
+                );
+            }
+            if let Some(job) = job {
+                let started = job.started_unix_ms;
+                let collapsed = self.activity_fold == Some(started);
+                list = list.child(
+                    panel()
+                        .flex_none()
+                        .gap_2()
+                        .p_3()
+                        .child(
+                            button("activity-job")
+                                .child(icon(if collapsed { "\u{e06f}" } else { "\u{e06d}" }))
+                                .child(heading(job.what.clone()).flex_1())
+                                .when_some(job.percent, |b, n| b.child(pill(format!("{n}%"), TEAL)))
+                                .on_click(cx.listener(move |d, _, _, cx| {
+                                    d.activity_fold = (!collapsed).then_some(started);
+                                    cx.notify();
+                                })),
+                        )
+                        .when(!collapsed, |p| {
+                            p.when_some(job.folder.clone(), |p, s| p.child(label(s)))
+                                .child(label(format!("{} · {}", job.destination, job.started_by)))
+                                .when_some(job.stage.clone(), |p, s| {
+                                    p.child(label(s).text_color(rgb(BLUE)))
+                                })
+                                .when_some(job.pass, |p, (i, n)| {
+                                    p.child(label(format!("Folder {i} of {n}")))
+                                })
+                                .when_some(job.fraction, |p, f| {
+                                    p.child(
+                                        div()
+                                            .h(px(5.))
+                                            .w_full()
+                                            .rounded_full()
+                                            .bg(rgb(LINE))
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(f.clamp(0., 1.)))
+                                                    .rounded_full()
+                                                    .bg(rgb(TEAL)),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    row()
+                                        .when_some(job.amount.clone(), |r, s| r.child(label(s)))
+                                        .child(div().flex_1())
+                                        .child(button("job-detail").child("Details").on_click(
+                                            cx.listener(|d, _, _, cx| {
+                                                d.close_commands(cx);
+                                                d.desktop.open_backup_activity();
+                                            }),
+                                        ))
+                                        .when(job.cancelling, |r| r.child(label("Cancelling…")))
+                                        .when(job.can_cancel(), |r| {
+                                            r.child(
+                                                button("cancel-backup")
+                                                    .text_color(rgb(DANGER))
+                                                    .child("Cancel job")
+                                                    .on_click(cx.listener(move |d, _, _, cx| {
+                                                        d.desktop.cancel_current_backup(started);
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                        }),
+                );
+            }
             // Stable order preserves outstanding reviews and newest-first events within a section.
             rows.sort_by_key(|r| r.group);
             let mut entries = rows.into_iter().enumerate().peekable();

@@ -89,6 +89,9 @@ pub(super) fn tool_target(n: &SNode, has_shell: bool) -> Option<(&str, String)> 
 }
 
 fn node_text<'a>(n: &'a SNode, shell: Option<&'a snap::Props>, piece: usize) -> Cow<'a, str> {
+    if matches!(n.kind.as_str(), "editor" | "input") {
+        return Cow::Borrowed("");
+    }
     if n.kind == "tool" {
         return if piece == INTENT {
             tool_intent(n).unwrap_or_default()

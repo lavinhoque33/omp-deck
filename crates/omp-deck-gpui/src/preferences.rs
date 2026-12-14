@@ -135,7 +135,7 @@ impl Deck {
     }
 
     pub(super) fn open_preferences(&mut self, cx: &mut Context<Self>) {
-        self.tools = false;
+        self.tools = None;
         self.picker = None;
         self.ensure_studio(cx);
         if let Some(p) = &mut self.preferences {

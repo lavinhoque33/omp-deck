@@ -42,7 +42,7 @@ fn cell(w: f32, right: bool) -> Div {
 fn sort_arrow(desc: bool) -> Div {
     icon(if desc { ic::ARROW_DOWN } else { ic::ARROW_UP })
         .flex_shrink_0()
-        .text_size(px(12.))
+        .text_size(rems(12. / 14.))
         .text_color(rgb(BLUE))
 }
 
@@ -165,7 +165,7 @@ impl Deck {
             .iter()
             .find(|c| c.col == sort.col)
             .map_or("Session", |c| c.label);
-        let mut tools = row().h(px(32.)).flex_shrink_0().gap_2();
+        let mut tools = row().h(rems(2.3)).flex_shrink_0().gap_2();
         if let Some(search) = &self.inventory.filter {
             tools = tools.child(self.input_slot(search, None, cx).max_w(px(420.)));
         }
@@ -186,7 +186,7 @@ impl Deck {
                     .into_iter()
                     .map(|(value, id, text)| {
                         chip(id, text, value == cards)
-                            .h(px(25.))
+                            .h(rems(1.8))
                             .border_color(if value == cards {
                                 Hsla::from(rgb(BLUE))
                             } else {
@@ -228,7 +228,7 @@ impl Deck {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         button(id)
-            .h(px(32.))
+            .h(rems(2.3))
             .flex_shrink_0()
             .gap_1()
             .border_color(rgb(if self.inventory.library_menu == Some(menu) {
@@ -237,7 +237,7 @@ impl Deck {
                 LINE
             }))
             .bg(rgb(RAISED))
-            .text_size(px(12.))
+            .text_size(rems(12. / 14.))
             .text_color(rgb(INK))
             .child(text)
             .children(desc.map(sort_arrow))
@@ -264,9 +264,9 @@ impl Deck {
             let active = c == sort.col;
             let enabled = !is_columns || c != Column::Title;
             button(("inv-library-option", i))
-                .h(px(26.))
+                .h(rems(1.86))
                 .flex_shrink_0()
-                .text_size(px(12.5))
+                .text_size(rems(12.5 / 14.))
                 .text_color(rgb(if (!is_columns && active) || (is_columns && shown) {
                     INK
                 } else {
@@ -278,7 +278,9 @@ impl Deck {
                 })
                 .when(is_columns, |r| r.child(checkbox(if shown { 2 } else { 0 })))
                 .child(div().flex_1().child(col.label))
-                .when(!enabled, |r| r.child(label("Required").text_size(px(11.))))
+                .when(!enabled, |r| {
+                    r.child(label("Required").text_size(rems(11. / 14.)))
+                })
                 .when(!is_columns && active, |r| r.child(sort_arrow(sort.desc)))
                 .when(enabled, |r| {
                     r.on_click(cx.listener(move |d, _, _, cx| {
@@ -401,7 +403,7 @@ impl Deck {
                         row()
                             .flex_shrink_0()
                             .gap_0()
-                            .h(px(26.))
+                            .h(rems(1.86))
                             .rounded_lg()
                             .border_1()
                             .border_color(rgb(if active { BLUE } else { LINE }))
@@ -411,7 +413,7 @@ impl Deck {
                                     .h_full()
                                     .border_color(transparent_black())
                                     .py_0()
-                                    .text_size(px(12.))
+                                    .text_size(rems(12. / 14.))
                                     .text_color(rgb(if active { INK } else { MUTED }))
                                     .tooltip(tip(hint))
                                     .child(text)
@@ -431,7 +433,7 @@ impl Deck {
                                         .p_0()
                                         .justify_center()
                                         .tooltip(tip("Remove this filter"))
-                                        .child(icon(ic::X).text_size(px(12.)))
+                                        .child(icon(ic::X).text_size(rems(12. / 14.)))
                                         .on_click(cx.listener(move |d, _, _, cx| {
                                             d.inventory_edit(cx, |e| {
                                                 kind.apply(&mut e.model.filter, true);
@@ -505,11 +507,11 @@ impl Deck {
             .child(
                 row()
                     .px_2()
-                    .h(px(25.))
+                    .h(rems(1.8))
                     .flex_shrink_0()
                     .child(caption("Projects"))
                     .child(div().flex_1())
-                    .child(label(model.projects().len().to_string()).text_size(px(11.))),
+                    .child(label(model.projects().len().to_string()).text_size(rems(11. / 14.))),
             )
             .child(
                 column()
@@ -676,13 +678,13 @@ impl Deck {
     fn column_navigation(&self, avail: f32, cx: &Context<Self>) -> Div {
         let step = px((avail * 0.58).max(100.));
         row()
-            .h(px(26.))
+            .h(rems(1.86))
             .flex_shrink_0()
             .pt_1()
             .border_t_1()
             .border_color(rgb(LINE))
             .gap_1()
-            .child(label("More columns").text_size(px(11.5)))
+            .child(label("More columns").text_size(rems(11.5 / 14.)))
             .child(div().flex_1())
             .children(
                 [
@@ -708,7 +710,7 @@ impl Deck {
                         .justify_center()
                         .border_color(rgb(LINE))
                         .tooltip(tip(hint))
-                        .child(icon(glyph).text_size(px(15.)))
+                        .child(icon(glyph).text_size(rems(15. / 14.)))
                         .on_click(cx.listener(move |d, _, _, cx| {
                             let scroll = &d.inventory.table_x;
                             let x =
@@ -745,7 +747,7 @@ impl Deck {
     fn card_header(&self, view: &HubView<'_>, cx: &Context<Self>) -> Div {
         row()
             .gap_1()
-            .h(px(HEAD_H))
+            .h(rems(HEAD_H / 14.))
             .flex_shrink_0()
             .rounded_md()
             .border_1()
@@ -754,18 +756,16 @@ impl Deck {
             .child(self.select_visible(view, cx))
             .child(caption("Sessions"))
             .child(div().flex_1())
-            .child(
-                row().pr_2().children(pending_usage(view)).child(
-                    label(format!("{} shown", view.model.visible().len())).text_size(px(12.)),
-                ),
-            )
+            .child(row().pr_2().children(pending_usage(view)).child(
+                label(format!("{} shown", view.model.visible().len())).text_size(rems(12. / 14.)),
+            ))
     }
 
     fn table_header(&self, view: &HubView<'_>, cols: &[TableColumn], cx: &Context<Self>) -> Div {
         let sort = view.model.sort;
         row()
             .gap_0()
-            .h(px(HEAD_H))
+            .h(rems(HEAD_H / 14.))
             .flex_shrink_0()
             .rounded_md()
             .border_1()
@@ -783,7 +783,7 @@ impl Deck {
                     .justify_center()
                     .text_color(rgb(MUTED))
                     .tooltip(tip("Bookmark or unbookmark a session"))
-                    .child(icon(ic::BOOKMARK).text_size(px(14.))),
+                    .child(icon(ic::BOOKMARK).text_size(rems(1.))),
             )
             .children(cols.iter().enumerate().map(|(i, &(c, width))| {
                 let col = c.col;
@@ -801,7 +801,7 @@ impl Deck {
                             .h_full()
                             .py_0()
                             .when(c.right, |b| b.justify_end())
-                            .text_size(px(12.))
+                            .text_size(rems(12. / 14.))
                             .text_color(rgb(if active { INK } else { MUTED }))
                             .tooltip(tip(c.tip))
                             .child(div().truncate().child(c.label))
@@ -866,7 +866,7 @@ impl Deck {
                 d.invisible().group_hover("inv-row", |s| s.visible())
             })
             .tooltip(tip(bookmark_tip(row)))
-            .child(icon(ic::BOOKMARK).text_size(px(14.)))
+            .child(icon(ic::BOOKMARK).text_size(rems(1.)))
             .when(omp, |d| {
                 d.cursor_pointer().on_click(cx.listener(move |d, _, _, cx| {
                     cx.stop_propagation();
@@ -928,7 +928,7 @@ impl Deck {
         if cards {
             div()
                 .id(("inv-card-frame", pos))
-                .h(px(63.))
+                .h(rems(4.5))
                 .py(px(2.))
                 .child(line)
         } else {
@@ -953,7 +953,7 @@ impl Deck {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.5))
+                            .text_size(rems(13.5 / 14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(INK))
                             .child(session_title(&cells.title)),
@@ -966,24 +966,24 @@ impl Deck {
                     .gap_2()
                     .child(
                         label(split_project_label(&cells.project).0.to_owned())
-                            .text_size(px(11.5))
+                            .text_size(rems(11.5 / 14.))
                             .truncate(),
                     )
                     .child(
                         label(cells.model.clone())
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(rems(11.5 / 14.))
                             .truncate(),
                     )
                     .child(
                         label(cells.size.clone())
-                            .text_size(px(11.5))
+                            .text_size(rems(11.5 / 14.))
                             .flex_shrink_0(),
                     )
                     .child(
                         label(cells.activity.clone())
-                            .text_size(px(11.5))
+                            .text_size(rems(11.5 / 14.))
                             .flex_shrink_0(),
                     ),
             )
@@ -994,7 +994,7 @@ impl Deck {
         let text = |t: &str, size: f32, color: u32| {
             div()
                 .truncate()
-                .text_size(px(size))
+                .text_size(rems(size / 14.))
                 .text_color(rgb(color))
                 .child(t.to_owned())
         };
@@ -1003,7 +1003,7 @@ impl Deck {
             Column::Title => base.child(
                 div()
                     .truncate()
-                    .text_size(px(13.5))
+                    .text_size(rems(13.5 / 14.))
                     .text_color(rgb(if row.entry.is_stub() { MUTED } else { INK }))
                     .child(session_title(&cells.title)),
             ),
@@ -1023,7 +1023,7 @@ impl Deck {
                         .gap_1()
                         .child(pill(status, tone))
                         .when(extra > 0, |r| {
-                            r.child(label(format!("+{extra}")).text_size(px(11.)))
+                            r.child(label(format!("+{extra}")).text_size(rems(11. / 14.)))
                         })
                 }))
             }
@@ -1064,7 +1064,7 @@ impl Deck {
             .gap_2()
             .child(
                 div()
-                    .text_size(px(16.))
+                    .text_size(rems(16. / 14.))
                     .line_clamp(3)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(INK))
@@ -1075,7 +1075,7 @@ impl Deck {
                     .gap_1()
                     .min_w_0()
                     .text_color(rgb(MUTED))
-                    .child(icon(ic::FOLDER).text_size(px(14.)).flex_shrink_0())
+                    .child(icon(ic::FOLDER).text_size(rems(1.)).flex_shrink_0())
                     .child(label(project.to_owned()).truncate())
                     .child(div().flex_1().min_w_0())
                     .child(label(sess.cells.activity.clone()).flex_shrink_0()),
@@ -1115,7 +1115,7 @@ impl Deck {
         let reply_text = match ready {
             Some(Reply::Ready { text, excerpt, .. }) => div()
                 .whitespace_normal()
-                .text_size(px(12.5))
+                .text_size(rems(12.5 / 14.))
                 .text_color(rgb(INK))
                 .child(
                     if expanded {
@@ -1303,7 +1303,7 @@ impl Deck {
                             .min_w_0()
                             .truncate()
                             .font_family("JetBrains Mono")
-                            .text_size(px(11.5))
+                            .text_size(rems(11.5 / 14.))
                             .text_color(rgb(INK))
                             .child(e.id.clone()),
                     )
@@ -1330,7 +1330,7 @@ impl Deck {
                             .min_w_0()
                             .truncate()
                             .font_family("JetBrains Mono")
-                            .text_size(px(11.))
+                            .text_size(rems(11. / 14.))
                             .text_color(rgb(MUTED))
                             .child(file_text.clone()),
                     )
@@ -1366,7 +1366,7 @@ impl Deck {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(rems(12. / 14.))
                             .text_color(rgb(if e.cwd_exists { INK } else { DANGER }))
                             .child(e.cwd.display().to_string()),
                     )
@@ -1397,7 +1397,7 @@ impl Deck {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(12.5))
+                                .text_size(rems(12.5 / 14.))
                                 .text_color(rgb(INK))
                                 .child(value),
                         ),
@@ -1406,7 +1406,7 @@ impl Deck {
                 Fact::Failure(text) => body.child(
                     div()
                         .text_color(rgb(DANGER))
-                        .text_size(px(12.5))
+                        .text_size(rems(12.5 / 14.))
                         .child(text),
                 ),
             };
@@ -1426,12 +1426,12 @@ impl Deck {
             .gap_1()
             .flex_shrink_0()
             .border_color(rgb(LINE))
-            .text_size(px(12.5))
+            .text_size(rems(12.5 / 14.))
             .text_color(rgb(BLUE))
             .tooltip(tip(text))
             .child(
                 icon(ic::CORNER_DOWN_RIGHT)
-                    .text_size(px(13.))
+                    .text_size(rems(13. / 14.))
                     .flex_shrink_0(),
             )
             .child(div().truncate().child(session_title(text)))
@@ -1587,11 +1587,15 @@ impl Deck {
                     .flex_shrink_0()
                     .px_2()
                     .child(
-                        label(format!("{} shown", view.model.visible().len())).text_size(px(11.5)),
+                        label(format!("{} shown", view.model.visible().len()))
+                            .text_size(rems(11.5 / 14.)),
                     )
                     .children(pending_usage(view))
                     .child(div().flex_1())
-                    .child(label("Shift + click a checkbox to select a range").text_size(px(11.5)))
+                    .child(
+                        label("Shift + click a checkbox to select a range")
+                            .text_size(rems(11.5 / 14.)),
+                    )
             });
         }
         let selected = view.model.selected_rows();
@@ -1697,7 +1701,8 @@ impl Deck {
 
 fn pending_usage(view: &HubView<'_>) -> Option<Div> {
     let pending = view.model.pending_stats();
-    (pending > 0).then(|| label(format!("· Reading usage ({pending} left)")).text_size(px(11.5)))
+    (pending > 0)
+        .then(|| label(format!("· Reading usage ({pending} left)")).text_size(rems(11.5 / 14.)))
 }
 
 fn bulk_bar() -> Div {
@@ -1736,7 +1741,7 @@ fn preview_metric(key: &str, value: impl Into<SharedString>) -> Div {
         .child(caption(key))
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(rems(12.5 / 14.))
                 .text_color(rgb(INK))
                 .child(value.into()),
         )
@@ -1755,7 +1760,7 @@ fn preview_section(id: &'static str, title: &'static str, open: bool) -> Statefu
             } else {
                 ic::CHEVRON_RIGHT
             })
-            .text_size(px(14.)),
+            .text_size(rems(1.)),
         )
 }
 
@@ -1809,7 +1814,7 @@ pub(super) fn small_button(id: &'static str, glyph: &'static str, hint: &str) ->
         .justify_center()
         .flex_shrink_0()
         .tooltip(tip(hint))
-        .child(icon(glyph).text_size(px(14.)))
+        .child(icon(glyph).text_size(rems(1.)))
 }
 
 /// A list row's frame: hover pops the outline, the detail row and checked rows are tinted.
@@ -1817,7 +1822,7 @@ pub(super) fn row_base(id: impl Into<ElementId>, selected: bool, active: bool) -
     row()
         .id(id)
         .group("inv-row")
-        .h(px(ROW_H))
+        .h(rems(ROW_H / 14.))
         .flex_shrink_0()
         .gap_0()
         .rounded_md()
@@ -1856,7 +1861,7 @@ fn project_row(
         .hover(|s| crate::chrome::lift(s).bg(rgb(HOVER_BG)))
         .child(
             icon(glyph)
-                .text_size(px(15.))
+                .text_size(rems(15. / 14.))
                 .flex_shrink_0()
                 .text_color(rgb(if missing { DANGER } else { BLUE })),
         )
@@ -1867,10 +1872,12 @@ fn project_row(
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(13.))
+                        .text_size(rems(13. / 14.))
                         .text_color(rgb(ink))
                         .child(name.to_owned()),
                 )
-                .child(label(format!("{count} · {}", human_size(bytes))).text_size(px(11.5))),
+                .child(
+                    label(format!("{count} · {}", human_size(bytes))).text_size(rems(11.5 / 14.)),
+                ),
         )
 }

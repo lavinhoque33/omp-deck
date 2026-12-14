@@ -4,7 +4,7 @@ mod rich;
 mod view;
 
 use crate::{Composer, Deck};
-use deck_core::ctl::PendingUi;
+use deck_core::ctl::{PendingUi, PendingUiKind};
 use deck_service::{
     controller::SessionTarget, gateway::protocol::ControllerInfo, ui_answer::UiAnswer,
 };
@@ -65,13 +65,74 @@ fn find_request<'a>(
     ))
 }
 
+fn ask_surface(n: &desktop::snap::SNode) -> bool {
+    matches!(n.role(), "omp.ask.card" | "omp.editor.ask")
+}
+
+fn visit_asks<'a>(
+    snap: &'a desktop::snap::Snap,
+    root: &'a desktop::snap::SNode,
+    visit: &mut impl FnMut(&'a desktop::snap::SNode),
+) {
+    for node in snap.kids(root).filter(|n| !n.hidden()) {
+        if ask_surface(node) {
+            visit(node);
+        } else {
+            visit_asks(snap, node, visit);
+        }
+    }
+}
+
 impl Inbox {
     pub fn count(&self) -> usize {
         self.count
     }
 
-    pub fn current(&self) -> bool {
-        self.active.is_some()
+    pub(super) fn replacement<'a>(&self, snap: &'a desktop::snap::Snap) -> Option<&'a str> {
+        if !self.open {
+            return None;
+        }
+        let key @ (target, id) = self.selected.as_ref()?;
+        let (controller, request) = find_request(self.source.as_deref()?, key)?;
+        if self
+            .active
+            .as_ref()
+            .is_none_or(|(active, _)| active != target)
+            || !matches!(request.kind, PendingUiKind::Ask | PendingUiKind::Form)
+        {
+            return None;
+        }
+        let mut exact = None;
+        let mut candidate = None;
+        let mut count = 0;
+        let mut see = |ask: &'a desktop::snap::SNode| {
+            count += 1;
+            if let Some(value) = ask.get("requestId") {
+                if value.as_u64().or_else(|| value.as_str()?.parse().ok()) == Some(*id) {
+                    exact = Some(ask.id.as_str());
+                }
+            } else if count == 1 {
+                candidate = Some(ask.id.as_str());
+            }
+        };
+        for region in ["main", "dock", "layer"] {
+            if let Some(root) = snap.region(region) {
+                if region == "main" {
+                    snap.kids(root)
+                        .filter(|n| !n.hidden() && ask_surface(n))
+                        .for_each(&mut see);
+                } else {
+                    visit_asks(snap, root, &mut see);
+                }
+            }
+        }
+        // Older omp versions don't publish a controller request ID on the TSP node.
+        // Only infer correspondence when one request and one ask are visible.
+        exact.or(if count == 1 && controller.pending_ui.len() == 1 {
+            candidate
+        } else {
+            None
+        })
     }
 
     fn select(&mut self, key: Option<Key>) {
@@ -154,11 +215,40 @@ impl State {
     }
 
     fn editor(&mut self, key: &Key, i: usize, cx: &mut Context<Deck>) -> Entity<Composer> {
+        self.editor_with_mode(key, i, false, cx)
+    }
+
+    fn editor_with_mode(
+        &mut self,
+        key: &Key,
+        i: usize,
+        single_line: bool,
+        cx: &mut Context<Deck>,
+    ) -> Entity<Composer> {
         if let Some(editor) = self.editors.get(&i) {
             return editor.clone();
         }
         let initial = self.editor_value(i);
-        let editor = cx.new(|cx| Composer::field(initial, cx));
+        let editor = if single_line {
+            let deck = cx.weak_entity();
+            let request = key.clone();
+            cx.new(|cx| {
+                Composer::single_line(
+                    initial,
+                    move |window, cx| {
+                        let (deck, request) = (deck.clone(), request.clone());
+                        window.defer(cx, move |window, cx| {
+                            let _ = deck.update(cx, |deck, cx| {
+                                deck.respond(&request, &Change::Submit, window, cx);
+                            });
+                        });
+                    },
+                    cx,
+                )
+            })
+        } else {
+            cx.new(|cx| Composer::field(initial, cx))
+        };
         let key = key.clone();
         cx.observe(&editor, move |deck, editor, cx| {
             let inbox = &mut deck.questions;

@@ -16,6 +16,7 @@ pub(super) enum Target {
 
 pub(super) struct Open {
     target: Target,
+    previous: Option<FocusHandle>,
     search: Entity<Search>,
     scroll: UniformListScrollHandle,
     /// The selector the model currently is (the dropdown marks it and offers its levels).
@@ -38,9 +39,11 @@ impl Deck {
         let search = cx.new(|cx| Search::new("Search models", cx));
         cx.subscribe(&search, |_, _, _: &Changed, cx| cx.notify())
             .detach();
+        let previous = w.focused(cx);
         search.update(cx, |s, cx| s.focus(w, cx));
         self.extensions.picker = Some(Open {
             target,
+            previous,
             search,
             scroll: UniformListScrollHandle::new(),
             current,
@@ -151,9 +154,10 @@ impl Deck {
                         button("ext-model-login")
                             .child("Log in")
                             .on_click(cx.listener(|d, _, _, cx| {
+                                let previous = d.extensions.picker.take().and_then(|p| p.previous);
+                                d.set_login_return_focus(previous);
                                 d.desktop
                                     .extensions_model_control(PickerAction::Login(None));
-                                d.extensions.picker = None;
                                 cx.notify();
                             })),
                     )

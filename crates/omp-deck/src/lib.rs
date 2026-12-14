@@ -64,6 +64,8 @@ pub use panes::Dir;
 pub use sidebar::resume_command;
 #[cfg(feature = "gpui-host")]
 pub use toast::{Notice, ToastKind};
+#[cfg(feature = "gpui-host")]
+pub use worktree_ui::layout as project_families;
 mod checkpoints_view;
 mod cli;
 mod clipboard_bridge;

@@ -1012,6 +1012,20 @@ impl ToolRuns {
         changed
     }
 
+    pub(super) fn closed_starts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.closed.iter().copied()
+    }
+
+    pub(super) fn restore_closed(&mut self, start: usize) {
+        if self
+            .ranges
+            .binary_search_by_key(&start, |r| r.start)
+            .is_ok()
+        {
+            self.closed.insert(start);
+        }
+    }
+
     pub fn group(&self, index: usize) -> Option<(Range<usize>, bool)> {
         let at = self.ranges.partition_point(|r| r.end <= index);
         let range = self.ranges.get(at)?.clone();
@@ -1071,7 +1085,7 @@ pub(crate) fn tool_group(
                 .truncate()
                 .text_color(ink(INK)),
         )
-        .on_click(move |_, _, cx| {
+        .on_navigate(move |_, _, cx| {
             cx.stop_propagation();
             let _ = deck.update(cx, |d, cx| action(d, cx));
         })

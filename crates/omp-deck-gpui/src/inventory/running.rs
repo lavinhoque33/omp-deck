@@ -168,7 +168,7 @@ impl Deck {
         };
         let mut head = row()
             .gap_0()
-            .h(px(HEAD_H))
+            .h(rems(HEAD_H / 14.))
             .flex_shrink_0()
             .rounded_md()
             .border_1()
@@ -198,14 +198,14 @@ impl Deck {
                 } else {
                     ic::ARROW_UP
                 })
-                .text_size(px(13.))
+                .text_size(rems(13. / 14.))
                 .text_color(rgb(BLUE))
             });
             let mut h = cell(c.col, c.w, c.right)
                 .id(("inv-run-head", i))
                 .gap_1()
                 .cursor_pointer()
-                .text_size(px(12.5))
+                .text_size(rems(12.5 / 14.))
                 .text_color(rgb(if active { INK } else { MUTED }))
                 .border_1()
                 .border_color(transparent_black())
@@ -288,7 +288,7 @@ impl Deck {
             let text = |t: &str, size: f32, color: u32| {
                 div()
                     .truncate()
-                    .text_size(px(size))
+                    .text_size(rems(size / 14.))
                     .text_color(rgb(color))
                     .child(t.to_owned())
             };
@@ -300,7 +300,7 @@ impl Deck {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(13.5))
+                                .text_size(rems(13.5 / 14.))
                                 .text_color(rgb(INK))
                                 .child(session_title(&r.title)),
                         )
@@ -309,7 +309,7 @@ impl Deck {
                                 || backend_label(r).to_owned(),
                                 |pid| format!("{} · PID {pid}", backend_label(r)),
                             ))
-                            .text_size(px(11.))
+                            .text_size(rems(11. / 14.))
                             .truncate(),
                         ),
                 ),
@@ -454,8 +454,7 @@ fn running_overview(view: &HubView<'_>) -> Div {
         .px_2()
         .py_1()
         .child(
-            icon(ic::CPU)
-                .text_size(px(16.))
+            icon(ic::CPU).text_size(rems(16. / 14.))
                 .text_color(rgb(BLUE))
                 .flex_shrink_0(),
         )
@@ -517,9 +516,9 @@ fn small_wide(id: (&'static str, usize), text: &'static str, enabled: bool) -> S
         .border_1()
         .border_color(rgb(0x6e3a44))
         .bg(rgb(0x2a1a22))
-        .text_size(px(12.))
+        .text_size(rems(12. / 14.))
         .text_color(rgb(DANGER))
-        .child(icon(ic::CIRCLE_STOP).text_size(px(13.)))
+        .child(icon(ic::CIRCLE_STOP).text_size(rems(13. / 14.)))
         .child(text)
         .when(enabled, |b| {
             b.cursor_pointer().hover(|s| {

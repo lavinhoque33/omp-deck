@@ -66,6 +66,7 @@ impl Deck {
             );
         }
         let snapshot = n.groups.clone();
+        let context = snapshot.clone();
         let mut target = button(("project", i))
             .px(px(3.))
             .py_0()
@@ -73,6 +74,12 @@ impl Deck {
             .flex_1()
             .min_w_0()
             .child(mark)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |d, e: &MouseDownEvent, w, cx| {
+                    d.project_menu(&context[i], e.position, w, cx);
+                }),
+            )
             .on_navigate(cx.listener(move |d, _, window, cx| {
                 if let Some(index) = d
                     .nav
@@ -119,21 +126,31 @@ impl Deck {
                     .text_size(px(11.)),
             );
         }
-        target = target.child(text.child(summary.overflow_hidden().whitespace_nowrap()));
+        target = target
+            .child(text.child(summary.overflow_hidden().whitespace_nowrap()))
+            .when(n.mode == Mode::Picker, |b| {
+                b.tab_index(0).focus_visible(lift)
+            });
         let path = p.path.clone();
-        row()
-            .gap_0()
-            .flex_shrink_0()
-            .rounded_lg()
-            .when(n.scope == i, |r| r.bg(rgb(0x192e49)))
-            .child(target)
-            .child(
-                button(("pin", i))
-                    .px_1()
-                    .text_color(rgb(if p.pinned { GOLD } else { MUTED }))
-                    .child(icon("\u{e176}"))
-                    .on_click(cx.listener(move |d, _, _, _| d.sessions.toggle_pin(path.clone()))),
-            )
+        div().child(
+            row()
+                .id(("rail-project", i))
+                .gap_0()
+                .flex_shrink_0()
+                .rounded_lg()
+                .when(n.scope == i, |r| r.bg(rgb(0x192e49)))
+                .child(target)
+                .child(self.project_menu_button(i, cx))
+                .child(
+                    button(("pin", i))
+                        .px_1()
+                        .text_color(rgb(if p.pinned { GOLD } else { MUTED }))
+                        .child(icon("\u{e176}"))
+                        .on_click(
+                            cx.listener(move |d, _, _, _| d.sessions.toggle_pin(path.clone())),
+                        ),
+                ),
+        )
     }
 
     pub(super) fn project_rail(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -160,6 +177,14 @@ impl Deck {
                 r.on_mouse_down_out(cx.listener(|d, _, _, cx| {
                     d.nav.dismiss();
                     cx.notify();
+                }))
+                .on_key_down(cx.listener(|d, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "escape" {
+                        d.nav.dismiss();
+                        w.blur(cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }))
             });
         let mut top = row()
@@ -199,7 +224,7 @@ impl Deck {
             if expanded {
                 top = top
                     .child(heading("Projects"))
-                    .child(label(n.groups.len().to_string()))
+                    .child(label(n.rail_indices.len().to_string()))
                     .child(div().flex_1())
                     .child(label("Star to pin"));
             }
@@ -236,7 +261,7 @@ impl Deck {
             .overflow_y_scroll()
             .px(px(5.))
             .py_1();
-        let query = n.project_search.read(cx).value().to_lowercase();
+        let query = n.project_search.read(cx).value().trim().to_lowercase();
         {
             let path = n.project_search.read(cx).value().to_owned();
             list = list.child(
@@ -244,16 +269,26 @@ impl Deck {
                     .flex_wrap()
                     .child(
                         button("browse-folder")
+                            .tab_index(0)
+                            .focus_visible(lift)
                             .child("Open folder…")
-                            .on_click(cx.listener(|d, _, _, cx| {
-                                d.desktop
-                                    .sidebar_action(desktop::SidebarAction::BrowseScope);
-                                cx.notify();
-                            })),
+                            .when(self.desktop.picker_available(), |b| {
+                                b.on_click(cx.listener(|d, _, _, cx| {
+                                    d.desktop.sidebar_action(A::BrowseScope);
+                                    cx.notify();
+                                }))
+                            })
+                            .when(!self.desktop.picker_available(), |b| {
+                                b.opacity(0.56)
+                                    .cursor_not_allowed()
+                                    .tooltip(tip("Native folder picker unavailable. Enter a folder path instead."))
+                            }),
                     )
                     .when(!path.is_empty(), |r| {
                         r.child(
                             button("typed-folder")
+                                .tab_index(0)
+                                .focus_visible(lift)
                                 .child("Use path")
                                 .on_click(cx.listener(move |d, _, _, cx| {
                                     d.desktop.sidebar_action(desktop::SidebarAction::TypedScope(
@@ -274,6 +309,8 @@ impl Deck {
                 let dir = dir.clone();
                 list = list.child(
                     button(("recent-folder", i))
+                        .tab_index(0)
+                        .focus_visible(lift)
                         .child(label(dir.display().to_string()).truncate())
                         .on_click(cx.listener(move |d, _, _, cx| {
                             d.desktop
@@ -285,17 +322,33 @@ impl Deck {
                 );
             }
         }
-        let mut any = false;
+        let mut count = 0;
+        let mut projects = column().flex_none();
         for &i in &n.rail_indices {
             let p = &n.groups[i];
-            if !query.is_empty() && !p.path.to_string_lossy().to_lowercase().contains(&query) {
-                continue;
+            if query.is_empty()
+                || p.name.to_lowercase().contains(&query)
+                || p.path.to_string_lossy().to_lowercase().contains(&query)
+            {
+                count += 1;
+                projects = projects.child(self.project_row(i, expanded, cx));
             }
-            any = true;
-            list = list.child(self.project_row(i, expanded, cx));
         }
-        if !any {
+        list = list.child(
+            row()
+                .px_2()
+                .pt_2()
+                .child(heading(if self.desktop.folder().is_some() {
+                    "Projects in scope"
+                } else {
+                    "All projects"
+                }))
+                .child(label(count.to_string())),
+        );
+        if count == 0 {
             list = list.child(label("No matching projects").p_3());
+        } else {
+            list = list.child(projects);
         }
         rail.child(list)
     }

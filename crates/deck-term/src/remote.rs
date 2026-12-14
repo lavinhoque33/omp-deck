@@ -624,6 +624,64 @@ pub(crate) mod tests {
         });
     }
 
+    #[cfg(feature = "native")]
+    #[test]
+    fn native_modified_keys_and_wheel_follow_negotiated_protocol() {
+        use crate::input::Mods;
+        use crate::native::{Hit, KeyEvent, Keyboard, Pointer};
+        let (mut term, host, log) = connect();
+        let mut keyboard = Keyboard::default();
+        let mut pointer = Pointer::default();
+        let shifted = Mods::new(true, false, true);
+        let key = |pressed, repeat| KeyEvent::Key {
+            name: "^",
+            physical: Some("6"),
+            pressed,
+            repeat,
+            mods: shifted,
+            text: None,
+        };
+        output(&host, b"\x1b[>11u\x1b[?1000h\x1b[?1006h");
+        settle(&mut term, &host, "kitty-ready");
+        keyboard.route(
+            &mut term,
+            &[key(true, false), key(true, true), key(false, false)],
+            Mods::NONE,
+        );
+        let hit = Hit::at(0., 0., 8., 16., 80, 25);
+        pointer.wheel(&mut term, 9., 1., Mods::NONE, hit);
+        let expected = b"\x1b[54;6u\x1b[54;6:2u\x1b[54;6:3u\x1b[<64;1;1M";
+        until(&mut term, "one physical wheel report", |_| {
+            inputs(&log).len() >= expected.len()
+        });
+        assert_eq!(inputs(&log), expected);
+        output(&host, b"\x1b[<u\x1b[?9001h");
+        settle(&mut term, &host, "windows-ready");
+        assert_eq!(term.key_rules(), KeyRules::Win32);
+        keyboard.route(
+            &mut term,
+            &[key(true, false), key(false, false)],
+            Mods::NONE,
+        );
+        let stroke = crate::input::encode_stroke(
+            crate::input::Key::Char('6'),
+            shifted,
+            TermMode::empty(),
+            KeyRules::Win32,
+            Mods::NONE,
+        );
+        until(&mut term, "Win32 key up", |_| {
+            inputs(&log).len() >= expected.len() + stroke.len()
+        });
+        assert_eq!(&inputs(&log)[expected.len()..], stroke.as_slice());
+        output(&host, &b"\r\nmore history".repeat(60));
+        settle(&mut term, &host, "history-ready");
+        pointer.wheel(&mut term, 4., 1., Mods::new(true, false, false), hit);
+        assert_eq!(term.term.lock().grid().display_offset(), 4);
+        term.return_to_live();
+        assert_eq!(term.term.lock().grid().display_offset(), 0);
+    }
+
     #[test]
     fn snapshot_resets_and_replays_then_output_follows() {
         let (mut t, host, _log) = connect();

@@ -782,7 +782,14 @@ fn line_end(out: &mut String) {
 }
 
 pub(super) fn markdown_links(source: &str) -> (String, Highlights, Links) {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    parse_markdown(source, None)
+}
+
+pub(super) fn parse_markdown(
+    source: &str,
+    mut blocks: Option<&mut Vec<rich_markdown::Block>>,
+) -> (String, Highlights, Links) {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
     let mut out = String::with_capacity(source.len());
     let mut spans: Highlights = Vec::new();
     let mut links: Links = Vec::new();
@@ -790,6 +797,10 @@ pub(super) fn markdown_links(source: &str) -> (String, Highlights, Links) {
     let mut italic = false;
     let mut strike = false;
     let mut code_block = false;
+    let mut code = None;
+    let mut table = None;
+    let mut cell = 0;
+    let mut cells = 0;
     let mut quote = 0usize;
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut link: Option<(usize, String)> = None;
@@ -856,22 +867,75 @@ pub(super) fn markdown_links(source: &str) -> (String, Highlights, Links) {
             Event::End(TagEnd::Emphasis) => italic = false,
             Event::Start(Tag::Strikethrough) => strike = true,
             Event::End(TagEnd::Strikethrough) => strike = false,
-            Event::Start(Tag::CodeBlock(_)) => {
+            Event::Start(Tag::CodeBlock(kind)) => {
                 block(&mut out);
                 code_block = true;
+                if blocks.is_some() {
+                    let language = match kind {
+                        CodeBlockKind::Indented => String::new(),
+                        CodeBlockKind::Fenced(spec) => spec
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    };
+                    code = Some((out.len(), language));
+                }
             }
             Event::End(TagEnd::CodeBlock) => {
                 code_block = false;
+                if let Some(blocks) = &mut blocks
+                    && let Some((start, language)) = code.take()
+                {
+                    let end = out.len().saturating_sub(usize::from(out.ends_with('\n')));
+                    blocks.push(rich_markdown::Block::Code {
+                        range: start..end.max(start),
+                        language,
+                    });
+                }
                 line_end(&mut out);
             }
-            Event::Start(Tag::Table(_)) => block(&mut out),
+            Event::Start(Tag::Table(alignment)) => {
+                block(&mut out);
+                if blocks.is_some() {
+                    table = Some((out.len(), alignment, Vec::new(), Vec::new()));
+                }
+            }
             Event::Start(Tag::TableHead) => bold += 1,
-            Event::End(TagEnd::TableHead) => {
-                bold = bold.saturating_sub(1);
+            Event::Start(Tag::TableCell) => {
+                if cells != 0 {
+                    // Text copied across table cells keeps its columns.
+                    out.push('\t');
+                }
+                cells += 1;
+                cell = out.len();
+            }
+            Event::End(TagEnd::TableCell) => {
+                if let Some((_, _, _, row)) = &mut table {
+                    row.push(cell..out.len());
+                }
+            }
+            Event::End(end @ (TagEnd::TableHead | TagEnd::TableRow)) => {
+                if end == TagEnd::TableHead {
+                    bold = bold.saturating_sub(1);
+                }
+                if let Some((_, _, rows, row)) = &mut table {
+                    rows.push(std::mem::take(row));
+                }
+                cells = 0;
                 out.push('\n');
             }
-            Event::End(TagEnd::TableCell) => out.push_str(" │ "),
-            Event::End(TagEnd::TableRow) => out.push('\n'),
+            Event::End(TagEnd::Table) => {
+                if let Some(blocks) = &mut blocks
+                    && let Some((start, alignment, rows, _)) = table.take()
+                {
+                    blocks.push(rich_markdown::Block::Table {
+                        range: start..out.len(),
+                        alignment,
+                        rows,
+                    });
+                }
+            }
             Event::TaskListMarker(done) => out.push_str(if done { "☑ " } else { "☐ " }),
             Event::Rule => {
                 block(&mut out);
@@ -928,7 +992,7 @@ pub(super) fn markdown_links(source: &str) -> (String, Highlights, Links) {
             }
         }
     }
-    let end = out.trim_end_matches(['\n', ' ']).len();
+    let end = out.trim_end_matches('\n').len();
     out.truncate(end);
     spans.retain_mut(|(r, _)| {
         r.end = r.end.min(end);

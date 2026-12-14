@@ -25,8 +25,74 @@ pub enum DestinationField {
     Automatic,
 }
 impl Desktop {
+    pub fn sidebar_blocked(&self, action: &A) -> Option<&'static str> {
+        match action {
+            A::BackupProject(_) | A::RestoreProject(_) => self.project_backup_blocked(),
+            A::NewWorktree(_) if !self.can_start_worktree() => {
+                Some("Worktrees require omp and a connected gateway.")
+            }
+            A::Delete(e) | A::Transfer { entry: e, .. } if self.app.moving.contains(&e.path) => {
+                Some("A transfer or deletion is already in progress.")
+            }
+            A::Bookmark { .. }
+            | A::Delete(_)
+            | A::Transfer { .. }
+            | A::FinishWorktree(_)
+            | A::MoveToWorktree(_)
+                if !self.app.omp_found() =>
+            {
+                Some("Requires omp and a connected gateway.")
+            }
+            A::Stop(_) | A::Restart(_) | A::StopRunning { .. }
+                if !self.app.backends_available() =>
+            {
+                Some("No session backend is available.")
+            }
+            A::FinishWorktree(w) if self.app.wt.finishing.contains_key(&w.path) => {
+                Some("A finish is already in progress.")
+            }
+            A::CancelFinish(path) if self.app.finish_job(path).is_none() => {
+                Some("This window does not own that finish.")
+            }
+            A::SwitchView { uid, view } if !self.can_switch_tab(*uid, *view) => {
+                Some("Switching views requires an idle session and an available backend.")
+            }
+            _ => None,
+        }
+    }
+    pub fn parking_label(&self, name: &str) -> Option<String> {
+        use deck_service::gateway::running::ParkingStatus;
+        let running = self.running()?;
+        Some(match running.parking_of(name)? {
+            ParkingStatus::Countdown { deadline_unix_ms } => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let ms = deadline_unix_ms.saturating_sub(now);
+                if ms == 0 {
+                    "Checking parking safety…".into()
+                } else {
+                    self.wake_after(std::time::Duration::from_millis((ms - 1) % 1000 + 1));
+                    let secs = ms.div_ceil(1000);
+                    format!("Park in {}:{:02}", secs / 60, secs % 60)
+                }
+            }
+            ParkingStatus::Checking => "Checking parking safety…".into(),
+            ParkingStatus::Stopping => "Parking…".into(),
+            ParkingStatus::Unsupported => "Older control extension · parking unavailable".into(),
+            ParkingStatus::WaitingForIdle => running
+                .park_refusal_of(name)
+                .map_or_else(|| "Waiting for idle".into(), |r| format!("Not parked: {r}")),
+            ParkingStatus::NotScheduled => "Open and detach to schedule parking".into(),
+        })
+    }
+
     pub fn can_start_worktree(&self) -> bool {
         self.app.omp_found() && self.app.wt.dialog.is_none()
+    }
+    pub fn destination_source(&self) -> Option<&std::path::Path> {
+        self.app.folder_dialog.as_ref()?.subject.cwd()
     }
     pub fn destination_open(&self) -> bool {
         self.app.folder_dialog.is_some() || self.app.wt.dialog.is_some()
@@ -111,8 +177,12 @@ impl Desktop {
             self.app.apply_worktree(outcome);
         }
     }
-    pub fn worktree_status(&self, s: &SessionEntry) -> Option<String> {
-        if let Some(mark) = self.app.wt.finishing.get(&s.cwd) {
+    pub fn worktree_status(
+        &self,
+        s: &SessionEntry,
+        tree: Option<&deck_core::worktree::Worktree>,
+    ) -> Option<String> {
+        if let Some(mark) = self.app.wt.finishing.get(tree.map_or(&s.cwd, |w| &w.path)) {
             return Some(mark.label());
         }
         self.app
@@ -122,8 +192,14 @@ impl Desktop {
             .find(|r| r.sessions.contains(&s.id))
             .map(|r| format!("Parked · {}", r.branch))
     }
-    pub fn worktree_menu(&self, s: &SessionEntry, open: bool, items: &mut Vec<(&'static str, A)>) {
-        if let Some(wt) = self.app.linked_worktree(&s.cwd) {
+    pub fn worktree_menu(
+        &self,
+        s: &SessionEntry,
+        tree: Option<&deck_core::worktree::Worktree>,
+        open: bool,
+        items: &mut Vec<(&'static str, A)>,
+    ) {
+        if let Some(wt) = tree.cloned().or_else(|| self.app.linked_worktree(&s.cwd)) {
             let mark = self.app.wt.finishing.get(&wt.path);
             if self.app.finish_job(&wt.path).is_some() {
                 items.push(("Cancel finish", A::CancelFinish(wt.path.clone())));

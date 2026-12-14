@@ -435,27 +435,28 @@ impl Deck {
         uid: u64,
         s: &Snap,
         n: &SNode,
-        cx: &Context<Self>,
-    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        deck: WeakEntity<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static + use<> {
         let node = Node::new(n);
         let sf = s.sf.clone();
-        let page = self.live.page.as_ref().is_some_and(|p| std::ptr::eq(p, s));
-        cx.listener(move |d, e: &MouseDownEvent, window, cx| {
-            let doc = d.live.page.as_ref().unwrap_or(&d.live.snap);
-            if doc.sf == sf {
-                window.prevent_default();
-                d.open_chat_menu(
-                    uid,
-                    Target::Editor {
-                        node: node.clone(),
-                        page,
-                    },
-                    e.position,
-                    window,
-                    cx,
-                );
-            }
-        })
+        move |e, window, cx| {
+            let _ = deck.update(cx, |d, cx| {
+                let doc = d.live.page.as_ref().unwrap_or(&d.live.snap);
+                if doc.sf == sf {
+                    window.prevent_default();
+                    d.open_chat_menu(
+                        uid,
+                        Target::Editor {
+                            node: node.clone(),
+                            page: d.live.page.is_some(),
+                        },
+                        e.position,
+                        window,
+                        cx,
+                    );
+                }
+            });
+        }
     }
 
     fn menu_doc(&self, menu: &ChatMenu) -> Option<&Snap> {

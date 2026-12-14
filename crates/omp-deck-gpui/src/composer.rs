@@ -84,6 +84,11 @@ pub(super) enum Intent {
     /// Run this command in the tab's session, then answer with [`Composer::finish`].
     Submit(Command),
     Complete(SharedString),
+    /// A session gesture that does not change the local draft.
+    NativeKey {
+        key: &'static str,
+        mods: deck_term::input::Mods,
+    },
     /// Open the model and thinking-level picker.
     Models,
 }
@@ -113,12 +118,15 @@ struct Revision {
     caret: usize,
 }
 
+type FieldSubmit = Box<dyn Fn(&mut Window, &mut App)>;
+
 pub(super) struct Composer {
     focus: FocusHandle,
     /// The Actions trigger: Tab from the editor lands here.
     actions_focus: FocusHandle,
     actions_available: bool,
     field: bool,
+    on_field_submit: Option<FieldSubmit>,
     expanded: bool,
     text: SharedString,
     // GPUI's line geometry and Rust strings both use UTF-8 byte offsets.
@@ -173,6 +181,7 @@ impl Composer {
             busy: false,
             enabled: false,
             field: false,
+            on_field_submit: None,
             expanded: false,
             model: None,
             thinking: None,
@@ -186,7 +195,6 @@ impl Composer {
     pub(super) fn bind(cx: &mut App) {
         use Edit::*;
         let keys = [
-            ("left", Left),
             ("right", Right),
             ("up", Up),
             ("down", Down),
@@ -486,6 +494,16 @@ impl Composer {
         field
     }
 
+    pub(super) fn single_line(
+        value: &str,
+        on_submit: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut field = Self::field(value, cx);
+        field.on_field_submit = Some(Box::new(on_submit));
+        field
+    }
+
     pub(super) fn value(&self) -> &str {
         &self.text
     }
@@ -608,7 +626,10 @@ impl Composer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let text = normalize(text);
+        let mut text = normalize(text);
+        if self.on_field_submit.is_some() && text.contains('\n') {
+            text = text.replace('\n', " ").into();
+        }
         let start = range.start;
         let end = start + text.len();
         let (marked, anchor, caret) = match &composition {
@@ -801,6 +822,17 @@ impl Composer {
                 self.clipboard_edit(*command, window, cx);
                 return;
             }
+            Submit | Insert | FollowUp | Newline if self.on_field_submit.is_some() => {
+                if *command == Submit {
+                    if self.marked.take().is_some() {
+                        window.notify_text_input_changed(&self.focus);
+                        cx.notify();
+                    } else if let Some(submit) = &self.on_field_submit {
+                        submit(window, cx);
+                    }
+                }
+                return;
+            }
             Submit | Insert | FollowUp if self.field => {
                 if self.marked.take().is_none() {
                     self.replace(range, "\n", None, window, cx);
@@ -970,6 +1002,49 @@ impl Composer {
             );
             self.open_edit_menu(position, w, cx);
             return;
+        }
+        let m = k.modifiers;
+        if self.focused(w) && !m.platform && !m.shift {
+            let key = match (m.control, m.alt, k.key.as_str()) {
+                (false, false, "left") => {
+                    if !self.field
+                        && self.enabled
+                        && self.text.is_empty()
+                        && self.attachments.is_empty()
+                        && self.marked.is_none()
+                    {
+                        Some("left")
+                    } else {
+                        self.command(&Edit::Left, w, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                (false, false, "escape") => Some("escape"),
+                (false, true, "a") => Some("a"),
+                (false, true, "m") => Some("m"),
+                (true, false, "s") => Some("s"),
+                _ => None,
+            };
+            if let Some(key) = key
+                && !self.field
+                && self.enabled
+                && self.marked.is_none()
+                && self.menu.is_none()
+            {
+                if !event.is_held {
+                    cx.emit(Intent::NativeKey {
+                        key,
+                        mods: deck_term::input::Mods {
+                            ctrl: m.control,
+                            alt: m.alt,
+                            shift: false,
+                        },
+                    });
+                }
+                cx.stop_propagation();
+                return;
+            }
         }
         if !event.prefer_character_input
             && self.marked.is_none()
@@ -1210,6 +1285,7 @@ impl Render for Composer {
                 });
             return self.with_edit_menu(editor, window, cx);
         }
+        let compact = window.viewport_size().height / window.rem_size() < 35.;
         let pending = self.inflight.is_some();
         let can_submit = self.can_submit();
         let can_insert = self.can_insert();
@@ -1225,7 +1301,7 @@ impl Render for Composer {
 
         let options = row()
             .gap(px(6.))
-            .min_w(px(166.))
+            .min_w(px(if compact { 94. } else { 166. }))
             .flex_1()
             .child(
                 button("attach")
@@ -1266,7 +1342,7 @@ impl Render for Composer {
                             .truncate()
                             .child(self.model.clone().unwrap_or_else(|| "Select model".into())),
                     )
-                    .when_some(self.thinking.clone(), |chip, level| {
+                    .when_some(self.thinking.clone().filter(|_| !compact), |chip, level| {
                         chip.child(
                             div()
                                 .max_w(px(74.))
@@ -1361,13 +1437,15 @@ impl Render for Composer {
             .pl(px(14.))
             .pr_2()
             .pb_1()
-            .child(
-                label(self.hint())
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.)),
-            )
+            .when(!compact || expanded, |r| {
+                r.child(
+                    label(self.hint())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.)),
+                )
+            })
             .child(
                 button("expand-composer")
                     .size(px(20.))
@@ -1448,8 +1526,9 @@ impl Render for Composer {
                         .flex()
                         .flex_col()
                         .px(px(12.))
-                        .pt_2()
-                        .pb_1()
+                        .when(compact && !expanded, |r| r.pr(px(36.)))
+                        .pt(px(6.))
+                        .pb(px(3.))
                         .cursor(CursorStyle::IBeam)
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                         .on_mouse_down(
@@ -1477,7 +1556,8 @@ impl Render for Composer {
                             .child(div().min_w_0().child(error)),
                     )
                 })
-                .child(editor_tools)
+                .relative()
+                .child(editor_tools.when(compact && !expanded, |r| r.absolute().right_0().top_1()))
                 .child(toolbar);
         self.with_edit_menu(editor, window, cx)
     }

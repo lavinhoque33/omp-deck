@@ -62,7 +62,7 @@ impl Deck {
                 View::Palette(Box::new(Palette::new(list, search)))
             }
         };
-        self.tools = false;
+        self.tools = None;
         self.picker = None;
         // The composer must not take the focus back from the search box in the next frame.
         self.request_focus = false;

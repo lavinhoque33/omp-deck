@@ -3,14 +3,17 @@ use crate::{
     chrome::{ink as rgb, *},
     search::{Changed, Search},
 };
+use deck_core::sessions::ProjectGroup;
 use desktop::DestinationField as Field;
 use gpui::{prelude::*, *};
+use std::{path::Path, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct Inputs {
     branch: Option<Entity<Search>>,
     location: Option<Entity<Search>>,
     bases: Option<Bases>,
+    targets: Option<Targets>,
 }
 
 struct Bases {
@@ -18,6 +21,71 @@ struct Bases {
     matches: Vec<usize>,
     cursor: usize,
     scroll: UniformListScrollHandle,
+}
+
+struct Targets {
+    query: Entity<Search>,
+    groups: Option<Arc<Vec<ProjectGroup>>>,
+    matches: Vec<usize>,
+    cursor: usize,
+    scroll: UniformListScrollHandle,
+    browsing: bool,
+    collapsed: bool,
+}
+
+impl Targets {
+    fn new(cx: &mut Context<Deck>) -> Self {
+        let query = cx.new(|cx| Search::new("Find a known project", cx));
+        cx.subscribe(&query, |d, query, _: &Changed, cx| {
+            if let Some(targets) = &mut d.destination.targets {
+                targets.rebuild(d.desktop.destination_source(), query.read(cx).value());
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            query,
+            groups: None,
+            matches: Vec::new(),
+            cursor: 0,
+            scroll: UniformListScrollHandle::new(),
+            browsing: false,
+            collapsed: false,
+        }
+    }
+
+    fn rebuild(&mut self, source: Option<&Path>, query: &str) {
+        let query = query.trim().to_lowercase();
+        self.matches.clear();
+        if let Some(groups) = &self.groups {
+            self.matches
+                .extend(groups.iter().enumerate().filter_map(|(i, group)| {
+                    let path = &group.cwd;
+                    (Some(path.as_path()) != source
+                        && (query.is_empty()
+                            || path.to_string_lossy().to_lowercase().contains(&query)
+                            || deck_core::sessions::abbreviate_home(path)
+                                .to_lowercase()
+                                .contains(&query)))
+                    .then_some(i)
+                }));
+        }
+        self.cursor = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn project(&self, row: usize) -> Option<&Path> {
+        let i = *self.matches.get(row)?;
+        Some(&self.groups.as_ref()?.get(i)?.cwd)
+    }
+}
+
+fn same_projects(a: Option<&Arc<Vec<ProjectGroup>>>, b: Option<&Arc<Vec<ProjectGroup>>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn verdict(check: Option<Result<(), &str>>, ok: &'static str) -> Div {
@@ -133,6 +201,17 @@ impl Deck {
         cx.notify();
     }
 
+    fn choose_destination(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
+        if self.destination.targets.as_ref().is_none_or(|p| p.browsing) {
+            return;
+        }
+        self.desktop.destination_edit(Field::Location, path);
+        if let Some(location) = &self.destination.location {
+            location.update(cx, |f, cx| f.focus(w, cx));
+        }
+        cx.notify();
+    }
+
     pub(super) fn destination_key(
         &mut self,
         k: &Keystroke,
@@ -158,18 +237,46 @@ impl Deck {
                 }
                 _ => return,
             }
+        } else if let Some(p) = &mut self.destination.targets
+            && p.query.read(cx).focused(w)
+            && matches!(k.key.as_str(), "enter" | "up" | "down")
+        {
+            match k.key.as_str() {
+                "enter" => {
+                    if let Some(path) = p
+                        .project(p.cursor)
+                        .map(|p| p.to_string_lossy().into_owned())
+                    {
+                        self.choose_destination(path, w, cx);
+                    }
+                }
+                key => {
+                    p.cursor = if key == "up" {
+                        p.cursor.saturating_sub(1)
+                    } else {
+                        (p.cursor + 1).min(p.matches.len().saturating_sub(1))
+                    };
+                    p.scroll.scroll_to_item(p.cursor, ScrollStrategy::Center);
+                    cx.notify();
+                }
+            }
         } else {
             match k.key.as_str() {
                 "escape" => self.finish_destination(false, cx),
                 "enter" => self.finish_destination(true, cx),
                 "tab" => {
-                    if let (Some(branch), Some(location)) =
-                        (&self.destination.branch, &self.destination.location)
-                    {
-                        let target = if branch.read(cx).focused(w) {
+                    let other = self.destination.branch.as_ref().or_else(|| {
+                        self.destination
+                            .targets
+                            .as_ref()
+                            .filter(|p| !p.collapsed)
+                            .map(|p| &p.query)
+                    });
+                    if let (Some(other), Some(location)) = (other, &self.destination.location) {
+                        let target = if other.read(cx).focused(w) {
                             location
                         } else {
-                            branch
+                            other
                         };
                         target.update(cx, |f, cx| f.focus(w, cx));
                     }
@@ -237,6 +344,89 @@ impl Deck {
             )
     }
 
+    fn transfer_projects(p: &Targets, browsing: bool, cx: &Context<Self>) -> Div {
+        let list = uniform_list(
+            "transfer-projects",
+            p.matches.len(),
+            cx.processor(move |d, range: std::ops::Range<usize>, _, cx| {
+                let Some(p) = &d.destination.targets else {
+                    return Vec::new();
+                };
+                range
+                    .filter_map(|row| {
+                        let path = p.project(row)?;
+                        let name = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned();
+                        let display = path.to_string_lossy().into_owned();
+                        Some(
+                            button(("transfer-project", row))
+                                .gap_1()
+                                .h(rems(2.55))
+                                .w_full()
+                                .when(row == p.cursor, |b| {
+                                    b.bg(rgb(SELECT)).border_color(rgb(BLUE))
+                                })
+                                .child(icon("\u{e247}").flex_none().text_color(rgb(TEAL)))
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(heading(name).text_size(rems(0.92)))
+                                        .child(
+                                            label(deck_core::sessions::abbreviate_home(path))
+                                                .truncate(),
+                                        ),
+                                )
+                                .tooltip(crate::inventory::tip(&display))
+                                .when(browsing, |b| b.opacity(0.56).cursor_default())
+                                .when(!browsing, |b| {
+                                    b.on_click(cx.listener(move |d, _, w, cx| {
+                                        d.choose_destination(display.clone(), w, cx);
+                                    }))
+                                }),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&p.scroll)
+        .h(rems(8.));
+        column()
+            .flex_none()
+            .gap_1()
+            .mt_1()
+            .p_2()
+            .border_1()
+            .border_color(rgb(LINE))
+            .rounded_lg()
+            .child(
+                section_header("known-projects")
+                    .tab_index(0)
+                    .focus_visible(lift)
+                    .child(icon(if p.collapsed { "\u{e06f}" } else { "\u{e06d}" }))
+                    .child(heading("Known projects").text_size(rems(0.95)).flex_1())
+                    .child(label(p.matches.len().to_string()))
+                    .on_click(cx.listener(|d, _, _, cx| {
+                        if let Some(p) = &mut d.destination.targets {
+                            p.collapsed = !p.collapsed;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .when(!p.collapsed, |b| {
+                b.child(p.query.clone())
+                    .when(p.matches.is_empty(), |b| {
+                        b.child(
+                            label("No matching projects. Enter a folder above or browse.").py_1(),
+                        )
+                    })
+                    .when(!p.matches.is_empty(), |b| b.child(list))
+            })
+    }
+
     pub(super) fn destination_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let picker = self.desktop.picker_available();
         let mut card = panel()
@@ -249,6 +439,17 @@ impl Deck {
         if let Some(p) = &self.destination.bases {
             card = card.child(self.base_picker(p, cx));
         } else {
+            let groups = self.desktop.sessions();
+            let refresh_targets = self
+                .destination
+                .targets
+                .as_ref()
+                .is_none_or(|p| !same_projects(p.groups.as_ref(), groups.as_ref()));
+            let source = if refresh_targets {
+                self.desktop.destination_source().map(Path::to_path_buf)
+            } else {
+                None
+            };
             let Some(v) = self.desktop.destination() else {
                 return div();
             };
@@ -360,10 +561,11 @@ impl Deck {
                                 cx,
                                 !tree,
                             )))
-                            .when(picker, |r| {
+                            .when(picker || !tree, |r| {
                                 r.child(
                                     button("browse-destination")
                                         .border_color(rgb(LINE))
+                                        .shadow_sm()
                                         .child(if v.browsing {
                                             "Waiting…"
                                         } else if tree {
@@ -371,13 +573,14 @@ impl Deck {
                                         } else {
                                             "Browse…"
                                         })
-                                        .when(!v.browsing, |b| {
+                                        .when(picker && !v.browsing, |b| {
                                             b.on_click(cx.listener(|d, _, _, cx| {
                                                 d.desktop.destination_browse();
                                                 cx.notify();
                                             }))
                                         })
-                                        .when(v.browsing, |b| b.opacity(0.5).cursor_default()),
+                                        .when(!picker || v.browsing, |b| b.opacity(0.56).cursor_default())
+                                        .when(!picker, |b| b.tooltip(crate::inventory::tip("Native folder picker unavailable. Enter a folder path instead."))),
                                 )
                             }),
                     )
@@ -399,6 +602,19 @@ impl Deck {
                                 .text_color(rgb(if v.loading { MUTED } else { GOLD })),
                         ),
                 );
+            }
+            if !tree && !moving {
+                let p = self
+                    .destination
+                    .targets
+                    .get_or_insert_with(|| Targets::new(cx));
+                if refresh_targets {
+                    p.groups = groups;
+                    let query = p.query.clone();
+                    p.rebuild(source.as_deref(), query.read(cx).value());
+                }
+                p.browsing = v.browsing;
+                body = body.child(Self::transfer_projects(p, p.browsing, cx));
             }
             card = card
                 .child(

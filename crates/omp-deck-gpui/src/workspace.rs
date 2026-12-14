@@ -186,12 +186,14 @@ impl Deck {
         let next = self.desktop.changed_tabs(&self.tabs);
         let tabs = next.as_deref().unwrap_or(&self.tabs);
         if let (Some(groups), Some(running)) = (self.desktop.sessions(), self.desktop.running()) {
+            self.desktop.sync_dock();
             self.sessions.publish(
                 groups,
                 running,
                 self.desktop.pins_revision(),
                 tabs,
                 next.is_some(),
+                &self.desktop,
             );
         }
         let active = self
@@ -245,18 +247,31 @@ impl Deck {
             self.awaiting_open = None;
             if let Some(path) = active.and_then(|i| self.tabs[i].path.as_deref()) {
                 if let Some((owner, _)) = self.nav.lookup(path) {
-                    if !self.desktop.in_scope(&self.nav.groups[owner].path) {
-                        self.desktop
-                            .sidebar_action(desktop::SidebarAction::SetScope(None));
+                    if self.desktop.in_scope(&self.nav.groups[owner].path) {
+                        self.nav.follow(path, cx);
                     }
-                    self.nav.follow(path, cx);
                 } else {
                     self.awaiting_open = Some(path.to_owned());
                 }
             }
             self.agent_folds.clear();
         }
-        self.sweep_readers();
+        self.sweep_readers(false);
+        let raw = active.is_some_and(|i| {
+            let tab = &self.tabs[i];
+            !tab.terminal
+                && !tab.exited
+                && self
+                    .desktop
+                    .tsp(tab.uid)
+                    .is_some_and(|handle| !handle.live())
+        });
+        let transitioned = self.raw_fallback != raw;
+        if changed || transitioned {
+            self.raw_fallback = raw;
+            self.history_visible = false;
+            self.request_focus = true;
+        }
         if let Some(i) = active
             && let Some(handle) = self.desktop.tsp(self.tabs[i].uid)
         {
@@ -303,18 +318,18 @@ impl Deck {
         }
         // A restored host usually has its live document already. Only start a
         // disk indexer if the pane will actually need the fallback transcript.
-        if changed || (self.reader.is_some() && self.live.ready()) {
+        if changed || transitioned || (self.reader.is_some() && self.live.ready() && !raw) {
             let fallback = self
                 .active
                 .map(|i| &self.tabs[i])
-                .filter(|tab| !tab.terminal && !self.live.ready())
+                .filter(|tab| !tab.terminal && !raw && !self.live.ready())
                 .and_then(|tab| tab.path.clone());
             self.read_path(fallback, cx);
         }
     }
 
     pub(super) fn command(&mut self, action: NativeAction, cx: &mut Context<Self>) {
-        self.tools = false;
+        self.tools = None;
         let id = match action {
             NativeAction::NeedsYou => {
                 self.questions.open = true;
@@ -347,34 +362,102 @@ impl Deck {
         cx.notify();
     }
 
-    pub(super) fn tools_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn tools_menu(
+        &self,
+        menu: &crate::context_menu::Popup,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        use crate::context_menu::Item;
         use NativeAction::*;
-        let mut bar = row()
-            .id("tools-bar")
-            .overflow_x_scroll()
-            .flex_shrink_0()
-            .gap_1()
-            .py_1();
-        for (title, action) in [
-            ("Commands", Palette),
-            ("Sessions", Sessions),
-            ("Agents", Agents),
-            ("Changes", Changes),
-            ("Tree", Tree),
-            ("Models", Models),
-            ("Usage", Usage),
-            ("Inbox", Notifications),
-            ("Needs you", NeedsYou),
-            ("Settings", Settings),
-        ] {
-            bar = bar.child(
-                button(title)
-                    .flex_shrink_0()
-                    .child(title)
-                    .on_click(cx.listener(move |d, _, _, cx| d.command(action, cx))),
-            );
+        use deck_core::theme::NativeTheme;
+        #[derive(Clone, Copy)]
+        enum Tool {
+            Open(NativeAction),
+            Command(&'static str),
+            Reopen,
+            Updates,
+            Theme(NativeTheme),
+            Fullscreen,
+            Quit,
         }
-        bar
+        let mut items = vec![
+            Item::new(Tool::Open(Palette), "Command palette", "search").keys("Ctrl+Shift+K"),
+            Item::new(Tool::Open(Switcher), "Switch session", "search").keys("Ctrl+Shift+E"),
+            Item::new(Tool::Open(Sessions), "Session library", "folder").keys("Ctrl+Shift+S"),
+            Item::new(Tool::Reopen, "Reopen closed tab", "undo")
+                .keys("Ctrl+Shift+T")
+                .enabled(self.desktop.can_reopen()),
+            Item::new(Tool::Command("app.refresh"), "Refresh sessions", "refresh"),
+            Item::new(Tool::Open(Agents), "Agents", "bot")
+                .keys("Ctrl+Shift+A")
+                .separate(),
+            Item::new(Tool::Open(Changes), "Changes", "git").keys("Ctrl+Shift+G"),
+            Item::new(Tool::Open(Tree), "Session tree", "git")
+                .keys("Ctrl+Shift+B")
+                .enabled(self.active.is_some()),
+            Item::new(Tool::Open(Models), "Model explorer", "cpu").enabled(self.active.is_some()),
+            Item::new(Tool::Open(Usage), "Usage and accounts", "chart")
+                .keys("Ctrl+Shift+U")
+                .separate(),
+            Item::new(Tool::Command("accounts.login"), "Log in to provider", "key"),
+            Item::new(Tool::Open(Notifications), "Activity", "bell"),
+            Item::new(Tool::Open(NeedsYou), "Needs you", "message").keys("Ctrl+Shift+I"),
+            Item::new(Tool::Open(MobileAccess), "Mobile access", "phone"),
+            Item::new(Tool::Updates, "Software updates", "download"),
+            Item::new(Tool::Open(Settings), "Configuration studio", "settings")
+                .keys("Ctrl+,")
+                .separate(),
+            Item::new(Tool::Command("font.larger"), "Larger terminal text", "plus")
+                .keys("Ctrl+Shift++"),
+            Item::new(
+                Tool::Command("font.smaller"),
+                "Smaller terminal text",
+                "minus",
+            )
+            .keys("Ctrl+Shift+−"),
+            Item::new(Tool::Command("font.reset"), "Reset terminal text", "undo"),
+        ];
+        let cfg = self.desktop.preferences();
+        for theme in NativeTheme::ALL {
+            let mut item = Item::new(Tool::Theme(theme), theme.label(), "palette");
+            item.separator = theme == NativeTheme::ALL[0];
+            if theme == NativeTheme::resolve(cfg.style, cfg.theme) {
+                item = item.keys("Current");
+            }
+            items.push(item);
+        }
+        items.push(
+            Item::new(
+                Tool::Fullscreen,
+                if window.is_fullscreen() {
+                    "Leave fullscreen"
+                } else {
+                    "Fullscreen"
+                },
+                "maximize",
+            )
+            .separate(),
+        );
+        items.push(Item::new(Tool::Quit, "Quit OmpDeck", "close"));
+        menu.render("Tools", items, window, cx, |d, tool, w, cx| {
+            if let Some(menu) = d.tools.take() {
+                menu.restore_focus(w, cx);
+            }
+            match tool {
+                Some(Tool::Open(a)) => d.command(a, cx),
+                Some(Tool::Command(id)) => d.desktop.run_command_id(id),
+                Some(Tool::Reopen) => d.desktop.reopen(),
+                Some(Tool::Updates) => d.open_updates(w, cx),
+                Some(Tool::Theme(theme)) => d
+                    .desktop
+                    .change_preference(desktop::PreferenceChange::Theme(theme)),
+                Some(Tool::Fullscreen) => w.toggle_fullscreen(),
+                Some(Tool::Quit) => d.request_close(cx),
+                None => {}
+            }
+            cx.notify();
+        })
     }
 
     pub(super) fn conversation(
@@ -388,7 +471,53 @@ impl Deck {
             return self.welcome(cx);
         };
         let tab = &self.tabs[i];
-        if tab.terminal {
+        if self.raw_fallback && tab.path.is_some() {
+            body = body.child(
+                row()
+                    .px_2()
+                    .flex_none()
+                    .child(
+                        label(if self.history_visible {
+                            "Saved conversation"
+                        } else {
+                            "Chat unavailable · terminal active"
+                        })
+                        .flex_1()
+                        .truncate(),
+                    )
+                    .child(
+                        button("compatibility-view")
+                            .child(if self.history_visible {
+                                "Terminal"
+                            } else {
+                                "History"
+                            })
+                            .on_click(cx.listener(|d, _, w, cx| {
+                                d.history_visible = !d.history_visible;
+                                let path = d
+                                    .active
+                                    .filter(|_| d.history_visible)
+                                    .and_then(|i| d.tabs[i].path.clone());
+                                d.read_path(path, cx);
+                                if d.history_visible {
+                                    d.workspace_focus.focus(w, cx);
+                                    if let Some(uid) = d.desktop.active() {
+                                        d.terminal.blur(uid, &mut d.desktop, w);
+                                    }
+                                }
+                                d.request_focus = !d.history_visible;
+                                cx.notify();
+                            })),
+                    ),
+            );
+            if self.history_visible {
+                if let Some(term) = self.desktop.terminal_mut(tab.uid) {
+                    term.set_focused(false);
+                }
+                return body.child(self.transcript(cx));
+            }
+        }
+        if tab.terminal || self.raw_fallback {
             let font_size = self.desktop.terminal_size();
             if let Some(term) = self.desktop.terminal_mut(tab.uid) {
                 body = body.child(self.terminal.view(
@@ -403,11 +532,15 @@ impl Deck {
             return body;
         }
         if !tab.exited && self.live.page.is_some() {
-            return body.child(self.omp_screen(window, cx));
+            return body.child(self.omp_screen(width, window, cx));
         }
         let mut body = column().flex_1().w_full();
         if self.live.ready() {
-            body = body.child(self.live.view_active(tab.uid, cx));
+            body = body.child(self.live.view_active(
+                tab.uid,
+                self.questions.replacement(&self.live.snap),
+                cx,
+            ));
         } else if self.reader.is_some() {
             body = body.child(self.transcript(cx));
         } else {
@@ -436,10 +569,10 @@ impl Deck {
             );
         }
         let uid = tab.uid;
-        if self.live.interactive() && !self.questions.current() {
+        if self.needs_omp_controls() {
             return chat_frame().child(
                 body.child(
-                    self.omp_screen(window, cx)
+                    self.omp_screen(width, window, cx)
                         .w_full()
                         .max_w(CHAT_WIDTH)
                         .self_center(),
@@ -477,6 +610,7 @@ impl Deck {
         let field = cx.new(Composer::new);
         cx.subscribe(&field, move |d, field, intent: &Intent, cx| match intent {
             Intent::Models => d.command(NativeAction::Models, cx),
+            Intent::NativeKey { key, mods } => d.local_composer_key(uid, key, *mods, cx),
             Intent::Complete(text) => {
                 d.live.completion = Some((text.clone(), std::time::Instant::now()))
             }
@@ -530,7 +664,8 @@ impl Deck {
         if !self.desktop.drop_target(uid, &tab.target) {
             return;
         }
-        if !tab.terminal {
+        let raw = tab.terminal || (!tab.exited && self.desktop.tsp(uid).is_some_and(|t| !t.live()));
+        if !raw {
             let reader = if self.desktop.active() == Some(uid) {
                 Some(&self.live)
             } else {
@@ -541,7 +676,7 @@ impl Deck {
             }
         }
         self.desktop.activate(uid);
-        if tab.terminal {
+        if raw {
             if let Some(term) = self.desktop.terminal_mut(uid) {
                 term.paste_dropped(paths.paths().iter().map(|p| p.as_path()));
             }

@@ -3,24 +3,108 @@ use deck_tsp::wire::Event;
 use desktop::{PickerEntry, prop, prop_value};
 use serde_json::Value;
 
-impl Deck {
+fn picker_state(n: &SNode, empty: bool) -> Option<Div> {
+    let (message, color) = match n.str("state") {
+        Some("loading") => (n.str("message").unwrap_or("Loading…"), BLUE),
+        Some("error") => (
+            n.str("message").unwrap_or("Something went wrong"),
+            crate::live::DANGER,
+        ),
+        _ if empty => (n.str("empty").unwrap_or("Nothing matches"), MUTED),
+        _ => return None,
+    };
+    Some(
+        row()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(SELECT))
+            .when(n.str("state") == Some("loading"), |r| {
+                r.child(crate::live::spinner(("picker-loading", n.ord as usize)))
+            })
+            .child(label(message.to_owned()).text_color(rgb(color))),
+    )
+}
+
+fn picker_facts(n: &SNode, item: &Value) -> Option<Div> {
+    let facts = item.get("facts").and_then(Value::as_object);
+    let mut body = row().flex_wrap().gap_1();
+    let mut shown = false;
+    if let Some(facts) = facts {
+        let columns = n.arr("columns");
+        for (key, value) in facts {
+            let column = columns
+                .iter()
+                .find(|col| col.get("id").and_then(Value::as_str) == Some(key.as_str()));
+            let key = column
+                .and_then(|col| col.get("label").or_else(|| col.get("title")))
+                .map_or_else(|| key.clone(), prop_value);
+            let value = prop_value(value);
+            if value.is_empty() {
+                continue;
+            }
+            shown = true;
+            body = body.child(
+                row()
+                    .gap_1()
+                    .child(label(key))
+                    .child(data::badge(value, BLUE)),
+            );
+        }
+    }
+    for badge in item
+        .get("badges")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(text) = badge
+            .as_str()
+            .or_else(|| badge.get("text")?.as_str())
+            .filter(|text| !text.is_empty())
+        else {
+            continue;
+        };
+        let tone = match badge.get("tone").and_then(Value::as_str) {
+            Some("success" | "ok") => TEAL,
+            Some("warning" | "warn") => GOLD,
+            Some("error" | "danger") => crate::live::DANGER,
+            Some("accent") => BLUE,
+            _ => MUTED,
+        };
+        shown = true;
+        body = body.child(data::badge(text.to_owned(), tone));
+    }
+    shown.then_some(body)
+}
+
+impl Surface<'_> {
     fn choice(
         &self,
         s: &Snap,
         n: &SNode,
         event: Event,
-        cx: &Context<Self>,
+        cx: &Context<Deck>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<> {
-        let uid = self.desktop.active();
+        Deck::choice_action(Some(self.uid), cx.weak_entity(), s, n, event)
+    }
+}
+impl Deck {
+    fn choice_action(
+        uid: Option<u64>,
+        deck: WeakEntity<Deck>,
+        s: &Snap,
+        n: &SNode,
+        event: Event,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<> {
         let id = n.id.clone();
         let stamp = n.sub;
         let resets = s.resets;
         let surface = s.sf.clone();
-        let deck = cx.weak_entity();
         move |e, w, cx| {
             let _ = deck.update(cx, |d, cx| {
-                let Some(uid) = uid.filter(|u| Some(*u) == d.desktop.active() && !d.was_modal)
-                else {
+                let Some(uid) = uid.filter(|u| {
+                    Some(*u) == d.desktop.active() && !d.was_modal && !d.questions.open
+                }) else {
                     return;
                 };
                 let doc = d.live.page.as_ref().unwrap_or(&d.live.snap);
@@ -38,8 +122,12 @@ impl Deck {
         }
     }
     // Reveal keyboard navigation without overriding wheel scrolling on the next repaint.
-    fn choice_scroll(&self, n: &SNode, index: Option<usize>) -> ScrollHandle {
-        let mut handles = self.live.choice_scroll.borrow_mut();
+    fn choice_scroll(
+        live: &crate::live::Conversation,
+        n: &SNode,
+        index: Option<usize>,
+    ) -> ScrollHandle {
+        let mut handles = live.choice_scroll.borrow_mut();
         let (handle, previous) = match handles.get_mut(&n.id) {
             Some(state) => state,
             None => handles.entry(n.id.clone()).or_default(),
@@ -52,7 +140,15 @@ impl Deck {
         }
         handle.clone()
     }
-    pub(super) fn remote_list(&self, s: &Snap, n: &SNode, cx: &Context<Self>) -> Div {
+
+    pub(crate) fn remote_list_for(
+        &self,
+        live: &crate::live::Conversation,
+        uid: Option<u64>,
+        s: &Snap,
+        n: &SNode,
+        deck: WeakEntity<Deck>,
+    ) -> Div {
         let mut list = column()
             .id(("choices", n.ord as usize))
             .gap_1()
@@ -68,15 +164,32 @@ impl Deck {
             }
             let name = prop(item, "label")
                 .unwrap_or_else(|| item.id.rsplit('/').next().unwrap_or_default().to_owned());
+            let ask = matches!(item.role(), "omp.ask.option" | "omp.ask.check");
+            let marked = item.tone() == Some("accent");
             let mut b = button(("choice", item.ord as usize))
                 .flex_shrink_0()
                 .w_full()
                 .when(active, |b| b.bg(rgb(SELECT)).border_color(rgb(BLUE)))
+                .when(ask, |b| {
+                    b.items_start().child(
+                        glyph(match (item.role(), marked) {
+                            ("omp.ask.check", true) => "check-square",
+                            ("omp.ask.check", false) => "square",
+                            (_, true) => "check",
+                            _ => "circle",
+                        })
+                        .text_color(rgb(if marked {
+                            TEAL
+                        } else {
+                            MUTED
+                        })),
+                    )
+                })
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .max_w(relative(0.55))
-                        .truncate()
+                        .min_w_0()
+                        .when(ask, |d| d.flex_1().whitespace_normal())
+                        .when(!ask, |d| d.flex_shrink_0().max_w(relative(0.55)).truncate())
                         .child(name),
                 );
             for key in ["detail", "description", "value", "hint"] {
@@ -92,29 +205,38 @@ impl Deck {
                         Click::Send(e) | Click::Toggle(e) => Some(e),
                         _ => None,
                     },
-                    None => Some(if active {
-                        chat_events::activate(&s.sf, &n.id, &item.id)
-                    } else {
-                        chat_events::select(&s.sf, &n.id, &item.id)
-                    }),
+                    None if active && !ask => Some(chat_events::activate(&s.sf, &n.id, &item.id)),
+                    None => Some(chat_events::select(&s.sf, &n.id, &item.id)),
                 };
                 if let Some(event) = event {
-                    b = action::focusable(b).on_click(self.choice(s, n, event, cx));
+                    b = action::focusable(b).on_click(Self::choice_action(
+                        uid,
+                        deck.clone(),
+                        s,
+                        n,
+                        event,
+                    ));
                 }
             }
             list = list.child(b);
             count += 1;
         }
-        if count == 0 {
-            return label(n.str("empty").unwrap_or_default().to_owned());
+        if let Some(state) = picker_state(n, count == 0) {
+            return state;
         }
-        column().child(list.track_scroll(&self.choice_scroll(n, selected_index)))
+        column().child(list.track_scroll(&Self::choice_scroll(live, n, selected_index)))
     }
-    pub(super) fn remote_picker(&self, s: &Snap, n: &SNode, cx: &Context<Self>) -> Div {
+}
+impl Surface<'_> {
+    pub(super) fn remote_picker(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Div {
         let mut body = column().gap_1().flex_shrink_0();
         let tabs = n.kind == "tabs";
         if !tabs {
-            if let Some(title) = prop(n, "title") {
+            if !s
+                .region("layer")
+                .is_some_and(|layer| n.parent.as_deref() == Some(layer.id.as_str()))
+                && let Some(title) = prop(n, "title")
+            {
                 body = body.child(heading(title));
             }
             let query = n
@@ -169,15 +291,19 @@ impl Deck {
         let mut selected_index = None;
         let mut list = column()
             .id(("picker-items", n.ord as usize))
-            .max_h(px(250.))
-            .overflow_y_scroll();
+            .max_h(rems(17.))
+            .overflow_y_scroll()
+            .gap_1();
+        let mut count = 0;
         {
             let mut cache = self.live.pickers.borrow_mut();
             desktop::refresh_items(&mut cache, n);
-            for (i, entry) in desktop::ordered(&cache[&n.id].items, n.arr("order"))
-                .into_iter()
-                .enumerate()
-            {
+            let entries = if matches!(n.str("state"), Some("loading" | "error")) {
+                Vec::new()
+            } else {
+                desktop::ordered(&cache[&n.id].items, n.arr("order"))
+            };
+            for (i, entry) in entries.into_iter().enumerate() {
                 match entry {
                     PickerEntry::Group { label: name, count } => {
                         list = list.child(
@@ -197,17 +323,38 @@ impl Deck {
                             .get("label")
                             .map(prop_value)
                             .unwrap_or_else(|| id.to_owned());
+                        let primary = row()
+                            .min_w_0()
+                            .gap_1()
+                            .when_some(it.get("icon").and_then(Value::as_str), |r, icon| {
+                                r.child(glyph(icon).text_color(rgb(MUTED)))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .when(it.get("mono") == Some(&Value::Bool(true)), |d| {
+                                        d.font_family("JetBrains Mono")
+                                    })
+                                    .child(name),
+                            )
+                            .when(
+                                n.arr("current").iter().any(|v| v.as_str() == Some(id)),
+                                |r| r.child(data::badge("Current", TEAL)),
+                            );
+                        let content = column()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1()
+                            .child(primary)
+                            .when_some(it.get("detail"), |d, v| d.child(label(prop_value(v))))
+                            .children(picker_facts(n, it));
                         let mut item = button(("picker-option", i))
                             .flex_shrink_0()
                             .when(active, |b| b.border_color(rgb(BLUE)).bg(rgb(SELECT)))
-                            .child(name)
-                            .when_some(it.get("detail"), |b, v| {
-                                b.child(label(prop_value(v)).truncate())
-                            })
-                            .when(
-                                n.arr("current").iter().any(|v| v.as_str() == Some(id)),
-                                |b| b.child(label("Current").text_color(rgb(TEAL))),
-                            );
+                            .child(content);
+                        count += 1;
                         if n.flag("disabled") || it.get("disabled") == Some(&Value::Bool(true)) {
                             item = item.opacity(0.5);
                         } else {
@@ -223,7 +370,11 @@ impl Deck {
                 }
             }
         }
-        body = body.child(list.track_scroll(&self.choice_scroll(n, selected_index)));
+        body = if let Some(state) = picker_state(n, count == 0) {
+            body.child(state)
+        } else {
+            body.child(list.track_scroll(&Deck::choice_scroll(self.live, n, selected_index)))
+        };
         if let Some(confirm) = n.get("confirm").filter(|v| !v.is_null()) {
             let msg = ["message", "text", "title"]
                 .iter()

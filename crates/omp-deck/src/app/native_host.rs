@@ -34,6 +34,8 @@ use crate::tabs::TabRole;
 pub enum WindowEffect {
     Title(String),
     Minimize,
+    Restore,
+    Attention,
     Maximize(bool),
     Fullscreen(bool),
     Focus,
@@ -147,6 +149,10 @@ impl Desktop {
                 apply(match command {
                     C::Title(t) => E::Title(t),
                     C::Minimized(true) => E::Minimize,
+                    C::Minimized(false) => E::Restore,
+                    C::RequestUserAttention(kind) if kind != egui::UserAttentionType::Reset => {
+                        E::Attention
+                    }
                     C::Maximized(v) => E::Maximize(v),
                     C::Fullscreen(v) => E::Fullscreen(v),
                     C::Focus => E::Focus,
@@ -226,6 +232,24 @@ impl Desktop {
     pub fn folder_error(&self) -> Option<&str> {
         self.app.sidebar_cache.scope_ui.error.as_deref()
     }
+    pub fn pending_reviews(&self) -> Vec<u64> {
+        self.app.review_uids()
+    }
+
+    pub fn pairing_badge(&self) -> Option<crate::titlebar::PairingPill> {
+        self.app.pairing_pill()
+    }
+
+    pub fn cancel_current_backup(&mut self, started: u64) {
+        if self
+            .app
+            .backup_chip()
+            .is_some_and(|job| job.started_unix_ms == started && job.can_cancel())
+        {
+            self.app.cancel_backup_job();
+        }
+    }
+
     pub fn in_scope(&self, dir: &std::path::Path) -> bool {
         self.folder()
             .is_none_or(|root| crate::folder_scope::contains(root, dir))
@@ -627,6 +651,15 @@ impl Desktop {
         }
     }
 
+    /// Blur the former keyboard owner even after a tab switch removed it from the layout.
+    pub fn blur_terminal(&mut self, uid: u64, release: impl FnOnce(&mut deck_term::Terminal)) {
+        if let Some(tab) = self.app.tabs.iter_mut().find(|tab| tab.uid == uid) {
+            let term = tab.terminal_mut();
+            release(term);
+            term.set_focused(false);
+        }
+    }
+
     pub fn terminal_mut(&mut self, uid: u64) -> Option<&mut deck_term::Terminal> {
         self.app
             .tabs
@@ -670,8 +703,7 @@ impl Desktop {
         {
             return None;
         }
-        let selected = redirect::popup_item(s)?;
-        let screen = redirect::command(editor.text(), Some(selected))?;
+        let screen = redirect::command(editor.text(), redirect::popup_item(s))?;
         let len = editor.text().encode_utf16().count() as u32;
         let term = self.terminal_mut(uid)?;
         if term.input_held() || !term.tsp().live() {
@@ -801,6 +833,14 @@ impl Desktop {
         self.app.answer_confirm(approved);
     }
 
+    pub fn open_terminal_link(&self, url: &str) {
+        self.app.open_external(url.to_owned());
+    }
+
+    pub fn terminal_link_copied(&mut self) {
+        self.app.toasts.success(&self.app.ctx, "Copied link");
+    }
+
     pub fn terminal_size(&self) -> f32 {
         self.app.cfg.font_size
     }
@@ -822,6 +862,10 @@ impl Desktop {
                 scope: self.app.scope.as_deref(),
             })
             .len()
+    }
+
+    pub fn dock_ranks(&self) -> &std::collections::HashMap<(usize, usize), usize> {
+        &self.dock.ranks
     }
 
     pub fn dock_row(&self, index: usize) -> Option<DockSession<'_>> {
@@ -885,6 +929,10 @@ impl Desktop {
     }
 
     pub fn sidebar_action(&mut self, action: crate::sidebar::SidebarAction) {
+        if let Some(reason) = self.sidebar_blocked(&action) {
+            self.app.toasts.error(&self.app.ctx, reason);
+            return;
+        }
         self.app.apply_sidebar_action(action);
     }
 

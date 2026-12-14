@@ -83,7 +83,8 @@ struct Deck {
     review: changes::ReviewPanel,
     destination: destination::Inputs,
     usage: usage::UsageUi,
-    tools: bool,
+    tools: Option<context_menu::Popup>,
+    activity_fold: Option<u64>,
     picker: Option<controls::Picker>,
     closing: bool,
     request_focus: bool,
@@ -94,6 +95,8 @@ struct Deck {
     active: Option<usize>,
     nav: sidebar::Navigation,
     reader: Option<Reader>,
+    history_visible: bool,
+    raw_fallback: bool,
     inspector: Option<bool>,
     insights: controls::Insights,
     sidebar: bool,
@@ -120,7 +123,7 @@ impl Deck {
                 if cx
                     .update(|window, cx| {
                         this.update(cx, |deck, cx| {
-                            deck.refresh(cx);
+                            deck.refresh(window, cx);
                             if !window.visibility().is_visible() {
                                 deck.tick(window, cx);
                             }
@@ -213,7 +216,8 @@ impl Deck {
             review: Default::default(),
             destination: Default::default(),
             usage: Default::default(),
-            tools: false,
+            tools: None,
+            activity_fold: None,
             picker: None,
             closing: false,
             request_focus: false,
@@ -227,6 +231,8 @@ impl Deck {
             active: None,
             nav: sidebar::Navigation::new(cx),
             reader: None,
+            history_visible: false,
+            raw_fallback: false,
             inspector: None,
             insights: Default::default(),
             sidebar: true,
@@ -235,7 +241,7 @@ impl Deck {
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let at = *self
             .deadline
             .lock()
@@ -245,19 +251,25 @@ impl Deck {
         {
             self.timer = Some((
                 at,
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
                         .timer(at.saturating_duration_since(Instant::now()))
                         .await;
-                    let _ = this.update(cx, |deck, cx| {
-                        let mut next = deck
-                            .deadline
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *next == Some(at) {
-                            *next = None;
-                            cx.notify();
-                        }
+                    let _ = cx.update(|window, cx| {
+                        this.update(cx, |deck, cx| {
+                            let mut next = deck
+                                .deadline
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if *next == Some(at) {
+                                *next = None;
+                                drop(next);
+                                if !window.visibility().is_visible() {
+                                    deck.tick(window, cx);
+                                }
+                                cx.notify();
+                            }
+                        })
                     });
                 }),
             ));
@@ -292,13 +304,11 @@ impl Deck {
             // A switch follows the new path once in sync_workspace.
             if self.active == index
                 && let Some(path) = &tab.path
+                && self
+                    .nav
+                    .lookup(path)
+                    .is_some_and(|(owner, _)| self.desktop.in_scope(&self.nav.groups[owner].path))
             {
-                if let Some((owner, _)) = self.nav.lookup(path)
-                    && !self.desktop.in_scope(&self.nav.groups[owner].path)
-                {
-                    self.desktop
-                        .sidebar_action(desktop::SidebarAction::SetScope(None));
-                }
                 self.nav.follow(path, cx);
             }
             self.request_focus = true;
@@ -340,6 +350,11 @@ impl Deck {
             |effect| match effect {
                 E::Title(title) => window.set_window_title(&title),
                 E::Minimize => window.minimize_window(),
+                E::Restore => {
+                    cx.activate(true);
+                    window.activate_window();
+                }
+                E::Attention => window.request_attention(),
                 E::Maximize(want) => {
                     if want != window.is_maximized() {
                         window.zoom_window();
@@ -356,6 +371,15 @@ impl Deck {
                 E::Close(want) => close = want,
             },
         );
+        if let Some(uid) = self.active.and_then(|i| self.tabs.get(i)).map(|t| t.uid)
+            && (hidden || self.desktop.active() != Some(uid))
+        {
+            self.terminal.blur(uid, &mut self.desktop, window);
+        }
+        if hidden {
+            self.sweep_readers(true);
+        }
+        self.terminal.sweep(&mut self.desktop, window, hidden);
         // The host can dismiss the reader even while the window is hidden.
         if !self.desktop.detail_open() {
             self.release_detail(cx);
@@ -364,7 +388,11 @@ impl Deck {
             self.release_trails(cx);
         }
         if close {
-            window.remove_window();
+            // GPUI still looks up this window to schedule presentation after render.
+            cx.spawn_in(window, async |_, cx| {
+                let _ = cx.update(|window, _| window.remove_window());
+            })
+            .detach();
         }
     }
     fn request_close(&mut self, cx: &mut Context<Self>) {

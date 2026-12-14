@@ -78,7 +78,7 @@ pub(crate) struct RunningCache {
     key: Option<Key>,
     pub(crate) rows: Vec<Row>,
     /// Dock order before folder filtering: a worktree may be outside the scope of its primary.
-    pub(super) ranks: HashMap<(usize, usize), usize>,
+    pub(crate) ranks: HashMap<(usize, usize), usize>,
     pub(super) revision: u64,
 }
 

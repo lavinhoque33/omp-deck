@@ -136,6 +136,8 @@ impl Deck {
             timeline = timeline.child(
                 div()
                     .id(("checkpoint", seq))
+                    .group("checkpoint-row")
+                    .relative()
                     .flex()
                     .items_stretch()
                     .flex_shrink_0()
@@ -170,6 +172,37 @@ impl Deck {
                                 "Preview what would change"
                             }))
                             .on_click(guard(seq, false)),
+                    )
+                    .child(
+                        row()
+                            .absolute()
+                            .bottom_0()
+                            .right_0()
+                            .gap_1()
+                            .bg(rgb(PANEL))
+                            .rounded_md()
+                            .invisible()
+                            .group_hover("checkpoint-row", |s| s.visible())
+                            .child(
+                                control("preview-row")
+                                    .child(if active { "Hide" } else { "Preview" })
+                                    .on_click(guard(seq, false)),
+                            )
+                            .child(
+                                control("rollback-row")
+                                    .child("Roll back…")
+                                    .text_color(rgb(GOLD))
+                                    .when(cp.blocked.is_none() && cp.restoring.is_none(), |b| {
+                                        b.on_click(guard(seq, true))
+                                    })
+                                    .when(cp.blocked.is_some() || cp.restoring.is_some(), |b| {
+                                        b.opacity(0.6).tooltip(crate::inventory::tip(
+                                            cp.blocked
+                                                .as_deref()
+                                                .unwrap_or("Restoring a checkpoint"),
+                                        ))
+                                    }),
+                            ),
                     ),
             );
         }

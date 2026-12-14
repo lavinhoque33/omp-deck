@@ -96,7 +96,7 @@ impl Subject {
         }
     }
 
-    fn cwd(&self) -> Option<&Path> {
+    pub(crate) fn cwd(&self) -> Option<&Path> {
         match self {
             Subject::One(e) => Some(&e.cwd),
             Subject::Many { cwd, .. } => cwd.as_deref(),

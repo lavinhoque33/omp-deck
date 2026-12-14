@@ -7,8 +7,8 @@ pub use crate::{
         DashAction, DashState, DashTab,
         activity::{Kind, Scope as Range, anchor_of},
         orchestration::{
-            Edge, Node, NodeRef, OrchAction, PlanView, RootCard, Row, TaskRow, WatchEnd, WatchRow,
-            task_finished,
+            Bucket, Edge, Node, NodeRef, OrchAction, PlanView, RootCard, Row, TaskRow, WatchEnd,
+            WatchRow, task_finished,
         },
     },
     dashboard_model::{CardKey, FILTERS, Query, visible},
@@ -22,8 +22,34 @@ use crate::{
 use deck_core::agents::{AgentSummary, TranscriptItem};
 use std::sync::Arc;
 use std::{collections::HashMap, path::PathBuf};
+pub enum DetailAction {
+    OpenChat,
+    OpenSession,
+    Tab(PopupTab),
+    Open(String),
+    CopyPath,
+    OpenOutput,
+    Kill,
+    Revive,
+    Message(String),
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct DetailGates {
+    pub kill: bool,
+    pub revive: bool,
+    pub message: bool,
+}
+
 pub struct AgentDetail<'a> {
     pub agent: &'a AgentSummary,
+    pub session: &'a std::path::Path,
+    pub card: Option<&'a CardKey>,
+    pub roster: &'a crate::agent_model::AgentsView,
+    pub gates: DetailGates,
+    pub message_pending: bool,
+    pub message_error: Option<&'a str>,
+    pub chat_blocked: Option<&'static str>,
     pub active: bool,
     pub items: &'a Arc<Vec<TranscriptItem>>,
     pub anchor: Option<Anchor>,
@@ -64,8 +90,111 @@ impl Desktop {
     pub fn detail_session(&mut self) {
         self.app.open_popup_session();
     }
+    /// Re-resolve the displayed transcript and control link before acting. A
+    /// same-named subagent in a newly focused session must never be targeted.
+    pub fn detail_action(&mut self, expected: &std::path::Path, action: DetailAction) -> bool {
+        let Some(st) = self
+            .app
+            .popup
+            .as_ref()
+            .filter(|p| p.transcript_path == expected)
+        else {
+            return false;
+        };
+        let (session, id, tab) = (st.session.clone(), st.agent_id.clone(), st.tab);
+        let Some((view, _)) = super::super::agents::popup_source(
+            self.app.agents_target.as_ref(),
+            &self.app.agents_view,
+            &self.app.dash,
+            &session,
+            &id,
+        ) else {
+            return false;
+        };
+        let Some(agent) = view
+            .agents()
+            .iter()
+            .find(|a| a.id == id && a.path == expected)
+        else {
+            return false;
+        };
+        let gates = self.detail_gates();
+        match action {
+            DetailAction::OpenChat
+                if crate::agent_ctl::chat_blocked(
+                    agent.advisor,
+                    self.app.session_view_of(&session),
+                )
+                .is_none() =>
+            {
+                self.detail_chat()
+            }
+            DetailAction::OpenSession => self.detail_session(),
+            DetailAction::Tab(which) => self.detail_tab(which),
+            DetailAction::Open(other) if view.agents().iter().any(|a| a.id == other) => {
+                self.app.open_agent(&session, &other, tab)
+            }
+            DetailAction::CopyPath => self
+                .app
+                .copy_text(&expected.to_string_lossy(), "transcript path"),
+            DetailAction::OpenOutput => {
+                let Some(path) = agent.output_path.clone() else {
+                    return false;
+                };
+                self.app.open_path(path);
+            }
+            DetailAction::Kill if gates.kill => self.app.request_kill_agent(id),
+            DetailAction::Revive if gates.revive => self.app.send_ctl_revive(id),
+            DetailAction::Message(text) if gates.message && !text.trim().is_empty() => {
+                let before = self.app.ctl_seq;
+                self.app.send_ctl_chat(id, text);
+                return before != self.app.ctl_seq
+                    && self.app.ctl_reqs.contains_key(&self.app.ctl_seq);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn detail_gates(&self) -> DetailGates {
+        let app = &self.app;
+        let Some(st) = &app.popup else {
+            return DetailGates::default();
+        };
+        let Some((view, true)) = super::super::agents::popup_source(
+            app.agents_target.as_ref(),
+            &app.agents_view,
+            &app.dash,
+            &st.session,
+            &st.agent_id,
+        ) else {
+            return DetailGates::default();
+        };
+        let ctl = self.agent_controls();
+        if ctl.pending(&st.agent_id).is_some()
+            || app.tabs.get(app.active).and_then(|t| t.session_path()) != Some(st.session.as_path())
+        {
+            return DetailGates::default();
+        }
+        let Some(index) = view
+            .agents()
+            .iter()
+            .position(|a| a.id == st.agent_id && !a.advisor)
+        else {
+            return DetailGates::default();
+        };
+        let live = view.cards.get(index).and_then(|c| c.live);
+        DetailGates {
+            kill: crate::agent_ctl::can_kill(ctl.link, live),
+            revive: crate::agent_ctl::can_revive(ctl.link, live),
+            message: crate::agent_ctl::can_chat(ctl.link, live),
+        }
+    }
+
     pub fn detail(&mut self) -> Option<AgentDetail<'_>> {
+        let gates = self.detail_gates();
         let a = &mut self.app;
+        let mode = a.session_view_of(&a.popup.as_ref()?.session);
         a.feed_popup();
         let st = a.popup.as_mut()?;
         let (view, active) = super::super::agents::popup_source(
@@ -85,8 +214,32 @@ impl Desktop {
             a.ctx.request_repaint();
         }
         let output = (st.tab == PopupTab::Output).then(|| st.output.native(&a.ctx, agent));
+        let controls_here = active
+            && a.tabs.get(a.active).and_then(|t| t.session_path()) == Some(st.session.as_path());
         Some(AgentDetail {
             agent,
+            message_pending: controls_here
+                && a.ctl_reqs
+                    .values()
+                    .any(|r| r.agent == agent.id && r.kind == crate::agent_ctl::ReqKind::Chat),
+            message_error: if controls_here {
+                a.ctl_errors.get(&agent.id).map(String::as_str)
+            } else {
+                None
+            },
+            session: &st.session,
+            card: if a.dash.open {
+                a.dash
+                    .cards
+                    .iter()
+                    .find(|c| c.session.as_ref() == Some(&st.session))
+                    .map(|c| &c.key)
+            } else {
+                None
+            },
+            roster: view,
+            gates,
+            chat_blocked: crate::agent_ctl::chat_blocked(agent.advisor, mode),
             active,
             items: &st.items,
             anchor: if st.fed != 0 {
@@ -256,6 +409,11 @@ impl Desktop {
             Some(events::FocusStep::Send(ev)) => {
                 match app.tabs[app.active].terminal_mut().send_tsp(&ev) {
                     Ok(_) => FocusOutcome::Done,
+                    Err(deck_term::TspRefused::Held | deck_term::TspRefused::NotLive) => {
+                        app.ctx
+                            .request_repaint_after(std::time::Duration::from_millis(50));
+                        return;
+                    }
                     Err(err) => FocusOutcome::Refused(err),
                 }
             }

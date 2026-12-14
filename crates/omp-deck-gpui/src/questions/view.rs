@@ -827,7 +827,7 @@ impl Deck {
             };
             if let Some(i) = index {
                 state
-                    .editor(ui.key, i, cx)
+                    .editor_with_mode(ui.key, i, p.kind == Kind::Input, cx)
                     .update(cx, |e, cx| e.focus(window, cx));
             }
         }
@@ -888,7 +888,13 @@ impl Deck {
                                 "Your answer"
                             }),
                         ))
-                        .when(expanded, |c| c.child(editor(state, &ui, 0, cx))),
+                        .when(expanded, |c| {
+                            if p.kind == Kind::Input {
+                                c.child(state.editor_with_mode(ui.key, 0, true, cx))
+                            } else {
+                                c.child(editor(state, &ui, 0, cx))
+                            }
+                        }),
                 );
             }
             Kind::Ask => body = body.child(ask_card(p, state, &ui, &review, cx)),

@@ -74,6 +74,75 @@ impl Tree {
 }
 
 impl Deck {
+    pub(super) fn open_file_menu(
+        &mut self,
+        section: Section,
+        i: usize,
+        right: Pixels,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = self.desktop.changes() else {
+            return;
+        };
+        let revision = v.listing_revision;
+        let pos = if right == px(0.) {
+            w.mouse_position()
+        } else {
+            point(right - px(338.), px(130.))
+        };
+        let popup = crate::context_menu::Popup::open(pos, w.focused(cx), w, cx, |d, _, _, cx| {
+            d.review.menu = None;
+            cx.notify();
+        });
+        self.review.menu = Some((popup, self.desktop.active(), revision, section, i));
+        cx.notify();
+    }
+
+    pub(crate) fn file_menu(&self, w: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        use crate::context_menu::Item;
+        let (popup, uid, revision, section, i) = self.review.menu.as_ref()?;
+        let v = self.desktop.changes()?;
+        if *uid != self.desktop.active() || v.listing_revision != *revision {
+            return None;
+        }
+        let i = *i;
+        let mut items = vec![
+            Item::new(Act::CopyPath(i), "Copy path", "clipboard"),
+            Item::new(Act::OpenFolder(i), "Open folder", "folder"),
+        ];
+        for (label, act) in file_ops(*section) {
+            let mut item = Item::new(act(vec![i]), label, "git");
+            if v.busy.is_some() {
+                item = item.disabled("A file operation is already in progress.");
+            }
+            item.danger = label.ends_with('…');
+            items.push(item);
+        }
+        Some(popup.render(
+            v.files.get(i)?.path.clone(),
+            items,
+            w,
+            cx,
+            |d, action, w, cx| {
+                if let Some((popup, uid, rev, _, _)) = d.review.menu.take() {
+                    popup.restore_focus(w, cx);
+                    if let Some(a) = action
+                        && d.desktop.active() == uid
+                        && d.desktop.changes().is_some_and(|v| {
+                            v.listing_revision == rev
+                                && (v.busy.is_none()
+                                    || matches!(&a, Act::CopyPath(_) | Act::OpenFolder(_)))
+                        })
+                    {
+                        d.desktop.changes_action(a);
+                    }
+                }
+                cx.notify();
+            },
+        ))
+    }
+
     pub(super) fn file_divider(&self, available: Pixels, cx: &Context<Self>) -> Div {
         let width = self.review.tree.width(available);
         div().w(px(9.)).flex_none().h_full().child(
@@ -201,15 +270,17 @@ impl Deck {
             .child(
                 column()
                     .flex_shrink_0()
-                    .p_2()
+                    .p(px(5.))
                     .gap_1()
                     .border_b_1()
                     .border_color(rgb(LINE))
-                    .child(
-                        row()
-                            .child(heading("Changed files").min_w_0().flex_1())
-                            .child(pill(v.files.len().to_string(), BLUE)),
-                    )
+                    .when(available >= px(600.), |c| {
+                        c.child(
+                            row()
+                                .child(heading("Changed files").min_w_0().flex_1())
+                                .child(pill(v.files.len().to_string(), BLUE)),
+                        )
+                    })
                     .child(search),
             )
             .when(!hint.is_empty(), |p| p.child(label(hint.to_owned()).p_2()))
@@ -433,7 +504,86 @@ impl Deck {
                     .as_ref()
                     .map(|old| format!("{old} → {}", file.path));
                 let requested = v.ask.as_ref().is_some_and(|a| a.requests(&file.path));
+                let actions = row()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .gap(px(2.))
+                    .bg(rgb(PANEL))
+                    .invisible()
+                    .group_hover("review-file", |s| s.visible())
+                    .when(v.busy.is_none(), |mut actions| {
+                        for (title, action) in file_ops(section) {
+                            actions = actions.child(
+                                control(title)
+                                    .size(px(23.))
+                                    .justify_center()
+                                    .text_size(px(16.))
+                                    .p_0()
+                                    .text_color(rgb(if title.ends_with('…') {
+                                        RED
+                                    } else {
+                                        TEAL
+                                    }))
+                                    .child(if title.ends_with('…') {
+                                        "×"
+                                    } else if section == Section::Staged {
+                                        "−"
+                                    } else {
+                                        "+"
+                                    })
+                                    .tooltip(tip(title))
+                                    .on_click(cx.listener(move |d, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if d.desktop.active() == uid
+                                            && d.desktop.changes().is_some_and(|v| {
+                                                v.listing_revision == revision && v.busy.is_none()
+                                            })
+                                        {
+                                            d.desktop.changes_action(action(vec![i]));
+                                            cx.notify();
+                                        }
+                                    })),
+                            );
+                        }
+                        actions
+                    })
+                    .child(
+                        control("file-more")
+                            .size(px(23.))
+                            .justify_center()
+                            .text_size(px(13.))
+                            .p_0()
+                            .child("···")
+                            .tooltip(tip("File actions · Shift+F10"))
+                            .on_click(cx.listener(move |d, _, w, cx| {
+                                cx.stop_propagation();
+                                if d.desktop.active() == uid
+                                    && d.desktop
+                                        .changes()
+                                        .is_some_and(|v| v.listing_revision == revision)
+                                {
+                                    d.open_file_menu(section, i, px(0.), w, cx);
+                                }
+                            })),
+                    );
                 button("file")
+                    .group("review-file")
+                    .relative()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |d, _, w, cx| {
+                            if d.desktop.active() == uid
+                                && d.desktop
+                                    .changes()
+                                    .is_some_and(|v| v.listing_revision == revision)
+                            {
+                                d.open_file_menu(section, i, px(0.), w, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
                     .h_full()
                     .min_w_0()
                     .py_0()
@@ -464,6 +614,7 @@ impl Deck {
                     .when(requested, |r| {
                         r.child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(GOLD)))
                     })
+                    .child(actions)
                     .on_click(cx.listener(move |d, _, w, cx| {
                         if d.desktop.active() == uid
                             && d.desktop
@@ -484,6 +635,20 @@ impl Deck {
     }
 }
 
+type FileOp = (&'static str, fn(Vec<usize>) -> Act);
+pub(super) fn file_ops(section: Section) -> impl Iterator<Item = FileOp> {
+    let first: FileOp = match section {
+        Section::Staged => ("Unstage", Act::Unstage),
+        Section::Conflicted => ("Mark resolved", Act::Stage),
+        _ => ("Stage", Act::Stage),
+    };
+    let other: Option<FileOp> = match section {
+        Section::Changes => Some(("Discard…", Act::Discard)),
+        Section::Untracked => Some(("Delete…", Act::DeleteUntracked)),
+        _ => None,
+    };
+    std::iter::once(first).chain(other)
+}
 fn indent(depth: usize) -> Pixels {
     px(7. + depth.min(5) as f32 * 10.)
 }

@@ -230,7 +230,7 @@ pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
 }
 fn bar() -> Div {
     row()
-        .h(px(40.))
+        .h(rems(2.86))
         .flex_shrink_0()
         .px_3()
         .border_b_1()
@@ -482,22 +482,54 @@ impl Render for Deck {
             16.
         }) * cfg.ui_scale;
         window.set_rem_size(rem);
+        self.tick(window, cx);
+        if !window.visibility().is_visible() {
+            return div();
+        }
+        self.sync_workspace(cx);
         self.questions.sync(
             self.desktop.controllers(),
             self.active.map(|i| &self.tabs[i].target),
         );
-        self.tick(window, cx);
-        self.sync_workspace(cx);
         if self.desktop.dashboard().is_none() {
             self.fleet.dashboard_closed();
         }
         if let Some(page) = self.desktop.take_preferences() {
             self.preferences_page(page, cx);
         }
+        let review_open = self.desktop.changes().is_some();
+        if self
+            .review
+            .menu
+            .as_ref()
+            .is_some_and(|(_, uid, rev, _, _)| {
+                self.desktop.active() != *uid
+                    || self
+                        .desktop
+                        .changes()
+                        .is_none_or(|v| v.listing_revision != *rev)
+            })
+            && let Some((popup, ..)) = self.review.menu.take()
+            && popup.is_focused(window)
+        {
+            popup.restore_focus(window, cx);
+        }
+        if !review_open {
+            self.review.expanded = false;
+            self.review.resize = None;
+        }
+        let expanded = review_open && self.review.expanded;
+        let docked = review_open
+            && !expanded
+            && self.desktop.dashboard().is_none()
+            && !self.desktop.detail_open();
+        let drawer = docked && window.viewport_size().width < px(950.);
+        let review_width = self.review.extent(window.viewport_size().width);
         let overlay = self.desktop.inventory_open()
             || self.desktop.trails_open()
             || self.desktop.usage_open()
-            || self.desktop.changes().is_some()
+            || self.desktop.login_open()
+            || expanded
             || self.desktop.detail_open()
             || self.desktop.advanced_page().is_some()
             || self.desktop.confirmation().is_some()
@@ -533,6 +565,7 @@ impl Render for Deck {
         }
         if let Some(center) = &self.updates
             && self.desktop.confirmation().is_none()
+            && !self.desktop.login_open()
         {
             center.focus.focus(window, cx);
         }
@@ -582,8 +615,12 @@ impl Render for Deck {
                     && self.desktop.split().is_none()
                     && window.viewport_size().width >= px(1440.)
             });
-        let left = self.sidebar && (wide || !inspect || self.active.is_none());
-        let right = inspect && (wide || self.active.is_some());
+        let sidebar_width = self.sidebar_extent(window.viewport_size().width);
+        let left = self.sidebar
+            && (wide || !inspect || self.active.is_none())
+            && (!docked || window.viewport_size().width - review_width - sidebar_width >= px(435.));
+        let right =
+            !docked && !self.desktop.detail_open() && inspect && (wide || self.active.is_some());
         self.live.drag_selection(window);
         let header = self.title_strip(window, left, right, wide, cx);
         if let Some(i) = self.active
@@ -596,31 +633,30 @@ impl Render for Deck {
             }
         }
         let mut tab_width = window.viewport_size().width - rem;
-        let sidebar_width = self.sidebar_extent(window.viewport_size().width);
+        if docked && !drawer {
+            tab_width -= review_width + rem * 0.5;
+        }
         if left {
             tab_width -= sidebar_width + rem * 0.5;
         }
         if right {
             tab_width -= inspector_width + rem * 0.5;
         }
-        let center = if self.desktop.dashboard().is_some() {
-            column()
-                .flex_1()
-                .gap_2()
-                .child(self.tab_strip(cx))
-                .child(self.fleet_panel(window, cx))
-        } else {
-            column()
-                .flex_1()
-                .gap_2()
-                .child(self.tab_strip(cx))
-                .child(self.pane_area(window, tab_width, cx))
-        };
+        let center = column().flex_1().gap_2().child(self.tab_strip(cx)).child(
+            if self.desktop.detail_open() {
+                self.agent_detail(window, cx)
+            } else if self.desktop.dashboard().is_some() {
+                self.fleet_panel(window, cx).into_any_element()
+            } else {
+                self.pane_area(window, tab_width, cx).into_any_element()
+            },
+        );
         if let Some(p) = &self.picker
             && self.commands.is_none()
             && self.desktop.confirmation().is_none()
             && !self.questions.open
             && self.desktop.action_prompt().is_none()
+            && !self.desktop.login_open()
             && !p.provider_filter.read(cx).focused(window)
         {
             p.search.update(cx, |s, cx| s.focus(window, cx));
@@ -642,6 +678,7 @@ impl Render for Deck {
                 cx.listener(|d, _, _, cx| {
                     d.live.end_drag();
                     d.nav.end_dock_drag();
+                    d.review.resize = None;
                     if d.end_sidebar_drag() {
                         cx.notify();
                     }
@@ -652,6 +689,7 @@ impl Render for Deck {
                 cx.listener(|d, _, _, cx| {
                     d.live.end_drag();
                     d.nav.end_dock_drag();
+                    d.review.resize = None;
                     if d.end_sidebar_drag() {
                         cx.notify();
                     }
@@ -660,12 +698,14 @@ impl Render for Deck {
             .on_mouse_move(cx.listener(|d, e: &MouseMoveEvent, w, cx| {
                 if e.pressed_button != Some(MouseButton::Left) {
                     d.nav.end_dock_drag();
+                    d.review.resize = None;
                     d.live.end_drag();
                     if d.end_sidebar_drag() {
                         cx.notify();
                     }
                 } else if d.drag_dock(e.position.y, w.viewport_size().height, cx)
                     | d.drag_sidebar(e.position.x, w.viewport_size().width)
+                    | d.review.drag(e.position.x, w.viewport_size().width)
                     | d.live.dragging
                 {
                     cx.notify();
@@ -699,7 +739,6 @@ impl Render for Deck {
             .capture_key_down(cx.listener(Self::shortcut))
             .child(header)
             .children(self.connection_banners())
-            .when(self.tools, |d| d.child(self.tools_bar(cx)))
             .child(
                 div()
                     .flex()
@@ -715,6 +754,23 @@ impl Render for Deck {
                         ))
                     })
                     .child(center)
+                    .relative()
+                    .when(docked, |r| {
+                        let panel = self.changes_panel(review_width, window, cx);
+                        if drawer {
+                            r.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right_0()
+                                    .w(review_width)
+                                    .child(panel),
+                            )
+                        } else {
+                            r.child(panel)
+                        }
+                    })
                     .when(right, |r| {
                         r.child(if insights {
                             self.insights_panel(cx).w(inspector_width)
@@ -723,6 +779,13 @@ impl Render for Deck {
                         })
                     }),
             )
+            .when(expanded, |d| {
+                d.child(self.changes_panel(window.viewport_size().width, window, cx))
+            })
+            .when(review_open, |d| d.children(self.file_menu(window, cx)))
+            .when_some(self.tools.as_ref(), |d, menu| {
+                d.child(self.tools_menu(menu, window, cx))
+            })
             .when_some(self.picker.as_ref(), |d, p| {
                 d.child(self.model_picker(p, window.viewport_size(), cx))
             })
@@ -743,12 +806,6 @@ impl Render for Deck {
                             }),
                         ),
                 )
-            })
-            .when(self.desktop.detail_open(), |d| {
-                d.child(self.agent_detail(cx))
-            })
-            .when(self.desktop.changes().is_some(), |d| {
-                d.child(self.changes_panel(window, cx))
             })
             .when(self.desktop.inventory_open(), |d| {
                 d.child(self.inventory_panel(window, cx))
@@ -784,6 +841,9 @@ impl Render for Deck {
             )
             .when(self.questions.open, |d| {
                 d.child(self.question_panel(window, cx))
+            })
+            .when(self.desktop.login_open(), |d| {
+                d.child(self.provider_login_panel(window, cx))
             })
             .when_some(self.desktop.confirmation(), |d, (q, draft)| {
                 if let Some(review) = self.backup_restore_confirmation(cx) {

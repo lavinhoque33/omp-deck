@@ -26,6 +26,7 @@ use crate::core::Terminal;
 use crate::input::{self, KeyRules, Mods, MouseAction, MouseButton};
 use crate::links;
 use crate::render::{CellPx, Frame, UrlSpan, draw_procedural};
+use crate::widget::link_at;
 
 /// Box drawing, block, braille and powerline glyphs, drawn as shapes by [`procedural`].
 pub fn is_procedural(c: char) -> bool {
@@ -127,6 +128,7 @@ fn style_bits(flags: Flags) -> u16 {
 #[derive(Default)]
 pub struct Snapshot {
     frame: Frame,
+    history: usize,
 }
 
 /// A contiguous visible portion of a kitty image, in physical pixels relative to the grid.
@@ -143,7 +145,8 @@ impl ImageRun {
     pub fn bgra(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.pixels.pixels.len() * 4);
         for c in &self.pixels.pixels {
-            out.extend_from_slice(&[c.b(), c.g(), c.r(), c.a()]);
+            let [r, g, b, a] = c.to_srgba_unmultiplied();
+            out.extend_from_slice(&[b, g, r, a]);
         }
         out
     }
@@ -154,6 +157,11 @@ impl Snapshot {
     pub fn capture(&mut self, term: &Terminal) {
         let guard = term.term.lock();
         self.frame.capture(&guard, term.palette());
+        self.history = guard.history_size();
+    }
+
+    pub fn history_size(&self) -> usize {
+        self.history
     }
 
     /// Resolve only visible runs. Conversion and GPU upload occur after releasing the store.
@@ -294,6 +302,7 @@ pub enum KeyEvent<'a> {
     /// (`enter`, `pageup`, `f5`, `a`, `;`, ...); `text` is what the press types, if anything.
     Key {
         name: &'a str,
+        physical: Option<&'a str>,
         pressed: bool,
         repeat: bool,
         mods: Mods,
@@ -415,6 +424,7 @@ fn egui_key(name: &str) -> Option<egui::Key> {
 #[derive(Default)]
 pub struct Keyboard {
     scratch: Vec<egui::Event>,
+    held_chars: Vec<char>,
 }
 
 impl Keyboard {
@@ -425,6 +435,7 @@ impl Keyboard {
             match *event {
                 KeyEvent::Key {
                     name,
+                    physical,
                     pressed,
                     repeat,
                     mods,
@@ -459,11 +470,12 @@ impl Keyboard {
                         continue;
                     }
                     let text = text.filter(|t| pressed && !mods.ctrl && !t.is_empty());
-                    match egui_key(name) {
+                    let physical_key = physical.and_then(egui_key);
+                    match egui_key(name).or(physical_key) {
                         Some(key) => {
                             self.scratch.push(egui::Event::Key {
                                 key,
-                                physical_key: None,
+                                physical_key,
                                 pressed,
                                 repeat,
                                 modifiers,
@@ -473,13 +485,45 @@ impl Keyboard {
                             }
                         }
                         None => {
-                            if let Some(t) = text {
-                                let text = if mods.alt {
-                                    format!("\x1b{t}")
-                                } else {
-                                    t.to_owned()
+                            let mut chars = name.chars();
+                            if let (Some(c), None) = (chars.next(), chars.next()) {
+                                // Unicode keys not in egui's finite Key enum still have a
+                                // release and a repeat in Kitty and Win32 input modes.
+                                term.route_keyboard(&self.scratch, modifiers);
+                                self.scratch.clear();
+                                if let Some(i) = self.held_chars.iter().position(|ch| *ch == c) {
+                                    if !pressed {
+                                        self.held_chars.swap_remove(i);
+                                    }
+                                    continue;
+                                }
+                                if term.input_held() {
+                                    if pressed && !repeat {
+                                        self.held_chars.push(c);
+                                    }
+                                    continue;
+                                }
+                                let action = match (pressed, repeat) {
+                                    (false, _) => input::KeyAction::Release,
+                                    (true, true) => input::KeyAction::Repeat,
+                                    (true, false) => input::KeyAction::Press,
                                 };
-                                self.scratch.push(egui::Event::Text(text));
+                                let bytes = input::encode_key(
+                                    &input::KeyInput {
+                                        key: input::Key::Char(c),
+                                        mods,
+                                        text,
+                                        action,
+                                    },
+                                    term.mode(),
+                                    term.key_rules(),
+                                );
+                                if !bytes.is_empty() {
+                                    term.write(&bytes);
+                                    crate::widget::after_input(term);
+                                }
+                            } else if let Some(t) = text {
+                                self.scratch.push(egui::Event::Text(t.to_owned()));
                             }
                         }
                     }
@@ -539,16 +583,6 @@ pub enum Edge {
     Below,
 }
 
-/// Link under viewport cell: its OSC 8 target, else a plain URL in the text.
-fn link_at(term: &Terminal, row: usize, col: usize) -> Option<String> {
-    let t = term.term.lock();
-    let point = viewport_to_point(t.grid().display_offset(), Point::new(row, Column(col)));
-    t.grid()[point]
-        .hyperlink()
-        .map(|h| h.uri().to_owned())
-        .or_else(|| links::url_at(&*t, point).map(|hit| hit.uri))
-}
-
 /// A hovered link to underline (Ctrl held over it).
 #[derive(Clone, Copy, Default)]
 pub struct Hover {
@@ -580,6 +614,9 @@ pub fn hover(term: &Terminal, snapshot: &Snapshot, hit: Hit) -> Hover {
         return Hover { link, url: None };
     }
     let t = term.term.lock();
+    if hit.row >= t.screen_lines() || hit.col >= t.columns() {
+        return Hover::default();
+    }
     let offset = t.grid().display_offset();
     let point = viewport_to_point(offset, Point::new(hit.row, Column(hit.col)));
     let url = links::url_at(&*t, point).map(|found| {
@@ -616,10 +653,33 @@ pub struct Pointer {
     report_accum: f32,
 }
 
-/// Wheel units per notch in the toolkit this adapter was written for (3 lines).
-const NOTCH: f32 = 3.0;
-
 impl Pointer {
+    /// End a captured gesture before focus transfers to a different pane or menu.
+    pub fn cancel(&mut self, term: &mut Terminal) {
+        if let Some(Pressed {
+            button,
+            reporting: true,
+        }) = self.pressed
+            && let Some((row, col)) = self.last_report_cell
+            && term.mode().intersects(TermMode::MOUSE_MODE)
+        {
+            term.write(&input::encode_mouse(
+                button,
+                MouseAction::Release,
+                Mods::NONE,
+                col,
+                row,
+                term.mode(),
+            ));
+        }
+        self.pressed = None;
+        self.pending_select = None;
+        self.selecting = false;
+        self.link_press = false;
+        self.last_report_cell = None;
+        self.wheel_accum = 0.;
+        self.report_accum = 0.;
+    }
     /// A local selection drag is in progress (the view keeps scrolling it while the pointer
     /// rests outside the grid).
     pub fn selecting(&self) -> bool {
@@ -641,7 +701,7 @@ impl Pointer {
         hit: Hit,
         clicks: usize,
     ) -> Option<String> {
-        let mode = term.mode();
+        let mode = pointer_mode(term);
         if button == MouseButton::Left
             && mods.ctrl
             && !mods.shift
@@ -657,6 +717,9 @@ impl Pointer {
             return None;
         }
         if mode.intersects(TermMode::MOUSE_MODE) && !mods.shift {
+            if !current_cell(term, hit) {
+                return None;
+            }
             self.pressed = Some(Pressed {
                 button,
                 reporting: true,
@@ -680,6 +743,10 @@ impl Pointer {
             MouseButton::Left => {
                 let count = (clicks.max(1) - 1) % 3 + 1;
                 let mut t = term.term.lock();
+                if hit.row >= t.screen_lines() || hit.col >= t.columns() {
+                    self.pressed = None;
+                    return None;
+                }
                 let point = viewport_to_point(
                     t.grid().display_offset(),
                     Point::new(hit.row, Column(hit.col)),
@@ -755,7 +822,7 @@ impl Pointer {
     /// a selection drag is held, `over` whether it is over the grid at all. Calling it again
     /// with the same arguments keeps scrolling a drag that rests outside.
     pub fn motion(&mut self, term: &mut Terminal, mods: Mods, hit: Hit, edge: Edge, over: bool) {
-        let mode = term.mode();
+        let mode = pointer_mode(term);
         match self.pressed {
             Some(Pressed {
                 button,
@@ -763,6 +830,7 @@ impl Pointer {
             }) => {
                 if input::mouse_report_wanted(MouseAction::Motion, true, mode)
                     && self.last_report_cell != Some((hit.row, hit.col))
+                    && current_cell(term, hit)
                 {
                     self.last_report_cell = Some((hit.row, hit.col));
                     term.write(&input::encode_mouse(
@@ -780,6 +848,9 @@ impl Pointer {
                 reporting: false,
             }) if self.selecting => {
                 let mut t = term.term.lock();
+                if hit.row >= t.screen_lines() || hit.col >= t.columns() {
+                    return;
+                }
                 // Drag past the edges scrolls the local scrollback.
                 match edge {
                     Edge::Above => {
@@ -797,6 +868,13 @@ impl Pointer {
                     Point::new(hit.row, Column(hit.col)),
                 );
                 if let Some((start, start_side)) = self.pending_select.take() {
+                    if start.column.0 >= t.columns()
+                        || start.line < t.topmost_line()
+                        || start.line > t.bottommost_line()
+                    {
+                        self.selecting = false;
+                        return;
+                    }
                     t.selection = Some(Selection::new(SelectionType::Simple, start, start_side));
                 }
                 if let Some(sel) = t.selection.as_mut() {
@@ -805,7 +883,8 @@ impl Pointer {
             }
             None if over
                 && input::mouse_report_wanted(MouseAction::Motion, false, mode)
-                && self.last_report_cell != Some((hit.row, hit.col)) =>
+                && self.last_report_cell != Some((hit.row, hit.col))
+                && current_cell(term, hit) =>
             {
                 self.last_report_cell = Some((hit.row, hit.col));
                 term.write(&input::encode_mouse(
@@ -821,23 +900,20 @@ impl Pointer {
         }
     }
 
-    /// The wheel moved over `hit` by `lines` (positive = up, towards history; the toolkit's
-    /// units, [`NOTCH`] per detent). Mouse-reporting programs get one report per detent, an
-    /// alternate-scroll screen gets arrow keys, anything else scrolls the local scrollback.
-    pub fn wheel(&mut self, term: &mut Terminal, lines: f32, mods: Mods, hit: Hit) {
-        self.wheel_accum += lines;
-        let steps = self.wheel_accum.trunc();
-        self.wheel_accum -= steps;
-        let steps = steps as i32;
-        if steps == 0 {
-            return;
-        }
-        let mode = term.mode();
+    /// Mouse reporting counts physical notches independently of the local scroll speed.
+    pub fn wheel(&mut self, term: &mut Terminal, lines: f32, detents: f32, mods: Mods, hit: Hit) {
+        let mode = pointer_mode(term);
         if mode.intersects(TermMode::MOUSE_MODE) && !mods.shift {
-            self.report_accum += steps as f32 / NOTCH;
+            if !current_cell(term, hit) {
+                return;
+            }
+            self.report_accum += detents;
             let reports = self.report_accum.trunc();
             self.report_accum -= reports;
-            let button = if steps > 0 {
+            if reports == 0. {
+                return;
+            }
+            let button = if reports > 0. {
                 MouseButton::WheelUp
             } else {
                 MouseButton::WheelDown
@@ -847,12 +923,35 @@ impl Pointer {
             for _ in 0..reports.abs() as u32 {
                 term.write(&report);
             }
-        } else if input::wants_alt_scroll(mode) && !mods.shift {
+            return;
+        }
+        self.wheel_accum += lines;
+        let steps = self.wheel_accum.trunc();
+        self.wheel_accum -= steps;
+        let steps = steps as i32;
+        if steps == 0 {
+            return;
+        }
+        if input::wants_alt_scroll(mode) && !mods.shift {
             term.write(&input::encode_alt_scroll(steps, mode));
         } else {
             term.scroll_keep.cancel();
             term.term.lock().scroll_display(Scroll::Delta(steps));
         }
+    }
+}
+
+/// A resize can land between painting the hit target and dispatching input.
+fn current_cell(term: &Terminal, hit: Hit) -> bool {
+    let t = term.term.lock();
+    hit.row < t.screen_lines() && hit.col < t.columns()
+}
+
+fn pointer_mode(term: &Terminal) -> TermMode {
+    if term.accepts_input() && !term.is_exited() {
+        term.mode()
+    } else {
+        TermMode::empty()
     }
 }
 
@@ -903,6 +1002,11 @@ impl Terminal {
     /// The text shown over the bottom row once the session ended here.
     pub fn native_banner(&self) -> Option<&str> {
         self.banner.as_deref()
+    }
+
+    pub fn return_to_live(&mut self) {
+        self.scroll_keep.cancel();
+        self.term.lock().scroll_display(Scroll::Bottom);
     }
 
     /// Selects everything from the oldest scrollback line to the last screen line.
@@ -996,4 +1100,45 @@ fn bounds(points: &[[f32; 2]], axis: usize) -> (f32, f32) {
     points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
         (lo.min(p[axis]), hi.max(p[axis]))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::tests::connect;
+
+    #[test]
+    fn stale_link_gestures_do_not_target_new_cells() {
+        let (mut term, _host, _log) = connect();
+        let mut frame = Snapshot::default();
+        frame.capture(&term);
+        let mut pointer = Pointer::default();
+        let hit = Hit::at(9999., 9999., 8., 16., frame.cols(), frame.rows());
+        term.native_resize(3, 2, 8, 16);
+        assert_eq!(link_at(&term, 0, hit.col), None);
+        assert_eq!(link_at(&term, hit.row, 0), None);
+        assert!(!hover(&term, &frame, hit).is_link());
+        assert!(
+            pointer
+                .press(&mut term, MouseButton::Left, Mods::CTRL, hit, 1)
+                .is_none()
+        );
+        assert!(!pointer.selecting());
+        pointer.press(&mut term, MouseButton::Right, Mods::NONE, hit, 1);
+        assert!(pointer.menu_link().is_none());
+    }
+
+    #[test]
+    fn translucent_pixels_retain_straight_color() {
+        let run = ImageRun {
+            key: (1, 1),
+            image: [0.; 4],
+            clip: [0.; 4],
+            pixels: std::sync::Arc::new(egui::ColorImage::filled(
+                [1, 1],
+                Color32::from_rgba_unmultiplied(255, 0, 0, 128),
+            )),
+        };
+        assert_eq!(run.bgra(), [0, 0, 255, 128]);
+    }
 }

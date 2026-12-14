@@ -2,24 +2,80 @@
 use crate::{
     Deck,
     chrome::{self, *},
-    projects::Entry,
+    projects::{Entry, Project},
 };
 use deck_core::config::SessionView;
 use desktop::{Side, SidebarAction as A, TransferKind};
 use gpui::{prelude::*, *};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, path::Path, rc::Rc};
 
 pub(super) enum Menu {
     Sidebar(SidebarMenu),
     Orch(crate::fleet::orch::menu::Actions),
     Chat(crate::live::ChatMenu),
+    Activity(crate::fleet::ActivityMenu),
 }
+
+pub(super) type TabIdentity = (u64, deck_service::controller::SessionTarget);
 
 pub(super) struct SidebarMenu {
     popup: Popup,
     title: String,
     items: Vec<(&'static str, A)>,
-    tab: Option<(u64, deck_service::controller::SessionTarget)>,
+    tab: Option<TabIdentity>,
+}
+
+pub(super) fn backup_actions(path: &Path) -> [(&'static str, A); 2] {
+    [
+        ("Back up project…", A::BackupProject(path.to_owned())),
+        ("Restore project…", A::RestoreProject(path.to_owned())),
+    ]
+}
+
+fn other_view(view: SessionView) -> SessionView {
+    match view {
+        SessionView::Chat => SessionView::Terminal,
+        SessionView::Terminal => SessionView::Chat,
+    }
+}
+
+fn sidebar_glyph(action: &A) -> &'static str {
+    match action {
+        A::CloseTab(_) | A::CancelFinish(_) => "close",
+        A::Bookmark { .. } => "bookmark",
+        A::OpenFolder(_) | A::BrowseScope => "folder-open",
+        A::OpenView(_, SessionView::Terminal)
+        | A::NewView(_, SessionView::Terminal)
+        | A::SwitchView {
+            view: SessionView::Terminal,
+            ..
+        } => "terminal",
+        A::OpenView(..) | A::NewView(..) | A::SwitchView { .. } => "chat",
+        A::New(_) => "plus",
+        A::Tree(_) | A::NewWorktree(_) => "branch",
+        A::ManageSessions(_) => "list",
+        A::SetScope(_) => "target",
+        A::Transfer {
+            kind: TransferKind::Copy,
+            ..
+        }
+        | A::CopyText { .. } => "copy",
+        A::Transfer { .. } | A::ContinueInMain(_) => "arrow-right",
+        A::Restart(_) | A::SwitchMainBack(_) => "refresh",
+        A::Delete(_) | A::RemoveWorktree(_) => "trash",
+        A::Stop(_) | A::StopRunning { .. } | A::KillTab(_) => "circle-stop",
+        A::Open(_) | A::AttachRunning { .. } | A::FinishWorktree(_) => "play",
+        A::SplitTab {
+            side: Side::Right, ..
+        }
+        | A::SplitOpen {
+            side: Side::Right, ..
+        } => "right",
+        A::SplitTab { .. } | A::SplitOpen { .. } => "down",
+        A::BackupProject(_) => "upload",
+        A::RestoreProject(_) => "download",
+        _ => "branch",
+    }
 }
 impl Deck {
     fn sidebar_popup(
@@ -37,43 +93,46 @@ impl Deck {
         })
     }
 
+    pub(super) fn alternate_project_view(&self, path: &Path) -> (&'static str, A) {
+        let view = other_view(self.desktop.preferences().session_view);
+        let title = match view {
+            SessionView::Chat => "New chat session",
+            SessionView::Terminal => "New terminal session",
+        };
+        (title, A::NewView(path.to_owned(), view))
+    }
+
     pub(super) fn project_menu(
         &mut self,
+        project: &Project,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(project) = self.nav.groups.get(self.nav.scope) else {
-            return;
-        };
         let p = &project.path;
-        let (alternate, view) = match self.desktop.preferences().session_view {
-            SessionView::Chat => ("New terminal session", SessionView::Terminal),
-            SessionView::Terminal => ("New chat session", SessionView::Chat),
-        };
+        let mut items = vec![
+            ("New session", A::New(p.clone())),
+            self.alternate_project_view(p),
+            ("New session in worktree…", A::NewWorktree(p.clone())),
+            ("Manage sessions…", A::ManageSessions(Some(p.clone()))),
+            ("Focus this folder", A::SetScope(Some(p.clone()))),
+            ("All projects", A::SetScope(None)),
+            ("Open another folder…", A::BrowseScope),
+            ("Open project folder", A::OpenFolder(p.clone())),
+            (
+                "Copy path",
+                A::CopyText {
+                    text: p.display().to_string(),
+                    what: "Project path",
+                },
+            ),
+        ];
+        items.extend(backup_actions(p));
         self.menu = Some(Menu::Sidebar(SidebarMenu {
             popup: Self::sidebar_popup(position, window, cx),
             title: project.name.clone(),
             tab: None,
-            items: vec![
-                ("New session", A::New(p.clone())),
-                (alternate, A::NewView(p.clone(), view)),
-                ("New session in worktree…", A::NewWorktree(p.clone())),
-                ("Manage sessions…", A::ManageSessions(Some(p.clone()))),
-                ("Focus this folder", A::SetScope(Some(p.clone()))),
-                ("All projects", A::SetScope(None)),
-                ("Open another folder…", A::BrowseScope),
-                ("Open project folder", A::OpenFolder(p.clone())),
-                (
-                    "Copy path",
-                    A::CopyText {
-                        text: p.display().to_string(),
-                        what: "Project path",
-                    },
-                ),
-                ("Back up project…", A::BackupProject(p.clone())),
-                ("Restore project…", A::RestoreProject(p.clone())),
-            ],
+            items,
         }));
         cx.notify();
     }
@@ -110,10 +169,8 @@ impl Deck {
                         },
                     ),
                 ]);
-                if let Some(change) = self.view_change(tab) {
-                    items.push(change);
-                }
             }
+            items.extend(self.view_change(tab));
             items.push(("Open project folder", A::OpenFolder(tab.cwd.clone())));
             if !tab.exited {
                 items.push(("Kill session process", A::KillTab(index)));
@@ -165,9 +222,66 @@ impl Deck {
         } else {
             ("Switch to terminal…", SessionView::Terminal)
         };
-        self.desktop
-            .can_switch_tab(tab.uid, view)
-            .then_some((title, A::SwitchView { uid: tab.uid, view }))
+        (!tab.exited && tab.path.is_some()).then_some((title, A::SwitchView { uid: tab.uid, view }))
+    }
+
+    pub(super) fn entry_view_change(
+        &self,
+        entry: &Entry,
+        tab: Option<&desktop::NativeTab>,
+    ) -> Option<(&'static str, A)> {
+        if let Some(tab) = tab {
+            return self.view_change(tab);
+        }
+        if entry.running {
+            return None;
+        }
+        let view = other_view(self.desktop.preferences().session_view);
+        let title = match view {
+            SessionView::Chat => "Open in chat",
+            SessionView::Terminal => "Open in terminal",
+        };
+        Some((title, A::OpenView(entry.session.clone(), view)))
+    }
+
+    pub(super) fn sidebar_shortcut(
+        &self,
+        id: impl Into<ElementId>,
+        (title, action): (&'static str, A),
+        tab: Option<TabIdentity>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let blocked = self.desktop.sidebar_blocked(&action);
+        let tone = match action {
+            A::RemoveWorktree(_) | A::StopRunning { .. } => 0xff8e9e,
+            A::CancelFinish(_) | A::SwitchMainBack(_) => GOLD,
+            A::BackupProject(_) | A::FinishWorktree(_) => TEAL,
+            _ => BLUE,
+        };
+        button(id)
+            .p(px(2.))
+            .flex_none()
+            .bg(chrome::ink(0x1a304a))
+            .border_color(chrome::ink(LINE))
+            .shadow_sm()
+            .child(icon(desktop::chat_glyph(sidebar_glyph(&action))).text_size(rems(0.86)))
+            .text_color(chrome::ink(tone))
+            .tooltip(crate::inventory::tip(blocked.unwrap_or(title)))
+            .when(blocked.is_some(), |b| b.opacity(0.56).cursor_not_allowed())
+            .on_click(cx.listener(move |d, _, _, cx| {
+                cx.stop_propagation();
+                if blocked.is_some()
+                    || tab.as_ref().is_some_and(|(uid, target)| {
+                        !d.tabs.iter().any(|t| t.uid == *uid && t.target == *target)
+                    })
+                {
+                    return;
+                }
+                if d.desktop.sidebar_blocked(&action).is_none() {
+                    d.desktop.sidebar_action(action.clone());
+                    cx.notify();
+                }
+            }))
     }
     pub(super) fn entry_menu(
         &mut self,
@@ -210,16 +324,8 @@ impl Deck {
         ];
         if let Some(i) = index {
             items.insert(1, ("Close tab", A::CloseTab(i)));
-            if let Some(change) = self.view_change(&self.tabs[i]) {
-                items.push(change);
-            }
-        } else if !e.running {
-            items.push((
-                "Open in terminal",
-                A::OpenView(s.clone(), SessionView::Terminal),
-            ));
-            items.push(("Open in chat", A::OpenView(s.clone(), SessionView::Chat)));
         }
+        items.extend(self.entry_view_change(e, tab));
         items.extend([
             (
                 "Open in split right",
@@ -278,13 +384,21 @@ impl Deck {
         if let Some(parent) = s.path.parent() {
             items.push(("Show session folder", A::OpenFolder(parent.to_owned())));
         }
-        self.desktop
-            .worktree_menu(s, tab.is_some_and(|t| !t.exited), &mut items);
+        items.extend(backup_actions(&s.cwd));
+        self.desktop.worktree_menu(
+            s,
+            e.tree.as_deref(),
+            tab.is_some_and(|t| !t.exited),
+            &mut items,
+        );
         if tab.map_or(e.running, |t| !t.exited) {
-            items.extend([
-                ("Restart session…", A::Restart(s.clone())),
-                ("Stop session process…", A::Stop(s.clone())),
-            ]);
+            items.push(("Restart session…", A::Restart(s.clone())));
+            let stop = A::Stop(s.clone());
+            if let Some(index) = index.filter(|_| self.desktop.sidebar_blocked(&stop).is_some()) {
+                items.push(("Kill session process", A::KillTab(index)));
+            } else {
+                items.push(("Stop session process…", stop));
+            }
         }
         items.push(("Delete session…", A::Delete(s.clone())));
         Menu::Sidebar(SidebarMenu {
@@ -299,6 +413,7 @@ impl Deck {
             Menu::Sidebar(m) => self.sidebar_context_menu(m, window, cx),
             Menu::Orch(m) => m.render(window, cx),
             Menu::Chat(m) => div().child(self.chat_context_menu(m, window, cx)),
+            Menu::Activity(m) => m.render(window, cx),
         }
     }
 
@@ -308,53 +423,10 @@ impl Deck {
             .iter()
             .enumerate()
             .map(|(i, (title, action))| {
-                let glyph = match action {
-                    A::CloseTab(_) => "close",
-                    A::Bookmark { .. } => "bookmark",
-                    A::OpenFolder(_) | A::BrowseScope => "folder-open",
-                    A::OpenView(_, SessionView::Terminal)
-                    | A::NewView(_, SessionView::Terminal)
-                    | A::SwitchView {
-                        view: SessionView::Terminal,
-                        ..
-                    } => "terminal",
-                    A::OpenView(..) | A::NewView(..) | A::SwitchView { .. } => "chat",
-                    A::New(_) => "plus",
-                    A::Tree(_) | A::NewWorktree(_) => "branch",
-                    A::ManageSessions(_) => "list",
-                    A::SetScope(_) => "target",
-                    A::Transfer {
-                        kind: TransferKind::Copy,
-                        ..
-                    }
-                    | A::CopyText { .. } => "copy",
-                    A::Transfer { .. } => "arrow-right",
-                    A::Restart(_) => "refresh",
-                    A::Delete(_) | A::RemoveWorktree(_) => "trash",
-                    A::Stop(_) | A::StopRunning { .. } | A::KillTab(_) => "circle-stop",
-                    A::Open(_) | A::AttachRunning { .. } => "play",
-                    A::SplitTab {
-                        side: Side::Right, ..
-                    }
-                    | A::SplitOpen {
-                        side: Side::Right, ..
-                    } => "right",
-                    A::SplitTab { .. } | A::SplitOpen { .. } => "down",
-                    A::BackupProject(_) => "upload",
-                    A::RestoreProject(_) => "download",
-                    _ => "branch",
-                };
-                let mut item = Item::new(i, *title, glyph);
-                item.disabled_reason = match action {
-                    A::BackupProject(_) | A::RestoreProject(_) => {
-                        self.desktop.project_backup_blocked()
-                    }
-                    A::NewWorktree(_) if !self.desktop.can_start_worktree() => {
-                        Some("Worktrees require omp and a connected gateway.")
-                    }
-                    _ => None,
-                };
-                item.enabled = item.disabled_reason.is_none();
+                let mut item = Item::new(i, *title, sidebar_glyph(action));
+                if let Some(reason) = self.desktop.sidebar_blocked(action) {
+                    item = item.disabled(reason);
+                }
                 item.danger = matches!(
                     action,
                     A::Delete(_)
@@ -475,6 +547,12 @@ impl<A> Item<A> {
         self
     }
 
+    pub(super) fn disabled(mut self, reason: &'static str) -> Self {
+        self.enabled = false;
+        self.disabled_reason = Some(reason);
+        self
+    }
+
     pub(super) fn separate(mut self) -> Self {
         self.separator = true;
         self
@@ -482,6 +560,10 @@ impl<A> Item<A> {
 }
 
 impl Popup {
+    pub(super) fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
     pub(super) fn open<T: 'static>(
         position: Point<Pixels>,
         return_to: Option<FocusHandle>,
@@ -644,6 +726,13 @@ impl Popup {
                         })
                     })
                     .flatten();
+                if e.is_held
+                    && (matching.is_some() || matches!(key.key.as_str(), "enter" | "space"))
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(item) = matching {
                     run(owner, Some(item.action.clone()), window, cx);
                     window.prevent_default();

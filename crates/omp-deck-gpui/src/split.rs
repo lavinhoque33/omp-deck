@@ -17,7 +17,6 @@ const HEADER: Pixels = px(32.);
 #[derive(Default)]
 pub(super) struct Panes {
     pub others: HashMap<u64, Conversation>,
-    last_sweep: Option<std::time::Instant>,
     divider_drag: Option<DividerDrag>,
     tab_drag: Option<WeakEntity<TabPreview>>,
 }
@@ -60,6 +59,50 @@ fn pane_status(tab: &NativeTab) -> (&'static str, u32) {
     }
 }
 
+/// Use measured pane bounds, not window dimensions, for omp's responsive layouts.
+fn chat_geometry(uid: u64, active: bool, page: bool, cx: &Context<Deck>) -> impl IntoElement {
+    let owner = cx.weak_entity();
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), w, cx| {
+            let _ = owner.update(cx, |d, _| {
+                let focused =
+                    active && !d.was_modal && w.is_window_active() && w.visibility().is_visible();
+                let size = w.rem_size();
+                let scale = w.scale_factor();
+                let term = if d.desktop.active() == Some(uid) {
+                    d.desktop.terminal_mut(uid)
+                } else {
+                    d.desktop.pane_terminal(uid)
+                };
+                let Some(term) = term.filter(|t| t.tsp().live()) else {
+                    return;
+                };
+                term.set_focused(focused);
+                let width = if page {
+                    bounds.size.width
+                } else {
+                    bounds.size.width.min(crate::workspace::CHAT_WIDTH)
+                };
+                let ts = w.text_system();
+                let font = ts.resolve_font(&font("JetBrains Mono"));
+                let advance = ts
+                    .advance(font, size, 'M')
+                    .map_or(f32::from(size) * 0.60, |a| f32::from(a.width));
+                let cell_w = (advance * scale).round().max(1.);
+                let cell_h = (f32::from(size) * 1.35 * scale).ceil().max(1.);
+                term.native_resize(
+                    (f32::from(width) * scale / cell_w) as usize,
+                    (f32::from(bounds.size.height) * scale / cell_h) as usize,
+                    cell_w as u16,
+                    cell_h as u16,
+                );
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
 fn pane_mode(tab: &NativeTab) -> &'static str {
     if tab.terminal { "\u{e181}" } else { "\u{e40d}" }
 }
@@ -67,25 +110,24 @@ fn pane_mode(tab: &NativeTab) -> &'static str {
 impl Deck {
     /// Keep the same reader when a tab moves between a split, a single pane
     /// and the background. The terminal mirror remains the only writer.
-    pub(super) fn sweep_readers(&mut self) {
-        if self.panes.others.is_empty() {
+    pub(super) fn sweep_readers(&mut self, hidden: bool) {
+        if !hidden && self.panes.others.is_empty() {
             return;
         }
         let now = std::time::Instant::now();
-        if self
-            .panes
-            .last_sweep
-            .is_some_and(|t| now.duration_since(t).as_secs() == 0)
-        {
-            return;
-        }
-        self.panes.last_sweep = Some(now);
         let ttl = self.desktop.chat_cache_lifetime();
         let split = self.desktop.split();
-        for (uid, live) in &mut self.panes.others {
-            if !split.is_some_and(|s| s.slot_of(*uid).is_some()) {
-                live.trim_if_idle(now, ttl);
-            }
+        let next = self
+            .panes
+            .others
+            .iter_mut()
+            .filter(|(uid, _)| hidden || !split.is_some_and(|s| s.slot_of(**uid).is_some()))
+            .map(|(_, live)| live)
+            .chain(hidden.then_some(&mut self.live))
+            .filter_map(|live| live.trim_if_idle(now, ttl))
+            .min();
+        if let Some(delay) = next {
+            self.desktop.wake_after(delay);
         }
     }
 
@@ -101,7 +143,18 @@ impl Deck {
             if self.active.is_none() {
                 return single;
             }
-            let surface = column().relative().flex_1().child(single);
+            let surface = column().relative().flex_1().child(single).when_some(
+                self.active
+                    .filter(|&i| !self.tabs[i].terminal && !self.raw_fallback),
+                |p, i| {
+                    p.child(chat_geometry(
+                        self.tabs[i].uid,
+                        true,
+                        self.live.page.is_some(),
+                        cx,
+                    ))
+                },
+            );
             return column()
                 .flex_1()
                 .gap_2()
@@ -188,7 +241,22 @@ impl Deck {
                                         })
                                         .flex_1()
                                         .overflow_hidden()
-                                        .child(content),
+                                        .child(content)
+                                        .when_some(
+                                            occupied.filter(|&i| !self.tabs[i].terminal),
+                                            |p, i| {
+                                                let uid = self.tabs[i].uid;
+                                                let page = if self.active == Some(i) {
+                                                    self.live.page.is_some()
+                                                } else {
+                                                    self.panes
+                                                        .others
+                                                        .get(&uid)
+                                                        .is_some_and(|v| v.page.is_some())
+                                                };
+                                                p.child(chat_geometry(uid, focus, page, cx))
+                                            },
+                                        ),
                                 )
                                 .when_some(dragged_tab.filter(|_| !opening), |p, tab| {
                                     p.child(self.pane_drop_zone(
@@ -357,78 +425,95 @@ impl Deck {
                 .items_center()
                 .child(label(waiting))
         };
-        let view = if tab.terminal {
-            let size = self.desktop.terminal_size();
-            let pane = column().flex_1();
-            if let Some(term) = self.desktop.pane_terminal(uid) {
-                pane.child(self.terminal.view(term, uid, size, false, window, cx))
-            } else {
-                pane.child(placeholder())
-            }
-        } else {
-            let mut lane = column().flex_1();
-            if let Some(handle) = self.desktop.tsp(uid) {
-                // An empty slot may have keyboard focus without changing the active
-                // tab. Its visible neighbour still belongs to the active reader.
-                let live = if self.active == Some(index) {
-                    &mut self.live
+        let view =
+            if tab.terminal || (!tab.exited && self.desktop.tsp(uid).is_some_and(|h| !h.live())) {
+                let size = self.desktop.terminal_size();
+                let pane = column().flex_1();
+                if let Some(term) = self.desktop.pane_terminal(uid) {
+                    pane.child(self.terminal.view(term, uid, size, false, window, cx))
                 } else {
-                    let reader = self.panes.others.entry(uid).or_default();
-                    reader.sync(&handle);
-                    reader
-                };
-                lane = lane.child(if live.ready() {
-                    live.view(Some(uid), cx)
-                } else {
-                    placeholder()
-                });
+                    pane.child(placeholder())
+                }
             } else {
-                lane = lane.child(placeholder());
-            }
-            if let Some(editor) = self.drafts.get(&uid)
-                && let Some(preview) = editor
-                    .read(cx)
-                    .value()
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-            {
-                lane = lane.child(
-                    row()
-                        .mx_2()
-                        .mt_1()
-                        .p_1()
-                        .flex_none()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(rgb(LINE))
-                        .bg(rgb(SELECT))
-                        .child(icon("\u{e1f9}").flex_none().text_color(rgb(BLUE)))
-                        .child(label("Draft").flex_none().text_color(rgb(BLUE)))
-                        .child(
-                            label(preview.chars().take(160).collect::<String>())
-                                .min_w_0()
-                                .truncate(),
-                        ),
-                );
-            }
-            crate::workspace::chat_frame().child(lane)
-        };
-        column().flex_1().relative().child(view).child(
-            div()
+                let mut lane = column().flex_1();
+                if let Some(handle) = self.desktop.tsp(uid) {
+                    // An empty slot may have keyboard focus without changing the active
+                    // tab. Its visible neighbour still belongs to the active reader.
+                    let live = if self.active == Some(index) {
+                        &mut self.live
+                    } else {
+                        let reader = self.panes.others.entry(uid).or_default();
+                        reader.sync(&handle);
+                        reader
+                    };
+                    if live.page.is_none() {
+                        lane = lane.child(if live.ready() {
+                            live.view(Some(uid), cx)
+                        } else {
+                            placeholder()
+                        });
+                    }
+                    let live = if self.active == Some(index) {
+                        Some(&self.live)
+                    } else {
+                        self.panes.others.get(&uid)
+                    };
+                    if let Some(live) = live {
+                        lane = lane.child(self.pane_controls(live, uid, cx));
+                    }
+                } else {
+                    lane = lane.child(placeholder());
+                }
+                if let Some(editor) = self.drafts.get(&uid)
+                    && let Some(preview) = editor
+                        .read(cx)
+                        .value()
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                {
+                    lane = lane.child(
+                        row()
+                            .mx_2()
+                            .mt_1()
+                            .p_1()
+                            .flex_none()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .bg(rgb(SELECT))
+                            .child(icon("\u{e1f9}").flex_none().text_color(rgb(BLUE)))
+                            .child(label("Draft").flex_none().text_color(rgb(BLUE)))
+                            .child(
+                                label(preview.chars().take(160).collect::<String>())
+                                    .min_w_0()
+                                    .truncate(),
+                            ),
+                    );
+                }
+                crate::workspace::chat_frame().child(lane)
+            };
+        column().flex_1().relative().child(
+            column()
+                .flex_1()
                 .id(("activate-pane", uid))
-                .absolute()
-                .inset_0()
-                .block_mouse_except_scroll()
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |d, _, _, cx| {
-                        cx.stop_propagation();
+                .capture_any_mouse_down(cx.listener(move |d, e: &MouseDownEvent, w, cx| {
+                    if matches!(
+                        e.button,
+                        MouseButton::Left | MouseButton::Right | MouseButton::Middle
+                    ) && slot.current(d)
+                    {
+                        if let Some(previous) = d.desktop.active()
+                            && previous != uid
+                        {
+                            d.terminal.blur(previous, &mut d.desktop, w);
+                        }
                         d.focus_split_slot(slot, cx);
-                    }),
-                )
+                        d.sync_workspace(cx);
+                    }
+                }))
+                .child(view)
                 .drag_over::<ExternalPaths>(|s, _, _, _| {
                     s.border_color(rgb(TEAL)).bg(rgb(TEAL).alpha(0.09))
                 })

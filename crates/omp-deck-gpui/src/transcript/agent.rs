@@ -1,18 +1,29 @@
 use super::{
     Entry, Item,
     document::{Document, Draw, Target},
-    explorer as index, images, rgb,
+    explorer as index, images,
     selection::{CopyText, Mark, SelectionState},
 };
 use crate::{
-    Deck,
-    chrome::*,
+    Composer, Deck,
+    chrome::{ink as rgb, *},
+    composer::Edit,
+    inventory::tip,
     live::explorer::{self, Action, Finder, Indexed, Place, Scope, ToolRuns},
 };
-use deck_core::agents::{AgentStatus, ImageRef};
-use desktop::fleet::{Anchor, PopupTab, status_label};
+use deck_core::{
+    agents::{AgentStatus, AgentSummary, ImageRef},
+    ctl::LiveStatus,
+};
+use desktop::fleet::{AgentDetail, Anchor, DashTab, DetailAction, PopupTab, roster, status_label};
 use gpui::{prelude::*, *};
-use std::{cell::RefCell, collections::HashSet, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 const DOC_SLOTS: usize = 32;
 
@@ -46,8 +57,18 @@ impl Report {
     }
 }
 
+struct Message {
+    edit: Entity<Composer>,
+    sent: Option<String>,
+}
+
 pub(crate) struct Detail {
-    path: PathBuf,
+    path: Rc<Path>,
+    session: PathBuf,
+    focus: FocusHandle,
+    running_only: bool,
+    nav_pos: Option<usize>,
+    message: Option<Message>,
     list: ListState,
     items: Arc<Vec<Item>>,
     expanded: HashSet<usize>,
@@ -71,7 +92,7 @@ pub(crate) struct Detail {
 }
 
 impl Detail {
-    fn new(path: PathBuf, cx: &Context<Deck>) -> Self {
+    fn new(path: &Path, session: &Path, focus: FocusHandle, cx: &Context<Deck>) -> Self {
         let list = ListState::new(0, ListAlignment::Bottom, px(200.));
         list.set_follow_mode(FollowMode::Tail);
         let view = cx.entity().downgrade();
@@ -81,7 +102,12 @@ impl Detail {
             }
         });
         Self {
-            path,
+            path: Rc::from(path),
+            session: session.to_owned(),
+            focus,
+            running_only: false,
+            nav_pos: None,
+            message: None,
             list,
             items: Arc::default(),
             expanded: HashSet::new(),
@@ -411,20 +437,337 @@ fn badge(text: impl Into<SharedString>, tone: u32) -> Div {
         .child(text.into())
 }
 
-fn reader_button(id: &'static str, glyph: &'static str, title: &'static str) -> Stateful<Div> {
+fn reader_button(
+    id: impl Into<ElementId>,
+    glyph: &'static str,
+    title: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let title = title.into();
     button(id)
+        .role(Role::Button)
+        .aria_label(title.clone())
+        .tab_index(0)
+        .focus_visible(|s| lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+        .flex_shrink_0()
         .gap_1()
         .py_1()
         .px_2()
-        .text_size(rems(0.83))
-        .child(icon(glyph))
-        .child(title)
+        .text_size(rems(0.78))
+        .child(icon(glyph).flex_shrink_0())
+        .child(div().min_w_0().truncate().child(title))
+}
+
+fn unavailable(b: Stateful<Div>, reason: &'static str) -> Stateful<Div> {
+    b.tab_stop(false)
+        .opacity(0.55)
+        .cursor_not_allowed()
+        .tooltip(tip(reason))
+}
+
+fn detail_command(
+    b: Stateful<Div>,
+    path: &Rc<Path>,
+    action: impl Fn() -> DetailAction + 'static,
+    cx: &Context<Deck>,
+) -> Stateful<Div> {
+    let path = path.clone();
+    b.on_click(cx.listener(move |d, _, _, cx| {
+        if d.desktop.detail_action(&path, action()) {
+            if !d.desktop.detail_open() {
+                d.release_detail(cx);
+                d.request_focus = true;
+            }
+            cx.notify();
+        }
+    }))
+}
+
+fn open_agent(
+    b: Stateful<Div>,
+    path: &Rc<Path>,
+    agent: &AgentSummary,
+    cx: &Context<Deck>,
+) -> Stateful<Div> {
+    let id = agent.id.clone();
+    detail_command(b, path, move || DetailAction::Open(id.clone()), cx)
+}
+
+/// If the open agent drops out of the filter, continue from its last visible
+/// slot. The filtered roster may shrink by several positions on one update.
+fn neighbor_slots(
+    len: usize,
+    current: Option<usize>,
+    remembered: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    let slot = current.or(remembered).unwrap_or(0).min(len);
+    let next = slot + usize::from(current.is_some());
+    (slot.checked_sub(1), (next < len).then_some(next))
+}
+
+fn reader_header(
+    view: &AgentDetail<'_>,
+    state: &mut Detail,
+    tree: bool,
+    collapsed: &HashSet<String>,
+    cx: &Context<Deck>,
+) -> Stateful<Div> {
+    let a = view.agent;
+    let roster_view = view.roster;
+    let agents = roster_view.agents();
+    let selected = agents.iter().position(|agent| agent.path == a.path);
+    let card = selected.and_then(|i| roster_view.cards.get(i));
+    let (status, tone) = if card.is_some_and(|c| c.live == Some(LiveStatus::Parked)) {
+        ("parked", GOLD)
+    } else {
+        let tone = match a.status {
+            AgentStatus::Running => BLUE,
+            AgentStatus::Done => TEAL,
+            AgentStatus::Failed => 0xff8e9e,
+            AgentStatus::Aborted | AgentStatus::Interrupted => GOLD,
+        };
+        (status_label(a.status), tone)
+    };
+    let mut order = roster(agents, |i| roster_view.cards[i].live, tree, collapsed);
+    if state.running_only {
+        order.retain(|&i| agents[i].status == AgentStatus::Running);
+    }
+    let pos = selected.and_then(|i| order.iter().position(|&j| j == i));
+    let (previous, next) = neighbor_slots(order.len(), pos, state.nav_pos);
+    if pos.is_some() {
+        state.nav_pos = pos;
+    }
+    let nav_button = |id, glyph, text, to: Option<usize>| {
+        let b = reader_button(id, glyph, text);
+        match to {
+            Some(p) => {
+                let agent = &agents[order[p]];
+                open_agent(b.tooltip(tip(&agent.id)), &state.path, agent, cx)
+            }
+            None => unavailable(b, "No further agents in this roster"),
+        }
+    };
+    let position = match pos {
+        Some(p) => format!("{} / {}", p + 1, order.len()),
+        None if order.is_empty() => "No matching agents".to_owned(),
+        None => format!("Outside filter · {} matching", order.len()),
+    };
+    let mut lineage = row()
+        .id("reader-lineage")
+        .overflow_x_scroll()
+        .min_w_0()
+        .gap_1()
+        .child(label("Parent").flex_shrink_0());
+    if let Some(parent) = a.parent_id.as_deref() {
+        let b = reader_button("agent-parent", "\u{e0e2}", parent.to_owned())
+            .max_w(rems(12.))
+            .tooltip(tip(parent));
+        lineage = lineage.child(
+            if let Some(agent) = agents.iter().find(|x| x.id == parent) {
+                open_agent(b, &state.path, agent, cx)
+            } else {
+                unavailable(b, "Parent transcript unavailable")
+            },
+        );
+    } else {
+        lineage = lineage.child(label("Main session").flex_shrink_0());
+    }
+    let mut children = agents
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.parent_id.as_deref() == Some(a.id.as_str()))
+        .peekable();
+    if children.peek().is_some() {
+        lineage = lineage
+            .child(label("Children").ml_2().flex_shrink_0())
+            .children(children.map(|(i, child)| {
+                open_agent(
+                    reader_button(("agent-child", i), "\u{e0e2}", child.id.clone())
+                        .max_w(rems(12.))
+                        .tooltip(tip(&child.id)),
+                    &state.path,
+                    child,
+                    cx,
+                )
+            }));
+    }
+    column()
+        .id("reader-header")
+        .flex_shrink_0()
+        .max_h(relative(0.52))
+        .overflow_y_scroll()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .bg(rgb(PANEL))
+        .child(
+            row()
+                .min_w_0()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_none()
+                        .size(rems(1.9))
+                        .rounded_lg()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(rgb(BLUE).alpha(0.5))
+                        .bg(rgb(SELECT))
+                        .text_color(rgb(BLUE))
+                        .child(icon("\u{e412}").text_size(rems(1.04))),
+                )
+                .child(
+                    column()
+                        .min_w_0()
+                        .flex_1()
+                        .child(label("Agent workspace"))
+                        .child(session_heading(&a.id).truncate().text_size(rems(1.06))),
+                )
+                .child(badge(status, tone))
+                .child(
+                    reader_button("close-detail", "\u{e1b2}", "Close")
+                        .tooltip(tip("Close agent workspace (Esc)"))
+                        .on_click(cx.listener(|d, _, w, cx| d.close_detail(w, cx))),
+                ),
+        )
+        .child(
+            row()
+                .min_w_0()
+                .flex_wrap()
+                .gap_2()
+                .child(label("Model"))
+                .child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .text_size(rems(0.8))
+                        .child(a.model.clone().unwrap_or_else(|| "Unknown".into())),
+                )
+                .child(label("Thinking"))
+                .child(badge(
+                    card.filter(|c| !c.thinking.is_empty())
+                        .map(|c| c.thinking.clone())
+                        .or_else(|| a.thinking.clone())
+                        .unwrap_or_else(|| "Unknown".into()),
+                    MUTED,
+                )),
+        )
+        .child(lineage)
+        .child(
+            row()
+                .id("reader-roster-nav")
+                .overflow_x_scroll()
+                .min_w_0()
+                .gap_1()
+                .child(nav_button(
+                    "reader-previous",
+                    "\u{e06e}",
+                    "Previous",
+                    previous,
+                ))
+                .child(label(position).flex_shrink_0())
+                .child(nav_button("reader-next", "\u{e06f}", "Next", next))
+                .child(div().flex_1())
+                .child(
+                    reader_button(
+                        "reader-running-filter",
+                        "\u{e038}",
+                        if state.running_only {
+                            "Running only"
+                        } else {
+                            "All agents"
+                        },
+                    )
+                    .when(state.running_only, |b| {
+                        b.bg(rgb(SELECT))
+                            .border_color(rgb(BLUE))
+                            .text_color(rgb(BLUE))
+                    })
+                    .tooltip(tip(if state.running_only {
+                        "Show all agents in Previous and Next"
+                    } else {
+                        "Only show running agents in Previous and Next"
+                    }))
+                    .on_click(cx.listener(|d, _, _, cx| {
+                        if let Some(detail) = &mut d.fleet.detail {
+                            detail.running_only = !detail.running_only;
+                            cx.notify();
+                        }
+                    })),
+                ),
+        )
+}
+
+fn reader_composer(state: &Detail, view: &AgentDetail<'_>, cx: &Context<Deck>) -> Option<Div> {
+    let message = state.message.as_ref()?;
+    let pending = message.sent.is_some() || view.message_pending;
+    let send = reader_button(
+        "send-detail-message",
+        "\u{e152}",
+        if pending { "Sending…" } else { "Send" },
+    );
+    let send = if pending {
+        unavailable(send, "Waiting for the agent to receive this message")
+    } else if !view.gates.message {
+        unavailable(send, "This agent cannot receive messages right now")
+    } else if message.edit.read(cx).value().trim().is_empty() {
+        unavailable(send, "Enter a message to send")
+    } else {
+        send.tooltip(tip("Enter sends · Shift+Enter adds a line"))
+            .text_color(rgb(BLUE))
+            .on_click(cx.listener(|d, _, _, cx| d.send_detail_message(cx)))
+    };
+    Some(
+        column()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .child(
+                row()
+                    .items_start()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .capture_action(cx.listener(|d, action: &Edit, _, cx| {
+                                if matches!(action, Edit::Submit) {
+                                    cx.stop_propagation();
+                                    d.send_detail_message(cx);
+                                }
+                            }))
+                            .child(message.edit.clone()),
+                    )
+                    .child(send)
+                    .child(
+                        reader_button("cancel-detail-message", "\u{e1b2}", "Close")
+                            .tooltip(tip("Discard this draft (Esc)"))
+                            .on_click(cx.listener(|d, _, w, cx| d.cancel_detail_message(w, cx))),
+                    ),
+            )
+            .when_some(view.message_error, |d, why| {
+                d.child(
+                    label(why.to_owned())
+                        .id("detail-message-error")
+                        .line_clamp(2)
+                        .text_color(rgb(0xff8e9e))
+                        .tooltip(tip(why)),
+                )
+            }),
+    )
 }
 
 impl Deck {
-    pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) {
+    fn close_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.desktop.close_detail();
         self.release_detail(cx);
+        self.workspace_focus.focus(w, cx);
+        self.restore_fleet_reader_focus();
         self.request_focus = true;
         cx.notify();
     }
@@ -435,18 +778,70 @@ impl Deck {
         }
     }
 
-    pub(crate) fn detail_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
+    pub(crate) fn detail_key(
+        &mut self,
+        key: &Keystroke,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if key.key == "escape" {
-            return self.close_detail(cx);
+            if self
+                .fleet
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.message.is_some())
+            {
+                self.cancel_detail_message(w, cx);
+            } else {
+                self.close_detail(w, cx);
+            }
+            return true;
+        }
+        if self
+            .fleet
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.message.as_ref())
+            .is_some_and(|message| message.edit.read(cx).focused(w))
+        {
+            return false;
         }
         let m = key.modifiers;
         if !(m.control || m.platform) || m.alt || m.shift {
-            return;
+            return false;
         }
         match key.key.as_str() {
             "a" => self.detail_select_all(cx),
             "c" => self.detail_copy(false, cx),
-            _ => {}
+            _ => return false,
+        }
+        true
+    }
+
+    fn cancel_detail_message(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(detail) = &mut self.fleet.detail
+            && detail.message.take().is_some()
+        {
+            detail.focus.focus(w, cx);
+            cx.notify();
+        }
+    }
+
+    fn send_detail_message(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = &mut self.fleet.detail else {
+            return;
+        };
+        let Some(message) = detail.message.as_mut().filter(|draft| draft.sent.is_none()) else {
+            return;
+        };
+        let text = message.edit.read(cx).value().trim();
+        if !text.is_empty()
+            && self
+                .desktop
+                .detail_action(&detail.path, DetailAction::Message(text.to_owned()))
+        {
+            message.sent = Some(text.to_owned());
+            cx.notify();
         }
     }
 
@@ -499,7 +894,7 @@ impl Deck {
         if detail.tab != tab {
             return;
         }
-        self.workspace_focus.focus(w, cx);
+        detail.focus.focus(w, cx);
         cx.stop_propagation();
         let list = detail.list().clone();
         detail.selection.begin(&list, at, len, e);
@@ -541,19 +936,32 @@ impl Deck {
         }
     }
 
-    pub(crate) fn agent_detail(&mut self, cx: &mut Context<Self>) -> Div {
-        let Some(view) = self.desktop.detail() else {
-            self.close_detail(cx);
-            return div();
+    pub(crate) fn agent_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let dashboard_tree = self
+            .desktop
+            .dashboard()
+            .filter(|dash| dash.tab == DashTab::Agents)
+            .map(|dash| dash.tree);
+        let Some(mut view) = self.desktop.detail() else {
+            self.close_detail(w, cx);
+            return div().into_any();
         };
         let a = view.agent;
-        let state = self
-            .fleet
-            .detail
-            .get_or_insert_with(|| Detail::new(a.path.clone(), cx));
-        if state.path != a.path {
+        let collapsed = dashboard_tree
+            .and(view.card)
+            .and_then(|key| self.fleet.collapsed.get(key));
+        let state = self.fleet.detail.get_or_insert_with(|| {
+            let focus = cx.focus_handle();
+            focus.focus(w, cx);
+            Detail::new(&a.path, view.session, focus, cx)
+        });
+        if state.path.as_ref() != a.path.as_path() || state.session.as_path() != view.session {
             state.images.borrow_mut().dispose(cx);
-            *state = Detail::new(a.path.clone(), cx);
+            let mut next = Detail::new(&a.path, view.session, state.focus.clone(), cx);
+            if state.session.as_path() == view.session {
+                next.running_only = state.running_only;
+            }
+            *state = next;
         }
         if state.tab != view.tab {
             if let Some(finder) = state.explorer_finder_mut(state.tab) {
@@ -562,7 +970,7 @@ impl Deck {
             state.tab = view.tab;
             state.selection.clear();
         }
-        state.sync_items(view.items, view.anchor);
+        state.sync_items(view.items, view.anchor.take());
         if let Some((text, truncated, generation)) = view.output {
             state.output_truncated = truncated;
             if generation != state.output_generation {
@@ -591,102 +999,61 @@ impl Deck {
             }
             state.assignment = Some(Arc::clone(&a.task));
         }
-        let tone = match a.status {
-            AgentStatus::Running => BLUE,
-            AgentStatus::Done => TEAL,
-            AgentStatus::Failed => 0xff8e9e,
-            AgentStatus::Aborted | AgentStatus::Interrupted => GOLD,
-        };
-        let identity = row()
-            .gap_3()
-            .min_w_0()
-            .flex_1()
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(36.))
-                    .rounded_lg()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_1()
-                    .border_color(rgb(BLUE).alpha(0.5))
-                    .bg(rgb(SELECT))
-                    .text_color(rgb(BLUE))
-                    .child(icon("\u{e412}").text_size(rems(1.16))),
-            )
-            .child(
-                column()
-                    .flex_1()
-                    .child(label("Agent workspace"))
-                    .child(session_heading(&a.id).text_size(rems(1.28))),
-            );
-        let header = column()
-            .flex_shrink_0()
-            .gap_2()
-            .px_4()
-            .py_3()
-            .bg(rgb(PANEL))
-            .child(
-                row()
-                    .child(identity)
-                    .child(badge(status_label(a.status), tone))
-                    .child(
-                        reader_button("close-detail", "\u{e1b2}", "Close")
-                            .on_click(cx.listener(|d, _, _, cx| d.close_detail(cx))),
-                    ),
-            )
-            .child(
-                row()
-                    .min_w_0()
-                    .pl(px(48.))
-                    .flex_wrap()
-                    .gap_2()
-                    .child(label("Model"))
-                    .child(
-                        div()
-                            .max_w_full()
-                            .truncate()
-                            .text_size(rems(0.86))
-                            .child(a.model.clone().unwrap_or_else(|| "Unknown".into())),
-                    )
-                    .child(label("Effort").ml_2())
-                    .child(badge(
-                        a.thinking.clone().unwrap_or_else(|| "Unknown".into()),
-                        MUTED,
-                    )),
-            );
-        let mut tabs = row().gap_1();
+        if let Some(message) = &mut state.message {
+            if !view.active {
+                // Losing the active control link also loses its request history.
+                // This is not an acknowledgement that the message was delivered.
+                message.sent = None;
+            } else if !view.message_pending
+                && let Some(sent) = message.sent.take()
+                && view.message_error.is_none()
+                && message.edit.read(cx).value().trim() == sent
+            {
+                if message.edit.read(cx).focused(w) {
+                    state.focus.focus(w, cx);
+                }
+                state.message = None;
+            }
+        }
+        let empty = HashSet::new();
+        let header = reader_header(
+            &view,
+            state,
+            dashboard_tree.unwrap_or(true),
+            collapsed.unwrap_or(&empty),
+            cx,
+        );
+        let editor = reader_composer(state, &view, cx);
+        let mut tabs = row().gap_1().flex_shrink_0();
         for (label, glyph, tab) in [
             ("Transcript", "\u{e412}", PopupTab::Transcript),
             ("Output", "\u{e09e}", PopupTab::Output),
             ("Task", "\u{e0b7}", PopupTab::Task),
         ] {
             let active = state.tab == tab;
-            tabs = tabs.child(
-                reader_button(label, glyph, label)
-                    .when(active, |b| {
-                        b.bg(rgb(SELECT))
-                            .border_color(rgb(BLUE))
-                            .text_color(rgb(BLUE))
-                    })
-                    .on_click(cx.listener(move |d, _, w, cx| {
-                        d.workspace_focus.focus(w, cx);
-                        d.desktop.detail_tab(tab);
-                        cx.notify();
-                    })),
-            );
+            tabs = tabs.child(detail_command(
+                reader_button(label, glyph, label).when(active, |b| {
+                    b.bg(rgb(SELECT))
+                        .border_color(rgb(BLUE))
+                        .text_color(rgb(BLUE))
+                }),
+                &state.path,
+                move || DetailAction::Tab(tab),
+                cx,
+            ));
         }
         let navigation = row()
+            .id("reader-tabs")
+            .overflow_x_scroll()
             .flex_shrink_0()
-            .flex_wrap()
+            .min_w_0()
             .gap_2()
-            .px_4()
-            .py_2()
+            .px_3()
+            .py_1()
             .border_t_1()
             .border_b_1()
             .border_color(rgb(LINE))
-            .bg(rgb(0x0e1724))
+            .bg(rgb(PANEL))
             .child(tabs)
             .child(div().flex_1())
             .when(state.tab == PopupTab::Transcript, |r| {
@@ -757,79 +1124,132 @@ impl Deck {
             deck_service::statusfmt::fmt_tokens(a.tokens),
             a.cost
         );
-        let footer =
-            row()
-                .flex_shrink_0()
-                .flex_wrap()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .border_t_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(PANEL))
-                .child(label(counts))
-                .child(div().flex_1())
-                .when(!empty, |r| {
-                    r.child(
-                        reader_button("select-agent", "\u{e1a2}", "Select all")
-                            .on_click(cx.listener(|d, _, _, cx| d.detail_select_all(cx))),
-                    )
-                })
-                .when(state.selection.selected(), |r| {
-                    r.child(
-                        reader_button("copy-agent-selection", "\u{e09e}", "Copy selection")
-                            .on_click(cx.listener(|d, _, _, cx| d.detail_copy(false, cx))),
-                    )
-                })
-                .when(
-                    state.tab == PopupTab::Output && state.output_generation.is_some(),
-                    |r| {
-                        r.child(
-                            reader_button("copy-agent-output", "\u{e09e}", "Copy full output")
-                                .when(state.output_truncated, |b| b.text_color(rgb(BLUE)))
-                                .on_click(cx.listener(|d, _, _, cx| d.detail_copy(true, cx))),
-                        )
-                    },
-                )
-                .when(state.tab == PopupTab::Task && !a.task.is_empty(), |r| {
-                    r.child(
-                        reader_button("copy-agent-task", "\u{e09e}", "Copy task")
-                            .on_click(cx.listener(|d, _, _, cx| d.detail_copy(true, cx))),
-                    )
-                })
-                .when(!view.active, |r| {
-                    r.child(
-                        button("open-detail-session")
-                            .py_1()
-                            .child("Open session")
-                            .on_click(cx.listener(|d, _, _, cx| {
-                                d.desktop.detail_session();
-                                if !d.desktop.detail_open() {
-                                    d.release_detail(cx);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                })
-                .when(!a.advisor, |r| {
-                    r.child(button("view-agent").py_1().child("Open in chat").on_click(
-                        cx.listener(|d, _, _, cx| {
-                            d.desktop.detail_chat();
-                            if !d.desktop.detail_open() {
-                                d.release_detail(cx);
+        let mut commands = row()
+            .id("reader-tools")
+            .flex_wrap()
+            .max_h(rems(3.2))
+            .overflow_y_scroll()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(detail_command(
+                reader_button("copy-agent-path", "\u{e09e}", "Copy path")
+                    .tooltip(tip("Copy transcript path")),
+                &state.path,
+                || DetailAction::CopyPath,
+                cx,
+            ))
+            .when(a.output_path.is_some(), |r| {
+                r.child(detail_command(
+                    reader_button("open-agent-output", "\u{e0b9}", "Open output file"),
+                    &state.path,
+                    || DetailAction::OpenOutput,
+                    cx,
+                ))
+            })
+            .when(view.gates.kill, |r| {
+                r.child(detail_command(
+                    reader_button("kill-detail-agent", "\u{e083}", "Kill…")
+                        .text_color(rgb(0xff8e9e))
+                        .tooltip(tip("Kill this agent (asks first)")),
+                    &state.path,
+                    || DetailAction::Kill,
+                    cx,
+                ))
+            })
+            .when(view.gates.revive, |r| {
+                r.child(detail_command(
+                    reader_button("revive-detail-agent", "\u{e148}", "Revive")
+                        .tooltip(tip("Revive this agent")),
+                    &state.path,
+                    || DetailAction::Revive,
+                    cx,
+                ))
+            })
+            .when(view.gates.message && state.message.is_none(), |r| {
+                let path = state.path.clone();
+                r.child(
+                    reader_button("message-detail-agent", "\u{e152}", "Message").on_click(
+                        cx.listener(move |d, _, w, cx| {
+                            let Some(detail) = &mut d.fleet.detail else {
+                                return;
+                            };
+                            if detail.path != path || detail.message.is_some() {
+                                return;
                             }
+                            let edit = cx.new(|cx| Composer::field("", cx));
+                            cx.observe(&edit, |_, _, cx| cx.notify()).detach();
+                            edit.update(cx, |e, cx| e.focus(w, cx));
+                            detail.message = Some(Message { edit, sent: None });
                             cx.notify();
                         }),
-                    ))
-                });
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(0x040912b8))
-            .flex()
-            .items_center()
-            .justify_center()
+                    ),
+                )
+            });
+        if !view.active {
+            commands = commands.child(detail_command(
+                reader_button("open-detail-session", "\u{e0b9}", "Open session"),
+                &state.path,
+                || DetailAction::OpenSession,
+                cx,
+            ));
+        }
+        commands = commands
+            .when(!empty, |r| {
+                r.child(
+                    reader_button("select-agent", "\u{e1a2}", "Select all")
+                        .on_click(cx.listener(|d, _, _, cx| d.detail_select_all(cx))),
+                )
+            })
+            .when(state.selection.selected(), |r| {
+                r.child(
+                    reader_button("copy-agent-selection", "\u{e09e}", "Copy selection")
+                        .on_click(cx.listener(|d, _, _, cx| d.detail_copy(false, cx))),
+                )
+            })
+            .when(
+                state.tab == PopupTab::Output && state.output_generation.is_some(),
+                |r| {
+                    r.child(
+                        reader_button("copy-agent-output", "\u{e09e}", "Copy full output")
+                            .when(state.output_truncated, |b| b.text_color(rgb(BLUE)))
+                            .on_click(cx.listener(|d, _, _, cx| d.detail_copy(true, cx))),
+                    )
+                },
+            )
+            .when(state.tab == PopupTab::Task && !a.task.is_empty(), |r| {
+                r.child(
+                    reader_button("copy-agent-task", "\u{e09e}", "Copy task")
+                        .on_click(cx.listener(|d, _, _, cx| d.detail_copy(true, cx))),
+                )
+            })
+            .child(label(counts).flex_shrink_0());
+        let primary = reader_button("view-agent", "\u{e0ba}", "Open in chat")
+            .border_color(rgb(BLUE))
+            .bg(rgb(SELECT))
+            .text_color(rgb(INK))
+            .shadow_md();
+        let footer = row()
+            .flex_shrink_0()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .child(commands)
+            .child(match view.chat_blocked {
+                Some(why) => unavailable(primary, why),
+                None => detail_command(primary, &state.path, || DetailAction::OpenChat, cx),
+            });
+        panel()
+            .id("agent-workspace")
+            .track_focus(&state.focus)
+            .tab_group()
+            .tab_stop(false)
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|d, _, _, _| d.detail_end_drag()),
@@ -850,20 +1270,13 @@ impl Deck {
                     d.detail_drag_scroll(w, cx);
                 }
             }))
-            .child(
-                panel()
-                    .w(relative(0.93))
-                    .max_w(px(1150.))
-                    .h(relative(0.91))
-                    .shadow(vec![
-                        BoxShadow::new(px(0.), px(12.), black().alpha(0.38)).blur_radius(px(38.)),
-                    ])
-                    .child(header)
-                    .child(navigation)
-                    .children(explorer)
-                    .child(body)
-                    .child(footer),
-            )
+            .child(header)
+            .child(navigation)
+            .children(explorer)
+            .child(body)
+            .children(editor)
+            .child(footer)
+            .into_any_element()
     }
 
     fn detail_list(list_state: ListState, tab: PopupTab, cx: &Context<Self>) -> impl IntoElement {
@@ -934,7 +1347,7 @@ impl Deck {
                 ))
             };
             let request = (!pending.is_empty()).then(|| images::Request {
-                path: state.path.clone(),
+                path: state.path.to_path_buf(),
                 cache: state.images.clone(),
                 pending,
             });
@@ -1139,4 +1552,17 @@ pub(super) fn fold_header(id: impl Into<ElementId>, title: Div, expanded: bool) 
         })
         .child(title.flex_1())
         .child(icon(if expanded { "\u{e06d}" } else { "\u{e06f}" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::neighbor_slots;
+
+    #[test]
+    fn removed_agent_keeps_its_place_in_the_filtered_roster() {
+        assert_eq!(neighbor_slots(4, Some(2), None), (Some(1), Some(3)));
+        assert_eq!(neighbor_slots(3, None, Some(2)), (Some(1), Some(2)));
+        assert_eq!(neighbor_slots(2, None, Some(4)), (Some(1), None));
+        assert_eq!(neighbor_slots(0, None, Some(4)), (None, None));
+    }
 }

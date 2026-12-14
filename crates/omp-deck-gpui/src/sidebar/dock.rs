@@ -1,19 +1,18 @@
 use super::*;
-use crate::inventory::tip;
 use deck_service::statusfmt::Activity;
-use desktop::SidebarAction;
 
 const ROW: f32 = 31.;
 const CHROME: f32 = 46.;
 
 fn clamp(height: Pixels, viewport: Pixels) -> Pixels {
     let min = px(CHROME + ROW);
-    height.clamp(min, ((viewport - px(60.)) * 0.55).max(min))
+    // Reserve space for project navigation even on short, high-density windows.
+    height.clamp(min, ((viewport - px(320.)) * 0.65).max(px(90.)))
 }
 
 pub(super) fn progress(text: String) -> Div {
     label(text)
-        .text_size(px(11.))
+        .text_size(rems(0.8))
         .text_color(rgb(BLUE))
         .px_1()
         .rounded_md()
@@ -104,11 +103,13 @@ impl Deck {
                 )
                 .child(progress(count.to_string()))
                 .child(div().flex_1())
-                .child(label(if self.desktop.folder().is_some() {
-                    "This folder"
-                } else {
-                    "All projects"
-                }))
+                .when(cfg.ui_scale <= 1.2, |r| {
+                    r.child(label(if self.desktop.folder().is_some() {
+                        "This folder"
+                    } else {
+                        "All projects"
+                    }))
+                })
                 .child(icon(if closed { "\u{e070}" } else { "\u{e06d}" }))
                 .on_navigate(cx.listener(move |d, _, _, cx| {
                     d.desktop.set_dock(!closed, saved);
@@ -162,6 +163,10 @@ impl Deck {
             },
             |t| (!t.exited && t.busy, !t.exited && t.attention),
         );
+        let parking = tab
+            .is_none()
+            .then(|| self.desktop.parking_label(live.name))
+            .flatten();
         let mark = if busy {
             busy_ring()
         } else if attention {
@@ -173,6 +178,7 @@ impl Deck {
             .group("live-actions")
             .min_w_0()
             .h(px(29.))
+            .py_0()
             .gap_1()
             .text_size(rems(12. / 14.))
             .when(live.tab.is_some() && live.tab == self.active, |b| {
@@ -183,18 +189,33 @@ impl Deck {
                 b.child(icon("\u{e060}").text_color(rgb(BLUE)))
             })
             .child(div().flex_1().truncate().child(session_title(title)))
-            .when_some(folder, |b, folder| {
+            .when_some(folder.filter(|_| parking.is_none()), |b, folder| {
                 b.child(
                     label(folder.to_owned())
                         .truncate()
                         .max_w(px(75.))
-                        .text_size(px(11.)),
+                        .text_size(rems(0.8)),
                 )
             })
             .when_some(
                 self.desktop.progress_badge(path, Some(live.name)),
                 |b, text| b.child(progress(text)),
-            );
+            )
+            .when_some(parking, |b, parking| {
+                b.child(
+                    div()
+                        .id("parking-status")
+                        .max_w(relative(0.43))
+                        .min_w_0()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(PANEL))
+                        .px_1()
+                        .tooltip(tip(&format!("Auto-park · {parking}")))
+                        .child(label(parking).text_color(rgb(GOLD)).truncate()),
+                )
+            });
         if let Some(tab) = tab {
             let uid = tab.uid;
             line = line
@@ -211,20 +232,16 @@ impl Deck {
                         cx.notify();
                     }),
                 )
-                .when_some(self.view_change(tab), |b, (title, change)| {
+                .when_some(self.view_change(tab), |b, change| {
                     b.child(
-                        button("switch-live")
-                            .px_1()
-                            .py_0()
-                            .invisible()
-                            .group_hover("live-actions", |s| s.visible())
-                            .tooltip(tip(title))
-                            .child(icon(if tab.terminal { "\u{e117}" } else { "\u{e181}" }))
-                            .on_click(cx.listener(move |d, _, _, cx| {
-                                cx.stop_propagation();
-                                d.desktop.sidebar_action(change.clone());
-                                cx.notify();
-                            })),
+                        self.sidebar_shortcut(
+                            "switch-live",
+                            change,
+                            Some((uid, tab.target.clone())),
+                            cx,
+                        )
+                        .invisible()
+                        .group_hover("live-actions", |s| s.visible()),
                     )
                 })
                 .child(
@@ -246,32 +263,26 @@ impl Deck {
                 }));
         } else {
             let name: SharedString = live.name.to_owned().into();
-            let stop = name.clone();
             let target = name.clone();
             let location = live.location;
             let context = sessions.clone();
             line = line
                 .when(file.is_none(), |line| {
                     line.child(
-                        button("stop-detached")
-                            .px_1()
-                            .py_0()
-                            .invisible()
-                            .group_hover("live-actions", |s| s.visible())
-                            .tooltip(tip("Stop session process…"))
-                            .child(
-                                icon("\u{e083}")
-                                    .text_size(px(13.))
-                                    .text_color(rgb(0xff8f8f)),
-                            )
-                            .on_click(cx.listener(move |d, _, _, cx| {
-                                cx.stop_propagation();
-                                d.desktop.sidebar_action(SidebarAction::StopRunning {
-                                    name: stop.to_string(),
-                                    label: stop.to_string(),
-                                });
-                                cx.notify();
-                            })),
+                        self.sidebar_shortcut(
+                            "stop-detached",
+                            (
+                                "Stop session process…",
+                                A::StopRunning {
+                                    name: name.to_string(),
+                                    label: name.to_string(),
+                                },
+                            ),
+                            None,
+                            cx,
+                        )
+                        .invisible()
+                        .group_hover("live-actions", |s| s.visible()),
                     )
                 })
                 .child(
@@ -307,7 +318,7 @@ impl Deck {
                         d.open(file, cx);
                         return;
                     }
-                    d.desktop.sidebar_action(SidebarAction::AttachRunning {
+                    d.desktop.sidebar_action(A::AttachRunning {
                         name: name.to_string(),
                         title: name.to_string(),
                     });

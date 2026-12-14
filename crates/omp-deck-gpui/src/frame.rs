@@ -109,25 +109,51 @@ impl Deck {
     ) -> Div {
         let entry = self.active.map(|i| &self.tabs[i]);
         let title = entry.map_or("Workspace", |s| s.label.as_str());
-        if self.caption != title {
+        let scope = self
+            .desktop
+            .folder()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str());
+        let suffix = self.caption.strip_prefix(title);
+        let unchanged = match scope {
+            None => suffix == Some(""),
+            Some(folder) => suffix.and_then(|s| s.strip_prefix(" — ")) == Some(folder),
+        };
+        if !unchanged {
             self.caption.clear();
             self.caption.push_str(title);
-            window.set_window_title(&format!("{title} — OmpDeck"));
+            if let Some(s) = scope {
+                self.caption.push_str(" — ");
+                self.caption.push_str(s);
+            }
+            window.set_window_title(&format!("{} — OmpDeck", self.caption));
         }
         let update = self.desktop.update_badge();
         let backup = self.desktop.backup_badge();
-        let roomy = wide && update.is_none() && backup.is_none() && self.questions.count() == 0;
+        let pairing = self.desktop.pairing_badge();
+        let span = window.viewport_size().width / window.rem_size();
+        let button = |id: &'static str| {
+            crate::chrome::button(id).when(span < 48., |b| b.px(px(4.)).gap(px(3.)))
+        };
+        let roomy = wide
+            && span > 76.
+            && update.is_none()
+            && backup.is_none()
+            && pairing.is_none()
+            && self.questions.count() == 0;
         let drag = row()
             .id("title-drag")
             .absolute()
             .inset_0()
             .justify_center()
             .window_control_area(WindowControlArea::Drag)
-            .child(
-                session_heading(title)
-                    .text_size(px(13.))
-                    .max_w(relative(0.42)),
-            )
+            .when(roomy || span > 102., |r| {
+                r.child(
+                    session_heading(title)
+                        .text_size(rems(0.93))
+                        .max_w(relative(if span > 102. { 0.35 } else { 0.28 })),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|d, e: &MouseDownEvent, w, _| {
@@ -152,7 +178,7 @@ impl Deck {
             .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position));
         let unread = self.desktop.inbox_count();
         let mut header = row()
-            .h(px(34.))
+            .h(rems(2.5))
             .relative()
             .child(drag)
             .px_1()
@@ -161,7 +187,7 @@ impl Deck {
             .child(
                 row()
                     .gap_2()
-                    .pr_3()
+                    .when(span > 44., |r| r.pr_3())
                     .child(
                         div()
                             .bg(rgb(SELECT))
@@ -169,14 +195,17 @@ impl Deck {
                             .p_1()
                             .child(icon("\u{e40d}").text_size(px(20.)).text_color(rgb(BLUE))),
                     )
-                    .child(heading("OmpDeck").text_size(px(14.))),
+                    .when(span > 54., |r| {
+                        r.child(heading("OmpDeck").text_size(rems(1.)))
+                    }),
             )
             .child(
                 button("projects-toggle")
                     .occlude()
                     .when(left, |b| b.text_color(rgb(BLUE)).bg(rgb(PANEL)))
                     .child(icon("\u{e098}"))
-                    .when(wide, |b| b.child("Projects"))
+                    .when(roomy, |b| b.child("Projects"))
+                    .tooltip(crate::inventory::tip("Toggle project navigator"))
                     .on_navigate(cx.listener(move |d, _, _, cx| {
                         d.sidebar = !left;
                         d.nav.dismiss();
@@ -188,11 +217,34 @@ impl Deck {
                     })),
             )
             .child(div().flex_1())
+            .when_some(pairing, |h, p| {
+                h.child(
+                    button("pairing-status")
+                        .text_color(rgb(if p.device.is_some() { GOLD } else { TEAL }))
+                        .tooltip(crate::inventory::tip(&p.label))
+                        .child(if span > 58. {
+                            p.label
+                        } else if p.device.is_some() {
+                            "Approve".into()
+                        } else {
+                            p.expires
+                        })
+                        .on_click(cx.listener(|d, _, _, cx| {
+                            d.desktop.mobile_restore();
+                            cx.notify();
+                        })),
+                )
+            })
             .when(self.questions.count() > 0, |h| {
                 h.child(
                     button("needs-you")
                         .text_color(rgb(GOLD))
-                        .child(format!("Needs you · {}", self.questions.count()))
+                        .tooltip(crate::inventory::tip("Needs you · Ctrl+Shift+I"))
+                        .child(if span > 59. {
+                            format!("Needs you · {}", self.questions.count())
+                        } else {
+                            format!("! {}", self.questions.count())
+                        })
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.command(desktop::NativeAction::NeedsYou, cx)
                         })),
@@ -200,6 +252,9 @@ impl Deck {
             })
             .child(
                 button("bell")
+                    .tooltip(crate::inventory::tip(
+                        "Activity · jobs, reviews and notifications",
+                    ))
                     .child(icon("\u{e059}"))
                     .when(unread > 0, |b| {
                         b.child(label(unread.to_string()).text_color(rgb(GOLD)))
@@ -213,11 +268,21 @@ impl Deck {
             ))
             .child(
                 button("tools")
+                    .tooltip(crate::inventory::tip("Tools and quick settings"))
                     .occlude()
                     .child(icon("\u{e1b1}"))
                     .when(roomy, |b| b.child("Tools"))
-                    .on_navigate(cx.listener(|d, _, _, cx| {
-                        d.tools = !d.tools;
+                    .on_click(cx.listener(|d, e: &ClickEvent, w, cx| {
+                        d.tools = Some(crate::context_menu::Popup::open(
+                            e.position(),
+                            w.focused(cx),
+                            w,
+                            cx,
+                            |d, _, _, cx| {
+                                d.tools = None;
+                                cx.notify();
+                            },
+                        ));
                         cx.notify();
                     })),
             )
@@ -236,7 +301,13 @@ impl Deck {
             header = header.child(
                 button("updates")
                     .text_color(rgb(GOLD))
-                    .child(div().max_w(px(134.)).truncate().child(name))
+                    .tooltip(crate::inventory::tip(&name))
+                    .child(
+                        div()
+                            .max_w(rems(if span > 70. { 9. } else { 3. }))
+                            .truncate()
+                            .child(name),
+                    )
                     .on_click(cx.listener(|d, _, w, cx| d.open_updates(w, cx))),
             );
         }
@@ -245,13 +316,15 @@ impl Deck {
                 button("backup-activity")
                     .text_color(rgb(TEAL))
                     .child(icon("\u{e091}"))
-                    .when(wide, |b| {
+                    .tooltip(crate::inventory::tip(&chip.label))
+                    .when(span > 76., |b| {
                         b.child(div().max_w(px(110.)).truncate().child(chip.label.clone()))
                     })
-                    .when_some(chip.percent, |b, p| b.child(format!("{p}%")))
+                    .when_some(chip.percent.filter(|_| span > 42.), |b, p| {
+                        b.child(format!("{p}%"))
+                    })
                     .on_click(cx.listener(|d, _, _, cx| {
-                        d.desktop.open_backup_activity();
-                        cx.notify();
+                        d.command(desktop::NativeAction::Notifications, cx);
                     })),
             );
         }
@@ -305,6 +378,7 @@ impl Deck {
         // Select on a completed click: selecting on press would move a hidden
         // tab into the focused pane before the drag even crossed its threshold.
         let owner = cx.entity();
+        let review = self.desktop.pending_reviews();
         for (i, s) in self.tabs.iter().enumerate() {
             let active = self.active == Some(i);
             let mood = Mood::of(s);
@@ -326,7 +400,9 @@ impl Deck {
                 .cursor_pointer()
                 .flex_shrink_0()
                 .gap_2()
-                .h(px(38.))
+                .h(rems(2.72))
+                .min_h(px(34.))
+                .max_h(px(46.))
                 .pl_2()
                 .pr_1()
                 .min_w(px(132.))
@@ -414,16 +490,33 @@ impl Deck {
                         .border_color(tone),
                 ),
             };
-            tab = tab.child(mark).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.))
-                    .when(active, |t| t.font_weight(FontWeight::SEMIBOLD))
-                    .text_color(rgb(if active { INK } else { 0xb8c9de }))
-                    .child(session_title(&s.label)),
-            );
+            tab = tab
+                .child(mark)
+                .when_some(
+                    self.desktop.split().and_then(|split| split.slot_of(uid)),
+                    |b, i| {
+                        b.child(
+                            label(format!("{}", i + 1))
+                                .text_color(rgb(BLUE))
+                                .bg(rgb(PANEL))
+                                .px_1()
+                                .rounded_sm(),
+                        )
+                    },
+                )
+                .when(review.contains(&uid), |b| {
+                    b.child(label("Review").text_color(rgb(GOLD)))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(rems(0.93))
+                        .when(active, |t| t.font_weight(FontWeight::SEMIBOLD))
+                        .text_color(rgb(if active { INK } else { 0xb8c9de }))
+                        .child(session_title(&s.label)),
+                );
             if let Some((_, e)) = project {
                 let (id, pinned) = (e.session.id.clone(), !e.bookmarked);
                 tab = tab.child(
@@ -474,7 +567,9 @@ impl Deck {
         }
         row()
             .flex_shrink_0()
-            .h(px(42.))
+            .h(rems(3.))
+            .min_h(px(38.))
+            .max_h(px(50.))
             .child(tabs)
             .when(self.desktop.can_reopen(), |r| {
                 r.child(

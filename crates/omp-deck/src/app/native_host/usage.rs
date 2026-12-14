@@ -1,9 +1,13 @@
 use super::Desktop;
 pub use crate::login_view::LoginUi;
 pub use crate::{
-    login_view::{LoginAction, Step, browser_url, origin_badge, step},
+    login_view::{LoginAction, Step, browser_url, device_code, origin_badge, step},
     usage_resets::{empty_message, rows},
-    usage_state::{DraftRow, Load, Usage, account_policies, merged_draft},
+    usage_state::{
+        AccountGroup, AccountRow, CredentialIssue, DraftRow, KeyGroup, Load, QuotaPill, Summary,
+        Usage, account_policies, merged_draft,
+    },
+    usage_view::stored::{StoreGroup, store_groups},
     usage_view::{Page, UsageAction, ViewState},
 };
 use deck_service::gateway::protocol::OmpAccountsView;
@@ -11,7 +15,28 @@ use std::{sync::Arc, time::Instant};
 
 impl Desktop {
     pub fn usage_open(&self) -> bool {
-        self.app.usage_open || self.app.accounts.wizard.is_some()
+        self.app.usage_open
+    }
+    pub fn login_open(&self) -> bool {
+        self.app.accounts.wizard.is_some()
+    }
+    pub fn login_provider(&self) -> Option<&str> {
+        self.app.accounts.wizard.as_ref()?.last_provider()
+    }
+    pub fn login_back(&mut self) {
+        if let Some(w) = &mut self.app.accounts.wizard {
+            w.back();
+        }
+    }
+    pub fn usage_project(&self) -> Option<&std::path::Path> {
+        self.app
+            .tabs
+            .get(self.app.active)
+            .filter(|t| t.role == super::TabRole::Session)
+            .map(|t| t.cwd.as_path())
+    }
+    pub fn usage_discard(&mut self, provider: &str) {
+        self.app.usage_ui.drafts.remove(provider);
     }
     pub fn usage(&self) -> &Usage {
         &self.app.usage

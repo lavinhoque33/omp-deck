@@ -16,6 +16,8 @@ mod activity;
 pub(crate) mod orch;
 mod sessions;
 
+pub(crate) use activity::ActivityMenu;
+
 const SURFACE: u32 = 0x0b1523;
 const DANGER: u32 = 0xff8f8f;
 const MONO: &str = "JetBrains Mono";
@@ -78,13 +80,14 @@ enum Fold {
 pub(super) struct Fleet {
     pub(super) detail: Option<crate::transcript::Detail>,
     opening: Option<Opening>,
+    restore_reader_focus: bool,
     searches: [Option<Entity<Search>>; 2],
     folds: HashMap<Fold, bool>,
     session_folds: HashMap<CardKey, bool>,
     replies: HashMap<CardKey, ExpandedReply>,
     tasks: HashSet<PathBuf>,
     agent_folds: HashMap<CardKey, bool>,
-    collapsed: HashMap<CardKey, HashSet<String>>,
+    pub(super) collapsed: HashMap<CardKey, HashSet<String>>,
     message: Option<(CardKey, String, Entity<Composer>)>,
     sessions_scroll: ScrollHandle,
     activity: activity::Reader,
@@ -106,6 +109,7 @@ impl Fleet {
         if self.opening.is_some() {
             *self = Self {
                 detail: self.detail.take(),
+                folds: std::mem::take(&mut self.folds),
                 ..Self::default()
             };
         }
@@ -236,6 +240,9 @@ fn chevron(open: bool) -> Div {
 /// A padded, outlined hit area that clearly responds to pointer movement.
 fn disclosure(id: impl Into<ElementId>, open: bool) -> Stateful<Div> {
     button(id)
+        .role(Role::Button)
+        .tab_index(0)
+        .focus_visible(|s| lift(s).bg(rgb(SELECT)))
         .min_w_0()
         .gap_1()
         .px(px(5.))
@@ -389,6 +396,10 @@ impl Deck {
         cx.notify();
         true
     }
+    pub(crate) fn restore_fleet_reader_focus(&mut self) {
+        self.fleet.restore_reader_focus = self.desktop.dashboard().is_some();
+    }
+
     pub(super) fn close_fleet(&mut self, cx: &mut Context<Self>) {
         self.desktop.dashboard_action(A::Close);
         self.fleet.dashboard_closed();
@@ -456,6 +467,7 @@ impl Deck {
                     .on_click(cx.listener(|d, _, _, cx| d.close_fleet(cx))),
             );
         let mut card = panel().size_full().p(px(12.)).gap_2().child(head);
+        let restore_reader_focus = std::mem::take(&mut self.fleet.restore_reader_focus);
         let search = match tab {
             Tab::Agents => Some((&mut self.fleet.searches[0], "Search sessions or agents")),
             Tab::Activity => Some((&mut self.fleet.searches[1], "Search activity")),
@@ -469,6 +481,9 @@ impl Deck {
                 e.update(cx, |f, cx| f.focus(w, cx));
                 e
             });
+            if restore_reader_focus {
+                search.update(cx, |f, cx| f.focus(w, cx));
+            }
             card = card.child(search.clone());
             search.read(cx).value().to_owned()
         } else {
@@ -565,7 +580,8 @@ impl Deck {
                     self.reset_activity_scroll();
                     self.desktop.dashboard_mut().activity.query = query;
                 }
-                let sessions = self.prepare_activity();
+                let stride = w.rem_size() * 3.75;
+                let sessions = self.prepare_activity(stride);
                 let mut filters = row().flex_wrap().gap_2();
                 let counts = self.desktop.activity_listing().1.counts;
                 let Some(dash) = self.desktop.dashboard() else {
@@ -648,7 +664,10 @@ impl Deck {
                     }
                     card = card.child(scopes);
                 }
-                return column().flex_1().child(card.child(self.activity_list(cx)));
+                return column()
+                    .flex_1()
+                    .min_h_0()
+                    .child(card.child(self.activity_list(stride, cx)));
             }
             Tab::Orchestration => {
                 list = list.child(self.orch_view(dash, cx));

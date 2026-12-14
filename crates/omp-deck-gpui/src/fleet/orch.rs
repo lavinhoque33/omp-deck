@@ -7,7 +7,7 @@ use deck_core::sessions::abbreviate_home;
 use deck_service::gateway::protocol::{OrchFinish, OrchTaskState};
 use deck_service::statusfmt::fmt_cost;
 use desktop::fleet::{
-    DashState, Edge, Node, NodeRef, PlanView, RootCard, Row, TaskRow, WatchEnd, WatchRow,
+    Bucket, DashState, Edge, Node, NodeRef, PlanView, RootCard, Row, TaskRow, WatchEnd, WatchRow,
     format_age, task_finished,
 };
 use std::{
@@ -47,6 +47,48 @@ fn task_look(s: OrchTaskState) -> (&'static str, &'static str, u32) {
         OrchTaskState::Blocked => ("blocked", g::BAN, DANGER),
         OrchTaskState::Interrupted => ("interrupted", g::PAUSE, GOLD),
     }
+}
+
+fn node_active(n: &Node) -> bool {
+    n.live && matches!(n.bucket, Bucket::Busy | Bucket::Attention)
+}
+
+fn task_open(f: &Fleet, key: &Fold, state: OrchTaskState) -> bool {
+    f.orch_open(
+        key,
+        matches!(
+            state,
+            OrchTaskState::Opening | OrchTaskState::Running | OrchTaskState::Attention
+        ),
+    )
+}
+
+fn failed_dependency(state: OrchTaskState) -> bool {
+    matches!(
+        state,
+        OrchTaskState::Failed | OrchTaskState::Blocked | OrchTaskState::Interrupted
+    )
+}
+
+fn notice(glyph: &'static str, title: &'static str, color: u32, text: &str) -> Div {
+    column()
+        .min_w_0()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_l_2()
+        .border_color(blend(LINE, color, 0.62))
+        .bg(blend(SURFACE, color, 0.09))
+        .child(
+            row()
+                .gap_1()
+                .text_color(rgb(color))
+                .child(icon(glyph))
+                .child(heading(title).text_size(rems(0.79))),
+        )
+        .child(div().text_size(rems(0.76)).child(text.to_owned()))
 }
 
 fn finish_tone(f: &OrchFinish) -> u32 {
@@ -123,14 +165,14 @@ fn card(id: impl Into<ElementId>, tint: u32) -> Stateful<Div> {
     column()
         .id(id)
         .min_w_0()
-        .p(px(12.))
+        .p_3()
         .gap_2()
         .rounded_lg()
         .border_1()
         .border_color(blend(LINE, tint, 0.42))
         .bg(blend(PANEL, SELECT, 0.3))
         .shadow_md()
-        .text_size(px(13.))
+        .text_size(rems(0.81))
         .text_color(rgb(INK))
 }
 
@@ -200,11 +242,11 @@ impl Deck {
                 ))
                 .child(plan_tip());
         }
+        if !o.interrupted.is_empty() {
+            out = out.child(watch::interrupted(&o.interrupted, &o.cards, f, cx));
+        }
         if !o.cards.iter().any(|c| !c.plans.is_empty()) {
             out = out.child(plan_tip());
-        }
-        if !o.interrupted.is_empty() {
-            out = out.child(watch::interrupted(&o.interrupted, f, cx));
         }
         if !o.watches.is_empty() {
             out = out.child(watch::watches(&o.watches, f, now, cx));

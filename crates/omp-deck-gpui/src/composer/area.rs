@@ -22,22 +22,23 @@ struct Metrics {
 }
 
 impl Metrics {
-    fn for_composer(composer: &Composer) -> Self {
-        if composer.field {
-            Self {
-                font_size: px(14.),
-                line_height: px(20.),
-                min_rows: 1,
-                max_rows: 10,
-            }
+    fn for_composer(composer: &Composer, window: &Window) -> Self {
+        let font_size = window.rem_size();
+        let compact = window.viewport_size().height / font_size < 35.;
+        let (min_rows, max_rows) = if composer.field {
+            (1, 10)
+        } else if composer.expanded {
+            (6, 12)
+        } else if compact {
+            (1, 3)
         } else {
-            let (min_rows, max_rows) = if composer.expanded { (6, 12) } else { (3, 8) };
-            Self {
-                font_size: px(14.),
-                line_height: px(20.),
-                min_rows,
-                max_rows,
-            }
+            (3, 8)
+        };
+        Self {
+            font_size,
+            line_height: font_size * (20. / 14.),
+            min_rows,
+            max_rows,
         }
     }
 }
@@ -318,7 +319,7 @@ impl Element for Area {
     ) -> (LayoutId, ()) {
         let composer = self.entity.read(cx);
         let (text, placeholder) = composer.display();
-        let metrics = Metrics::for_composer(composer);
+        let metrics = Metrics::for_composer(composer, window);
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         // Short split panes may shrink the editor, but not the action row.
@@ -355,7 +356,7 @@ impl Element for Area {
             &text,
             composer.marked.as_ref(),
             placeholder,
-            Metrics::for_composer(composer),
+            Metrics::for_composer(composer, window),
             bounds.size.width.max(px(1.)),
             window,
         );

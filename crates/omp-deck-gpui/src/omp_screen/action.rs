@@ -41,86 +41,89 @@ impl Deck {
         self.live.page.as_ref().unwrap_or(&self.live.snap)
     }
 
-    pub(super) fn return_to_omp(&self, e: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn return_to_omp(&self, e: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
         if matches!(e, ClickEvent::Mouse(_))
             && let Some(focus) = &self.live.remote_focus
         {
             focus.focus(w, cx);
         }
     }
-
-    fn screen_gesture(
+}
+impl Surface<'_> {
+    pub(super) fn screen_gesture(
         &self,
         s: &Snap,
         n: &SNode,
         gesture: Gesture,
-        cx: &Context<Self>,
-    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        let uid = self.desktop.active();
+        cx: &Context<Deck>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<> {
+        let uid = self.uid;
         let (id, sf, stamp, resets) = (n.id.clone(), s.sf.clone(), n.gen_, s.resets);
-        cx.listener(move |d, e: &ClickEvent, w, cx| {
-            let Some(uid) = uid.filter(|&uid| d.desktop.active() == Some(uid) && !d.was_modal)
-            else {
-                return;
-            };
-            let doc = d.remote_doc();
-            let Some(n) = doc.get(&id).filter(|n| {
-                doc.sf == sf
-                    && doc.resets == resets
-                    && n.gen_ == stamp
-                    && !n.hidden()
-                    && !n.flag("disabled")
-            }) else {
-                return;
-            };
-            let act = match &gesture {
-                Gesture::Click => {
-                    let name = if e.click_count() == 2 {
-                        n.dblclick().or_else(|| n.click())
-                    } else {
-                        n.click()
-                    };
-                    let Some(name) = name else { return };
-                    name
+        let owner = cx.weak_entity();
+        move |e, w, cx| {
+            let _ = owner.update(cx, |d, cx| {
+                if d.desktop.active() != Some(uid) || d.was_modal {
+                    return;
                 }
-                Gesture::Fold => "toggle",
-                Gesture::Zoom => "zoom",
-                Gesture::Close => "close",
-                Gesture::Models => "status.model",
-                Gesture::Offered(act) => act.as_str(),
-            };
-            cx.stop_propagation();
-            d.return_to_omp(e, w, cx);
-            match act {
-                "status.model" => return d.command(desktop::NativeAction::Models, cx),
-                "status.cost" => return d.command(desktop::NativeAction::Usage, cx),
-                "agents.open" => return d.command(desktop::NativeAction::Agents, cx),
-                _ => {}
-            }
-            match chat_events::resolve_click(doc, n, act, n.flag("collapsed")) {
-                Click::Toggle(event) | Click::Send(event) => d.desktop.chat_event(uid, event),
-                Click::Copy => {
-                    let text = data::copy_text(doc, n);
-                    if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                let doc = d.remote_doc();
+                let Some(n) = doc.get(&id).filter(|n| {
+                    doc.sf == sf
+                        && doc.resets == resets
+                        && n.gen_ == stamp
+                        && !n.hidden()
+                        && !n.flag("disabled")
+                }) else {
+                    return;
+                };
+                let act = match &gesture {
+                    Gesture::Click => {
+                        let name = if e.click_count() == 2 {
+                            n.dblclick().or_else(|| n.click())
+                        } else {
+                            n.click()
+                        };
+                        let Some(name) = name else { return };
+                        name
+                    }
+                    Gesture::Fold => "toggle",
+                    Gesture::Zoom => "zoom",
+                    Gesture::Close => super::layers::close_action(n),
+                    Gesture::Models => "status.model",
+                    Gesture::Offered(act) => act.as_str(),
+                };
+                cx.stop_propagation();
+                d.return_to_omp(e, w, cx);
+                match act {
+                    "status.model" => return d.command(desktop::NativeAction::Models, cx),
+                    "status.cost" => return d.command(desktop::NativeAction::Usage, cx),
+                    "agents.open" => return d.command(desktop::NativeAction::Agents, cx),
+                    _ => {}
+                }
+                match chat_events::resolve_click(doc, n, act, n.flag("collapsed")) {
+                    Click::Toggle(event) | Click::Send(event) => d.desktop.chat_event(uid, event),
+                    Click::Copy => {
+                        let text = data::copy_text(doc, n);
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }
+                    Click::Open => {
+                        if let Some(url) = n
+                            .str("href")
+                            .or_else(|| n.str("text"))
+                            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                        {
+                            cx.open_url(url);
+                        }
+                    }
+                    Click::Zoom => {
+                        let image = n.str("blob").and_then(|id| d.live.surface_image(doc, id));
+                        d.live.zoom = image;
                     }
                 }
-                Click::Open => {
-                    if let Some(url) = n
-                        .str("href")
-                        .or_else(|| n.str("text"))
-                        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-                    {
-                        cx.open_url(url);
-                    }
-                }
-                Click::Zoom => {
-                    let image = n.str("blob").and_then(|id| d.live.surface_image(doc, id));
-                    d.live.zoom = image;
-                }
-            }
-            cx.notify();
-        })
+                cx.notify();
+            });
+        }
     }
 
     pub(super) fn bind_screen_action(
@@ -129,12 +132,12 @@ impl Deck {
         s: &Snap,
         n: &SNode,
         gesture: Gesture,
-        cx: &Context<Self>,
+        cx: &Context<Deck>,
     ) -> Stateful<Div> {
         focusable(b).on_click(self.screen_gesture(s, n, gesture, cx))
     }
 
-    pub(super) fn screen_button(&self, s: &Snap, n: &SNode, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn screen_button(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Stateful<Div> {
         let enabled = (n.click().is_some() || n.dblclick().is_some()) && !n.flag("disabled");
         let toggle = n.click() == Some("toggle");
         let pressed = n.role().ends_with(".set") || n.flag("on") || n.flag("pressed");
@@ -225,7 +228,7 @@ impl Deck {
         &self,
         s: &Snap,
         n: &SNode,
-        cx: &Context<Self>,
+        cx: &Context<Deck>,
     ) -> Option<Stateful<Div>> {
         let mut actions = crate::live::offered_actions(n)
             .filter(|a| !a.id.is_empty() && Some(a.id) != n.click())

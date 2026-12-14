@@ -183,8 +183,13 @@ impl LoginUi {
         self.refused = Some((provider, why));
     }
 
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn last_provider(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+
     /// Back to the provider picker.
-    fn back(&mut self) {
+    pub(crate) fn back(&mut self) {
         self.job = None;
         self.started_at = None;
         self.seen = false;

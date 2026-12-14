@@ -429,7 +429,7 @@ impl App {
         view.agents().iter().find(|a| a.id == id).map(|a| a.advisor)
     }
 
-    fn open_agent(&mut self, session: &Path, id: &str, tab: PopupTab) {
+    pub(super) fn open_agent(&mut self, session: &Path, id: &str, tab: PopupTab) {
         self.open_agent_at(session, id, tab, None);
     }
 

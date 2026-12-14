@@ -67,13 +67,16 @@ fn lane_ops(p: &PlanView, open: u128, i: usize, gutter: f32) -> Vec<Op> {
         }
         let x = gutter - LANE_PAD - lane as f32 * LANE_W;
         let lit = bit(from) || bit(to);
-        let base = match p.tasks[from].state {
-            OrchTaskState::Succeeded => TEAL,
-            OrchTaskState::Failed | OrchTaskState::Blocked | OrchTaskState::Interrupted => DANGER,
-            _ => MUTED,
+        let state = p.tasks[from].state;
+        let base = if failed_dependency(state) {
+            DANGER
+        } else if state == OrchTaskState::Succeeded {
+            TEAL
+        } else {
+            MUTED
         };
         let tint = if lit {
-            blend(base, BLUE, 0.5)
+            rgb(base)
         } else {
             blend(LINE, base, 0.75)
         };
@@ -196,7 +199,7 @@ fn named(p: &PlanView, numbers: impl Iterator<Item = usize>) -> Div {
             .gap_1()
             .child(tag(format!("#{n}"), color))
             .child(div().flex_1().min_w_0().truncate().child(t.title.clone()))
-            .child(label(state))
+            .child(label(state).text_color(rgb(color)))
     }))
 }
 
@@ -207,17 +210,9 @@ fn task_detail(id: SharedString, p: &PlanView, t: &TaskRow, cx: &Context<Deck>) 
     let mut d = column()
         .gap_2()
         .child(kv("Task", format!("#{} {}", t.number, t.title)))
+        .child(kv("State", badge(glyph, state, color)))
         .child(kv(
-            "State",
-            row()
-                .flex_wrap()
-                .child(badge(glyph, state, color))
-                .when_some(t.reason.as_ref(), |r, why| {
-                    r.child(div().flex_1().min_w(px(160.)).child(why.clone()))
-                }),
-        ))
-        .child(kv(
-            "After",
+            "Prerequisites",
             if t.after.is_empty() {
                 div().child("nothing: starts right away")
             } else {
@@ -283,7 +278,7 @@ fn task_row(
 ) -> Div {
     let t = &p.tasks[i];
     let key = task_key(&p.id, t.number);
-    let open = f.orch_open(&key, false);
+    let open = task_open(f, &key, t.state);
     let id = SharedString::from(format!("task-{ci}-{pi}-{i}"));
     let (state, glyph, color) = task_look(t.state);
     let toggle = focusable(row().id("toggle"))
@@ -359,30 +354,39 @@ fn task_row(
                 .gap_1()
                 .pl(px(4.))
                 .when(!t.after.is_empty(), |r| {
-                    r.child(label("after")).children(t.after.iter().map(|&n| {
-                        let c = task_look(p.tasks[n - 1].state).2;
-                        tag(format!("#{n}"), c)
+                    r.child(label("After")).children(t.after.iter().map(|&n| {
+                        let dep = &p.tasks[n - 1];
+                        let (state, _, color) = task_look(dep.state);
+                        let text =
+                            if t.state == OrchTaskState::Blocked && failed_dependency(dep.state) {
+                                format!("#{n} · {state}")
+                            } else {
+                                format!("#{n}")
+                            };
+                        tag(text, color)
+                            .id(("dependency", n))
+                            .tooltip(crate::inventory::tip(&format!(
+                                "#{} {} · {state}",
+                                dep.number, dep.title
+                            )))
                     }))
                 })
                 .children(badges),
         );
     }
     if let Some(why) = &t.reason {
-        let c = match t.state {
-            OrchTaskState::Blocked => DANGER,
-            OrchTaskState::Interrupted => GOLD,
-            _ => MUTED,
-        };
-        b = b.child(
-            row()
+        b = b.child(match t.state {
+            OrchTaskState::Blocked => notice(g::BAN, "Dependency blocked", DANGER, why),
+            OrchTaskState::Interrupted => notice(g::PAUSE, "Task interrupted", GOLD, why),
+            _ => row()
                 .items_start()
                 .gap_1()
-                .pl(px(4.))
-                .text_size(px(12.))
-                .text_color(rgb(c))
-                .child(icon(glyph).text_size(px(12.)).flex_shrink_0())
+                .pl_1()
+                .text_size(rems(0.76))
+                .text_color(rgb(MUTED))
+                .child(icon(glyph).text_size(rems(0.76)).flex_shrink_0())
                 .child(div().flex_1().min_w_0().child(why.clone())),
-        );
+        });
     } else if let Some(r) = &t.result {
         b = b.child(
             row().gap_2().pl(px(4.)).child(tag("result", TEAL)).child(
@@ -478,7 +482,7 @@ pub(super) fn plan(
         let mut lit = 0u128;
         if !p.edges.is_empty() {
             for (k, t) in p.tasks.iter().enumerate().take(128) {
-                if f.orch_open(&task_key(&p.id, t.number), false) {
+                if task_open(f, &task_key(&p.id, t.number), t.state) {
                     lit |= 1 << k;
                 }
             }

@@ -1,6 +1,6 @@
 //! A root card: the session that opened the others, its counts and risks, the tree of its
 //! children hanging off rails, and its dependency plans.
-use super::node::{STUB, detail, ledger, model_chips};
+use super::node::{STUB, detail, ledger, model_chips, risk_chips};
 use super::plan;
 use super::*;
 
@@ -64,7 +64,7 @@ fn tree_row(ci: usize, j: usize, r: &Row, f: &Fleet, now: SystemTime, cx: &Conte
     cells.push(elbow(r.last));
     let id = SharedString::from(format!("child-{ci}-{j}"));
     let key = node_key(&r.node);
-    let open = f.orch_open(&key, false);
+    let open = f.orch_open(&key, node_active(&r.node));
     // The rail of its own children starts below its box and carries on beside its details.
     let content = column()
         .relative()
@@ -85,14 +85,10 @@ pub(super) fn root_card(
 ) -> Stateful<Div> {
     let root = &c.root;
     let fold = Fold::Card(root.session_path.clone());
-    let working = root.live
-        && matches!(
-            root.status,
-            TabStatus::Busy | TabStatus::Attention | TabStatus::Bell
-        );
-    let open = f.orch_open(&fold, working || c.decisions > 0 || c.counts[1] > 0);
+    let working = node_active(root);
+    let open = f.orch_open(&fold, working || c.counts[0] > 0 || c.counts[1] > 0);
     let root_key = node_key(root);
-    let root_open = f.orch_open(&root_key, false);
+    let root_open = f.orch_open(&root_key, working);
     let base = if root.live { tone(root.status) } else { MUTED };
     let any_live = c.rows.iter().any(|r| r.node.live);
     let head = column()
@@ -191,6 +187,7 @@ pub(super) fn root_card(
                 .gap_1()
                 .pl(px(6.))
                 .children(model_chips(root))
+                .children(risk_chips(root))
                 .when(root.watched, |r| r.child(badge(g::EYE, "watched", BLUE)))
                 .child(if root.cwd.as_os_str().is_empty() {
                     fact(g::FOLDER, "not in the session tree", MUTED)

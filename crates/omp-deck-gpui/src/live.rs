@@ -7,15 +7,18 @@ use gpui::{prelude::*, *};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
 };
 
 mod cards;
-pub(crate) use cards::tint;
+pub(crate) use cards::{spinner, tint};
 pub(crate) mod explorer;
 mod find_source;
 mod interaction;
 mod menu;
+pub(crate) mod rich_markdown;
+mod side;
 pub(crate) use menu::{ChatMenu, action_glyph, action_label, offered_actions};
 mod text;
 use interaction::Selection;
@@ -128,6 +131,14 @@ struct CachedImage {
     image: Arc<Image>,
 }
 
+struct ColdReader {
+    epoch: u64,
+    anchor: Option<(String, Pixels)>,
+    closed_groups: Vec<String>,
+}
+
+type RemoteCaret = Rc<RefCell<Option<(String, String, Point<Pixels>)>>>;
+
 #[derive(Default)]
 pub(super) struct Conversation {
     pub(super) notices: Vec<desktop::ChatToast>,
@@ -140,7 +151,7 @@ pub(super) struct Conversation {
     layout_bytes: std::cell::Cell<usize>,
     last_visible: Option<std::time::Instant>,
     // Retain reader choices and an anchor, not the document, after idle expiry.
-    cold: Option<(u64, Option<(String, Pixels)>)>,
+    cold: Option<ColdReader>,
     /// (Reader's choice, last omp flag). Keep an acknowledged choice: an explicit
     /// collapse hides even a short preview, unlike the initial compact view.
     folds: HashMap<String, (bool, bool)>,
@@ -152,6 +163,10 @@ pub(super) struct Conversation {
     pub(super) page: Option<Snap>,
     pub(super) redirects: desktop::Latch,
     pub(super) remote_focus: Option<FocusHandle>,
+    pub(super) remote_caret: RemoteCaret,
+    side_bounds: RefCell<HashMap<String, Bounds<Pixels>>>,
+    side_active: bool,
+    replaced_ask: RefCell<Option<String>>,
     pub(super) field_selection: Option<desktop::ComposerSel>,
     pub(super) preedit: String,
     pub(super) pickers: RefCell<HashMap<String, desktop::PickerItems>>,
@@ -167,6 +182,37 @@ pub(super) struct Conversation {
     nested_tools: HashSet<String>,
     pub(super) dragging: bool,
 }
+#[cfg(test)]
+mod idle {
+    use super::Conversation;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pressure_shortens_the_original_deadline_without_losing_fold_choices() {
+        let seen = Instant::now();
+        let mut reader = Conversation {
+            last_visible: Some(seen),
+            ..Default::default()
+        };
+        reader.snap.stamp = Some((5, 17));
+        reader.rows.push(("tool".into(), 3));
+        reader.folds.insert("tool".into(), (true, false));
+        reader.nested_tools.insert("item".into());
+        let now = seen + Duration::from_secs(40);
+        assert_eq!(
+            reader.trim_if_idle(now, Duration::from_secs(120)),
+            Some(Duration::from_secs(80))
+        );
+        assert!(!reader.rows.is_empty());
+        assert!(reader.trim_if_idle(now, Duration::from_secs(30)).is_none());
+        assert!(reader.rows.is_empty() && reader.snap.stamp.is_none());
+        assert_eq!(reader.cold.as_ref().unwrap().epoch, 17);
+        assert_eq!(reader.folds["tool"], (true, false));
+        assert!(reader.nested_tools.contains("item"));
+        assert!(reader.trim_if_idle(now, Duration::ZERO).is_none());
+        assert_eq!(reader.cold.as_ref().unwrap().epoch, 17);
+    }
+}
 impl Conversation {
     pub(super) fn deactivate(&mut self) {
         self.end_drag();
@@ -177,17 +223,24 @@ impl Conversation {
         self.field_selection = None;
         self.completion = None;
         self.remote_focus = None;
+        self.remote_caret.borrow_mut().take();
+        self.side_bounds.get_mut().clear();
+        if let Some(id) = self.replaced_ask.get_mut().take() {
+            self.remeasure(&id);
+        }
         self.keys = Default::default();
         self.redirects = Default::default();
         self.last_visible = Some(std::time::Instant::now());
     }
 
-    pub(super) fn trim_if_idle(&mut self, now: std::time::Instant, ttl: std::time::Duration) {
-        if self
-            .last_visible
-            .is_none_or(|at| now.duration_since(at) < ttl)
-        {
-            return;
+    pub(super) fn trim_if_idle(
+        &mut self,
+        now: std::time::Instant,
+        ttl: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        let age = now.duration_since(self.last_visible?);
+        if age < ttl {
+            return Some(ttl - age);
         }
         let anchor = self
             .state
@@ -200,28 +253,59 @@ impl Conversation {
                     .map(|(id, _)| (id.clone(), pos.offset_in_item))
             });
         *self = Self {
-            cold: self.snap.stamp.map(|(_, epoch)| (epoch, anchor)),
+            cold: self.snap.stamp.map(|(_, epoch)| ColdReader {
+                epoch,
+                anchor,
+                closed_groups: self
+                    .tool_runs
+                    .closed_starts()
+                    .filter_map(|i| self.rows.get(i).map(|(id, _)| id.clone()))
+                    .collect(),
+            }),
             folds: std::mem::take(&mut self.folds),
             phases: std::mem::take(&mut self.phases),
+            nested_tools: std::mem::take(&mut self.nested_tools),
+            selection: self.selection.take(),
             ..Default::default()
         };
+        None
     }
 
     pub(super) fn ready(&self) -> bool {
         self.snap.region("main").is_some()
     }
     pub(super) fn interactive(&self) -> bool {
+        self.interactive_with(None)
+    }
+
+    pub(super) fn interactive_with(&self, replaced: Option<&str>) -> bool {
         self.page.is_some()
-            || self.snap.ask_pending()
+            || ["main", "dock", "layer"].into_iter().any(|region| {
+                self.snap.region(region).is_some_and(|root| {
+                    let is_ask = |n: &SNode| {
+                        Some(n.id.as_str()) != replaced
+                            && !n.hidden()
+                            && matches!(n.role(), "omp.ask.card" | "omp.editor.ask")
+                    };
+                    if region == "main" {
+                        self.snap.kids(root).any(is_ask)
+                    } else {
+                        self.snap.find(root, &is_ask).is_some()
+                    }
+                })
+            })
             || desktop::chat_events::viewing(&self.snap).is_some()
+            || self.side_active
             || self
                 .snap
                 .composer()
                 .is_some_and(|c| !c.text().is_empty() || !self.snap.holds_keys(&c.id))
             || self.snap.region("layer").is_some_and(|n| {
-                self.snap
-                    .kids(n)
-                    .any(|c| !c.hidden() && !matches!(c.kind.as_str(), "toast" | "spacer"))
+                self.snap.kids(n).any(|c| {
+                    Some(c.id.as_str()) != replaced
+                        && !c.hidden()
+                        && !matches!(c.kind.as_str(), "toast" | "spacer")
+                })
             })
     }
     /// Whether `n` is folded now: the reader's flip, else omp's flag. A todo list opens by default.
@@ -329,7 +413,13 @@ impl Conversation {
             self.snap.sync(doc, rev, epoch);
         });
         let doc = self.page.as_ref().unwrap_or(&self.snap);
+        self.side_bounds.get_mut().retain(|id, _| {
+            self.snap
+                .get(id)
+                .is_some_and(|n| !n.hidden() && side::outside(n).is_some())
+        });
         if reset != self.snap.resets {
+            self.remote_caret.borrow_mut().take();
             self.pickers.get_mut().clear();
             self.choice_scroll.get_mut().clear();
         }
@@ -365,6 +455,7 @@ impl Conversation {
             }
             self.rows.clear();
             self.state = None;
+            self.side_active = false;
             return;
         };
         let state = self.state.get_or_insert_with(|| {
@@ -372,22 +463,23 @@ impl Conversation {
             list.set_follow_mode(FollowMode::Tail);
             list
         });
-        let resume = self.cold.take().filter(|(epoch, _)| {
+        let resume = self.cold.take().filter(|cold| {
             self.snap
                 .stamp
-                .is_some_and(|(_, current)| current == *epoch)
+                .is_some_and(|(_, epoch)| epoch == cold.epoch)
         });
         if reset != self.snap.resets {
             self.rows.clear();
             self.finder.get_mut().replace();
             self.tool_runs = Default::default();
-            self.nested_tools.clear();
+            self.side_bounds.get_mut().clear();
             if resume.is_none() {
                 self.folds.clear();
                 self.phases.clear();
+                self.nested_tools.clear();
+                self.selection = None;
             }
             self.bylines.get_mut().clear();
-            self.selection = None;
             self.zoom = None;
             self.syntax = Default::default();
             self.images.get_mut().clear();
@@ -395,7 +487,10 @@ impl Conversation {
         }
         let mut count = 0;
         let mut stable = self.rows.len();
+        self.side_active = false;
         for n in self.snap.kids(main).filter(|n| !blank(&self.snap, n)) {
+            self.side_active |= side::outside(n).is_some()
+                || matches!(n.role(), "omp.tan.note.active" | "omp.btw.note.active");
             if let Some((id, stamp)) = self.rows.get_mut(count)
                 && *id == n.id
             {
@@ -428,13 +523,23 @@ impl Conversation {
                 state.remeasure_items(from..stable);
             }
         }
-        if let Some((_, Some((anchor, offset_in_item)))) = resume
-            && let Some(item_ix) = self.rows.iter().position(|(id, _)| *id == anchor)
-        {
-            state.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item,
-            });
+        if let Some(cold) = resume {
+            if !cold.closed_groups.is_empty() {
+                let closed: HashSet<_> = cold.closed_groups.iter().map(String::as_str).collect();
+                for (i, (id, _)) in self.rows.iter().enumerate() {
+                    if closed.contains(id.as_str()) {
+                        self.tool_runs.restore_closed(i);
+                    }
+                }
+            }
+            if let Some((anchor, offset_in_item)) = cold.anchor
+                && let Some(item_ix) = self.rows.iter().position(|(id, _)| *id == anchor)
+            {
+                state.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item,
+                });
+            }
         }
         let snap = &self.snap;
         self.folds.retain(|id, (choice, base)| {
@@ -453,7 +558,19 @@ impl Conversation {
         self.view_inner(other, None, cx)
     }
 
-    pub(super) fn view_active(&self, uid: u64, cx: &Context<Deck>) -> Div {
+    pub(super) fn view_active(&self, uid: u64, replaced: Option<&str>, cx: &Context<Deck>) -> Div {
+        {
+            let mut current = self.replaced_ask.borrow_mut();
+            if current.as_deref() != replaced {
+                if let Some(id) = current.as_deref() {
+                    self.remeasure(id);
+                }
+                if let Some(id) = replaced {
+                    self.remeasure(id);
+                }
+                *current = replaced.map(str::to_owned);
+            }
+        }
         self.view_inner(None, Some(uid), cx)
     }
 
@@ -464,6 +581,7 @@ impl Conversation {
             return column().flex_1();
         };
         let weak = cx.weak_entity();
+        let uid = active.or(other);
         let items = list(state.clone(), move |i, _, cx| {
             let Some(deck) = weak.upgrade() else {
                 return div().into_any();
@@ -482,7 +600,10 @@ impl Conversation {
             let Some(n) = live.rows.get(i).and_then(|(id, _)| live.snap.get(id)) else {
                 return div().into_any();
             };
-            let body = |live: &Conversation| live.row(n, i, &deck, cx);
+            if live.replaced_ask.borrow().as_deref() == Some(n.id.as_str()) {
+                return div().h(px(0.)).into_any();
+            }
+            let body = |live: &Conversation| live.row(n, i, uid, &deck, cx);
             if let Some((range, closed)) = live.tool_runs.group(i) {
                 if i != range.start && closed {
                     return div().h(px(0.)).into_any();
@@ -490,7 +611,6 @@ impl Conversation {
                 if i == range.start {
                     let id = n.id.clone();
                     let reset = live.snap.resets;
-                    let uid = active;
                     let control = explorer::tool_group(
                         ("live-tool-run", i),
                         range.len(),
@@ -531,13 +651,24 @@ impl Conversation {
                     .map(|uid| self.explorer_view(uid, cx)),
             )
             .child(items)
-            .when(other.is_none(), |d| {
+            .when_some(uid, |d, uid| {
+                let state = state.clone();
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |d, e: &MouseDownEvent, _, cx| {
+                        if state.viewport_bounds().contains(&e.position) {
+                            d.side_click(uid, e.position, cx);
+                        }
+                    }),
+                )
+            })
+            .when_some(uid, |d, uid| {
                 let state = state.clone();
                 d.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |d, e: &MouseDownEvent, window, cx| {
                         if state.viewport_bounds().contains(&e.position)
-                            && let Some(uid) = d.desktop.active()
+                            && d.desktop.active() == Some(uid)
                         {
                             window.prevent_default();
                             d.open_transcript_menu(uid, e.position, window, cx);

@@ -39,7 +39,7 @@ pub fn store_groups(providers: &[LoginProvider]) -> Vec<StoreGroup<'_>> {
         let same = || providers.iter().filter(|q| q.store == p.store);
         let owner = same().find(|q| !q.accounts.is_empty());
         let main = same().find(|q| q.id == p.store).or(owner).unwrap_or(p);
-        let external = same().find_map(|q| q.origin.as_ref()).and_then(|o| {
+        let external = same().filter_map(|q| q.origin.as_ref()).find_map(|o| {
             match (o.kind.as_str(), &o.env_var) {
                 ("env", Some(v)) => Some(format!("env: {v}")),
                 ("env", None) => Some("environment".to_owned()),
@@ -337,8 +337,16 @@ mod tests {
     fn aliases_of_one_store_make_one_group_and_env_only_stores_cannot_log_out() {
         let mut devin_cli = provider("devin-cli", "devin");
         devin_cli.accounts.push(account(1, "a@x.test"));
+        devin_cli.origin = Some(AuthOrigin {
+            kind: "oauth".into(),
+            env_var: None,
+        });
         let mut devin_ws = provider("devin-windsurf", "devin");
         devin_ws.accounts.push(account(1, "a@x.test"));
+        devin_ws.origin = Some(AuthOrigin {
+            kind: "env".into(),
+            env_var: Some("WINDSURF_KEY".into()),
+        });
         let mut openai = provider("openai", "openai");
         openai.origin = Some(AuthOrigin {
             kind: "env".into(),
@@ -365,7 +373,7 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                ("devin", "devin-cli", 1, None),
+                ("devin", "devin-cli", 1, Some("env: WINDSURF_KEY")),
                 ("openai", "openai", 0, Some("env: OPENAI_API_KEY")),
                 ("zai", "zai-coding-plan", 1, None),
             ]

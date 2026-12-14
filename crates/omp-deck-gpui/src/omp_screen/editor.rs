@@ -71,10 +71,15 @@ impl Deck {
         }
         false
     }
-    pub(super) fn remote_editor(&self, s: &Snap, n: &SNode, cx: &Context<Self>) -> Div {
-        let Some(uid) = self.desktop.active() else {
-            return div();
-        };
+
+    pub(crate) fn remote_editor_for(
+        &self,
+        live: &crate::live::Conversation,
+        uid: u64,
+        s: &Snap,
+        n: &SNode,
+        deck: WeakEntity<Deck>,
+    ) -> Div {
         let focused = s.holds_keys(&n.id);
         let raw = n.text();
         let masked = secret(n);
@@ -92,8 +97,7 @@ impl Deck {
         let anchor = n
             .num("anchor")
             .map_or(cursor, |u| desktop::utf16_to_char(raw, u as usize));
-        let (start, end) = self
-            .live
+        let (start, end) = live
             .field_selection
             .as_ref()
             .filter(|v| v.is_for(&n.id, raw))
@@ -133,7 +137,7 @@ impl Deck {
             .p_2()
             .rounded_md()
             .bg(rgb(SELECT))
-            .when(n.flag("sendable") && self.live.page.is_none(), |b| {
+            .when(n.flag("sendable") && live.page.is_none(), |b| {
                 b.min_h(px(76.))
                     .p_3()
                     .rounded_lg()
@@ -146,10 +150,18 @@ impl Deck {
             .cursor(CursorStyle::IBeam)
             .text_color(rgb(if placeholder { MUTED } else { INK }))
             .child(styled);
-        if focused && let Some(focus) = self.live.remote_focus.clone() {
-            let view = cx.weak_entity();
+        let anchored = s.region("layer").is_some_and(|root| {
+            s.kids(root)
+                .any(|n| !n.hidden() && super::layers::caret_field(n) == Some(id.as_str()))
+        });
+        if (focused || anchored)
+            && let Some(focus) = live.remote_focus.clone()
+        {
+            let view = deck.clone();
             let field = id.clone();
-            let marked = self.live.preedit.encode_utf16().count();
+            let marked = live.preedit.encode_utf16().count();
+            let remote_caret = live.remote_caret.clone();
+            let caret_sf = s.sf.clone();
             b = b.child(
                 canvas(
                     |_, _, _| (),
@@ -158,36 +170,50 @@ impl Deck {
                             .position_for_index(cursor_byte)
                             .unwrap_or(bounds.origin);
                         let caret = Bounds::new(at, size(px(1.5), px(17.)));
-                        if focus.is_focused(w) {
-                            w.paint_quad(fill(caret, rgb(BLUE)));
+                        if anchored {
+                            let mut previous = remote_caret.borrow_mut();
+                            if previous.as_ref().is_none_or(|(sf, id, p)| {
+                                sf != &caret_sf || id != &field || *p != at
+                            }) {
+                                *previous = Some((caret_sf, field.clone(), at));
+                                w.request_animation_frame();
+                            }
                         }
-                        w.handle_input(
-                            &focus,
-                            RemoteIme {
-                                view,
-                                uid,
-                                field,
-                                caret,
-                                marked,
-                            },
-                            cx,
-                        );
+                        if focused {
+                            if focus.is_focused(w) {
+                                w.paint_quad(fill(caret, rgb(BLUE)));
+                            }
+                            w.handle_input(
+                                &focus,
+                                RemoteIme {
+                                    view,
+                                    uid,
+                                    field,
+                                    caret,
+                                    marked,
+                                },
+                                cx,
+                            );
+                        }
                     },
                 )
                 .absolute()
                 .inset_0(),
             );
-            if !masked && !self.live.preedit.is_empty() {
-                b = b.child(label(self.live.preedit.clone()).text_color(rgb(BLUE)));
+            if focused && !masked && !live.preedit.is_empty() {
+                b = b.child(label(live.preedit.clone()).text_color(rgb(BLUE)));
             }
         }
-        b = b.on_mouse_down(MouseButton::Right, self.remote_edit_menu(uid, s, n, cx));
+        b = b.on_mouse_down(
+            MouseButton::Right,
+            self.remote_edit_menu(uid, s, n, deck.clone()),
+        );
         if !n.flag("readonly") && !n.flag("disabled") {
+            let pointer = deck.clone();
             b = b
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |d, e: &MouseDownEvent, _, cx| {
-                        if d.was_modal || d.desktop.active() != Some(uid) {
+                .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
+                    let _ = pointer.update(cx, |d, cx| {
+                        if d.was_modal || d.questions.open || d.desktop.active() != Some(uid) {
                             return;
                         }
                         let doc = d.remote_doc();
@@ -225,22 +251,33 @@ impl Deck {
                         if let Some(ev) = caret {
                             d.desktop.chat_event(uid, ev);
                         }
+                        if let Some(focus) = &d.live.remote_focus {
+                            // An inline ask lives outside the dock's tracked focus subtree.
+                            // Don't let the workspace reclaim this press on the bubble pass.
+                            window.prevent_default();
+                            focus.focus(window, cx);
+                        }
                         cx.notify();
-                    }),
-                )
-                .on_mouse_move(cx.listener(move |d, e: &MouseMoveEvent, _, cx| {
+                    });
+                })
+                .on_mouse_move(move |e: &MouseMoveEvent, _, cx| {
                     if e.pressed_button != Some(MouseButton::Left) {
                         return;
                     }
-                    if let Some(sel) = d.live.field_selection.as_mut().filter(|v| v.node == moving)
-                    {
-                        let i = drag.index_for_position(e.position).unwrap_or_else(|i| i);
-                        sel.head = sel.text[..sel.text.floor_char_boundary(i.min(sel.text.len()))]
-                            .chars()
-                            .count();
-                        cx.notify();
-                    }
-                }));
+                    let _ = deck.update(cx, |d, cx| {
+                        if d.desktop.active() == Some(uid)
+                            && let Some(sel) =
+                                d.live.field_selection.as_mut().filter(|v| v.node == moving)
+                        {
+                            let i = drag.index_for_position(e.position).unwrap_or_else(|i| i);
+                            sel.head = sel.text
+                                [..sel.text.floor_char_boundary(i.min(sel.text.len()))]
+                                .chars()
+                                .count();
+                            cx.notify();
+                        }
+                    });
+                });
         }
         div().w_full().child(b)
     }

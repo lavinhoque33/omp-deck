@@ -21,6 +21,26 @@ pub(super) fn model_chips(n: &Node) -> Vec<Div> {
     v
 }
 
+pub(super) fn risk_chips(n: &Node) -> impl Iterator<Item = Div> {
+    let conflicts = n.conflicts();
+    let shared = n.overlaps();
+    [
+        (conflicts > 0).then(|| {
+            badge(
+                g::ALERT,
+                plural(conflicts, "likely conflict", "likely conflicts"),
+                DANGER,
+            )
+        }),
+        (shared > 0).then(|| badge(g::SWAP, plural(shared, "shared path", "shared paths"), GOLD)),
+        n.scan_warning()
+            .is_some()
+            .then(|| badge(g::ALERT, "scan incomplete", GOLD)),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// The badges of a session: model, thinking, task, branch, decisions, merge risk (before the
 /// finish state: seen before finishing), finish, fan-out, watched. `in_plan` leaves out what the
 /// plan row already says (its number, its fan-out).
@@ -39,25 +59,7 @@ pub(super) fn chips(n: &Node, in_plan: bool) -> Vec<Div> {
             GOLD,
         ));
     }
-    let c = n.conflicts();
-    if c > 0 {
-        v.push(badge(
-            g::ALERT,
-            plural(c, "likely conflict", "likely conflicts"),
-            DANGER,
-        ));
-    }
-    let o = n.overlaps();
-    if o > 0 {
-        v.push(badge(
-            g::SWAP,
-            plural(o, "shared path", "shared paths"),
-            GOLD,
-        ));
-    }
-    if n.scan_warning().is_some() {
-        v.push(badge(g::ALERT, "scan incomplete", GOLD));
-    }
+    v.extend(risk_chips(n));
     if let (Some(f), Some((text, _))) = (&n.finish, &n.finish_chip) {
         let glyph = if matches!(f, OrchFinish::Queued { .. }) {
             g::HOURGLASS
@@ -342,13 +344,13 @@ pub(super) fn detail(id: SharedString, n: &Node, reply: bool, cx: &Context<Deck>
         }
     }
     if let Some(f) = &n.finish {
-        let (text, color) = match f {
-            OrchFinish::Queued { ahead } => (format!("Queued, {ahead} ahead"), GOLD),
-            OrchFinish::Merging => ("Merging".to_owned(), BLUE),
-            OrchFinish::Blocked { reason } => (format!("Blocked: {reason}"), DANGER),
-            OrchFinish::Done { outcome } => (format!("Done: {outcome}"), TEAL),
-        };
-        d = d.child(kv("Finish", div().text_color(rgb(color)).child(text)));
+        let finish = |text: String| kv("Finish", div().text_color(rgb(finish_tone(f))).child(text));
+        d = d.child(match f {
+            OrchFinish::Queued { ahead } => finish(format!("Queued, {ahead} ahead")),
+            OrchFinish::Merging => finish("Merging".to_owned()),
+            OrchFinish::Blocked { reason } => notice(g::MERGE, "Finish blocked", DANGER, reason),
+            OrchFinish::Done { outcome } => finish(format!("Done: {outcome}")),
+        });
     }
     if let Some(t) = &n.progress_text {
         d = d.child(kv(
@@ -381,47 +383,45 @@ pub(super) fn detail(id: SharedString, n: &Node, reply: bool, cx: &Context<Deck>
         );
     }
     if let Some(r) = &n.risk {
-        if !r.conflicts.is_empty() {
-            d = d.child(path_list(
-                SharedString::from(format!("{id}-conflicts")),
-                plural(
-                    r.conflicts.len(),
-                    "likely merge conflict",
-                    "likely merge conflicts",
-                ),
+        let danger = if r.conflicts.is_empty() { GOLD } else { DANGER };
+        let risk = column()
+            .gap_2()
+            .child(notice(
                 g::ALERT,
-                DANGER,
-                &r.conflicts,
-            ));
-        }
-        if !r.overlap.is_empty() {
-            d = d.child(path_list(
-                SharedString::from(format!("{id}-overlap")),
-                plural(
-                    r.overlap.len(),
-                    "path another session changes too",
-                    "paths other sessions change too",
-                ),
-                g::SWAP,
-                GOLD,
-                &r.overlap,
-            ));
-        }
-        if let Some(w) = &r.warning {
-            d = d.child(
-                row()
-                    .flex_wrap()
-                    .items_start()
-                    .child(badge(g::ALERT, "scan incomplete", GOLD))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(160.))
-                            .text_size(px(12.))
-                            .child(w.clone()),
+                "Review before finishing",
+                danger,
+                "These findings warn about possible merge problems. They do not prevent finishing.",
+            ))
+            .when(!r.conflicts.is_empty(), |d| {
+                d.child(path_list(
+                    SharedString::from(format!("{id}-conflicts")),
+                    plural(
+                        r.conflicts.len(),
+                        "likely merge conflict",
+                        "likely merge conflicts",
                     ),
-            );
-        }
+                    g::ALERT,
+                    DANGER,
+                    &r.conflicts,
+                ))
+            })
+            .when(!r.overlap.is_empty(), |d| {
+                d.child(path_list(
+                    SharedString::from(format!("{id}-overlap")),
+                    plural(
+                        r.overlap.len(),
+                        "path another session changes too",
+                        "paths other sessions change too",
+                    ),
+                    g::SWAP,
+                    GOLD,
+                    &r.overlap,
+                ))
+            })
+            .when_some(r.warning.as_deref(), |d, why| {
+                d.child(notice(g::ALERT, "Scan incomplete", GOLD, why))
+            });
+        d = d.child(risk);
     }
     if let Some(rep) = &n.report {
         d = d.child(text_block(

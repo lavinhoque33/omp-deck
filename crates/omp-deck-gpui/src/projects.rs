@@ -35,15 +35,24 @@ pub(super) struct Entry {
     pub(super) running: bool,
     pub(super) activity: Activity,
     pub(super) branch: Option<String>,
+    pub(super) tree: Option<Arc<worktree::Worktree>>,
 }
 
 type Snapshot = Arc<Vec<Project>>;
+
+#[derive(Default)]
+struct Projection {
+    scope: Option<PathBuf>,
+    removed: BTreeMap<PathBuf, deck_core::config::RemovedWorktree>,
+    rank: HashMap<(usize, usize), usize>,
+}
 
 #[derive(Default)]
 struct State {
     latest: Option<Snapshot>,
     source: Option<(Arc<Vec<ProjectGroup>>, Arc<RunningSnapshot>, u64)>,
     attached: Arc<Vec<PathBuf>>,
+    projection: Arc<Projection>,
     root_exists: bool,
     error: Option<String>,
     refresh: bool,
@@ -85,6 +94,7 @@ impl Projects {
         revision: u64,
         tabs: &[desktop::NativeTab],
         tabs_changed: bool,
+        desktop: &desktop::Desktop,
     ) {
         let mut state = self
             .shared
@@ -104,13 +114,25 @@ impl Projects {
             attached.clear();
             attached.extend(paths.cloned());
         }
+        let removed = &desktop.preferences().removed_worktrees;
+        let projection_changed = state.projection.scope.as_deref() != desktop.folder()
+            || &state.projection.removed != removed
+            || &state.projection.rank != desktop.dock_ranks();
         if state.source.as_ref().is_some_and(|(old, live, r)| {
             !attached_changed
+                && !projection_changed
                 && Arc::ptr_eq(old, &groups)
                 && Arc::ptr_eq(live, &running)
                 && *r == revision
         }) {
             return;
+        }
+        if projection_changed {
+            state.projection = Arc::new(Projection {
+                scope: desktop.folder().map(Path::to_owned),
+                removed: removed.clone(),
+                rank: desktop.dock_ranks().clone(),
+            });
         }
         state.source = Some((groups, running, revision));
         state.refresh = true;
@@ -197,11 +219,12 @@ fn index(root: SessionsRoot, shared: &Shared, wake: &dyn Fn()) {
     let mut previous: Option<Snapshot> = None;
     let mut indexed = std::sync::Weak::new();
     let mut previous_live = HashMap::new();
+    let mut previous_projection = std::sync::Weak::new();
     let mut previous_pins = HashSet::new();
     let mut previous_favorites = BTreeSet::new();
 
     loop {
-        let ((groups, running, _), attached) = {
+        let ((groups, running, _), attached, projection) = {
             let state = shared
                 .changed
                 .wait_while(
@@ -215,7 +238,7 @@ fn index(root: SessionsRoot, shared: &Shared, wake: &dyn Fn()) {
             let Some(source) = state.source.clone() else {
                 return;
             };
-            (source, state.attached.clone())
+            (source, state.attached.clone(), state.projection.clone())
         };
         let read_error = match read_favorites(&preference) {
             Ok(saved) => {
@@ -264,6 +287,7 @@ fn index(root: SessionsRoot, shared: &Shared, wake: &dyn Fn()) {
         }
         let projects = if indexed.ptr_eq(&Arc::downgrade(&groups))
             && live == previous_live
+            && previous_projection.ptr_eq(&Arc::downgrade(&projection))
             && favorites == previous_favorites
             && bookmarks == previous_pins
         {
@@ -271,10 +295,12 @@ fn index(root: SessionsRoot, shared: &Shared, wake: &dyn Fn()) {
         } else {
             indexed = Arc::downgrade(&groups);
             previous_live = live;
+            previous_projection = Arc::downgrade(&projection);
             previous_pins = bookmarks;
             previous_favorites.clone_from(&favorites);
             Some(build_projects(
-                groups.as_ref().clone(),
+                &groups,
+                &projection,
                 &favorites,
                 &previous_pins,
                 &previous_live,
@@ -431,31 +457,18 @@ fn extend_live(
 }
 
 fn build_projects(
-    groups: Vec<ProjectGroup>,
+    groups: &[ProjectGroup],
+    projection: &Projection,
     favorites: &BTreeSet<PathBuf>,
     bookmarks: &HashSet<String>,
     live: &HashMap<PathBuf, Activity>,
 ) -> Vec<Project> {
-    let mut projects = BTreeMap::new();
-    for ProjectGroup {
-        cwd,
-        sessions,
-        worktree,
-        ..
-    } in groups
+    let mut projects = Vec::new();
+    for family in
+        desktop::project_families(groups, projection.scope.as_deref(), &projection.removed)
     {
-        // Keep ordinary project folders as identified by the scanner, but fold all sessions
-        // in a linked checkout (including subdirectories) onto its primary project.
-        let (path, branch) = if let Some(tree) = worktree {
-            (tree.primary, tree.branch)
-        } else if let Some(checkout) = worktree::checkout_of(&cwd)
-            && checkout.root != checkout.primary
-        {
-            (checkout.primary, checkout.branch)
-        } else {
-            (cwd, None)
-        };
-        let project = projects.entry(path.clone()).or_insert_with(|| Project {
+        let path = family.group(groups).cwd.clone();
+        let mut project = Project {
             name: path
                 .file_name()
                 .unwrap_or(path.as_os_str())
@@ -463,12 +476,42 @@ fn build_projects(
                 .into_owned(),
             pinned: favorites.contains(&path),
             path,
-            sessions: Vec::new(),
+            sessions: Vec::with_capacity(family.rows.len()),
             bookmarks: 0,
             running: 0,
             attention: 0,
+        };
+        let mut rows = family.rows;
+        rows.sort_by_key(|r| {
+            let s = &groups[r.group].sessions[r.session];
+            (
+                !bookmarks.contains(&s.id),
+                !live.contains_key(&s.path),
+                projection
+                    .rank
+                    .get(&(r.group, r.session))
+                    .copied()
+                    .unwrap_or(usize::MAX),
+            )
         });
-        for session in sessions {
+        let mut trees = HashMap::new();
+        for r in rows {
+            let group = &groups[r.group];
+            let session = &group.sessions[r.session];
+            let tree = group
+                .worktree
+                .as_ref()
+                .map(|w| Arc::clone(trees.entry(r.group).or_insert_with(|| Arc::new(w.clone()))));
+            let branch = group
+                .worktree
+                .as_ref()
+                .and_then(|w| w.branch.clone())
+                .or_else(|| {
+                    projection
+                        .removed
+                        .get(&group.cwd)
+                        .and_then(|w| w.branch.clone())
+                });
             let bookmarked = bookmarks.contains(&session.id);
             let status = live.get(&session.path);
             let running = status.is_some();
@@ -477,25 +520,17 @@ fn build_projects(
             project.running += usize::from(running);
             project.attention += usize::from(activity == Activity::Attention);
             project.sessions.push(Entry {
-                session,
+                session: session.clone(),
                 bookmarked,
                 running,
                 activity,
-                branch: branch.clone(),
+                branch,
+                tree,
             });
         }
+        projects.push(project);
     }
-    let mut projects: Vec<_> = projects.into_values().collect();
-    projects.sort_by_cached_key(|project| (!project.pinned, project.name.to_lowercase()));
-    for project in &mut projects {
-        project.sessions.sort_unstable_by(|a, b| {
-            b.bookmarked
-                .cmp(&a.bookmarked)
-                .then_with(|| b.running.cmp(&a.running))
-                .then_with(|| b.session.modified.cmp(&a.session.modified))
-                .then_with(|| a.session.path.cmp(&b.session.path))
-        });
-    }
+    projects.sort_by_key(|p| !p.pinned);
     projects
 }
 
@@ -537,8 +572,23 @@ mod tests {
             };
             fs::write(bucket.join(format!("{id}.jsonl")), body).unwrap();
         }
+        let groups = Scanner::new(root).scan();
+        let scoped = build_projects(
+            &groups,
+            &Projection {
+                scope: Some(checkout.clone()),
+                ..Default::default()
+            },
+            &BTreeSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].path, nested);
+        assert_eq!(scoped[0].sessions[0].tree.as_ref().unwrap().path, checkout);
         let projects = build_projects(
-            Scanner::new(root).scan(),
+            &groups,
+            &Projection::default(),
             &BTreeSet::from([primary.clone()]),
             &Default::default(),
             &HashMap::new(),
@@ -616,12 +666,13 @@ mod tests {
         })
         .collect();
         let projects = build_projects(
-            vec![ProjectGroup {
+            &[ProjectGroup {
                 cwd,
                 display: String::new(),
                 sessions,
                 worktree: None,
             }],
+            &Projection::default(),
             &BTreeSet::new(),
             &["bookmarked".into(), "all".into()].into(),
             &live,

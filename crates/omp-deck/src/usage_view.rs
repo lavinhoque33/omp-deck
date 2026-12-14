@@ -5,7 +5,7 @@
 //!
 //! Everything painted here is pre-formatted by [`crate::usage_state`]; this module only lays out.
 
-mod stored;
+pub(crate) mod stored;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

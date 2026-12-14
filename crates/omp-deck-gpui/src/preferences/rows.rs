@@ -736,7 +736,7 @@ impl Deck {
         let selected = NativeTheme::resolve(cfg.style, cfg.theme) == choice;
         let dot = |color| div().size(px(7.)).rounded_full().bg(tone(color));
         let preview = row()
-            .h(px(65.))
+            .h(rems(4.65))
             .gap_1()
             .p_1()
             .bg(tone(p.bg))
@@ -768,7 +768,7 @@ impl Deck {
                             .p_1()
                             .bg(tone(p.raised))
                             .text_color(tone(p.text))
-                            .text_size(px(11.))
+                            .text_size(rems(11. / 14.))
                             .child("Review"),
                     )
                     .child(
@@ -782,7 +782,8 @@ impl Deck {
             );
         column()
             .id(eid(i, k))
-            .w(px(130.))
+            .w(rems(9.3))
+            .max_w_full()
             .rounded_lg()
             .overflow_hidden()
             .border_1()
@@ -800,14 +801,14 @@ impl Deck {
                         row()
                             .justify_between()
                             .text_color(rgb(INK))
-                            .text_size(px(12.))
+                            .text_size(rems(12. / 14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(choice.label())
                             .when(selected, |r| {
                                 r.child(crate::chrome::icon("\u{e06c}").text_color(rgb(BLUE)))
                             }),
                     )
-                    .child(label(choice.kind()).text_size(px(10.))),
+                    .child(label(choice.kind()).text_size(rems(10. / 14.))),
             )
             .on_click(cx.listener(move |d, _, _, cx| d.pref(Change::Theme(choice), cx)))
     }
