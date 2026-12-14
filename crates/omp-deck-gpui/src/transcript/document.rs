@@ -100,6 +100,38 @@ impl InlineBuilder {
 
 pub(super) struct Block(Kind);
 
+/// A window into one block. Long blocks occupy several list rows without retaining another
+/// copy of their source; copy and hit-testing use the same ranges as the mounted fragments.
+pub(super) enum Fragment {
+    Whole,
+    Prose(Range<usize>),
+    Code { bytes: Range<usize>, line: usize },
+    Table(Range<usize>),
+}
+
+const TEXT_SLICE: usize = 3_072;
+const CODE_LINES: usize = 40;
+const TABLE_ROWS: usize = 12;
+
+fn text_cut(text: &str, start: usize) -> usize {
+    let limit = text.floor_char_boundary((start + TEXT_SLICE).min(text.len()));
+    if limit == text.len() {
+        return limit;
+    }
+    text[start..limit]
+        .char_indices()
+        .rev()
+        .take_while(|(i, _)| *i > TEXT_SLICE / 2)
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(limit, |(i, ch)| start + i + ch.len_utf8())
+}
+
+fn relative_range(span: &Range<usize>, part: &Range<usize>) -> Option<Range<usize>> {
+    let start = span.start.max(part.start);
+    let end = span.end.min(part.end);
+    (start < end).then(|| start - part.start..end - part.start)
+}
+
 enum Kind {
     Prose {
         body: Inline,
@@ -322,7 +354,58 @@ impl Markdown {
 }
 
 impl Block {
+    pub fn fragments(&self, mut add: impl FnMut(Fragment)) {
+        match &self.0 {
+            Kind::Prose { body, .. } if body.text.len() > TEXT_SLICE => {
+                let mut start = 0;
+                while start < body.text.len() {
+                    let end = text_cut(&body.text, start);
+                    add(Fragment::Prose(start..end));
+                    start = end;
+                }
+            }
+            Kind::Code { text, .. } => {
+                let mut start = 0;
+                let mut line = 0;
+                while start < text.len() {
+                    let mut end = text_cut(text, start);
+                    if let Some((i, _)) = text[start..end].match_indices('\n').nth(CODE_LINES - 1) {
+                        end = start + i + 1;
+                    } else if end < text.len()
+                        && let Some(i) = text[start..end].rfind('\n')
+                        && i >= (end - start) / 2
+                    {
+                        end = start + i + 1;
+                    }
+                    if start == 0 && end == text.len() {
+                        add(Fragment::Whole);
+                        return;
+                    }
+                    add(Fragment::Code {
+                        bytes: start..end,
+                        line,
+                    });
+                    line += text.as_bytes()[start..end]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count();
+                    start = end;
+                }
+            }
+            Kind::Table { rows, .. } if rows.len() > TABLE_ROWS => {
+                for start in (0..rows.len()).step_by(TABLE_ROWS) {
+                    add(Fragment::Table(start..(start + TABLE_ROWS).min(rows.len())));
+                }
+            }
+            _ => add(Fragment::Whole),
+        }
+    }
+
     pub fn copy(&self, out: &mut CopyText, row: usize, block: usize) {
+        self.copy_fragment(&Fragment::Whole, out, row, block);
+    }
+
+    pub fn copy_fragment(&self, part: &Fragment, out: &mut CopyText, row: usize, block: usize) {
         let mut at = Mark {
             row,
             block,
@@ -330,17 +413,48 @@ impl Block {
             byte: 0,
         };
         match &self.0 {
-            Kind::Prose { body, .. } => out.push(at, &body.text, "\n\n"),
-            Kind::Code { text, .. } => out.push(at, text, "\n\n"),
+            Kind::Prose { body, .. } => match part {
+                Fragment::Prose(bytes) => out.push_separated(
+                    at,
+                    &body.text[bytes.clone()],
+                    "\n\n",
+                    if bytes.start == 0 { "\n\n" } else { "" },
+                ),
+                _ => out.push(at, &body.text, "\n\n"),
+            },
+            Kind::Code { text, .. } => {
+                let bytes = match part {
+                    Fragment::Code { bytes, .. } => bytes.clone(),
+                    _ => 0..text.len(),
+                };
+                let shown = code_display(text, &bytes);
+                out.push_separated(
+                    at,
+                    &text[shown],
+                    "\n\n",
+                    if bytes.start == 0 {
+                        "\n\n"
+                    } else if text.as_bytes()[bytes.start - 1] == b'\n' {
+                        "\n"
+                    } else {
+                        ""
+                    },
+                );
+            }
             Kind::Table { rows, .. } => {
-                for (r, cells) in rows.iter().enumerate() {
+                let span = match part {
+                    Fragment::Table(rows) => rows.clone(),
+                    _ => 0..rows.len(),
+                };
+                let row_separator = if span.start == 0 { "\n\n" } else { "\n" };
+                for (r, cells) in rows[span].iter().enumerate() {
                     for (c, cell) in cells.iter().enumerate() {
                         let separator = match (r, c) {
                             (0, 0) => "\n\n",
                             (_, 0) => "\n",
                             _ => "\t",
                         };
-                        out.push(at, &cell.text, separator);
+                        out.push_separated(at, &cell.text, separator, row_separator);
                         at.piece += 1;
                     }
                 }
@@ -350,6 +464,10 @@ impl Block {
     }
 
     pub fn render(&self, at: Mark, draw: &Draw<'_>) -> Div {
+        self.render_fragment(&Fragment::Whole, at, draw)
+    }
+
+    pub fn render_fragment(&self, part: &Fragment, at: Mark, draw: &Draw<'_>) -> Div {
         match &self.0 {
             Kind::Prose {
                 body,
@@ -374,23 +492,44 @@ impl Block {
                                 _ => 1.09,
                             }))
                     });
-                draw.inline(text, body, at)
+                match part {
+                    Fragment::Prose(bytes) => draw.inline_range(text, body, at, bytes.clone()),
+                    _ => draw.inline(text, body, at),
+                }
             }
             Kind::Code { text, language } => {
+                let (bytes, line) = match part {
+                    Fragment::Code { bytes, line } => (bytes.clone(), *line),
+                    _ => (0..text.len(), 0),
+                };
+                let first = bytes.start == 0;
+                let last = bytes.end == text.len();
+                let shown = code_display(text, &bytes);
                 let body = div()
                     .px_3()
-                    .py_2()
+                    .when(first, |b| b.pt_2())
+                    .when(last, |b| b.pb_2())
                     .font_family(MONO)
                     .text_size(rems(0.88))
                     .line_height(relative(1.55));
-                let spans = draw.syntax(at, text, language);
+                let spans = draw.syntax(at, text, language, &shown, line);
+                let visible = if shown == (0..text.len()) {
+                    text.clone()
+                } else if shown.is_empty() {
+                    // A fragment containing only a line break still occupies one line.
+                    "\u{200b}".into()
+                } else {
+                    text[shown].to_owned().into()
+                };
                 column()
-                    .rounded_lg()
-                    .border_1()
+                    .when(first, |c| c.rounded_t_lg().border_t_1())
+                    .when(last, |c| c.rounded_b_lg().border_b_1())
+                    .border_l_1()
+                    .border_r_1()
                     .border_color(rgb(LINE))
                     .bg(rgb(0x0b1523))
                     .overflow_hidden()
-                    .when(!language.is_empty(), |d| {
+                    .when(first && !language.is_empty(), |d| {
                         d.child(
                             label(language.clone())
                                 .font_family(MONO)
@@ -401,16 +540,23 @@ impl Block {
                                 .border_color(rgb(LINE)),
                         )
                     })
-                    .child(draw.text(body, text.clone(), at, spans, &[], std::iter::empty()))
+                    .child(draw.text(body, visible, at, spans, &[], std::iter::empty()))
             }
             Kind::Table { rows, alignment } => {
+                let span = match part {
+                    Fragment::Table(rows) => rows.clone(),
+                    _ => 0..rows.len(),
+                };
                 let mut table = column()
-                    .rounded_lg()
-                    .border_1()
+                    .when(span.start == 0, |c| c.rounded_t_lg().border_t_1())
+                    .when(span.end == rows.len(), |c| c.rounded_b_lg().border_b_1())
+                    .border_l_1()
+                    .border_r_1()
                     .border_color(rgb(LINE))
                     .overflow_hidden();
                 let mut piece = 0;
-                for (r, cells) in rows.iter().enumerate() {
+                for r in span {
+                    let cells = &rows[r];
                     let mut line = div()
                         .flex()
                         .items_stretch()
@@ -444,9 +590,23 @@ impl Block {
     }
 }
 
+fn code_display(text: &str, bytes: &Range<usize>) -> Range<usize> {
+    // The next list row supplies the visual line break; copy joins the fragments with it.
+    let ends_line = bytes.end < text.len() && text.as_bytes()[bytes.end - 1] == b'\n';
+    bytes.start..bytes.end - usize::from(ends_line)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Agent(desktop::fleet::PopupTab),
+    History { epoch: u64, revision: u64 },
+}
+
 pub(super) struct Draw<'a> {
     pub view: WeakEntity<Deck>,
-    pub tab: desktop::fleet::PopupTab,
+    pub target: Target,
+    /// The item and block holding this text, independent of the row of a mounted fragment.
+    pub syntax_origin: Option<(usize, usize)>,
     pub selection: Option<Selection>,
     pub syntax: &'a desktop::SyntaxCache,
     pub generation: u64,
@@ -466,6 +626,32 @@ impl Draw<'_> {
             .filter(|(_, f)| f.has(Format::CODE))
             .map(|(r, _)| (r.clone(), MONO.into()));
         self.text(el, inline.text.clone(), at, spans, &inline.links, mono)
+    }
+
+    fn inline_range(&self, el: Div, inline: &Inline, at: Mark, part: Range<usize>) -> Div {
+        let spans = inline
+            .formats
+            .iter()
+            .filter_map(|(r, f)| Some((relative_range(r, &part)?, f.highlight())))
+            .collect();
+        let mono = inline
+            .formats
+            .iter()
+            .filter(|(_, f)| f.has(Format::CODE))
+            .filter_map(|(r, _)| Some((relative_range(r, &part)?, MONO.into())));
+        let links: Vec<_> = inline
+            .links
+            .iter()
+            .filter_map(|(r, url)| Some((relative_range(r, &part)?, url.clone())))
+            .collect();
+        self.text(
+            el,
+            inline.text[part.clone()].to_owned().into(),
+            at,
+            spans,
+            &links,
+            mono,
+        )
     }
 
     fn text(
@@ -508,7 +694,7 @@ impl Draw<'_> {
         let click = hit.clone();
         let start = self.view.clone();
         let drag = self.view.clone();
-        let tab = self.tab;
+        let target = self.target;
         let el = el
             .cursor(CursorStyle::IBeam)
             .whitespace_normal()
@@ -519,8 +705,16 @@ impl Draw<'_> {
                     .unwrap_or_else(|i| i)
                     .min(len);
                 w.prevent_default();
-                let _ = start.update(cx, |d, cx| {
-                    d.detail_select(tab, Mark { byte, ..at }, len, e, w, cx)
+                let _ = start.update(cx, |d, cx| match target {
+                    Target::Agent(tab) => d.detail_select(tab, Mark { byte, ..at }, len, e, w, cx),
+                    Target::History { epoch, revision } => d.trails_reader_select(
+                        (epoch, revision),
+                        Mark { byte, ..at },
+                        len,
+                        e,
+                        w,
+                        cx,
+                    ),
                 });
             })
             .on_mouse_move(move |e, _, cx| {
@@ -529,7 +723,12 @@ impl Draw<'_> {
                         .index_for_position(e.position)
                         .unwrap_or_else(|i| i)
                         .min(len);
-                    let _ = drag.update(cx, |d, cx| d.detail_extend(tab, Mark { byte, ..at }, cx));
+                    let _ = drag.update(cx, |d, cx| match target {
+                        Target::Agent(tab) => d.detail_extend(tab, Mark { byte, ..at }, cx),
+                        Target::History { epoch, revision } => {
+                            d.trails_reader_extend((epoch, revision), Mark { byte, ..at }, cx)
+                        }
+                    });
                 }
             });
         if links.is_empty() {
@@ -542,7 +741,14 @@ impl Draw<'_> {
                 return;
             };
             if let Some(deck) = open.upgrade()
-                && deck.read(cx).detail_plain_click(tab, Mark { byte, ..at })
+                && match target {
+                    Target::Agent(tab) => {
+                        deck.read(cx).detail_plain_click(tab, Mark { byte, ..at })
+                    }
+                    Target::History { epoch, revision } => deck
+                        .read(cx)
+                        .trails_reader_plain_click((epoch, revision), Mark { byte, ..at }),
+                }
                 && let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&byte))
             {
                 cx.open_url(url);
@@ -550,16 +756,25 @@ impl Draw<'_> {
         })
     }
 
-    fn syntax(&self, at: Mark, text: &str, language: &str) -> Spans {
-        if language.is_empty() || text.is_empty() {
+    fn syntax(
+        &self,
+        at: Mark,
+        text: &str,
+        language: &str,
+        part: &Range<usize>,
+        line: usize,
+    ) -> Spans {
+        if language.is_empty() || part.is_empty() || line >= 3000 {
             return Vec::new();
         }
-        let key = match self.tab {
-            desktop::fleet::PopupTab::Transcript => "transcript",
-            desktop::fleet::PopupTab::Output => "output",
-            desktop::fleet::PopupTab::Task => "task",
+        let key = match self.target {
+            Target::Agent(desktop::fleet::PopupTab::Transcript) => "transcript",
+            Target::Agent(desktop::fleet::PopupTab::Output) => "output",
+            Target::Agent(desktop::fleet::PopupTab::Task) => "task",
+            Target::History { .. } => "history",
         };
-        let key = format!("{key}:{}:{}", at.row, at.block);
+        let (item, block) = self.syntax_origin.unwrap_or((at.row, at.block));
+        let key = format!("{key}:{item}:{block}");
         let Some(highlights) =
             self.desktop
                 .syntax(self.syntax, &key, self.generation, || desktop::Source {
@@ -571,10 +786,14 @@ impl Draw<'_> {
         else {
             return Vec::new();
         };
-        let mut offset = 0;
+        let start = text[..part.start].rfind('\n').map_or(0, |at| at + 1);
+        let mut offset = start;
         let mut spans = Vec::new();
-        for (i, line) in text.split_inclusive('\n').take(3000).enumerate() {
-            let source = line.trim_end_matches(['\n', '\r']);
+        for (i, source_line) in (line..3000).zip(text[start..].split_inclusive('\n')) {
+            if offset >= part.end {
+                break;
+            }
+            let source = source_line.trim_end_matches(['\n', '\r']);
             if let Some(tokens) = highlights.line(i, source) {
                 let mut from = 0;
                 for token in tokens {
@@ -590,20 +809,25 @@ impl Draw<'_> {
                             Tok::Err => Some(0xff8f8f),
                             Tok::Plain | Tok::Operator => None,
                         };
-                        if let Some(color) = color {
+                        if let Some(color) = color
+                            && let Some(range) = relative_range(&(offset + from..offset + to), part)
+                        {
                             spans.push((
-                                offset + from..offset + to,
+                                range,
                                 HighlightStyle {
                                     color: Some(rgb(color).into()),
                                     ..Default::default()
                                 },
                             ));
                         }
+                        if offset + to >= part.end {
+                            break;
+                        }
                         from = to;
                     }
                 }
             }
-            offset += line.len();
+            offset += source_line.len();
         }
         spans
     }
@@ -635,5 +859,27 @@ mod tests {
         table.copy(&mut copy, 45, 1, usize::MAX);
         prose.copy(&mut copy, 90, 0, 0);
         assert_eq!(copy.finish().as_deref(), Some("one\ttwo\n\nlast"));
+    }
+
+    #[test]
+    fn copies_long_code_without_losing_bytes_at_virtual_row_boundaries() {
+        let long_line = "🧪".repeat(2_000);
+        let source = format!(
+            "{}\n{long_line}\n{}",
+            "let x = 1;\n".repeat(125),
+            "end\n".repeat(90),
+        );
+        let doc = Document::literal(&source, "rust");
+        let block = &doc.0[0];
+        let mut rows = Vec::new();
+        block.fragments(|fragment| rows.push(fragment));
+        let mut copy = CopyText::new(Selection(
+            Mark::edge(rows.len() - 1, true),
+            Mark::edge(0, false),
+        ));
+        for (index, fragment) in rows.iter().enumerate() {
+            block.copy_fragment(fragment, &mut copy, index, 0);
+        }
+        assert_eq!(copy.finish().as_deref(), Some(source.as_str()));
     }
 }

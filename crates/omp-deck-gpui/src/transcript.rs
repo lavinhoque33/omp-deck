@@ -6,10 +6,13 @@ use std::sync::Arc;
 
 mod agent;
 mod document;
+mod history;
 mod images;
 mod selection;
 
 pub(super) use agent::Detail;
+pub(crate) use history::History;
+pub(crate) use selection::Mark;
 
 impl Reader {
     pub fn refresh(&mut self) {

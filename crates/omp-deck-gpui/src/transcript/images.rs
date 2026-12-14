@@ -54,6 +54,9 @@ pub(super) fn preview(cache: &Cache, image: &ImageRef, pending: &mut Vec<String>
     let mut cache = cache.borrow_mut();
     let ready = cache.ready.iter().position(|(id, _)| id == &image.blob);
     let thumbnail = column()
+        .h(px(190.))
+        .items_center()
+        .justify_center()
         .rounded_lg()
         .border_1()
         .border_color(rgb(LINE))
@@ -78,19 +81,13 @@ pub(super) fn preview(cache: &Cache, image: &ImageRef, pending: &mut Vec<String>
     if cache.loading.insert(image.blob.clone()) {
         pending.push(image.blob.clone());
     }
-    thumbnail
-        .h(px(190.))
-        .items_center()
-        .justify_center()
-        .child(label("Loading image…"))
+    thumbnail.child(label("Loading image…"))
 }
 
 pub(super) struct Request {
     pub path: PathBuf,
     pub cache: Cache,
     pub pending: Vec<String>,
-    pub list: ListState,
-    pub row: usize,
 }
 
 impl Request {
@@ -99,9 +96,8 @@ impl Request {
             path,
             cache,
             pending,
-            list,
-            row,
         } = self;
+        let cache = Rc::downgrade(&cache);
         window.defer(cx, move |_, cx| {
             let Some(deck) = view.upgrade() else { return };
             deck.update(cx, |_, cx| {
@@ -116,20 +112,11 @@ impl Request {
                 });
                 cx.spawn(async move |deck, cx| {
                     let loaded = load.await;
-                    let _ = deck.update(cx, |d, cx| {
-                        let Some(detail) = d
-                            .fleet
-                            .detail
-                            .as_ref()
-                            .filter(|detail| Rc::ptr_eq(&detail.images, &cache))
-                        else {
-                            return;
-                        };
+                    let _ = deck.update(cx, |_, cx| {
+                        let Some(cache) = cache.upgrade() else { return };
+                        let mut cache = cache.borrow_mut();
                         for (id, image) in loaded {
-                            detail.images.borrow_mut().insert(id, image, cx);
-                        }
-                        if row < list.item_count() {
-                            list.remeasure_items(row..row + 1);
+                            cache.insert(id, image, cx);
                         }
                         cx.notify();
                     });

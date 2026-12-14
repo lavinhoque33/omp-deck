@@ -1,0 +1,320 @@
+//! Component-level update presentation. The desktop still owns all checks, installation and restart.
+use crate::{
+    Deck,
+    chrome::{ink as rgb, *},
+    inventory::{DANGER, pill},
+};
+use desktop::{
+    PreferencePage, UpdateAction as Action, UpdatePhase as Phase,
+    updates::{self, CheckState},
+};
+use gpui::{prelude::*, *};
+
+pub(super) struct Center {
+    pub focus: FocusHandle,
+    folded: [bool; 3],
+}
+
+fn key(name: &'static str, primary: bool) -> Stateful<Div> {
+    button(name)
+        .child(name)
+        .text_size(rems(0.86))
+        .border_color(rgb(if primary { BLUE } else { LINE }))
+        .bg(rgb(if primary { SELECT } else { PANEL }))
+        .shadow_sm()
+        .flex_shrink_0()
+}
+
+fn note(text: impl Into<SharedString>, tone: u32) -> Div {
+    label(text)
+        .text_color(rgb(tone))
+        .whitespace_normal()
+        .line_height(rems(1.25))
+        .flex_shrink_0()
+}
+
+struct Component<'a> {
+    name: &'static str,
+    installed: &'a str,
+    available: Option<&'a str>,
+    status: &'a str,
+    tone: u32,
+    busy: bool,
+}
+
+impl Center {
+    pub fn new(cx: &Context<Deck>) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            folded: [false; 3],
+        }
+    }
+
+    fn card(
+        &self,
+        index: usize,
+        data: Component<'_>,
+        cx: &Context<Deck>,
+        body: impl FnOnce() -> Div,
+    ) -> Div {
+        let folded = self.folded[index];
+        let header = button(("component", index))
+            .w_full()
+            .rounded_none()
+            .p_3()
+            .gap_2()
+            .flex_wrap()
+            .child(icon(if folded { "\u{e06f}" } else { "\u{e06d}" }))
+            .child(heading(data.name).text_color(rgb(INK)))
+            .child(pill(data.installed.to_owned(), MUTED))
+            .when_some(data.available, |r, v| {
+                r.child(label("→")).child(pill(v.to_owned(), BLUE))
+            })
+            .child(div().flex_1())
+            .when(data.busy, |r| r.child(busy_ring()))
+            .child(pill(data.status.to_owned(), data.tone))
+            .on_click(cx.listener(move |d, _, _, cx| {
+                if let Some(center) = &mut d.updates {
+                    center.folded[index] = !folded;
+                    cx.notify();
+                }
+            }));
+        panel()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .border_color(if data.busy { rgb(BLUE) } else { rgb(LINE) })
+            .child(header)
+            .when(!folded, |c| {
+                c.child(
+                    body()
+                        .border_t_1()
+                        .border_color(rgb(LINE))
+                        .p_3()
+                        .gap_2()
+                        .flex_shrink_0(),
+                )
+            })
+    }
+}
+
+impl Deck {
+    pub(super) fn open_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let center = Center::new(cx);
+        center.focus.focus(window, cx);
+        self.updates = Some(center);
+        cx.notify();
+    }
+
+    pub(super) fn update_panel(&self, cx: &Context<Self>) -> Div {
+        let Some(center) = &self.updates else {
+            return div();
+        };
+        let st = self.desktop.preference_status();
+        let card = self.desktop.update_detail();
+        let action = |name, a: Action, primary| {
+            key(name, primary).on_click(cx.listener(move |d, _, _, cx| {
+                d.desktop.update_action(a.clone());
+                cx.notify();
+            }))
+        };
+        let run = |name, id: &'static str, primary| {
+            key(name, primary).on_click(cx.listener(move |d, _, _, cx| {
+                d.desktop.run_command_id(id);
+                // omp commands run in their own terminal; keep the updating process visible.
+                if id.starts_with("omp.") && id != "omp.check" {
+                    d.updates = None;
+                    d.request_focus = true;
+                }
+                cx.notify();
+            }))
+        };
+        let checking = matches!(card.state, CheckState::Checking);
+        let reason = card.kind.and_then(updates::cannot_update);
+        let (state, tone) = match card.phase {
+            Phase::Downloading { .. } => ("Downloading", BLUE),
+            Phase::Applying => ("Installing", BLUE),
+            Phase::Restarting => ("Restarting", TEAL),
+            Phase::Failed(_) => ("Install failed", DANGER),
+            Phase::NeedsManual { .. } => ("Action needed", GOLD),
+            Phase::Idle => match card.state {
+                CheckState::Checking => ("Checking", BLUE),
+                CheckState::Error(_) => ("Check failed", DANGER),
+                CheckState::Unknown if reason.is_some() => ("Manual update", GOLD),
+                CheckState::Unknown => ("Not checked", MUTED),
+                CheckState::Available(_) => ("Update available", BLUE),
+                CheckState::UpToDate => ("Up to date", TEAL),
+            },
+        };
+        let app = center.card(0, Component {name:"OmpDeck", installed:st.app_version, available:card.available.map(|r| r.version.as_str()), status:state,tone,busy:st.app_busy},cx, || {
+            let mut content = column();
+            let mut actions = row().flex_wrap();
+            match card.phase {
+                Phase::Downloading {done,total} => {
+                    let percent = updates::percent(*done,*total);
+                    let size = updates::mib(*done);
+                    content = content.child(row().child(note(total.filter(|&n| n>0).map_or_else(||format!("{size} downloaded"), |n|format!("{size} / {}",updates::mib(n))), INK))
+                        .child(div().flex_1()).when_some(percent, |r,p| r.child(heading(format!("{p}%")))))
+                        .when_some(percent, |c,p| c.child(div().w_full().h(px(6.)).rounded_full().bg(rgb(LINE))
+                            .child(div().h_full().rounded_full().w(relative(p as f32/100.)).bg(rgb(BLUE)))));
+                    actions = actions.child(action("Cancel download", Action::Cancel,false));
+                }
+                Phase::Applying => content = content.child(note(if card.kind.is_some_and(updates::is_package) { "Waiting for the system installer. Approve its password prompt to continue." } else { "Installing verified files. OmpDeck will restart automatically." },BLUE)),
+                Phase::Restarting => content = content.child(note("Restarting OmpDeck and reconnecting to your sessions…",TEAL)),
+                Phase::NeedsManual {command} => {
+                    content = content.child(note("Run this command to finish installing the downloaded update:",GOLD))
+                        .child(div().rounded_md().bg(rgb(SELECT)).p_2().font_family("JetBrains Mono").text_size(px(12.)).child(command.clone()));
+                    actions = actions.child(action("Copy command", Action::CopyCommand(command.clone()),true));
+                }
+                Phase::Idle | Phase::Failed(_) => {
+                    if let Phase::Failed(error) = card.phase { content = content.child(note(error.clone(),DANGER)); }
+                    if let CheckState::Error(error) = card.state
+                        && !matches!(card.phase, Phase::Failed(message) if message == error)
+                    {
+                        content = content.child(note(error.clone(), DANGER));
+                    }
+                    if let Some(why) = reason { content = content.child(note(why,MUTED)); }
+                    else if st.app_install.is_some() {
+                        content = content.child(note("Updates the desktop, gateway and session host. OmpDeck restarts and restores your open tabs.",INK));
+                        if st.link_up && !st.app_busy { actions = actions.child(action("Update and restart",Action::Install,true)); }
+                    } else { content = content.child(note("Desktop, gateway and session host · See Health for running component versions.",MUTED)); }
+                    if !st.app_busy && st.link_up { actions = actions.child(action("Check now",Action::Check,false)); }
+                }
+            }
+            if let Some(release) = card.available {
+                actions = actions.child(action("Release notes ↗", Action::OpenPage(release.page_url.clone()),false));
+                if !st.app_busy && matches!(card.phase,Phase::Idle|Phase::Failed(_)) {
+                    actions = actions.child(action("Skip this version",Action::Skip(release.version.clone()),false));
+                }
+            }
+            content.child(actions)
+        });
+        let latest = self.desktop.available_omp();
+        let (omp_state, color) = if !st.link_up {
+            ("Offline", MUTED)
+        } else if !st.omp_found {
+            ("Not installed", GOLD)
+        } else if st.omp_checking {
+            ("Checking", BLUE)
+        } else if latest.is_some() {
+            ("Update available", BLUE)
+        } else if self.desktop.canary() {
+            ("Canary", GOLD)
+        } else {
+            ("Stable", TEAL)
+        };
+        let omp = center.card(1, Component {name:"omp",installed:st.omp_version.unwrap_or("Unknown version"),available:latest,status:omp_state,tone:color,busy:st.omp_checking},cx, || {
+            if !st.omp_found {
+                return column().child(note("Install omp to start local sessions.",MUTED)).when(st.link_up, |c| c.child(row().child(run("Install omp","omp.install",true))));
+            }
+            column().child(note(st.omp_update,INK)).child(note("Running sessions keep their current version until you restart them. Plugins update separately.", MUTED))
+                .when(st.link_up && !st.omp_checking, |c| c.child(row().flex_wrap().child(run("Check omp","omp.check",false))
+                    .child(run("Update omp","omp.update",latest.is_some())).child(run("Update plugins","omp.update_plugins",false))
+                    .child(if self.desktop.canary() {run("Switch to stable…","omp.stable",false)} else {run("Switch to canary…","omp.canary",false)})))
+        });
+        let mut body = column()
+            .id("update-body")
+            .gap_3()
+            .overflow_y_scroll()
+            .p_4()
+            .when(!st.link_up, |c| {
+                c.child(note(
+                    "Gateway disconnected. Reconnect before checking or installing updates.",
+                    GOLD,
+                ))
+            })
+            .child(app)
+            .child(omp);
+        if let Some(relay) = card.relay {
+            let busy = card.relay_request || updates::relay_busy(relay);
+            let progress = relay.update.as_ref().and_then(updates::relay_state_text);
+            let (state, tone) = if busy {
+                ("Updating", BLUE)
+            } else if relay.error.is_some()
+                || relay.update.as_ref().is_some_and(|u| {
+                    matches!(
+                        u.state,
+                        deck_service::gateway::protocol::RelayUpdateState::Failed
+                    )
+                })
+            {
+                ("Check relay", DANGER)
+            } else if relay.latest.is_some() {
+                ("Update available", BLUE)
+            } else if relay.version.is_none() {
+                ("Not checked", MUTED)
+            } else {
+                ("Up to date", TEAL)
+            };
+            body = body.child(center.card(2, Component {name:"Mobile relay",installed:relay.version.as_deref().unwrap_or("Unknown version"),available:relay.latest.as_deref(),status:state,tone,busy},cx, || {
+                let mut block = column().child(note(format!("{} · Checked {}",relay.url,self.desktop.relay_checked().unwrap_or_default()), MUTED));
+                if let Some((text, error)) = progress {
+                    block = block.child(note(text,tone)).when_some(error, |c,e| c.child(note(e.to_owned(),DANGER)));
+                }
+                if let Some(error) = &relay.error { block = block.child(note(error.clone(),DANGER)); }
+                let can_install = self.desktop.relay_update_blocked().is_none();
+                if can_install { block = block.child(note("Restarting the relay briefly disconnects devices. They reconnect automatically.",GOLD)); }
+                else if !relay.remote_update && relay.version.is_some() { block = block.child(note("Remote updates are disabled. Update the relay on its host or configure the relay updater there.",GOLD)); }
+                block.when(!busy && !checking && st.link_up, |c| c.child(row().flex_wrap()
+                    .when(can_install, |r| r.child(run("Update relay and restart","relay.update",true)))
+                    .child(key("Refresh relay",false).on_click(cx.listener(|d,_,_,cx| {d.desktop.refresh_relay(); cx.notify();})))))
+            }));
+        }
+        let header = row()
+            .flex_wrap()
+            .p_4()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(icon("\u{e1f5}").text_color(rgb(BLUE)))
+            .child(heading("Software updates").flex_1())
+            .child(key("Health", false).on_click(cx.listener(|d, _, _, cx| {
+                d.updates = None;
+                d.desktop.open_full_settings(PreferencePage::Health);
+                cx.notify();
+            })))
+            .when(
+                st.link_up
+                    && !st.app_busy
+                    && !st.omp_checking
+                    && !card.relay_request
+                    && !card.relay.is_some_and(updates::relay_busy),
+                |h| {
+                    h.child(key("Check all", true).on_click(cx.listener(|d, _, _, cx| {
+                        if d.desktop.preference_status().omp_found {
+                            d.desktop.run_command_id("omp.check");
+                        }
+                        if d.desktop.update_detail().relay.is_some() {
+                            // The gateway's relay probe checks both releases, including on dev builds.
+                            d.desktop.refresh_relay();
+                        } else {
+                            d.desktop.update_action(Action::Check);
+                        }
+                        cx.notify();
+                    })))
+                },
+            )
+            .child(key("Close", false).on_click(cx.listener(|d, _, _, cx| {
+                d.updates = None;
+                d.request_focus = true;
+                cx.notify();
+            })));
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .track_focus(&center.focus)
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(black().alpha(0.68))
+            .child(
+                panel()
+                    .w(px(780.))
+                    .max_w(relative(0.94))
+                    .max_h(relative(0.92))
+                    .shadow_lg()
+                    .child(header)
+                    .child(body),
+            )
+    }
+}

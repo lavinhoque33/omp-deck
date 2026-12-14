@@ -40,6 +40,12 @@ pub use app::phone;
 #[cfg(feature = "gpui-host")]
 pub use app_update::{Phase as UpdatePhase, SettingsCard as UpdateCard, UpdateAction};
 #[cfg(feature = "gpui-host")]
+pub mod updates {
+    pub use crate::app_update::{
+        CheckState, cannot_update, is_package, mib, percent, relay_busy, relay_state_text,
+    };
+}
+#[cfg(feature = "gpui-host")]
 pub use chat_view::redirect::{Latch, catch_layer, catch_page};
 #[cfg(feature = "gpui-host")]
 pub use chat_view::{
@@ -130,7 +136,7 @@ pub use crate::app::AppInit;
 #[cfg(feature = "gpui-host")]
 pub use crate::app::native_host::{
     Desktop, DockSession, InboxGroup, InboxId, InboxRow, InboxTone, NativeAction, NativePalette,
-    NativeTab, PaletteRow, PaletteRun, WindowEffect,
+    NativeTab, PalettePreview, PaletteRow, PaletteRun, WindowEffect,
 };
 #[cfg(feature = "gpui-host")]
 pub use crate::app::native_host::{

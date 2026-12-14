@@ -26,6 +26,7 @@ mod split;
 mod terminal;
 mod trails;
 mod transcript;
+mod updates;
 mod usage;
 mod welcome;
 mod workspace;
@@ -68,7 +69,7 @@ struct Deck {
     workspace_focus: FocusHandle,
     backups: backups::State,
     extensions: extensions::State,
-    updates: Option<FocusHandle>,
+    updates: Option<updates::Center>,
     phone: phone::Phone,
     advanced: advanced::Advanced,
     commands: Option<commands::Commands>,
@@ -356,6 +357,9 @@ impl Deck {
         // The host can dismiss the reader even while the window is hidden.
         if !self.desktop.detail_open() {
             self.release_detail(cx);
+        }
+        if !self.desktop.trails_open() {
+            self.release_trails(cx);
         }
         if close {
             window.remove_window();

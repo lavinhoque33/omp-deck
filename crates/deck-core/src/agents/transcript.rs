@@ -1266,6 +1266,25 @@ impl TranscriptReader {
         })
     }
 
+    /// One-shot switcher preview. Never build a full-file index just to hover a
+    /// session. If the tail cannot resolve a branch jump, show no reply.
+    pub fn recent_reply(path: &Path) -> Option<(String, Option<String>)> {
+        let mut reader = Self::new(path.to_owned());
+        reader.set_window(32);
+        reader.tail.seek_start_window(512 * 1024).ok()?;
+        let partial = reader.tail.offset() != 0;
+        let update = reader.refresh().ok()?;
+        if partial && !reader.preview_resolved() {
+            return None;
+        }
+        update.items.into_iter().rev().find_map(|item| match item {
+            TranscriptItem::Assistant { text, model, .. } if !text.trim().is_empty() => {
+                Some((text, model))
+            }
+            _ => None,
+        })
+    }
+
     /// The newest items of the transcript, read from the last `region` bytes of the file only.
     /// `None` when the region is the whole file (the reader itself is as fast), yields nothing,
     /// or cannot tell the active leaf.
@@ -1907,6 +1926,20 @@ mod preview_tests {
         let update = reader.refresh().unwrap();
         assert!(!update.reset && update.items.is_empty());
         assert_eq!(texts(&update.earlier), names(300..400 - shown));
+    }
+
+    #[test]
+    fn recent_reply_ignores_an_abandoned_branch_and_partial_writes() {
+        let (_dir, path) = chain(1);
+        let mut file = File::options().append(true).open(&path).unwrap();
+        file.write_all(br#"{"type":"message","id":"a","parentId":"0","message":{"role":"assistant","content":[{"type":"text","text":"Kept answer"}]}}
+{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[{"type":"text","text":"Abandoned answer"}]}}
+{"type":"message","id":"c","parentId":"a","message":{"role":"user","content":"Try again"}}
+{"type":"message","id":"d""#).unwrap();
+        assert_eq!(
+            TranscriptReader::recent_reply(&path).unwrap().0,
+            "Kept answer"
+        );
     }
 
     #[test]

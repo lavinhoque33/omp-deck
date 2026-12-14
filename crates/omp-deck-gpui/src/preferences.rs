@@ -47,149 +47,6 @@ struct Env<'a> {
 }
 
 impl Deck {
-    pub(super) fn open_updates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let f = cx.focus_handle();
-        f.focus(w, cx);
-        self.updates = Some(f);
-        cx.notify();
-    }
-    pub(super) fn update_panel(&self, cx: &Context<Self>) -> Div {
-        use desktop::{UpdateAction as A, UpdatePhase as Phase};
-        let Some(f) = &self.updates else { return div() };
-        let status = self.desktop.preference_status();
-        let info = self.desktop.update_detail();
-        let action = |name: &'static str, a: A| {
-            button(name)
-                .child(name)
-                .on_click(cx.listener(move |d, _, _, cx| {
-                    d.desktop.update_action(a.clone());
-                    cx.notify();
-                }))
-        };
-        let run = |name: &'static str, id: &'static str| {
-            button(id)
-                .child(name)
-                .on_click(cx.listener(move |d, _, _, cx| {
-                    d.desktop.run_command_id(id);
-                    cx.notify();
-                }))
-        };
-        let mut body = column()
-            .id("update-body")
-            .gap_3()
-            .overflow_y_scroll()
-            .child(heading(format!("OmpDeck · {}", status.app_version)))
-            .child(status.app_update)
-            .child(
-                row()
-                    .flex_wrap()
-                    .when(!status.app_busy, |r| r.child(action("Check now", A::Check)))
-                    .when(status.app_install.is_some(), |r| {
-                        r.child(action("Update and restart", A::Install))
-                    })
-                    .when_some(info.available, |r, v| {
-                        r.child(action("Release notes", A::OpenPage(v.page_url.clone())))
-                            .when(!status.app_busy, |r| {
-                                r.child(action("Skip this version", A::Skip(v.version.clone())))
-                            })
-                    }),
-            );
-        match info.phase {
-            Phase::Downloading { done, total } => {
-                body = body.child(
-                    row()
-                        .child(format!(
-                            "{done} / {} bytes",
-                            total.map_or_else(|| "?".into(), |v| v.to_string())
-                        ))
-                        .child(action("Cancel download", A::Cancel)),
-                )
-            }
-            Phase::NeedsManual { command } => {
-                body = body
-                    .child(command.clone())
-                    .child(action("Copy command", A::CopyCommand(command.clone())))
-            }
-            _ => {}
-        }
-        body = body
-            .child(heading(format!(
-                "omp · {}",
-                status.omp_version.unwrap_or("Not installed")
-            )))
-            .child(status.omp_update);
-        if status.omp_found {
-            body = body.child(
-                row()
-                    .flex_wrap()
-                    .child(run("Check omp", "omp.check"))
-                    .child(run("Update omp", "omp.update"))
-                    .child(run("Update plugins", "omp.update_plugins"))
-                    .child(if self.desktop.canary() {
-                        run("Switch to stable…", "omp.stable")
-                    } else {
-                        run("Switch to canary…", "omp.canary")
-                    }),
-            );
-        } else {
-            body = body.child(run("Install omp", "omp.install"));
-        }
-        if let Some(relay) = info.relay {
-            body = body
-                .child(heading(format!(
-                    "Relay · {}",
-                    relay.version.as_deref().unwrap_or("Unknown")
-                )))
-                .when_some(relay.latest.as_ref(), |d, v| {
-                    d.child(format!("Latest · {v}"))
-                })
-                .when_some(relay.error.as_ref(), |d, e| d.child(e.clone()))
-                .when_some(relay.update.as_ref(), |d, u| {
-                    d.child(format!(
-                        "{:?} · {}",
-                        u.state,
-                        u.message.as_deref().unwrap_or_default()
-                    ))
-                })
-                .child(
-                    row()
-                        .child(button("refresh-relay").child("Refresh relay").on_click(
-                            cx.listener(|d, _, _, cx| {
-                                d.desktop.refresh_relay();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(run("Update relay", "relay.update")),
-                );
-        }
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .track_focus(f)
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x030714bb))
-            .child(
-                panel()
-                    .w(px(700.))
-                    .max_w(relative(0.92))
-                    .max_h(relative(0.88))
-                    .p_4()
-                    .gap_3()
-                    .child(row().child(heading("Updates").flex_1()).child(
-                        button("close-updates").child("Close").on_click(cx.listener(
-                            |d, _, _, cx| {
-                                d.updates = None;
-                                d.request_focus = true;
-                                cx.notify();
-                            },
-                        )),
-                    ))
-                    .child(body),
-            )
-    }
     pub(super) fn open_preferences(&mut self, cx: &mut Context<Self>) {
         self.tools = false;
         self.picker = None;
@@ -237,11 +94,14 @@ impl Deck {
     }
 
     pub(super) fn preferences_page(&mut self, page: PreferencePage, cx: &mut Context<Self>) {
+        if page == PreferencePage::Updates {
+            self.open_full(Some(page), cx);
+            return;
+        }
         self.open_preferences(cx);
         self.select_section(
             match page {
                 PreferencePage::Notifications => Section::Notifications,
-                PreferencePage::Updates => Section::Updates,
                 PreferencePage::Appearance => Section::Appearance,
                 PreferencePage::AgentTools => Section::AgentTools,
                 _ => Section::General,
@@ -258,7 +118,7 @@ impl Deck {
         }
         match page {
             Some(PreferencePage::Updates) => {
-                self.updates = Some(cx.focus_handle());
+                self.updates = Some(crate::updates::Center::new(cx));
             }
             Some(page) => self.desktop.open_full_settings(page),
             None => {

@@ -947,6 +947,15 @@ together; the bell groups activity by event type. In the agent reader, use Ctrl+
 select and copy across the document. Open **Mobile access** from the command palette to manage
 paired devices. Compare the phone fingerprint with the one on the phone before approving access.
 
+The command center (Ctrl+Shift+K) and quick switcher (Ctrl+Shift+E) show a preview of the
+highlighted result. F1 folds the preview. In **Agents** or an expanded inspector card, use
+**Open in chat** to work with an agent, or **Read transcript**, **Output** or **Task** to
+inspect its work. The session tree (Ctrl+Shift+B) has a resizable reading pane. In **Changes**
+(Ctrl+Shift+G), search for a file, choose unified or side-by-side review, drag across code to
+copy it, or use line numbers to comment. **Checkpoints** previews what a rollback would change.
+Open **Settings → Updates → Software updates** to compare versions, track a download, or
+open **Health** for diagnostics.
+
 The preview is not part of the release build.
 
 <details><summary>Build commands, architecture, mobile protocol and release checks</summary>

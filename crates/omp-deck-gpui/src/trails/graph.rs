@@ -9,7 +9,7 @@ use desktop::trails::{
 };
 use gpui::{prelude::*, *};
 
-use super::{Deck, Open};
+use super::{Deck, Open, preview};
 use crate::chrome::{
     BLUE, GOLD, INK, LINE, MUTED, PANEL, SELECT, TEAL, button, column, icon, ink as rgb, label,
 };
@@ -25,9 +25,9 @@ const MENU_W: f32 = 210.;
 const MENU_ITEM_H: f32 = 28.;
 /// Violet of the branches off the active path.
 const VIOLET: u32 = 0xa98bff;
-const LANES: [u32; 6] = [VIOLET, TEAL, GOLD, 0xff8eb4, BLUE, 0x9bd36c];
+const LANES: [u32; 6] = [VIOLET, 0xff8eb4, GOLD, 0x6cc8ff, 0x9bd36c, 0xffb885];
 
-fn lane_color(lane: u16) -> u32 {
+pub(super) fn lane_color(lane: u16) -> u32 {
     LANES[usize::from(lane) % LANES.len()]
 }
 
@@ -133,11 +133,11 @@ fn edges(layout: &Layout, offsets: &[f32], step: f32, first: usize, last: usize)
             out.push(Edge {
                 from: (x(layout.rows[p].lane), y(p)),
                 to: (x(row.lane), y(r)),
-                width: if pass { 2.6 } else { 1.6 },
+                width: if pass { 3.5 } else { 2.6 },
                 color: if pass {
                     path
                 } else {
-                    with_alpha(lane_color(row.lane), 0.8)
+                    with_alpha(lane_color(row.lane), 0.91)
                 },
             });
         }
@@ -213,8 +213,13 @@ fn paint_edge(window: &mut Window, origin: Point<Pixels>, e: &Edge) {
 fn paint_node(window: &mut Window, origin: Point<Pixels>, n: &Node, base: Rgba, accent: Rgba) {
     let at = point(origin.x + px(n.at.0), origin.y + px(n.at.1));
     if n.is_leaf {
-        circle(window, at, 15., Rgba { a: 0.14, ..accent });
-        circle(window, at, 10.5, Rgba { a: 0.26, ..accent });
+        let current = rgb(TEAL);
+        circle(window, at, 14., Rgba { a: 0.20, ..current });
+        ring(window, at, 11., 1.8, current);
+        circle(window, at, 7., base);
+        circle(window, at, 5.5, current);
+        circle(window, at, 2.1, base);
+        return;
     }
     if n.fork {
         ring(
@@ -232,22 +237,10 @@ fn paint_node(window: &mut Window, origin: Point<Pixels>, n: &Node, base: Rgba, 
         circle(window, at, 6.2, base);
         circle(window, at, 4.6, accent);
         ring(window, at, 5.4, 1., Rgba { a: 0.55, ..accent });
-        if n.is_leaf {
-            circle(window, at, 2.2, rgb(0xffffff));
-        }
     } else {
         circle(window, at, 6., base);
         circle(window, at, 4.4, n.color);
-        ring(
-            window,
-            at,
-            5.2,
-            1.,
-            Rgba {
-                a: 0.6,
-                ..rgb(VIOLET)
-            },
-        );
+        ring(window, at, 5.2, 1., n.color);
         circle(window, at, 2.1, base);
     }
 }
@@ -272,7 +265,16 @@ pub(super) fn list(
     view: &TreeInput<'_>,
     cx: &Context<Deck>,
 ) -> Div {
-    let frame = column().flex_1().min_w_0().relative();
+    let frame = column()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .relative()
+        .overflow_hidden()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(0x527fab))
+        .bg(rgb(0x0e1724));
     let (Some(tree), Some(layout)) = (input.tree.as_deref(), open.state.layout()) else {
         return frame
             .items_center()
@@ -332,18 +334,81 @@ pub(super) fn list(
     for r in first..last {
         content = content.child(card(&ctx, r, cx));
     }
-    if let Some(menu) = open.menu.as_ref().filter(|m| m.row < layout.rows.len()) {
-        content = content.child(row_menu(&ctx, menu.row, top, vh, cx));
+    frame
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(PANEL))
+                .text_size(rems(0.7))
+                .child(
+                    div()
+                        .flex_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(MUTED))
+                        .child("BRANCH GRAPH"),
+                )
+                .child(legend(BLUE, "Active path"))
+                .child(legend(VIOLET, "Other branches"))
+                .child(legend(
+                    TEAL,
+                    if layout.leaf_row.is_some() {
+                        "Current position"
+                    } else {
+                        "Current entry hidden"
+                    },
+                )),
+        )
+        .child(
+            div()
+                .id("trails-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&open.scroll)
+                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                .child(content),
+        )
+}
+
+fn legend(color: u32, text: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .text_color(rgb(MUTED))
+        .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
+        .child(text)
+}
+
+fn snippet(source: &str, limit: usize) -> String {
+    let mut out = String::new();
+    let mut remaining = limit;
+    for word in source.split_whitespace() {
+        if !out.is_empty() && remaining > 0 {
+            out.push(' ');
+            remaining -= 1;
+        }
+        for c in word.chars() {
+            if remaining == 0 {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('…');
+                return out;
+            }
+            remaining -= 1;
+            out.push(c);
+        }
     }
-    frame.child(
-        div()
-            .id("trails-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&open.scroll)
-            .child(content),
-    )
+    out
 }
 
 /// Glyph and tint of a row class.
@@ -368,8 +433,7 @@ fn card(ctx: &Ctx<'_>, r: usize, cx: &Context<Deck>) -> Stateful<Div> {
         .is_some_and(|m| !m.get(r).copied().unwrap_or(false));
     let tool = row.class == RowClass::Tool;
     let (glyph, tint) = class_look(row.class);
-    let flat = node.text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text = clip(&flat, 320);
+    let text = snippet(&node.text, 320);
     let tokens = ctx.open.state.tokens();
     let spans = if tokens.is_empty() {
         Vec::new()
@@ -392,6 +456,13 @@ fn card(ctx: &Ctx<'_>, r: usize, cx: &Context<Deck>) -> Stateful<Div> {
     let when = row.ts.map(|ts| age(ctx.input.now, ts));
     let gates = ctx.open.state.row_gates(ctx.view, r);
     let left = ctx.card_x + if tool { TOOL_INDENT } else { 0. };
+    let path_color = if row.is_leaf {
+        TEAL
+    } else if row.on_path {
+        BLUE
+    } else {
+        lane_color(row.lane)
+    };
 
     let mut card = div()
         .id(("trails-row", r))
@@ -407,13 +478,30 @@ fn card(ctx: &Ctx<'_>, r: usize, cx: &Context<Deck>) -> Stateful<Div> {
         .px_2()
         .rounded_lg()
         .border_1()
-        .border_color(if selected { rgb(0x527fab) } else { rgb(LINE) })
-        .bg(if selected { rgb(SELECT) } else { rgb(PANEL) })
+        .border_color(rgb(if selected || row.is_leaf {
+            path_color
+        } else {
+            LINE
+        }))
+        .bg(rgb(if selected || row.is_leaf {
+            SELECT
+        } else {
+            PANEL
+        }))
         .text_size(px(if tool { 12. } else { 13. }))
         .cursor_pointer()
         .hover(|s| crate::chrome::lift(s).bg(rgb(0x1a304a)))
         .when(dim, |c| c.opacity(0.38))
-        .when(row.is_leaf, |c| c.border_color(rgb(TEAL)))
+        .child(
+            div()
+                .absolute()
+                .left(px(2.))
+                .top(px(5.))
+                .bottom(px(5.))
+                .w(px(if selected || row.is_leaf { 3. } else { 2. }))
+                .rounded_full()
+                .bg(rgb(path_color).alpha(if selected || row.is_leaf { 1. } else { 0.72 })),
+        )
         .child(
             icon(glyph)
                 .text_size(px(14.))
@@ -439,30 +527,31 @@ fn card(ctx: &Ctx<'_>, r: usize, cx: &Context<Deck>) -> Stateful<Div> {
                 .child(styled),
         )
         .when(row.is_leaf, |c| {
-            c.child(tag_pill("you are here".to_owned(), TEAL, false))
+            c.child(tag_pill("Current position".to_owned(), TEAL, false))
         })
         .when(row.children > 1, |c| {
-            c.child(tag_pill(format!("{} branches", row.children), BLUE, false))
+            c.child(tag_pill(format!("{} paths", row.children), VIOLET, false))
         })
         .when_some(tag, |c, l| c.child(tag_pill(clip(l, 24), GOLD, true)))
         .when_some(when, |c, a| {
             c.child(label(a).flex_shrink_0().w(px(30.)).text_size(px(11.)))
         });
     if let Some(gates) = gates {
-        card = card.child(hover_actions(r, &gates, cx));
+        card = card.child(hover_actions(r, row, &gates, cx));
     }
     card.on_mouse_down(
         MouseButton::Left,
-        cx.listener(move |d, e: &MouseDownEvent, _, cx| {
-            d.trails_select(r, cx);
-            if e.click_count >= 2 {
-                d.trails_go(r, false, cx);
-            }
-        }),
+        cx.listener(move |d, _, _, cx| d.trails_select(r, cx)),
     )
     .on_mouse_down(
         MouseButton::Right,
-        cx.listener(move |d, _, _, cx| d.trails_menu(r, cx)),
+        cx.listener(move |d, event: &MouseDownEvent, w, cx| {
+            if let Some(open) = d.trails.open.as_ref() {
+                open.focus.focus(w, cx);
+            }
+            d.trails_menu(r, event.position, cx);
+            cx.stop_propagation();
+        }),
     )
 }
 
@@ -484,21 +573,22 @@ fn tag_pill(text: String, color: u32, bookmark: bool) -> Div {
 
 /// Label, Re-answer, Fork and Go here, shown while the pointer is on the row. A refused one
 /// still answers a click: it says why in a notice.
-fn hover_actions(r: usize, g: &RowGates<'_>, cx: &Context<Deck>) -> Stateful<Div> {
-    let small = |id: &'static str, glyph: &'static str, off: bool, color: u32| {
-        button((id, r))
-            .px_1()
-            .py_0()
-            .text_color(rgb(color))
-            .child(icon(glyph).text_size(px(13.)))
-            .when(off, |b| b.opacity(0.4))
-    };
-    let (go_off, fork_off, re_off, label_off) = (
-        g.go.is_some(),
-        g.fork.is_some(),
-        g.reanswer.is_some(),
-        g.label.is_some(),
-    );
+fn hover_actions(
+    r: usize,
+    row: &desktop::trails::Row,
+    g: &RowGates<'_>,
+    cx: &Context<Deck>,
+) -> Stateful<Div> {
+    let small =
+        |id: &'static str, glyph: &'static str, why: Option<&str>, color: u32, hint: &str| {
+            button((id, r))
+                .px_1()
+                .py_0()
+                .text_color(rgb(color))
+                .child(icon(glyph).text_size(px(13.)))
+                .when(why.is_some(), |b| b.opacity(0.52))
+                .tooltip(crate::inventory::tip(why.unwrap_or(hint)))
+        };
     div()
         .id(("trails-actions", r))
         .absolute()
@@ -514,8 +604,9 @@ fn hover_actions(r: usize, g: &RowGates<'_>, cx: &Context<Deck>) -> Stateful<Div
         .border_color(rgb(0x527fab))
         .invisible()
         .group_hover("trails-row", |s| s.visible())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
-            small("trails-label", "\u{e1f9}", label_off, MUTED).on_click(cx.listener(
+            small("trails-label", "\u{e1f9}", g.label, MUTED, "Edit label").on_click(cx.listener(
                 move |d, _, window, cx| {
                     cx.stop_propagation();
                     d.trails_label(r, window, cx)
@@ -524,36 +615,55 @@ fn hover_actions(r: usize, g: &RowGates<'_>, cx: &Context<Deck>) -> Stateful<Div
         )
         .when(g.ask, |a| {
             a.child(
-                small("trails-reanswer", "\u{e148}", re_off, GOLD).on_click(cx.listener(
-                    move |d, _, _, cx| {
+                small("trails-reanswer", "\u{e148}", g.reanswer, GOLD, "Re-answer").on_click(
+                    cx.listener(move |d, _, _, cx| {
                         cx.stop_propagation();
                         d.trails_reanswer(r, cx)
-                    },
-                )),
+                    }),
+                ),
             )
         })
         .child(
-            small("trails-fork", "\u{e28d}", fork_off, MUTED).on_click(cx.listener(
-                move |d, _, _, cx| {
-                    cx.stop_propagation();
-                    d.trails_fork(r, cx)
-                },
-            )),
+            small(
+                "trails-fork",
+                "\u{e28d}",
+                g.fork,
+                BLUE,
+                preview::fork_hint(row),
+            )
+            .on_click(cx.listener(move |d, _, _, cx| {
+                cx.stop_propagation();
+                d.trails_fork(r, cx)
+            })),
         )
         .child(
-            small("trails-go", "\u{e049}", go_off, TEAL).on_click(cx.listener(
-                move |d, _, _, cx| {
+            small("trails-go", "\u{e049}", g.go, TEAL, preview::move_hint(row)).on_click(
+                cx.listener(move |d, _, _, cx| {
                     cx.stop_propagation();
                     d.trails_go(r, false, cx)
-                },
-            )),
+                }),
+            ),
         )
 }
 
-/// The right-click menu of a row, placed by its card inside the viewport.
-fn row_menu(ctx: &Ctx<'_>, r: usize, top: f32, vh: f32, cx: &Context<Deck>) -> Div {
-    let node = &ctx.tree.nodes[ctx.layout.rows[r].node];
-    let gates = ctx.open.state.row_gates(ctx.view, r);
+/// Keep the menu inside the whole history panel, not inside the graph scroller. In the stacked
+/// layout the visible graph can be shorter than the menu even at the default divider position.
+pub(super) fn menu(
+    open: &Open,
+    input: &TrailsInput,
+    view: &TreeInput<'_>,
+    viewport: Size<Pixels>,
+    panel: Size<Pixels>,
+    cx: &Context<Deck>,
+) -> Option<Div> {
+    let menu = open.menu.as_ref()?;
+    let tree = input.tree.as_deref()?;
+    let &node_index = tree.index.get(menu.entry.as_str())?;
+    let layout = open.state.layout()?;
+    let r = layout.row_of_node(node_index)?;
+    let branch = &layout.rows[r];
+    let node = &tree.nodes[node_index];
+    let gates = open.state.row_gates(view, r);
     let ask = gates.as_ref().is_some_and(|g| g.ask);
     let off = |why: Option<&str>| why.is_some();
     let item = |id: &'static str, glyph: &'static str, text: &'static str, off: bool| {
@@ -569,7 +679,7 @@ fn row_menu(ctx: &Ctx<'_>, r: usize, top: f32, vh: f32, cx: &Context<Deck>) -> D
         item(
             "menu-fork",
             "\u{e28d}",
-            "Fork here",
+            "Fork new session",
             gates.as_ref().is_some_and(|g| off(g.fork)),
         )
         .on_click(cx.listener(move |d, _, _, cx| {
@@ -579,7 +689,7 @@ fn row_menu(ctx: &Ctx<'_>, r: usize, top: f32, vh: f32, cx: &Context<Deck>) -> D
         item(
             "menu-go",
             "\u{e049}",
-            "Go here",
+            preview::move_title(branch),
             gates.as_ref().is_some_and(|g| off(g.go)),
         )
         .on_click(cx.listener(move |d, _, _, cx| {
@@ -627,15 +737,17 @@ fn row_menu(ctx: &Ctx<'_>, r: usize, top: f32, vh: f32, cx: &Context<Deck>) -> D
             },
         )),
     );
-    let height = items.len() as f32 * MENU_ITEM_H + 40.;
-    let row_bottom = ctx.offsets[r] + row_height(ctx.layout.rows[r].class) + 2.;
-    let y = row_bottom.min(top + vh - height - 4.).max(top + 4.);
-    column()
+    let height = px(items.len() as f32 * (MENU_ITEM_H + 2.) + 40.);
+    let pointer_x = menu.position.x - (viewport.width - panel.width) / 2.;
+    let pointer_y = menu.position.y - (viewport.height - panel.height) / 2.;
+    let x = pointer_x.min(panel.width - px(MENU_W + 6.)).max(px(6.));
+    let y = pointer_y.min(panel.height - height - px(6.)).max(px(6.));
+    let card = column()
         .absolute()
-        .top(px(y))
-        .left(px(ctx.card_x + 40.))
+        .top(y)
+        .left(x)
         .w(px(MENU_W))
-        .p_1()
+        .p_2()
         .gap_0p5()
         .bg(rgb(PANEL))
         .border_1()
@@ -643,17 +755,39 @@ fn row_menu(ctx: &Ctx<'_>, r: usize, top: f32, vh: f32, cx: &Context<Deck>) -> D
         .rounded_lg()
         .shadow_lg()
         .child(
-            label(clip(
-                &node.text.split_whitespace().collect::<Vec<_>>().join(" "),
-                26,
-            ))
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .truncate(),
+            label(snippet(&node.text, 26))
+                .px_2()
+                .py_1()
+                .bg(rgb(SELECT))
+                .rounded_md()
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .truncate(),
         )
         .children(items)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|d, _, _, cx| {
+                    d.trails_close_menu();
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|d, _, _, cx| {
+                    d.trails_close_menu();
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(card),
+    )
 }

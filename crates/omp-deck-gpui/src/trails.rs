@@ -8,7 +8,7 @@ mod dialogs;
 mod graph;
 mod preview;
 
-use std::{collections::HashSet, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 
 use deck_core::tree::SessionTree;
 use desktop::trails::{
@@ -20,17 +20,26 @@ use gpui::{prelude::*, *};
 use super::{
     Composer, Deck,
     search::{Changed, Search},
+    transcript::{History, Mark},
 };
 use crate::chrome::{
     BLUE, GOLD, INK, LINE, MUTED, PANEL, SELECT, TEAL, button, column, heading, icon, ink as rgb,
     label, row,
 };
 
-/// Widest and narrowest the window gets, like the legacy tree window.
-const MIN_W: f32 = 680.;
-const MAX_W: f32 = 1500.;
-/// Below this width the preview pane gives way to the list.
-const SPLIT_W: f32 = 920.;
+const MAX_W: f32 = 1496.;
+const SIDE_BY_SIDE: f32 = 940.;
+const DIVIDER: f32 = 12.;
+const WIDE_SHARE: f32 = 0.52;
+const STACK_SHARE: f32 = 0.57;
+
+#[derive(Clone, Copy)]
+struct Resize {
+    wide: bool,
+    start: Pixels,
+    share: f32,
+    span: f32,
+}
 
 /// Tree window state of the deck: `Some` after the first frame of an open tree.
 #[derive(Default)]
@@ -40,7 +49,8 @@ pub(super) struct Trails {
 
 /// A right-click menu on a row.
 struct RowMenu {
-    row: usize,
+    entry: String,
+    position: Point<Pixels>,
 }
 
 struct Open {
@@ -56,7 +66,13 @@ struct Open {
     /// The list's scroll position, and the scroll request waiting for it to be measured.
     scroll: ScrollHandle,
     want: Want,
-    reading: ScrollHandle,
+    history: History,
+    preview_focus: FocusHandle,
+    preview_visible: bool,
+    split_bounds: ScrollHandle,
+    wide_share: f32,
+    stack_share: f32,
+    resize: Option<Resize>,
     /// The panel's own focus: the keys the window handles (letters, arrows) apply while it has
     /// the focus, the search box and the editors take their own typing.
     focus: FocusHandle,
@@ -66,8 +82,7 @@ struct Open {
     /// The panel takes the focus back in the next frame.
     refocus: bool,
     menu: Option<RowMenu>,
-    /// The preview's expanded tool / thinking cards of the entry in `shown`.
-    expanded: HashSet<usize>,
+    /// Which entry is supplying the preview's source.
     shown: Option<String>,
 }
 
@@ -92,13 +107,18 @@ impl Open {
             custom: None,
             scroll: ScrollHandle::new(),
             want: Want::None,
-            reading: ScrollHandle::new(),
+            history: History::default(),
+            preview_focus: cx.focus_handle(),
+            preview_visible: true,
+            split_bounds: ScrollHandle::new(),
+            wide_share: WIDE_SHARE,
+            stack_share: STACK_SHARE,
+            resize: None,
             focus: cx.focus_handle(),
             search_focus: None,
             editor_focus: None,
             refocus: true,
             menu: None,
-            expanded: HashSet::new(),
             shown: None,
         }
     }
@@ -118,9 +138,15 @@ impl Open {
 }
 
 impl Deck {
+    pub(super) fn release_trails(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut open) = self.trails.open.take() {
+            open.history.dispose(cx);
+        }
+    }
+
     /// Dismisses the window; the session's tab gets the keyboard back.
     pub(super) fn trails_close(&mut self, cx: &mut Context<Self>) {
-        self.trails.open = None;
+        self.release_trails(cx);
         self.request_focus = true;
         self.desktop.trails_apply(TreeAction::Close);
         cx.notify();
@@ -141,6 +167,10 @@ impl Deck {
                 }
                 other => self.desktop.trails_apply(other),
             }
+        }
+        if !self.desktop.trails_open() {
+            self.release_trails(cx);
+            self.request_focus = true;
         }
         cx.notify();
     }
@@ -216,12 +246,20 @@ impl Deck {
         }
     }
 
-    fn trails_menu(&mut self, r: usize, cx: &mut Context<Self>) {
-        self.trails_select(r, cx);
-        if let Some(open) = self.trails.open.as_mut() {
-            open.menu = Some(RowMenu { row: r });
-            cx.notify();
-        }
+    fn trails_menu(&mut self, r: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(open) = self.trails.open.as_mut() else {
+            return;
+        };
+        let Some(tree) = open.tree.as_deref() else {
+            return;
+        };
+        let Some(row) = open.state.layout().and_then(|layout| layout.rows.get(r)) else {
+            return;
+        };
+        let entry = tree.nodes[row.node].id.clone();
+        open.state.click(tree, r);
+        open.menu = Some(RowMenu { entry, position });
+        cx.notify();
     }
 
     fn trails_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
@@ -241,11 +279,118 @@ impl Deck {
         }
     }
 
-    fn trails_toggle_item(&mut self, i: usize, cx: &mut Context<Self>) {
-        if let Some(open) = self.trails.open.as_mut()
-            && !open.expanded.remove(&i)
+    fn trails_at(&mut self, key: (u64, u64)) -> Option<&mut Open> {
+        self.trails
+            .open
+            .as_mut()
+            .filter(|o| o.preview_visible && (o.epoch, o.history.revision) == key)
+    }
+
+    pub(crate) fn trails_reader(&self, key: (u64, u64)) -> Option<&History> {
+        self.trails
+            .open
+            .as_ref()
+            .filter(|o| o.preview_visible && (o.epoch, o.history.revision) == key)
+            .map(|o| &o.history)
+    }
+
+    pub(crate) fn trails_toggle_item(
+        &mut self,
+        key: (u64, u64),
+        item: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open) = self.trails_at(key)
+            && open.history.toggle(item)
         {
-            open.expanded.insert(i);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn trails_reader_select(
+        &mut self,
+        key: (u64, u64),
+        at: Mark,
+        len: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open) = self.trails_at(key) {
+            open.preview_focus.focus(window, cx);
+            open.history.select(at, len, event);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn trails_reader_extend(
+        &mut self,
+        key: (u64, u64),
+        at: Mark,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open) = self.trails_at(key)
+            && open.history.extend(at)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn trails_reader_plain_click(&self, key: (u64, u64), at: Mark) -> bool {
+        self.trails_reader(key).is_some_and(|r| r.plain_click(at))
+    }
+
+    fn trails_reader_copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.trails.open.as_ref().and_then(|o| o.history.copy()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.desktop
+                .trails_apply(TreeAction::Notice("Copied selection".into()));
+            cx.notify();
+        }
+    }
+
+    fn trails_reader_clear_drag(&mut self) {
+        if let Some(open) = self.trails.open.as_mut() {
+            open.history.selection.dragging = false;
+        }
+    }
+
+    fn trails_reader_drag_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.trails.open.as_mut() else {
+            return;
+        };
+        if open.history.scroll_selection(window.mouse_position().y) {
+            cx.notify();
+        }
+        if open.history.selection.autoscroll {
+            cx.on_next_frame(window, Self::trails_reader_drag_scroll);
+        }
+    }
+
+    fn trails_preview_toggle(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.trails.open.as_mut() {
+            open.preview_visible = !open.preview_visible;
+            open.history.selection.clear();
+            open.resize = None;
+            if !open.preview_visible && open.preview_focus.is_focused(window) {
+                open.refocus = true;
+            }
+            cx.notify();
+        }
+    }
+
+    fn trails_resize(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(open) = self.trails.open.as_mut() else {
+            return;
+        };
+        let Some(drag) = open.resize else { return };
+        let axis = if drag.wide { position.x } else { position.y };
+        let share = drag.share - f32::from(axis - drag.start) / drag.span;
+        if drag.wide {
+            open.wide_share = share.clamp(0.38, 0.65);
+        } else {
+            open.stack_share = share.clamp(0.44, 0.69);
         }
         cx.notify();
     }
@@ -439,11 +584,15 @@ impl Deck {
             }
             return;
         }
-        // The summary question owns the keys while it is open.
+        // Plain Enter stays available for multiline instructions. Ctrl/⌘+Enter commits
+        // directly from the custom field; Tab returns to the choices without changing them.
         if open.state.summary_choice().is_some() {
             let editing = open.typing(window, cx);
             match key {
                 "escape" => self.trails_summary_cancel(cx),
+                "enter" if editing && (m.control || m.platform) && !m.alt && !m.shift => {
+                    self.trails_summary_confirm(cx)
+                }
                 "tab" if editing => {
                     open.refocus = true;
                     cx.notify();
@@ -451,13 +600,22 @@ impl Deck {
                 _ if editing => return,
                 "up" => self.trails_summary_step(-1, window, cx),
                 "down" => self.trails_summary_step(1, window, cx),
-                "enter" if open.state.summary_choice() == Some(SummaryChoice::Custom) => {
-                    self.trails_summary_choose(SummaryChoice::Custom, window, cx)
-                }
                 "enter" => self.trails_summary_confirm(cx),
                 _ => {}
             }
             cx.stop_propagation();
+            return;
+        }
+        if key == "escape"
+            && let Some(drag) = open.resize.take()
+        {
+            if drag.wide {
+                open.wide_share = drag.share;
+            } else {
+                open.stack_share = drag.share;
+            }
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         if open.menu.is_some() {
@@ -473,6 +631,7 @@ impl Deck {
         };
         let typing = open.typing(window, cx);
         let searching = open.searching(window, cx);
+        let reading = open.preview_visible && open.preview_focus.is_focused(window);
         let plain = !m.control && !m.alt && !m.platform && !m.shift;
         let only_shift = !m.control && !m.alt && !m.platform && m.shift;
 
@@ -480,8 +639,8 @@ impl Deck {
             if input.summarizing {
                 // omp re-shows the tree: cancel the summary but stay in the window.
                 self.trails_run(vec![TreeAction::CancelSummary], cx);
-            } else if typing {
-                // Esc in the box leaves it; the next one closes the window.
+            } else if typing || reading {
+                // Esc leaves the editor/reading pane before closing the workspace.
                 open.refocus = true;
                 cx.notify();
             } else {
@@ -516,8 +675,35 @@ impl Deck {
             cx.stop_propagation();
             return;
         }
-        if m.control && !m.alt && !m.shift && !m.platform && key == "f" {
+        if (m.control && !m.alt && !m.shift && !m.platform && key == "f")
+            || (plain && key == "/" && !typing)
+        {
             self.trails_focus_search(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key == "tab" && (plain || only_shift) && open.preview_visible {
+            if reading || only_shift {
+                open.focus.focus(window, cx);
+            } else {
+                open.preview_focus.focus(window, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if reading {
+            let clipboard = (m.control || m.platform) && !m.alt && !m.shift;
+            match key {
+                "a" if clipboard => {
+                    if open.history.select_all() {
+                        cx.notify();
+                    }
+                }
+                "c" if clipboard => self.trails_reader_copy(cx),
+                _ if plain && open.history.scroll_key(key) => cx.notify(),
+                _ => return,
+            }
             cx.stop_propagation();
             return;
         }
@@ -554,12 +740,7 @@ impl Deck {
         if searching {
             return;
         }
-        // Letter commands: only while nothing is being typed.
-        if plain && key == "/" {
-            self.trails_focus_search(window, cx);
-            cx.stop_propagation();
-            return;
-        }
+        // Letter commands: only while the graph has the keyboard.
         if m.control && !m.alt && !m.shift && !m.platform && key == "c" && !typing {
             self.trails_close(cx);
             cx.stop_propagation();
@@ -597,7 +778,7 @@ impl Deck {
             .as_ref()
             .is_some_and(|o| o.epoch != input.epoch)
         {
-            self.trails.open = None;
+            self.release_trails(cx);
         }
         let open = self
             .trails
@@ -606,7 +787,14 @@ impl Deck {
         open.input = Some(input.clone());
         open.tree = input.tree.clone();
         open.state.sync(&input);
-        let job = open.state.preview_job(&input);
+        let job = if open.preview_visible {
+            open.state.preview_job(&input)
+        } else {
+            None
+        };
+        if open.preview_visible {
+            preview::sync(open, &input);
+        }
         let epoch = open.epoch;
 
         // The panel owns the keyboard unless the search box or an editor is being typed in.
@@ -617,38 +805,30 @@ impl Deck {
                 open.search_focus = window.focused(cx);
             }
             open.focus.focus(window, cx);
-        } else if !open.typing(window, cx) && !open.focus.is_focused(window) {
+        } else if !open.typing(window, cx)
+            && !open.focus.is_focused(window)
+            && !open.preview_focus.is_focused(window)
+        {
             open.focus.focus(window, cx);
-        }
-
-        // The entry the preview shows changed: its cards start collapsed, at the top.
-        let selected_id = {
-            let view = input.view();
-            view.tree.and_then(|tree| {
-                open.state.selected_row(tree).and_then(|r| {
-                    open.state
-                        .layout()
-                        .map(|l| tree.nodes[l.rows[r].node].id.clone())
-                })
-            })
-        };
-        if open.shown != selected_id {
-            open.shown = selected_id;
-            open.expanded.clear();
-            open.reading.set_offset(point(px(0.), px(0.)));
         }
 
         let viewport = window.viewport_size();
         let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
-        let width = (vw * 0.78).clamp(MIN_W, MAX_W).min((vw - 48.).max(560.));
-        let height = (vh * 0.84).clamp(440., 1050.).min((vh - 48.).max(360.));
-        let wide = width >= SPLIT_W;
-        open.state.set_page(
-            (((height - 190.) / graph::SLOT_AVG) as usize)
-                .saturating_sub(1)
-                .max(1),
-        );
+        let width = (vw - 28.).min(MAX_W);
+        let height = (vh - 32.).clamp(0., 1070.);
+        let wide = width >= SIDE_BY_SIDE;
+        let measured = f32::from(open.scroll.bounds().size.height);
+        let list_height = if measured > 0. {
+            measured
+        } else {
+            (height - 185.).max(0.)
+        };
+        open.state
+            .set_page(((list_height / graph::SLOT_AVG) as usize).max(1));
         graph::settle(open);
+        if open.want != Want::None && open.state.layout().is_some_and(|l| !l.rows.is_empty()) {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
 
         if let Some(job) = job {
             self.trails_spawn(job, epoch, cx);
@@ -658,24 +838,31 @@ impl Deck {
         };
         let view = input.view();
 
-        let body = row()
+        let body = div()
+            .id("history-workspace")
+            .track_scroll(&open.split_bounds)
+            .relative()
+            .flex()
+            .when(!wide, |b| b.flex_col())
             .flex_1()
             .min_h_0()
-            .gap_0()
             .items_stretch()
             .overflow_hidden()
+            .p_2()
+            .bg(rgb(0x09111d))
             .child(graph::list(open, &input, &view, cx))
-            .when(wide, |b| {
-                b.child(
-                    preview::pane(open, &input, &view, (width * 0.42).clamp(340., 640.), cx)
-                        .border_l_1()
-                        .border_color(rgb(LINE)),
+            .when(open.preview_visible, |b| {
+                b.child(divider(open, wide, cx)).child(
+                    preview::pane(open, &input, &view, window, cx)
+                        .when(wide, |p| p.w(relative(open.wide_share)))
+                        .when(!wide, |p| p.h(relative(open.stack_share))),
                 )
-            });
+            })
+            .when_some(open.resize, |b, drag| b.child(drag_capture(drag, cx)));
         let focus = open.focus.clone();
         let card = column()
             .relative()
-            .w(px(width))
+            .w(px(width.max(0.)))
             .h(px(height))
             .bg(rgb(PANEL))
             .border_1()
@@ -689,7 +876,18 @@ impl Deck {
                 c.child(busy_strip(busy, input.summarizing, cx))
             })
             .child(body)
-            .child(footer())
+            .child(footer(wide))
+            .when_some(
+                graph::menu(
+                    open,
+                    &input,
+                    &view,
+                    viewport,
+                    size(px(width), px(height)),
+                    cx,
+                ),
+                |c, menu| c.child(menu),
+            )
             .when_some(dialogs::overlay(open, cx), |c, dialog| c.child(dialog))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 // A click on nothing in particular puts the keyboard on the panel; the search
@@ -708,12 +906,140 @@ impl Deck {
             .items_center()
             .justify_center()
             .track_focus(&open.focus)
+            .on_mouse_move(cx.listener(|d, e: &MouseMoveEvent, w, cx| {
+                if e.pressed_button != Some(MouseButton::Left) {
+                    d.trails_reader_clear_drag();
+                } else if d.trails.open.as_ref().is_some_and(|o| {
+                    o.history.selection.dragging && !o.history.selection.autoscroll
+                }) {
+                    d.trails_reader_drag_scroll(w, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|d, _, _, _| d.trails_reader_clear_drag()),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|d, _, _, _| d.trails_reader_clear_drag()),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|d, _, _, cx| d.trails_close(cx)),
             )
             .child(card)
     }
+}
+
+fn divider(open: &Open, wide: bool, cx: &Context<Deck>) -> Stateful<Div> {
+    let cursor = if wide {
+        CursorStyle::ResizeLeftRight
+    } else {
+        CursorStyle::ResizeUpDown
+    };
+    let active = open.resize.is_some();
+    let rule = div()
+        .absolute()
+        .bg(rgb(LINE))
+        .when(wide, |d| d.h_full().w(px(1.)))
+        .when(!wide, |d| d.w_full().h(px(1.)));
+    let handle = div()
+        .rounded_full()
+        .bg(rgb(if active { BLUE } else { 0x527fab }))
+        .group_hover("history-divider", |s| s.bg(rgb(BLUE)))
+        .when(wide, |d| d.h(px(32.)).w(px(4.)))
+        .when(!wide, |d| d.w(px(32.)).h(px(4.)));
+    div()
+        .id("history-divider")
+        .group("history-divider")
+        .relative()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .when(wide, |d| d.w(px(DIVIDER)))
+        .when(!wide, |d| d.h(px(DIVIDER)))
+        .cursor(cursor)
+        .tooltip(crate::inventory::tip(
+            "Drag to resize the graph and preview. Double-click to reset.",
+        ))
+        .child(rule)
+        .child(handle)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |d, e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let Some(open) = d.trails.open.as_mut() else {
+                    return;
+                };
+                let share = if wide {
+                    &mut open.wide_share
+                } else {
+                    &mut open.stack_share
+                };
+                if e.click_count >= 2 {
+                    *share = if wide { WIDE_SHARE } else { STACK_SHARE };
+                    open.resize = None;
+                } else {
+                    let bounds = open.split_bounds.bounds();
+                    let span = if wide {
+                        bounds.size.width
+                    } else {
+                        bounds.size.height
+                    };
+                    open.resize = Some(Resize {
+                        wide,
+                        start: if wide { e.position.x } else { e.position.y },
+                        share: *share,
+                        span: f32::from(span).max(1.),
+                    });
+                    open.history.selection.dragging = false;
+                }
+                cx.notify();
+            }),
+        )
+}
+
+fn drag_capture(drag: Resize, cx: &Context<Deck>) -> impl IntoElement {
+    let view = cx.weak_entity();
+    canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            window.set_window_cursor_style(if drag.wide {
+                CursorStyle::ResizeLeftRight
+            } else {
+                CursorStyle::ResizeUpDown
+            });
+            let moved = view.clone();
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    let _ = moved.update(cx, |d, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            d.trails_resize(e.position, cx);
+                            cx.stop_propagation();
+                        } else if let Some(open) = d.trails.open.as_mut() {
+                            open.resize = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            let released = view.clone();
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                    let _ = released.update(cx, |d, cx| {
+                        d.trails_resize(e.position, cx);
+                        if let Some(open) = d.trails.open.as_mut() {
+                            open.resize = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// Title, stats and the live badge.
@@ -727,7 +1053,7 @@ fn header(open: &Open, input: &TrailsInput, cx: &Context<Deck>) -> Div {
         .border_b_1()
         .border_color(rgb(LINE))
         .child(icon("\u{e408}").text_color(rgb(BLUE)))
-        .child(heading("Session tree"))
+        .child(heading("Session history").flex_shrink_0())
         .child(
             label(input.head.title.clone())
                 .flex_1()
@@ -740,12 +1066,13 @@ fn header(open: &Open, input: &TrailsInput, cx: &Context<Deck>) -> Div {
                 .child(badge(format!("{} branches", fmt_count(s.tips)), BLUE))
         })
         .when(input.live_leaf.is_some(), |h| {
-            h.child(badge("● live".to_owned(), TEAL))
+            h.child(badge("● Live".to_owned(), TEAL))
         })
         .child(
             button("trails-close")
-                .px_1()
+                .flex_shrink_0()
                 .child(icon("\u{e1b2}").text_size(px(15.)))
+                .child("Close")
                 .on_click(cx.listener(|d, _, _, cx| d.trails_close(cx))),
         )
 }
@@ -806,14 +1133,24 @@ fn toolbar(open: &Open, cx: &Context<Deck>) -> Div {
                             .flex_shrink_0()
                             .text_color(rgb(TEAL))
                             .child(icon("\u{e0ac}").text_size(px(13.)))
-                            .child("Current")
+                            .child("Find current")
                             .on_click(cx.listener(|d, _, _, cx| d.trails_to_leaf(cx))),
                     )
-                }),
+                })
+                .child(
+                    button("trails-preview-toggle")
+                        .flex_shrink_0()
+                        .child(if open.preview_visible {
+                            "Hide preview"
+                        } else {
+                            "Show preview"
+                        })
+                        .on_click(cx.listener(|d, _, w, cx| d.trails_preview_toggle(w, cx))),
+                ),
         )
         .child(
             row()
-                .child(div().flex_1().min_w(px(200.)).child(open.search.clone()))
+                .child(div().flex_1().min_w(px(140.)).child(open.search.clone()))
                 .child(match (counts, query) {
                     (Some((m, n)), _) => {
                         label(format!("{} of {} match", fmt_count(m), fmt_count(n)))
@@ -847,7 +1184,7 @@ fn busy_strip(text: &'static str, summarizing: bool, cx: &Context<Deck>) -> Div 
                 button("trails-cancel-summary")
                     .text_color(rgb(GOLD))
                     .border_color(rgb(GOLD))
-                    .child("Cancel")
+                    .child("Cancel summary")
                     .on_click(
                         cx.listener(|d, _, _, cx| {
                             d.trails_run(vec![TreeAction::CancelSummary], cx)
@@ -858,7 +1195,7 @@ fn busy_strip(text: &'static str, summarizing: bool, cx: &Context<Deck>) -> Div 
 }
 
 /// The keyboard map, as omp's tree has it.
-fn footer() -> Div {
+fn footer(wide: bool) -> Div {
     let hint = |keys: &'static str, what: &'static str| {
         row()
             .gap_1()
@@ -886,12 +1223,15 @@ fn footer() -> Div {
         .child(hint("↑↓", "move"))
         .child(hint("Alt+↑↓", "messages"))
         .child(hint("[ ]", "branches"))
-        .child(hint("Enter", "go here"))
-        .child(hint("Shift+Enter", "summarize & go"))
+        .child(hint("Enter", "move session"))
+        .child(hint("Shift+Enter", "summarize & move"))
         .child(hint("F", "fork"))
         .child(hint("L", "label"))
         .child(hint("/", "search"))
-        .child(hint("Alt+C D T U L A", "filter"))
-        .child(hint("Ctrl+O", "cycle"))
+        .child(hint("Tab", "preview"))
+        .when(wide, |f| {
+            f.child(hint("Alt+C D T U L A", "filter"))
+                .child(hint("Ctrl+O", "cycle filters"))
+        })
         .child(hint("Esc", "close"))
 }

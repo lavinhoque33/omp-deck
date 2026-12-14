@@ -1174,7 +1174,7 @@ impl Deck {
             return;
         }
         if self.desktop.changes().is_some() {
-            self.review_key(k, cx);
+            self.review_key(k, window, cx);
             return;
         }
         if self.desktop.detail_open() {

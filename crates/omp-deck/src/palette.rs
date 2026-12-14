@@ -303,6 +303,13 @@ impl PaletteState {
         }
     }
 
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn recent_item(&self, item: &Item) -> bool {
+        item.disabled.is_none()
+            && self.query.trim().is_empty()
+            && recent_pos(item, &self.recent).is_some()
+    }
+
     pub(crate) fn refresh(&mut self) {
         if self.ranked_for.as_deref() != Some(self.query.as_str()) {
             self.ranked = rank(&self.items, &self.query, &self.recent);

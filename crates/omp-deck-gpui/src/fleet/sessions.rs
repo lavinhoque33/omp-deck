@@ -3,7 +3,7 @@ use deck_core::{
     agents::AgentStatus,
     ctl::{LiveStatus, TodoStatus},
 };
-use desktop::fleet::{DashState, Gate, Scope};
+use desktop::fleet::{DashState, Gate, PopupTab, Scope};
 
 fn fill_color(frac: f32) -> u32 {
     if frac >= 0.9 {
@@ -17,15 +17,15 @@ fn fill_color(frac: f32) -> u32 {
 
 fn agent_state(live: Option<LiveStatus>, status: AgentStatus) -> (&'static str, u32) {
     match live {
-        Some(LiveStatus::Running) => ("running", BLUE),
-        Some(LiveStatus::Idle) => ("idle", MUTED),
-        Some(LiveStatus::Parked) => ("parked", MUTED),
-        Some(LiveStatus::Aborted) => ("aborted", DANGER),
+        Some(LiveStatus::Running) => ("Running", BLUE),
+        Some(LiveStatus::Idle) => ("Idle", MUTED),
+        Some(LiveStatus::Parked) => ("Parked", GOLD),
+        Some(LiveStatus::Aborted) => ("Aborted", DANGER),
         None => (
             fleet::status_label(status),
             match status {
                 AgentStatus::Running => BLUE,
-                AgentStatus::Done => MUTED,
+                AgentStatus::Done => TEAL,
                 AgentStatus::Failed => DANGER,
                 AgentStatus::Aborted | AgentStatus::Interrupted => GOLD,
             },
@@ -104,6 +104,115 @@ fn progress_line(p: &deck_core::ctl::Progress) -> Option<Div> {
 }
 
 impl Deck {
+    pub(crate) fn reader_actions(
+        &self,
+        key: &CardKey,
+        session: &std::path::Path,
+        agent: &deck_core::agents::AgentSummary,
+        inspector: bool,
+        cx: &Context<Deck>,
+    ) -> Div {
+        let mut actions = row().flex_wrap().min_w_0().gap_1();
+        let inspector_uid = match key {
+            CardKey::Tab(uid) if inspector => Some(*uid),
+            _ => None,
+        };
+        let session = std::sync::Arc::<std::path::Path>::from(session);
+        if let Some(uid) = inspector_uid {
+            let chat = act("inspect-chat", g::OPEN, "Open in chat", false)
+                .bg(rgb(SELECT))
+                .border_color(rgb(BLUE));
+            actions = actions.child(
+                if let Some(why) = self.desktop.agent_chat_blocked(key, agent.advisor) {
+                    off(chat, why)
+                } else {
+                    let agent = agent.clone();
+                    let session = session.clone();
+                    chat.on_click(cx.listener(move |d, _, _, cx| {
+                        d.desktop.inspect_agent(uid, &session, &agent.id, None);
+                        cx.notify();
+                    }))
+                },
+            );
+        }
+        for (tab, name, glyph) in [
+            (PopupTab::Transcript, "Read transcript", g::LIST),
+            (PopupTab::Output, "Output", g::EYE),
+            (PopupTab::Task, "Task", g::TARGET),
+        ] {
+            let button = act(name, glyph, name, false);
+            if tab == PopupTab::Output && agent.output_path.is_none() {
+                actions = actions.child(off(button, "No output file yet"));
+                continue;
+            }
+            if tab == PopupTab::Task && agent.task.is_empty() {
+                continue;
+            }
+            let agent = agent.clone();
+            let session = session.clone();
+            actions = actions.child(button.on_click(cx.listener(move |d, _, _, cx| {
+                if let Some(uid) = inspector_uid {
+                    d.desktop.inspect_agent(uid, &session, &agent.id, Some(tab));
+                } else {
+                    d.desktop.dashboard_action(A::Agent {
+                        session: session.to_path_buf(),
+                        id: agent.id.clone(),
+                    });
+                    d.desktop.detail_tab(tab);
+                }
+                cx.notify();
+            })));
+        }
+        actions
+    }
+
+    // Dashboard snapshots intentionally carry only an excerpt. Resolve the
+    // active branch on demand instead of loading every session when opening it.
+    fn toggle_reply(&mut self, key: CardKey, cx: &mut Context<Self>) {
+        if self.fleet.replies.remove(&key).is_none() {
+            let Some(card) = self
+                .desktop
+                .dashboard()
+                .and_then(|dash| dash.cards.iter().find(|c| c.key == key))
+            else {
+                return;
+            };
+            let Some(excerpt) = card.metrics.as_ref().and_then(|m| m.last_reply.clone()) else {
+                return;
+            };
+            let pending = card.session.clone().map(|path| {
+                let key = key.clone();
+                cx.spawn(async move |this, cx| {
+                    let full = cx
+                        .background_executor()
+                        .spawn(async move {
+                            deck_core::agents::TranscriptReader::recent_reply(&path)
+                                .map(|(text, _)| SharedString::from(text))
+                        })
+                        .await;
+                    let _ = this.update(cx, |deck, cx| {
+                        if let Some(reply) = deck.fleet.replies.get_mut(&key) {
+                            reply.full = full;
+                            if let Some(task) = reply.pending.take() {
+                                task.detach();
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+            });
+            self.fleet.replies.insert(
+                key,
+                ExpandedReply {
+                    excerpt,
+                    pending,
+                    full: None,
+                },
+            );
+        }
+        cx.notify();
+    }
+
     /// The opener leads the dashboard; other sessions start as compact summaries.
     pub(super) fn session_card(
         &self,
@@ -236,7 +345,39 @@ impl Deck {
                             }),
                     )
                     .when_some(m.last_reply.as_deref(), |b, r| {
-                        b.child(quote(r, LINE, if featured { 8 } else { 4 }))
+                        let key = c.key.clone();
+                        let expanded = self.fleet.replies.get(&key);
+                        let section = b.child(
+                            disclosure("last-reply", expanded.is_some())
+                                .child(label("Latest response"))
+                                .when(expanded.is_some_and(|e| e.pending.is_some()), |r| {
+                                    r.child(busy_ring())
+                                })
+                                .on_navigate(
+                                    cx.listener(move |d, _, _, cx| d.toggle_reply(key.clone(), cx)),
+                                ),
+                        );
+                        match expanded {
+                            Some(e) if e.excerpt == r && e.full.is_some() => section.child(
+                                column()
+                                    .id("reply-body")
+                                    .max_h(px(256.))
+                                    .overflow_y_scroll()
+                                    .child(quote(e.full.as_deref().unwrap_or(r), TEAL, 0)),
+                            ),
+                            Some(e) => {
+                                section
+                                    .child(quote(r, LINE, 0))
+                                    .when(e.pending.is_none(), |c| {
+                                        c.child(label(if e.excerpt == r {
+                                            "Preview only · Open the session for more"
+                                        } else {
+                                            "Reply changed · Reopen to refresh"
+                                        }))
+                                    })
+                            }
+                            None => section.child(quote(r, LINE, 2)),
+                        }
                     });
             }
             if let Some(f) = &c.files {
@@ -699,15 +840,52 @@ impl Deck {
                     .tooltip(tip("Model role")),
             );
         }
-        if !v.short_model.is_empty() {
-            ids = ids.child(badge(g::CPU, v.short_model.clone(), MUTED));
-        }
-        if !v.thinking.is_empty() {
-            ids = ids.child(badge(g::BRAIN, v.thinking.clone(), MUTED));
-        }
+        ids = ids
+            .child(badge(
+                g::CPU,
+                if v.short_model.is_empty() {
+                    "Unknown model".to_owned()
+                } else {
+                    v.short_model.clone()
+                },
+                BLUE,
+            ))
+            .child(badge(
+                g::BRAIN,
+                a.thinking.clone().unwrap_or_else(|| {
+                    if v.thinking.is_empty() {
+                        "Default effort".to_owned()
+                    } else {
+                        v.thinking.clone()
+                    }
+                }),
+                MUTED,
+            ));
         let mut body = column().child(title).child(ids);
-        if !v.gist.is_empty() {
-            body = body.child(label(v.gist.clone()).line_clamp(2));
+        if !a.task.is_empty() {
+            let expanded = self.fleet.tasks.contains(&a.path);
+            let source = a.clone();
+            body = body
+                .child(
+                    disclosure("assignment", expanded)
+                        .child(label("Assignment"))
+                        .on_navigate(cx.listener(move |d, _, _, cx| {
+                            if !d.fleet.tasks.remove(&source.path) {
+                                d.fleet.tasks.insert(source.path.clone());
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(if expanded {
+                    column()
+                        .id("full-assignment")
+                        .max_h(px(218.))
+                        .overflow_y_scroll()
+                        .child(quote(&a.task, BLUE, 0))
+                        .into_any()
+                } else {
+                    label(v.gist.clone()).line_clamp(2).into_any()
+                });
         }
         if a.status == AgentStatus::Failed
             && let Some(e) = &a.error
@@ -718,8 +896,15 @@ impl Deck {
         {
             body = body.child(fact(g::ACTIVITY, cur.clone(), BLUE));
         }
-        let mut tools = row().flex_wrap().gap_1();
-        let view_btn = act(("view", j), g::OPEN, "View", false);
+        let mut tools = row()
+            .flex_wrap()
+            .gap_1()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .pt_2();
+        let view_btn = act(("view", j), g::OPEN, "Open in chat", false)
+            .bg(rgb(SELECT))
+            .border_color(rgb(BLUE));
         tools = tools.child(match self.desktop.agent_chat_blocked(&c.key, a.advisor) {
             Some(why) => off(view_btn, why),
             None => {
@@ -736,6 +921,7 @@ impl Deck {
                     }))
             }
         });
+        tools = tools.child(self.reader_actions(&c.key, &path, a, false, cx));
         if c.active
             && let Some(err) = ctl.error(&a.id)
         {
@@ -827,10 +1013,9 @@ impl Deck {
                 off(delete, gate.why())
             });
         }
-        body = body.child(
-            row()
-                .flex_wrap()
-                .child(
+        body = body
+            .child(
+                row().flex_wrap().child(
                     row()
                         .flex_1()
                         .min_w_0()
@@ -858,9 +1043,9 @@ impl Deck {
                                     .tooltip(tip("Spawned by this agent")),
                             )
                         }),
-                )
-                .child(tools),
-        );
+                ),
+            )
+            .child(tools);
         if let Some((key, id, edit)) = &self.fleet.message
             && key == &c.key
             && id == &a.id
@@ -903,10 +1088,11 @@ impl Deck {
                     ),
             );
         }
-        column()
-            .id(("agent", j))
-            .pl(px(tree_indent))
-            .child(shell("agent-card", body, false))
+        column().id(("agent", j)).pl(px(tree_indent)).child(
+            shell("agent-card", body, false)
+                .border_l_2()
+                .border_color(blend(LINE, scolor, 0.48)),
+        )
     }
 }
 

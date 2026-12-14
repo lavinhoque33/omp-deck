@@ -347,7 +347,7 @@ impl PillView<'_> {
     }
 }
 
-fn is_package(kind: &InstallKind) -> bool {
+pub fn is_package(kind: &InstallKind) -> bool {
     matches!(kind, InstallKind::Deb | InstallKind::Rpm)
 }
 
@@ -515,7 +515,7 @@ fn page_item(ui: &mut Ui, v: &PillView<'_>, action: &mut Option<UpdateAction>) {
     }
 }
 
-fn mib(bytes: u64) -> String {
+pub fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
@@ -664,7 +664,7 @@ pub(crate) fn checked_text(checked_unix_ms: Option<u64>, now_ms: u64) -> String 
 }
 
 /// The relay update's state line: headline and, for a failure, the message. `None` while idle.
-fn relay_state_text(u: &RelayUpdateStatus) -> Option<(String, Option<&str>)> {
+pub fn relay_state_text(u: &RelayUpdateStatus) -> Option<(String, Option<&str>)> {
     let text = match u.state {
         RelayUpdateState::Idle => return None,
         RelayUpdateState::Requested => "Requested, waiting for the relay host".to_owned(),

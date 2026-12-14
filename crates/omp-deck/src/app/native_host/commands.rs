@@ -3,7 +3,7 @@
 //! palette's own ([`crate::palette`], `app/palette.rs`); the inbox rows are the gateway's, with the
 //! title bar's actions. Nothing here decides anything new: the host draws and forwards.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use deck_service::controller::SessionTarget;
@@ -97,6 +97,25 @@ impl NativePalette {
         }
     }
 
+    fn item(&self, pos: usize) -> Option<&crate::palette::Item> {
+        let rank = self.state.ranked.get(pos).filter(|_| pos < self.len())?;
+        self.state.items.get(rank.index)
+    }
+
+    pub fn group(&self, pos: usize) -> Option<&str> {
+        let item = self.item(pos)?;
+        Some(match &item.target {
+            Target::Tab(_) => "Open Tabs",
+            Target::Session(_) => "Sessions",
+            Target::Project(_) => "Projects",
+            Target::Command(_) if self.state.recent_item(item) => "Recent",
+            Target::Command(_) => item
+                .label
+                .split_once(':')
+                .map_or("Commands", |(prefix, _)| prefix.trim()),
+        })
+    }
+
     pub fn row(&self, pos: usize) -> Option<PaletteRow> {
         if pos >= self.len() {
             return None;
@@ -113,6 +132,247 @@ impl NativePalette {
             label_hits: ranked.label_hits.clone(),
             detail_hits: ranked.detail_hits.clone(),
         })
+    }
+}
+
+#[derive(Default)]
+pub struct PalettePreview {
+    pub summary: Option<&'static str>,
+    pub context: Option<String>,
+    pub project: Option<String>,
+    pub model: Option<String>,
+    pub branch: Option<String>,
+    pub activity: Option<String>,
+    pub latest_response: Option<String>,
+}
+
+impl PalettePreview {
+    /// For the settled selection only, off the UI thread.
+    pub fn read(cwd: &Path, path: Option<&Path>) -> Self {
+        let mut result = Self {
+            branch: deck_core::worktree::checkout_of(cwd).and_then(|c| c.branch),
+            ..Self::default()
+        };
+        if let Some((text, model)) =
+            path.and_then(deck_core::agents::TranscriptReader::recent_reply)
+        {
+            let preview = deck_core::agents::markup::preview(&text, 480);
+            result.latest_response = Some(if preview.trim().is_empty() {
+                text.chars().take(480).collect()
+            } else {
+                preview
+            });
+            result.model = model;
+        }
+        result
+    }
+}
+
+fn effect(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "session.new_worktree" => "Choose a branch and start a session in an isolated checkout.",
+        "session.move_worktree" => "Move the conversation to a new branch in a separate checkout.",
+        "session.new" => "Open a fresh conversation in this folder.",
+        "session.tree" => "Inspect branches, return to a turn or start a fork.",
+        "session.fork" => "Continue a copy of this conversation in another tab.",
+        "session.restart" => {
+            "Stop the process and resume the saved conversation in a fresh process."
+        }
+        "session.stop" => {
+            "Stop the session process and close its tabs. The conversation stays on disk."
+        }
+        "session.stop_turn" => "Interrupt the current turn without stopping the session.",
+        "session.delete" => {
+            "Review the session and its artifacts before permanently deleting them."
+        }
+        "session.copy_project" => {
+            "Pick a destination for a copy. Keep the original conversation here."
+        }
+        "session.move_project" => "Transfer the saved conversation to another project.",
+        "worktree.finish" => {
+            "Queue the session to integrate its work. Cleanup requires a clean, merged checkout."
+        }
+        "worktree.remove" => "Review the branch and working tree before removing this checkout.",
+        "worktree.cancel" => "Cancel the pending finish for this checkout.",
+        "view.changes" => "Inspect diffs, leave review comments or browse rollback checkpoints.",
+        "view.sessions" => "Manage saved conversations and running processes across projects.",
+        "view.dashboard" => "Inspect agents, activity and orchestration across sessions.",
+        "view.usage" => "Review provider quotas, costs and account preferences.",
+        "view.switcher" => "Jump to an open tab, saved session or project.",
+        "notify.panel" => "Review recent events and open the related sessions.",
+        "needs_you.open" => "Answer pending questions and approvals across sessions.",
+        "mobile.settings" => "Manage the relay, pair a phone or change device permissions.",
+        "model.switch" => "Choose a model and thinking level for this session.",
+        "app.settings" => "Configure this desktop and access the full omp settings catalog.",
+        "tab.reopen" => "Reattach the most recently closed tab.",
+        "tab.close" => "Detach this tab without stopping its persistent session.",
+        "tab.next" | "tab.prev" => "Focus the adjacent tab, wrapping at the end of the strip.",
+        "tab.kill" => "Stop the process behind this tab rather than detaching it.",
+        "project.unfocus" => "Leave folder scope and return to all projects.",
+        "project.focus" => "Limit the workspace to this folder and its descendants.",
+        "project.backup" => "Choose which project data to include in the backup.",
+        "project.restore" | "sync.restore" => "Choose a backup version and review what to restore.",
+        "view.chat" | "view.terminal" => {
+            "Switch the session interface with a guarded process restart."
+        }
+        "view.bookmarks" => "Browse pinned sessions across projects.",
+        "agents.orchestration" => "Inspect dependencies, child sessions and merge risks.",
+        "app.start_update" => "Download and verify the release, then install and restart OmpDeck.",
+        "app.check_update" => "Check for a newer OmpDeck release without installing it.",
+        "relay.update" => "Ask the relay host to install its available update and restart.",
+        "omp.update" | "omp.update_plugins" => {
+            "Run the updater in a terminal. Existing sessions keep their current version."
+        }
+        "omp.canary" | "omp.stable" => "Confirm a change to the omp release channel.",
+        "session.handoff" | "session.handoff_focus" => {
+            "Continue in fresh context with a handoff from this conversation."
+        }
+        "session.compact"
+        | "session.compact_snap"
+        | "session.compact_soft"
+        | "session.compact_focus" => {
+            "Summarize the conversation to free context for the next turn."
+        }
+        "session.shake" | "session.shake_images" | "session.shake_thinking" => {
+            "Reduce context usage by eliding content from the conversation."
+        }
+        "session.copy_last" => "Copy the last assistant response to the clipboard.",
+        "session.copy_resume" => "Copy a terminal command for resuming this session.",
+        "session.export" => "Export the conversation as an HTML document.",
+        "session.bookmark" => "Change this session’s pin across the sidebar, tabs and phone.",
+        "session.open_chat" => "Open the conversation in native chat view.",
+        "mobile.pair" => "Create a private, short-lived invitation for a new device.",
+        "mobile.reconnect" => "Retry the gateway connection to the configured relay.",
+        "settings.ompdeck.updates" => {
+            "Compare installed versions, manage downloads and check relay status."
+        }
+        _ if id.starts_with("settings.") => {
+            "Open this page of settings without changing any values."
+        }
+        _ if id.starts_with("model.pick.") => {
+            "Change the model for this conversation without discarding your draft."
+        }
+        _ if id.starts_with("thinking.") => "Change the reasoning effort for this conversation.",
+        _ if id.starts_with("split.") => {
+            "Arrange existing session tabs without starting new processes."
+        }
+        _ if id.starts_with("appscale.") => {
+            "Adjust the scale of the entire interface, separately from terminal text."
+        }
+        _ if id.starts_with("font.") => {
+            "Adjust terminal text size without changing the interface scale."
+        }
+        _ => return None,
+    })
+}
+
+impl Desktop {
+    pub fn preview_source(
+        &self,
+        list: &NativePalette,
+        pos: usize,
+    ) -> Option<(PathBuf, Option<PathBuf>)> {
+        let app = &self.app;
+        match &list.item(pos)?.target {
+            Target::Tab(uid) => app
+                .tabs
+                .iter()
+                .find(|t| t.uid == *uid)
+                .map(|t| (t.cwd.clone(), t.session_path_owned())),
+            Target::Session(path) => app.find_entry(path).map(|e| (e.cwd, Some(e.path))),
+            Target::Project(path) => Some((path.clone(), None)),
+            Target::Command(_) => None,
+        }
+    }
+
+    pub fn palette_preview(&self, list: &NativePalette, pos: usize) -> Option<PalettePreview> {
+        use deck_service::status::TabStatus;
+        let item = list.item(pos)?;
+        let app = &self.app;
+        let mut p = PalettePreview::default();
+        let tab = match &item.target {
+            Target::Command(id) => {
+                p.summary = effect(id);
+                match id.as_str() {
+                    "tab.reopen" | "project.unfocus" => return Some(p),
+                    "view.changes" | "view.chat" | "view.terminal" => {}
+                    _ if matches!(
+                        id.split('.').next(),
+                        Some("session" | "project" | "tab" | "worktree" | "model" | "thinking")
+                    ) => {}
+                    _ => return Some(p),
+                }
+                let active = match id.as_str() {
+                    "tab.next" | "tab.prev" if !app.tabs.is_empty() => {
+                        let step = if id == "tab.next" { 1 } else { -1 };
+                        app.tabs
+                            .get(crate::tabs::wrap_index(app.active, app.tabs.len(), step))
+                    }
+                    _ => app.tabs.get(app.active),
+                };
+                if active.is_none() {
+                    p.project = app
+                        .scope
+                        .as_deref()
+                        .map(deck_core::sessions::abbreviate_home);
+                }
+                if !id.starts_with("project.")
+                    && !id.starts_with("worktree.")
+                    && !id.starts_with("session.new")
+                {
+                    p.context = active.map(|t| t.label(&app.labels).to_owned());
+                }
+                active
+            }
+            Target::Project(_) => {
+                p.summary = Some("Focus this folder and restore its workspace.");
+                p.project = Some(item.label.clone());
+                return Some(p);
+            }
+            Target::Session(_) => {
+                p.summary = Some(if item.running {
+                    "Reattach the running session."
+                } else {
+                    "Resume this saved conversation in a tab."
+                });
+                p.project = Some(item.detail.clone());
+                p.activity = Some(if item.running { "Running" } else { "Stopped" }.into());
+                return Some(p);
+            }
+            Target::Tab(uid) => {
+                p.summary = Some("Focus this tab in its workspace.");
+                app.tabs.iter().find(|t| t.uid == *uid)
+            }
+        };
+        if let Some(t) = tab {
+            p.project = Some(deck_core::sessions::abbreviate_home(&t.cwd));
+            p.model = t.current_model().map(|model| {
+                match t.info().and_then(|i| i.current_thinking.as_deref()) {
+                    Some(level) if !level.is_empty() => format!("{model} · {level}"),
+                    _ => model,
+                }
+            });
+            p.activity = Some(
+                match t.status(Some(t.uid) == self.active()) {
+                    TabStatus::Attention => "Needs you",
+                    TabStatus::Bell => "Unread",
+                    TabStatus::Busy => "Working",
+                    TabStatus::Idle => "Idle",
+                    TabStatus::Exited { .. } => "Exited",
+                }
+                .to_owned(),
+            );
+            if Some(t.uid) == self.active()
+                && let Some(s) = app.status_snapshot()
+            {
+                p.branch = s
+                    .git
+                    .as_ref()
+                    .filter(|_| s.cwd == t.cwd && s.git_follow.is_none())
+                    .map(|g| g.branch.clone());
+            }
+        }
+        Some(p)
     }
 }
 

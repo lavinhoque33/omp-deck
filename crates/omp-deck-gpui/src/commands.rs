@@ -10,17 +10,14 @@ use super::{
     Deck, NativeAction,
     search::{Changed, Search},
 };
-use desktop::{NativePalette, PaletteRun};
+use desktop::PaletteRun;
 use gpui::{prelude::*, *};
+use palette::Palette;
 
 /// What an open overlay shows.
 enum View {
     /// The palette or the switcher: the desktop's ranked rows under a search box.
-    Palette {
-        list: NativePalette,
-        search: Entity<Search>,
-        scroll: UniformListScrollHandle,
-    },
+    Palette(Box<Palette>),
     Inbox(std::collections::HashSet<desktop::InboxGroup>),
 }
 
@@ -38,8 +35,8 @@ impl Deck {
             self.close_commands(cx);
             return;
         }
-        let (view, focus) = match action {
-            NativeAction::Notifications => (View::Inbox(Default::default()), None),
+        let view = match action {
+            NativeAction::Notifications => View::Inbox(Default::default()),
             _ => {
                 // None while a modal holds the keyboard: the shortcut does nothing then either.
                 let Some(list) = self.desktop.command_palette(action) else {
@@ -47,26 +44,22 @@ impl Deck {
                 };
                 let search = cx.new(|cx| Search::new(list.placeholder(), cx));
                 cx.subscribe(&search, |d, search, _: &Changed, cx| {
-                    let query = search.read(cx).value().to_owned();
-                    if let Some(Commands {
-                        view: View::Palette { list, scroll, .. },
+                    let Some(Commands {
+                        view: View::Palette(palette),
                         ..
                     }) = &mut d.commands
-                    {
-                        list.set_query(&query);
-                        scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    else {
+                        return;
+                    };
+                    if search.entity_id() != palette.search.entity_id() {
+                        return;
                     }
+                    palette.set_query(search.read(cx).value());
+                    d.refresh_palette_preview(cx);
                     cx.notify();
                 })
                 .detach();
-                (
-                    View::Palette {
-                        list,
-                        search: search.clone(),
-                        scroll: UniformListScrollHandle::new(),
-                    },
-                    Some(search),
-                )
+                View::Palette(Box::new(Palette::new(list, search)))
             }
         };
         self.tools = false;
@@ -74,15 +67,27 @@ impl Deck {
         // The composer must not take the focus back from the search box in the next frame.
         self.request_focus = false;
         self.commands = Some(Commands { action, view });
+        self.refresh_palette_preview(cx);
         if let Some(window) = cx.active_window() {
-            // Opening the inbox from the palette unmounts its focused search box.
-            let workspace = self.workspace_focus.clone();
+            let deck = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = window.update(cx, |_, window, cx| {
-                    if let Some(search) = focus {
-                        search.update(cx, |s, cx| s.focus(window, cx));
-                    } else {
-                        workspace.focus(window, cx);
+                    // The overlay may have closed or switched before a frame was painted.
+                    let Some(deck) = deck.upgrade() else { return };
+                    let deck = deck.read(cx);
+                    let Some(open) = deck.commands.as_ref().filter(|c| c.action == action) else {
+                        return;
+                    };
+                    match &open.view {
+                        View::Palette(palette) => {
+                            let search = palette.search.clone();
+                            search.update(cx, |s, cx| s.focus(window, cx));
+                        }
+                        View::Inbox(_) => {
+                            // Replacing the palette unmounts its focused input.
+                            let workspace = deck.workspace_focus.clone();
+                            workspace.focus(window, cx);
+                        }
                     }
                 });
             });
@@ -109,7 +114,7 @@ impl Deck {
         };
         let k = &event.keystroke;
         let m = k.modifiers;
-        if m.control && m.shift && !m.alt && !m.platform {
+        if !event.prefer_character_input && m.control && m.shift && !m.alt && !m.platform {
             let action = match k.key.as_str() {
                 "k" => Some(NativeAction::Palette),
                 "e" => Some(NativeAction::Switcher),
@@ -126,16 +131,13 @@ impl Deck {
             cx.stop_propagation();
             return;
         }
-        let View::Palette {
-            list,
-            search,
-            scroll,
-        } = &mut open.view
-        else {
+        let View::Palette(palette) = &mut open.view else {
             return;
         };
-        if m.control || m.alt || m.platform || m.shift {
-            search.update(cx, |s, cx| s.focus(window, cx));
+        if !palette.search.read(cx).focused(window) {
+            palette.search.update(cx, |s, cx| s.focus(window, cx));
+        }
+        if m.control || m.alt || m.platform || m.shift || event.prefer_character_input {
             return;
         }
         let step = match k.key.as_str() {
@@ -144,34 +146,35 @@ impl Deck {
             "pagedown" => 8,
             "pageup" => -8,
             "enter" => {
-                let pos = list.selected();
+                let pos = palette.list.selected();
                 self.run_row(pos, cx);
                 cx.stop_propagation();
                 return;
             }
-            _ => {
-                // The first key after the focus went elsewhere: refocus so the next one types.
-                search.update(cx, |s, cx| s.focus(window, cx));
+            "f1" => {
+                self.toggle_palette_preview(cx);
+                cx.stop_propagation();
                 return;
             }
+            _ => return,
         };
-        list.step(step);
-        scroll.scroll_to_item(list.selected(), ScrollStrategy::Nearest);
+        if palette.step(step) {
+            self.refresh_palette_preview(cx);
+        }
         cx.stop_propagation();
         cx.notify();
     }
 
     /// The overlay: a dimmed backdrop that closes it, and the palette or the inbox on it.
-    pub(super) fn commands_panel(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn commands_panel(&self, viewport: Size<Pixels>, cx: &Context<Self>) -> Div {
         let Some(open) = &self.commands else {
             return div();
         };
         let (content, inbox) = match &open.view {
-            View::Palette {
-                list,
-                search,
-                scroll,
-            } => (self.palette_panel(list, search, scroll, cx), false),
+            View::Palette(palette) => (
+                self.palette_panel(open.action, palette, viewport, cx),
+                false,
+            ),
             View::Inbox(folded) => (self.inbox_panel(folded, cx), true),
         };
         let backdrop = div()
@@ -181,16 +184,23 @@ impl Deck {
             .flex()
             .items_start()
             .p_4()
-            .bg(rgba(0x030813bb))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|d, _, _, cx| d.close_commands(cx)),
             );
         let content = content.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if inbox {
-            backdrop.justify_end().pt(px(52.)).child(content)
+            backdrop
+                .bg(rgba(0x030813bb))
+                .justify_end()
+                .pt(px(52.))
+                .child(content)
         } else {
-            backdrop.justify_center().pt(px(56.)).child(content)
+            backdrop
+                .bg(super::chrome::ink(0x09111d).alpha(0.76))
+                .justify_center()
+                .pt(px(44.))
+                .child(content)
         }
     }
 
@@ -198,13 +208,13 @@ impl Deck {
     /// disabled row does nothing and stays).
     fn run_row(&mut self, pos: usize, cx: &mut Context<Self>) {
         let Some(Commands {
-            view: View::Palette { list, .. },
+            view: View::Palette(palette),
             ..
         }) = &self.commands
         else {
             return;
         };
-        let Some(run) = self.desktop.run_palette(list, pos) else {
+        let Some(run) = self.desktop.run_palette(&palette.list, pos) else {
             return;
         };
         self.commands = None;

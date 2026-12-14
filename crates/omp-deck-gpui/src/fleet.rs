@@ -81,11 +81,19 @@ pub(super) struct Fleet {
     searches: [Option<Entity<Search>>; 2],
     folds: HashMap<Fold, bool>,
     session_folds: HashMap<CardKey, bool>,
+    replies: HashMap<CardKey, ExpandedReply>,
+    tasks: HashSet<PathBuf>,
     agent_folds: HashMap<CardKey, bool>,
     collapsed: HashMap<CardKey, HashSet<String>>,
     message: Option<(CardKey, String, Entity<Composer>)>,
     sessions_scroll: ScrollHandle,
     activity: activity::Reader,
+}
+
+struct ExpandedReply {
+    excerpt: String,
+    full: Option<SharedString>,
+    pending: Option<Task<()>>,
 }
 
 /// Capture the opener once, independently of when its card or agent snapshot arrives.
@@ -267,7 +275,7 @@ fn quote(text: &str, color: u32, lines: usize) -> Div {
         .text_size(px(12.))
         .line_height(px(17.))
         .text_color(rgb(INK))
-        .line_clamp(lines)
+        .when(lines > 0, |d| d.line_clamp(lines))
         .child(StyledText::new(text).with_highlights(spans))
 }
 

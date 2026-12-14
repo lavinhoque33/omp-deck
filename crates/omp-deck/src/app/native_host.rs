@@ -13,7 +13,7 @@ pub mod inventory;
 pub mod trails;
 pub mod usage;
 pub use commands::{
-    InboxGroup, InboxId, InboxRow, InboxTone, NativePalette, PaletteRow, PaletteRun,
+    InboxGroup, InboxId, InboxRow, InboxTone, NativePalette, PalettePreview, PaletteRow, PaletteRun,
 };
 mod preferences;
 pub use preferences::{NotifyToggle, PreferenceChange, PreferencePage, PreferenceStatus};

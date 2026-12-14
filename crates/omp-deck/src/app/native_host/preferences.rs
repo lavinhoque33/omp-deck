@@ -143,6 +143,19 @@ impl Desktop {
     pub fn update_detail(&self) -> crate::UpdateCard<'_> {
         self.app.app_update.card(self.app.cfg.check_app_updates, 0)
     }
+    pub fn relay_checked(&self) -> Option<String> {
+        let relay = self.update_detail().relay?;
+        Some(app_update::checked_text(
+            relay.checked_unix_ms,
+            crate::app::mobile::now_ms(),
+        ))
+    }
+    pub fn available_omp(&self) -> Option<&str> {
+        self.app.update.available().map(|(_, latest)| latest)
+    }
+    pub fn relay_update_blocked(&self) -> Option<&'static str> {
+        self.app.relay_update_blocked()
+    }
     pub fn refresh_relay(&mut self) {
         self.app
             .apply_app_update_setting(crate::app_update::SettingsAction::CheckRelay);

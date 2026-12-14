@@ -119,18 +119,22 @@ fn summary(open: &Open, choice: SummaryChoice, cx: &Context<Deck>) -> Div {
     modal(
         "\u{e45f}",
         "Summarize branch?",
-        "↑↓ choose · Enter go · Esc cancel",
+        "↑↓ choose · Enter · Esc",
         460.,
     )
     .child(
         column()
             .p_3()
             .gap_2()
-            .child(label(
-                "Go here leaves the current branch. Should omp carry a summary of it over?",
-            ))
+            .child(
+                div().text_size(rems(0.85)).text_color(rgb(MUTED)).whitespace_normal().child(
+                    "This moves the existing session. Should omp carry a summary of the branch you are leaving?",
+                ),
+            )
             .child(options)
-            .when_some(editor, |c, e| c.child(e)),
+            .when_some(editor, |c, e| {
+                c.child(e).child(label("Ctrl+Enter to move · Tab to return to choices"))
+            }),
     )
     .child(
         row()
@@ -152,7 +156,7 @@ fn summary(open: &Open, choice: SummaryChoice, cx: &Context<Deck>) -> Div {
                     .text_color(rgb(TEAL))
                     .border_color(rgb(TEAL))
                     .child(icon("\u{e049}").text_size(px(13.)))
-                    .child("Go here")
+                    .child("Move session")
                     .on_click(cx.listener(|d, _, _, cx| d.trails_summary_confirm(cx))),
             ),
     )

@@ -109,6 +109,52 @@ impl Desktop {
             self.app.dashboard_action(action);
         }
     }
+    /// Inspector actions are also available without an open dashboard. Never
+    /// redirect a stale card to a different session with the same agent name.
+    pub fn inspect_agent(
+        &mut self,
+        uid: u64,
+        expected: &std::path::Path,
+        id: &str,
+        tab: Option<PopupTab>,
+    ) {
+        let Some(session) = self
+            .app
+            .tabs
+            .get(self.app.active)
+            .filter(|t| t.uid == uid && t.session_path() == Some(expected))
+            .and_then(|t| t.session_path_owned())
+        else {
+            return;
+        };
+        let Some(agent) = self
+            .inspector_agents(&session)
+            .and_then(|view| view.agents().iter().find(|a| a.id == id))
+        else {
+            return;
+        };
+        let action = if tab.is_some() {
+            DashAction::Agent {
+                session,
+                id: id.to_owned(),
+            }
+        } else {
+            if self
+                .agent_chat_blocked(&CardKey::Tab(uid), agent.advisor)
+                .is_some()
+            {
+                return;
+            }
+            DashAction::OpenInChat {
+                session,
+                id: id.to_owned(),
+            }
+        };
+        self.app.dashboard_action(action);
+        if let Some(tab) = tab {
+            self.detail_tab(tab);
+        }
+    }
     pub fn agent_controls(&self) -> crate::agent_ctl::CtlView<'_> {
         crate::agent_ctl::CtlView {
             link: self.app.ctl_link(),

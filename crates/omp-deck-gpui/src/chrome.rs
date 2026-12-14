@@ -322,10 +322,8 @@ impl Deck {
             body = body
                 .child(self.session_actions(true, blocked, cx))
                 .child(identity);
-            if let Some(snapshot) = tab
-                .path
-                .as_deref()
-                .and_then(|p| self.desktop.inspector_agents(p))
+            if let Some(session) = tab.path.as_deref()
+                && let Some(snapshot) = self.desktop.inspector_agents(session)
             {
                 let agents = snapshot.agents();
                 let folded = self.inspector_agents_folded;
@@ -378,6 +376,7 @@ impl Deck {
                     let id = a.id.clone();
                     body = body.child(
                         panel()
+                            .id(("inspector-agent", i))
                             .flex_shrink_0()
                             .bg(rgb(if running { 0x192a3f } else { 0x0b1523 }))
                             .when(running, |card| card.border_color(rgb(TEAL)))
@@ -430,6 +429,15 @@ impl Deck {
                                     "{} tools   ·   {} tokens   ·   ${:.2}",
                                     a.tool_calls, a.tokens, a.cost
                                 )))
+                                .when(!blocked, |card| {
+                                    card.child(self.reader_actions(
+                                        &desktop::fleet::CardKey::Tab(tab.uid),
+                                        session,
+                                        a,
+                                        true,
+                                        cx,
+                                    ))
+                                })
                             }),
                     );
                 }
@@ -523,10 +531,10 @@ impl Render for Deck {
             }
             self.request_focus = false;
         }
-        if let Some(f) = &self.updates
+        if let Some(center) = &self.updates
             && self.desktop.confirmation().is_none()
         {
-            f.focus(window, cx);
+            center.focus.focus(window, cx);
         }
         if std::mem::replace(&mut self.was_modal, modal) && !modal {
             self.request_focus = true;
@@ -735,7 +743,7 @@ impl Render for Deck {
                 d.child(self.trails_panel(window, cx))
             })
             .when(self.commands.is_some(), |d| {
-                d.child(self.commands_panel(cx))
+                d.child(self.commands_panel(window.viewport_size(), cx))
             })
             .when(self.preferences.is_some(), |d| {
                 d.child(self.preferences_panel(cx))

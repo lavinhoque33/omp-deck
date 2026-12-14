@@ -1,8 +1,8 @@
 use super::{
     Entry, Item,
-    document::{Document, Draw},
+    document::{Document, Draw, Target},
     images, rgb,
-    selection::{CopyText, Mark, Selection},
+    selection::{CopyText, Mark, SelectionState},
 };
 use crate::{Deck, chrome::*};
 use deck_core::agents::{AgentStatus, ImageRef};
@@ -60,9 +60,7 @@ pub(crate) struct Detail {
     task: Report,
     assignment: Option<Arc<str>>,
     tab: PopupTab,
-    selection: Option<Selection>,
-    dragging: bool,
-    autoscroll: bool,
+    selection: SelectionState,
 }
 
 impl Detail {
@@ -93,9 +91,7 @@ impl Detail {
             task: Report::new(),
             assignment: None,
             tab: PopupTab::Transcript,
-            selection: None,
-            dragging: false,
-            autoscroll: false,
+            selection: SelectionState::default(),
         }
     }
 
@@ -135,10 +131,12 @@ impl Detail {
                     }
                 }
                 if self.tab == PopupTab::Transcript
-                    && self.selection.is_some_and(|s| s.sorted()[1].row >= common)
+                    && self
+                        .selection
+                        .range
+                        .is_some_and(|s| s.sorted()[1].row >= common)
                 {
-                    self.selection = None;
-                    self.dragging = false;
+                    self.selection.clear();
                 }
                 if self.anchor_row.is_some_and(|row| row >= common) {
                     self.anchor_row = None;
@@ -190,12 +188,8 @@ impl Detail {
         document
     }
 
-    fn selected(&self) -> bool {
-        self.selection.is_some_and(|s| s.0 != s.1)
-    }
-
     fn copy_selection(&self) -> Option<String> {
-        let selection = self.selection?;
+        let selection = self.selection.range?;
         let [first, last] = selection.sorted();
         if first == last {
             return None;
@@ -238,7 +232,7 @@ impl Detail {
     }
 }
 
-fn parsed(entry: &Entry<'_>) -> Document {
+pub(super) fn parsed(entry: &Entry<'_>) -> Document {
     match entry.item {
         Item::ToolCall { .. } => Document::literal(entry.body, "json"),
         Item::ToolResult { .. } => Document::literal(entry.body, ""),
@@ -312,9 +306,8 @@ impl Deck {
         let Some(detail) = &mut self.fleet.detail else {
             return;
         };
-        if let Some(last) = detail.list().item_count().checked_sub(1) {
-            detail.selection = Some(Selection(Mark::edge(0, false), Mark::edge(last, true)));
-            detail.dragging = false;
+        let list = detail.list().clone();
+        if detail.selection.all(&list) {
             cx.notify();
         }
     }
@@ -323,7 +316,7 @@ impl Deck {
         let Some(detail) = &self.fleet.detail else {
             return;
         };
-        if !full && detail.selected() {
+        if !full && detail.selection.selected() {
             if let Some(text) = detail.copy_selection() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
@@ -360,28 +353,16 @@ impl Deck {
         }
         self.workspace_focus.focus(w, cx);
         cx.stop_propagation();
-        detail.list().pause_following_tail();
-        detail.dragging = true;
-        if e.modifiers.shift
-            && let Some(selection) = &mut detail.selection
-        {
-            selection.1 = at;
-        } else if e.click_count >= 2 {
-            detail.selection = Some(Selection(Mark { byte: 0, ..at }, Mark { byte: len, ..at }));
-        } else {
-            detail.selection = Some(Selection(at, at));
-        }
+        let list = detail.list().clone();
+        detail.selection.begin(&list, at, len, e);
         cx.notify();
     }
 
     pub(super) fn detail_extend(&mut self, tab: PopupTab, at: Mark, cx: &mut Context<Self>) {
         if let Some(detail) = &mut self.fleet.detail
             && detail.tab == tab
-            && detail.dragging
-            && let Some(selection) = &mut detail.selection
-            && selection.1 != at
+            && detail.selection.extend(at)
         {
-            selection.1 = at;
             cx.notify();
         }
     }
@@ -390,12 +371,12 @@ impl Deck {
         self.fleet
             .detail
             .as_ref()
-            .is_some_and(|d| d.tab == tab && d.selection.is_some_and(|s| s.0 == at && s.1 == at))
+            .is_some_and(|d| d.tab == tab && d.selection.plain_click(at))
     }
 
     fn detail_end_drag(&mut self) {
         if let Some(detail) = &mut self.fleet.detail {
-            detail.dragging = false;
+            detail.selection.dragging = false;
         }
     }
 
@@ -403,45 +384,11 @@ impl Deck {
         let Some(detail) = &mut self.fleet.detail else {
             return;
         };
-        detail.autoscroll = false;
-        if !detail.dragging {
-            return;
-        }
-        let list = detail.list();
-        let bounds = list.viewport_bounds();
-        if bounds.size.height <= px(0.) || list.item_count() == 0 {
-            return;
-        }
-        let y = window.mouse_position().y;
-        let down = y > bounds.bottom();
-        if !down && y >= bounds.top() {
-            return;
-        }
-        let spill = if down {
-            y - bounds.bottom()
-        } else {
-            bounds.top() - y
-        };
-        let step = (px(12.) + spill * 0.30).min(px(48.));
-        let before = list.scroll_px_offset_for_scrollbar();
-        list.set_offset_from_scrollbar(point(px(0.), before.y + if down { -step } else { step }));
-        let mut row = list.logical_scroll_top().item_ix.min(list.item_count() - 1);
-        if down {
-            while row + 1 < list.item_count()
-                && list
-                    .bounds_for_item(row + 1)
-                    .is_some_and(|b| b.top() < bounds.bottom())
-            {
-                row += 1;
-            }
-        }
-        let scrolled = before != list.scroll_px_offset_for_scrollbar();
-        if let Some(selection) = &mut detail.selection {
-            selection.1 = Mark::edge(row, down);
+        let list = detail.list().clone();
+        if detail.selection.scroll(&list, window.mouse_position().y) {
             cx.notify();
         }
-        if scrolled {
-            detail.autoscroll = true;
+        if detail.selection.autoscroll {
             cx.on_next_frame(window, Self::detail_drag_scroll);
         }
     }
@@ -462,8 +409,7 @@ impl Deck {
         }
         if state.tab != view.tab {
             state.tab = view.tab;
-            state.selection = None;
-            state.dragging = false;
+            state.selection.clear();
         }
         state.sync_items(view.items, view.anchor);
         if let Some((text, truncated, generation)) = view.output {
@@ -474,8 +420,7 @@ impl Deck {
                     .output
                     .show(if generation.is_some() { text } else { "" });
                 state.output_message = None;
-                state.selection = None;
-                state.dragging = false;
+                state.selection.clear();
             }
             if generation.is_none() && state.output_message.as_deref() != Some(text) {
                 state.output_message = Some(text.to_owned().into());
@@ -490,8 +435,7 @@ impl Deck {
             if state.assignment.as_deref() != Some(a.task.as_ref()) {
                 state.task.show(&a.task);
                 state.generation = state.generation.wrapping_add(1);
-                state.selection = None;
-                state.dragging = false;
+                state.selection.clear();
             }
             state.assignment = Some(Arc::clone(&a.task));
         }
@@ -637,7 +581,7 @@ impl Deck {
                 cx.listener(|d, event: &MouseDownEvent, _, cx| {
                     if !event.modifiers.shift
                         && let Some(detail) = &mut d.fleet.detail
-                        && detail.selection.take().is_some()
+                        && detail.selection.clear()
                     {
                         cx.notify();
                     }
@@ -676,7 +620,7 @@ impl Deck {
                             .on_click(cx.listener(|d, _, _, cx| d.detail_select_all(cx))),
                     )
                 })
-                .when(state.selected(), |r| {
+                .when(state.selection.selected(), |r| {
                     r.child(
                         reader_button("copy-agent-selection", "\u{e09e}", "Copy selection")
                             .on_click(cx.listener(|d, _, _, cx| d.detail_copy(false, cx))),
@@ -746,7 +690,7 @@ impl Deck {
                     .fleet
                     .detail
                     .as_ref()
-                    .is_some_and(|s| s.dragging && !s.autoscroll)
+                    .is_some_and(|s| s.selection.dragging && !s.selection.autoscroll)
                 {
                     d.detail_drag_scroll(w, cx);
                 }
@@ -778,8 +722,9 @@ impl Deck {
             };
             let draw = Draw {
                 view: view.clone(),
-                tab,
-                selection: state.selection,
+                target: Target::Agent(tab),
+                syntax_origin: None,
+                selection: state.selection.range,
                 syntax: &state.syntax,
                 generation: if tab == PopupTab::Output {
                     state.output_generation.unwrap_or_default() as u64
@@ -817,8 +762,6 @@ impl Deck {
                     path: state.path.clone(),
                     cache: state.images.clone(),
                     pending,
-                    list: state.list.clone(),
-                    row: index,
                 }
                 .load(view.clone(), window, cx);
             }
@@ -839,21 +782,8 @@ fn render_entry(
 ) -> Div {
     let alert = entry.color == GOLD;
     let foldable = entry.foldable();
-    let images: &[ImageRef] = match entry.item {
-        Item::User { images, .. } | Item::ToolResult { images, .. } => images,
-        _ => &[],
-    };
-    let tone = crate::live::tint(entry.tone);
-    let head = row()
-        .min_w_0()
-        .text_color(tone)
-        .child(icon(entry.glyph).flex_none().text_size(rems(0.92)))
-        .child(
-            heading(entry.title.clone())
-                .min_w_0()
-                .text_size(rems(0.89))
-                .flex_1(),
-        );
+    let images = entry_images(entry.item);
+    let head = entry_heading(entry);
     let mut card = column()
         .gap_2()
         .min_w_0()
@@ -894,36 +824,25 @@ fn render_entry(
         let deck = draw.view.clone();
         let row = at.row;
         card = card.child(
-            button(("detail-expand", row))
-                .w_full()
-                .rounded_none()
-                .border_0()
-                .shadow(Vec::new())
-                .px_3()
-                .py_2()
-                .when(expanded, |b| {
-                    b.bg(rgb(SELECT)).border_b_1().border_color(rgb(LINE))
-                })
-                .child(head.flex_1())
-                .child(icon(if expanded { "\u{e06d}" } else { "\u{e06f}" }))
-                .on_click(move |_, _, cx| {
-                    let _ = deck.update(cx, |d, cx| {
-                        let Some(detail) = &mut d.fleet.detail else {
-                            return;
-                        };
-                        if !detail.expanded.remove(&row) {
-                            detail.expanded.insert(row);
-                        }
-                        if detail
-                            .selection
-                            .is_some_and(|s| s.0.row == row || s.1.row == row)
-                        {
-                            detail.selection = None;
-                        }
-                        detail.list.remeasure_items(row..row + 1);
-                        cx.notify();
-                    });
-                }),
+            fold_header(("detail-expand", row), head, expanded).on_click(move |_, _, cx| {
+                let _ = deck.update(cx, |d, cx| {
+                    let Some(detail) = &mut d.fleet.detail else {
+                        return;
+                    };
+                    if !detail.expanded.remove(&row) {
+                        detail.expanded.insert(row);
+                    }
+                    if detail
+                        .selection
+                        .range
+                        .is_some_and(|s| s.0.row == row || s.1.row == row)
+                    {
+                        detail.selection.clear();
+                    }
+                    detail.list.remeasure_items(row..row + 1);
+                    cx.notify();
+                });
+            }),
         );
     } else {
         card = card.child(head);
@@ -951,4 +870,40 @@ fn render_entry(
         }
     }
     paper(card).py_2()
+}
+
+pub(super) fn entry_images(item: &Item) -> &[ImageRef] {
+    match item {
+        Item::User { images, .. } | Item::ToolResult { images, .. } => images,
+        _ => &[],
+    }
+}
+
+pub(super) fn entry_heading(entry: &Entry<'_>) -> Div {
+    row()
+        .min_w_0()
+        .text_color(crate::live::tint(entry.tone))
+        .child(icon(entry.glyph).flex_none().text_size(rems(0.92)))
+        .child(
+            heading(entry.title.clone())
+                .min_w_0()
+                .text_size(rems(0.89))
+                .flex_1()
+                .truncate(),
+        )
+}
+
+pub(super) fn fold_header(id: impl Into<ElementId>, title: Div, expanded: bool) -> Stateful<Div> {
+    button(id)
+        .w_full()
+        .rounded_none()
+        .border_0()
+        .shadow(Vec::new())
+        .px_3()
+        .py_2()
+        .when(expanded, |b| {
+            b.bg(rgb(SELECT)).border_b_1().border_color(rgb(LINE))
+        })
+        .child(title.flex_1())
+        .child(icon(if expanded { "\u{e06d}" } else { "\u{e06f}" }))
 }

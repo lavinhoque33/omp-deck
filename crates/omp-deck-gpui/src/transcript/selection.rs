@@ -1,8 +1,9 @@
+use gpui::*;
 use std::ops::Range;
 
 /// Coordinates in document order, independent of which rows GPUI has mounted.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct Mark {
+pub(crate) struct Mark {
     pub row: usize,
     pub block: usize,
     pub piece: usize,
@@ -69,12 +70,16 @@ impl CopyText {
     }
 
     pub fn push(&mut self, at: Mark, text: &str, separator: &str) {
+        self.push_separated(at, text, separator, "\n\n");
+    }
+
+    pub fn push_separated(&mut self, at: Mark, text: &str, separator: &str, row_separator: &str) {
         let Some(range) = self.selection.range(at, text) else {
             return;
         };
         if let Some(last) = self.last {
             self.value.push_str(if last.row != at.row {
-                "\n\n"
+                row_separator
             } else {
                 separator
             });
@@ -85,5 +90,94 @@ impl CopyText {
 
     pub fn finish(self) -> Option<String> {
         (!self.value.is_empty()).then_some(self.value)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SelectionState {
+    pub(super) range: Option<Selection>,
+    pub(crate) dragging: bool,
+    pub(crate) autoscroll: bool,
+}
+
+impl SelectionState {
+    pub(crate) fn selected(&self) -> bool {
+        self.range.is_some_and(|s| s.0 != s.1)
+    }
+
+    pub(crate) fn clear(&mut self) -> bool {
+        self.dragging = false;
+        self.range.take().is_some()
+    }
+
+    pub(crate) fn all(&mut self, list: &ListState) -> bool {
+        let Some(last) = list.item_count().checked_sub(1) else {
+            return false;
+        };
+        self.range = Some(Selection(Mark::edge(0, false), Mark::edge(last, true)));
+        self.dragging = false;
+        true
+    }
+
+    pub(super) fn begin(&mut self, list: &ListState, at: Mark, len: usize, e: &MouseDownEvent) {
+        list.pause_following_tail();
+        self.dragging = true;
+        if e.modifiers.shift
+            && let Some(selection) = &mut self.range
+        {
+            selection.1 = at;
+        } else if e.click_count >= 2 {
+            self.range = Some(Selection(Mark { byte: 0, ..at }, Mark { byte: len, ..at }));
+        } else {
+            self.range = Some(Selection(at, at));
+        }
+    }
+
+    pub(super) fn extend(&mut self, at: Mark) -> bool {
+        if self.dragging
+            && let Some(selection) = &mut self.range
+            && selection.1 != at
+        {
+            selection.1 = at;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn plain_click(&self, at: Mark) -> bool {
+        self.range.is_some_and(|s| s.0 == at && s.1 == at)
+    }
+
+    pub(crate) fn scroll(&mut self, list: &ListState, y: Pixels) -> bool {
+        self.autoscroll = false;
+        let bounds = list.viewport_bounds();
+        if !self.dragging || bounds.size.height <= px(0.) || list.item_count() == 0 {
+            return false;
+        }
+        let down = y > bounds.bottom();
+        if !down && y >= bounds.top() {
+            return false;
+        }
+        let spill = if down {
+            y - bounds.bottom()
+        } else {
+            bounds.top() - y
+        };
+        let step = (px(12.) + spill * 0.30).min(px(48.));
+        let before = list.scroll_px_offset_for_scrollbar();
+        list.set_offset_from_scrollbar(point(px(0.), before.y + if down { -step } else { step }));
+        let mut row = list.logical_scroll_top().item_ix.min(list.item_count() - 1);
+        if down {
+            while row + 1 < list.item_count()
+                && list
+                    .bounds_for_item(row + 1)
+                    .is_some_and(|b| b.top() < bounds.bottom())
+            {
+                row += 1;
+            }
+        }
+        self.extend(Mark::edge(row, down));
+        self.autoscroll = before != list.scroll_px_offset_for_scrollbar();
+        true
     }
 }

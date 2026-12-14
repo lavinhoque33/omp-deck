@@ -103,7 +103,7 @@ impl Link {
     pub(super) fn target(self) -> &'static str {
         match self {
             Link::Pairing => "Full settings · General",
-            Link::UpdateDetails => "Full settings · Updates",
+            Link::UpdateDetails => "Software updates",
             Link::Health => "Full settings · Health",
             Link::Backup => "Full settings · Backup",
             Link::Sync => "Full settings · Sync",
@@ -633,8 +633,8 @@ pub(super) static ITEMS: &[Item] = &[
         Id::Link(Link::UpdateDetails),
         Updates,
         "More",
-        "Update details and relay",
-        "Install progress, the manual install command and the relay's version.",
+        "Software updates",
+        "Compare versions, follow install progress and manage the relay.",
         "relay manual"
     ),
     item!(
