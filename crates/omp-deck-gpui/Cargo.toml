@@ -6,7 +6,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# Keep the preview's platform dependencies out of the shipped desktop and CI.
+# Keep the preview's platform dependencies out of the stable desktop.
 [workspace]
 resolver = "3"
 
@@ -35,6 +35,8 @@ gpui_platform_linux = { version = "=0.3.0", default-features = false, features =
 
 [target.'cfg(windows)'.dependencies]
 gpui_platform_windows = "=0.3.0"
+# The shared host binary attaches to its parent console in release builds.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [[bin]]
 name = "omp-deck-gateway"

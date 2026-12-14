@@ -37,7 +37,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/omp-deck-gpui
-      - run: cargo check --locked --bins --manifest-path crates/omp-deck-gpui/Cargo.toml
+      - run: cargo check --release --locked --bins --manifest-path crates/omp-deck-gpui/Cargo.toml
 
   check:
     runs-on: ubuntu-22.04
