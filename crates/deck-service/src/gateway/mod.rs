@@ -293,7 +293,7 @@ fn bundle_gateway(me: PathBuf) -> Option<Program> {
             args: Vec::new(),
         });
     }
-    let app = if stem == APP_BIN || stem == "omp-deck-gpui" {
+    let app = if stem == APP_BIN {
         me
     } else {
         sibling(&me, APP_BIN)?
@@ -315,7 +315,7 @@ pub fn gui_program() -> Option<Program> {
     }
     let me = std::env::current_exe().ok()?;
     Some(Program {
-        program: sibling(&me, APP_BIN).or_else(|| sibling(&me, "omp-deck-gpui"))?,
+        program: sibling(&me, APP_BIN)?,
         args: Vec::new(),
     })
 }

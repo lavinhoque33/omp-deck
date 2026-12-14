@@ -1,17 +1,18 @@
 #!/bin/sh
 # Builds dist/omp-deck-<version>-x86_64-linux.tar.gz from the GUI, host and gateway binaries.
-# Used by CI (release.yml) and locally: cargo build --release --workspace && packaging/build-tarball.sh
+# First run: cargo build --release --bins --manifest-path crates/omp-deck-gpui/Cargo.toml
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
 version=${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)}
-bin=target/release/omp-deck
-host=target/release/omp-deck-host
-gateway=target/release/omp-deck-gateway
+release=crates/omp-deck-gpui/target/release
+bin=$release/omp-deck
+host=$release/omp-deck-host
+gateway=$release/omp-deck-gateway
 for executable in "$bin" "$host" "$gateway"; do
-    [ -x "$executable" ] || { echo "build-tarball: $executable missing; run cargo build --release --workspace" >&2; exit 1; }
+    [ -x "$executable" ] || { echo "build-tarball: $executable missing; build the GPUI desktop and helpers first" >&2; exit 1; }
 done
 
 name="omp-deck-$version-x86_64-linux"

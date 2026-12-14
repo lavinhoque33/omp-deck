@@ -72,7 +72,7 @@ jobs:
           packages=(
             tmux pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
-            desktop-file-utils dpkg-dev
+            desktop-file-utils dpkg-dev libxkbcommon-x11-dev libx11-xcb-dev
           )
           apt_net --error-on=any update
           apt_net install -y --no-install-recommends --download-only "${packages[@]}"
@@ -81,6 +81,10 @@ jobs:
       # The toolchain pinned in rust-toolchain.toml, the same one CI uses.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/omp-deck-gpui
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
@@ -96,7 +100,9 @@ jobs:
         env:
           OMP_DECK_GOOGLE_CLIENT_ID: ${{ secrets.OMP_DECK_GOOGLE_CLIENT_ID }}
           OMP_DECK_GOOGLE_CLIENT_SECRET: ${{ secrets.OMP_DECK_GOOGLE_CLIENT_SECRET }}
-        run: cargo build --release -p omp-deck -p deck-host -p deck-service -p deck-relay --locked
+        run: |
+          cargo build --release --locked -p deck-relay
+          cargo build --release --locked --bins --manifest-path crates/omp-deck-gpui/Cargo.toml
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -118,8 +124,15 @@ jobs:
       - name: Validate desktop file
         run: desktop-file-validate packaging/omp-deck.desktop
 
-      - name: Tarball
-        run: packaging/build-tarball.sh "$VERSION"
+      - name: Tarball and default installer round trip
+        run: |
+          packaging/build-tarball.sh "$VERSION"
+          prefix="$RUNNER_TEMP/desktop"
+          dist/omp-deck-"$VERSION"-x86_64-linux/install.sh --prefix "$prefix" --no-omp
+          test ! -L "$prefix/bin/omp-deck"
+          "$prefix/bin/omp-deck" --help | grep -F -- --egui
+          packaging/install.sh --prefix "$prefix" --uninstall
+          test ! -e "$prefix/bin/omp-deck"
 
       - name: AppImage
         run: |
@@ -275,12 +288,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          workspaces: crates/omp-deck-gpui
 
       - name: Build
         env:
           OMP_DECK_GOOGLE_CLIENT_ID: ${{ secrets.OMP_DECK_GOOGLE_CLIENT_ID }}
           OMP_DECK_GOOGLE_CLIENT_SECRET: ${{ secrets.OMP_DECK_GOOGLE_CLIENT_SECRET }}
-        run: cargo build --release -p omp-deck -p deck-host -p deck-service --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --bins --manifest-path crates/omp-deck-gpui/Cargo.toml --target ${{ matrix.target }}
 
       - name: Fetch ConPTY
         run: ./packaging/windows/fetch-conpty.ps1 -OutDir conpty -Arch ${{ matrix.arch }} -NoticeFile conpty/THIRD-PARTY-ConPTY.txt
@@ -289,7 +303,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $name = "omp-deck-$env:VERSION-${{ matrix.asset_arch }}-windows"
-          $rel = "target/${{ matrix.target }}/release"
+          $rel = "crates/omp-deck-gpui/target/${{ matrix.target }}/release"
           $stage = Join-Path 'dist' "$name-stage"
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -440,100 +454,11 @@ jobs:
             dist/omp-deck-*-windows.zip
             dist/omp-deck-*-windows.zip.sha256
 
-  gpui:
-    needs: gate
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            platform: linux
-          - os: windows-latest
-            platform: windows
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - if: runner.os == 'Linux'
-        run: |
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y libfontconfig1-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates/omp-deck-gpui
-      - name: Build portable GPUI desktop and matching helpers
-        env:
-          OMP_DECK_GOOGLE_CLIENT_ID: ${{ secrets.OMP_DECK_GOOGLE_CLIENT_ID }}
-          OMP_DECK_GOOGLE_CLIENT_SECRET: ${{ secrets.OMP_DECK_GOOGLE_CLIENT_SECRET }}
-        run: cargo build --release --locked --bins --manifest-path crates/omp-deck-gpui/Cargo.toml
-      - name: Fetch ConPTY
-        if: runner.os == 'Windows'
-        run: ./packaging/windows/fetch-conpty.ps1 -OutDir conpty -Arch x64 -NoticeFile conpty/THIRD-PARTY-ConPTY.txt
-      - name: Package standalone preview
-        shell: bash
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-          name="omp-deck-gpui-$version-x86_64-${{ matrix.platform }}"
-          mkdir -p "dist/$name"
-          ext=
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            ext=.exe
-            cp conpty/{conpty.dll,OpenConsole.exe,THIRD-PARTY-ConPTY.txt} "dist/$name/"
-            cp packaging/install.ps1 "dist/$name/"
-          else
-            cp packaging/{install.sh,omp-deck.desktop} "dist/$name/"
-            mkdir -p "dist/$name/icons"
-            cp packaging/icons/omp-deck*.{png,svg} "dist/$name/icons/"
-          fi
-          for bin in omp-deck-gpui omp-deck-host omp-deck-gateway; do
-            cp "crates/omp-deck-gpui/target/release/$bin$ext" "dist/$name/"
-          done
-          cp LICENSE-MIT LICENSE-APACHE README.md crates/omp-deck/assets/fonts/*.txt "dist/$name/"
-          cd dist
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            archive="$name.zip"
-            7z a -tzip "$archive" "$name"
-          else
-            archive="$name.tar.gz"
-            tar -czf "$archive" "$name"
-          fi
-          sha256sum "$archive" > "$archive.sha256"
-      - name: Verify GPUI Linux install and removal
-        if: runner.os == 'Linux'
-        run: |
-          prefix="$RUNNER_TEMP/preview"
-          dist/omp-deck-gpui-*-linux/install.sh --prefix "$prefix" --no-omp
-          test "$(readlink "$prefix/bin/omp-deck")" = omp-deck-gpui
-          "$prefix/bin/omp-deck" --help | grep -F -- --egui
-          packaging/install.sh --prefix "$prefix" --uninstall
-          test ! -e "$prefix/bin/omp-deck-gpui"
-          test ! -L "$prefix/bin/omp-deck"
-      - name: Verify GPUI Windows install and removal
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $zip = (Get-Item 'dist/omp-deck-gpui-*-windows.zip').FullName
-          $dir = Join-Path $env:LOCALAPPDATA 'Programs\OmpDeck'
-          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'OmpDeck.lnk'
-          ./packaging/install.ps1 -Gpui -ZipPath $zip -NoOmp
-          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
-          if ($target -ne (Join-Path $dir 'omp-deck-gpui.exe')) { throw "Unexpected shortcut target: $target" }
-          ./packaging/install.ps1 -Uninstall
-          if ((Test-Path $target) -or (Test-Path $shortcut)) { throw 'Preview uninstall left a launcher' }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-gpui-${{ matrix.platform }}
-          if-no-files-found: error
-          path: |
-            dist/*.zip
-            dist/*.tar.gz
-            dist/*.sha256
-
   publish:
-    needs: [linux, windows, android, gpui]
+    needs: [linux, windows, android]
     # Runs even if the best-effort arm64 job failed (its failure is already masked by continue-on-error);
     # Never publish unless Linux, Windows x64 and the signed Android APK succeed.
-    if: ${{ github.event_name == 'push' && !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.android.result == 'success' && needs.gpui.result == 'success' }}
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.android.result == 'success' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -548,8 +473,7 @@ jobs:
           ls -l
           version=${GITHUB_REF_NAME#v}
           test -s "omp-deck-$version-x86_64-windows.zip"
-          test -s "omp-deck-gpui-$version-x86_64-windows.zip"
-          test -s "omp-deck-gpui-$version-x86_64-linux.tar.gz"
+          test -s "omp-deck-$version-x86_64-linux.tar.gz"
           cat ./*.sha256 > SHA256SUMS
           cat SHA256SUMS
 
@@ -572,9 +496,7 @@ jobs:
             dist/OmpDeck-*.apk.sha256
             dist/SHA256SUMS
           body: |
-            **Try the GPUI desktop preview:** use `--gpui` with the Linux installer or `-Gpui` with the Windows x64 installer. Or extract the `omp-deck-gpui` archive and run it beside its gateway and host. Use `--egui` for recovery. Both desktops share your sessions and settings.
-
-            The installers default to egui. Automatic updates keep the installed desktop.
+            **GPUI is now the default desktop.** Update and restart to switch automatically, keeping your sessions and settings. For recovery, launch the same executable with `--egui`.
           generate_release_notes: true
 
       - name: Publish complete release

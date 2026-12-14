@@ -480,7 +480,7 @@ fn run() -> anyhow::Result<()> {
                 } else {
                     WindowDecorations::Client
                 }),
-                app_id: Some("omp-deck-gpui".into()),
+                app_id: Some("omp-deck".into()),
                 window_min_size: Some(size(px(720.), px(485.))),
                 ..Default::default()
             },

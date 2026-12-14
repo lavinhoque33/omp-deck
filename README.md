@@ -11,7 +11,7 @@ A native desktop home for omp — persistent coding sessions, parallel agents, a
 
 <img src="docs/images/hero.png" alt="OmpDeck's chat view in the Slate Ink style: project sidebar, an omp session drawn as a native conversation with tool cards, and the status bar" width="100%">
 
-OmpDeck is a native Rust / egui desktop app for [`omp`](https://github.com/can1357/oh-my-pi) (oh-my-pi),
+OmpDeck is a native Rust / GPUI desktop app for [`omp`](https://github.com/can1357/oh-my-pi) (oh-my-pi),
 the coding-agent TUI, with a project sidebar and session tabs that show omp as a native chat view (the default)
 or as a fully interactive terminal.
 Sessions run outside the app in a dedicated tmux server or OmpDeck's own session host, so closing a tab
@@ -504,6 +504,10 @@ scheduled to park. Parking does not change the gateway’s lifetime.
 
 ## Install
 
+The first release after 0.37.1 switches the desktop to **GPUI**. Already using the classic
+desktop? Choose **Update and restart**. No reinstall or new shortcut is needed. To use the
+classic renderer for one launch, run `omp-deck --egui` (`omp-deck.exe --egui` on Windows).
+
 **Linux one-liner** (installs the latest release into `~/.local`, no root):
 
 ```sh
@@ -523,7 +527,7 @@ irm https://raw.githubusercontent.com/lavinhoque33/omp-deck/main/packaging/insta
 <details><summary>Installer options, packages, checksums and building from source</summary>
 
 **Linux installer options** (pass after `sh -s --`): `--version <x.y.z>`, `--prefix <dir>`,
-`--gpui` (install the GPUI preview), `--no-omp` (skip installing omp), `--uninstall` (removes OmpDeck only; omp stays).
+`--no-omp` (skip installing omp), `--uninstall` (removes OmpDeck only; omp stays).
 
 **Release tarball**: download `omp-deck-<version>-x86_64-linux.tar.gz` from the
 [Releases page](https://github.com/lavinhoque33/omp-deck/releases), extract it, and run `./install.sh`
@@ -536,8 +540,8 @@ irm https://raw.githubusercontent.com/lavinhoque33/omp-deck/main/packaging/insta
 **Fedora / openSUSE**: `sudo dnf install ./omp-deck-<version>-1.x86_64.rpm`
 
 **Windows options**: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/lavinhoque33/omp-deck/main/packaging/install.ps1))) -Version x.y.z -NoOmp`
-Add `-Gpui` for the x64 preview, or use `-Uninstall` to remove OmpDeck. Alternatively download `omp-deck-<version>-x86_64-windows.zip`, extract it anywhere and run
-`omp-deck.exe`; keep `omp-deck-host.exe`, `conpty.dll` and `OpenConsole.exe` next to it.
+Use `-Uninstall` to remove OmpDeck. Alternatively download `omp-deck-<version>-x86_64-windows.zip`, extract it anywhere and run
+`omp-deck.exe`; keep `omp-deck-host.exe`, `omp-deck-gateway.exe`, `conpty.dll` and `OpenConsole.exe` next to it.
 
 Release assets come with `.sha256` files and a combined `SHA256SUMS`. Linux binaries are built on
 Ubuntu 22.04 (glibc 2.35 or newer).
@@ -548,13 +552,13 @@ or upgrade. Android 8+ is required; native notifications also need Google Play S
 See [the Android setup guide](docs/android.md). Existing app pairings survive upgrades.
 
 **From source** (Rust stable, 2024 edition; on Debian/Ubuntu you need
-`pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev`):
+`pkg-config libfontconfig1-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev`):
 
 ```sh
-cargo install --git https://github.com/lavinhoque33/omp-deck omp-deck deck-host --locked
+cargo install --git https://github.com/lavinhoque33/omp-deck omp-deck-gpui --locked
 ```
 
-This installs only the binaries (`omp-deck` and `omp-deck-host`). For the menu entry and icon, use one of the
+This installs only the binaries (`omp-deck`, `omp-deck-gateway` and `omp-deck-host`). For the menu entry and icon, use one of the
 packages above.
 
 </details>
@@ -910,33 +914,24 @@ Google Drive sign-in and other desktop-only steps are handed to the desktop ("Si
 The Rust workspace includes the native desktop, persistent session host, shared service, gateway and relay.
 The phone UI lives in `pwa/`; `android/` bundles it in the native Android shell.
 
-To install the **GPUI desktop preview** in place of the regular desktop, use `--gpui` with
-the Linux installer or `-Gpui` with the Windows x64 installer. Run the regular installer again
-without that option to switch back. The 0.37.1 preview is portable only; use a newer archive
-for installer and in-app update support. Updates keep the installed desktop. If a running gateway
-belongs to a different desktop build, switch builds with the installer instead of updating through it.
+The standard Linux and Windows packages include both renderers. If GPUI cannot create a window,
+OmpDeck tries the classic renderer once. Both renderers use the same gateway, sessions and settings.
+If you used the separate 0.37.1 portable preview, switch to the standard package.
 
-For a portable copy, extract the `omp-deck-gpui` archive from
-[Releases](https://github.com/lavinhoque33/omp-deck/releases/latest) into its own folder and run
-`omp-deck-gpui` (`omp-deck-gpui.exe` on Windows) beside its gateway and host.
-If GPUI cannot create a window it tries the classic renderer once. For a blank or unusable
-window, close it and launch the same executable with `--egui`. This does not change the installed build.
-
-To build the preview from source, build all three binaries together, then run the desktop:
+To build the default desktop from source, build all three binaries together, then run the desktop:
 ```sh
 cargo build --manifest-path crates/omp-deck-gpui/Cargo.toml
-crates/omp-deck-gpui/target/debug/omp-deck-gpui
+crates/omp-deck-gpui/target/debug/omp-deck
 ```
 This is a live gateway client, not a read-only viewer. Opening a session can start omp.
-GPUI draws the chat, terminal, split panes, settings and management screens directly. The preview
-shares its gateway, sessions and settings with the stable desktop. Use **Tools** or Ctrl+Shift+K
+GPUI draws the chat, terminal, split panes, settings and management screens directly. Use **Tools** or Ctrl+Shift+K
 for commands and the gear for preferences and full settings. Tabs follow their projects; selecting
 a project lets you browse without switching tabs. The active tab names its project. An amber bell
 marks a finished turn and a coral alert means the session needs your input. Use **+** on the rail
 to start in another folder without changing the filter. Hover over the project rail for names, session totals,
 bookmarks and running counts. Hover a project for **New session**, the other session view, or
 **New session in worktree**. The **…** menu keeps the project list expanded while you choose.
-Star projects to keep them first in the preview. Click the project header
+Star projects to keep them first. Click the project header
 to search or hide the rail. Filter sessions by title, folder, branch or ID across the current scope.
 Opening a tab outside that scope leaves the folder filter in place. Running shows detached sessions
 and their parking status. Closing a tab detaches it.
@@ -1000,8 +995,6 @@ definitions. Check the scope before changing a setting.
 Choose global or project routing before saving changes. A preference is not a session pin.
 **Add account** opens a separate sign-in window within the app; you can copy a device code
 or paste an authorization response without replacing another pending answer.
-
-The preview is not part of the release build.
 
 <details><summary>Build commands, architecture, mobile protocol and release checks</summary>
 

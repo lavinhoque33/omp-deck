@@ -147,21 +147,6 @@ fn assets_follow_the_release_naming_per_kind_and_arch() {
     let appimage = InstallKind::AppImage { file: dir.clone() };
     let win = InstallKind::WindowsDir { dir };
     let v = "0.9.0";
-    if cfg!(feature = "gpui-bundle") {
-        assert_eq!(
-            asset_for_arch(&user, v, "x86_64").as_deref(),
-            Some("omp-deck-gpui-0.9.0-x86_64-linux.tar.gz")
-        );
-        assert_eq!(
-            asset_for_arch(&win, v, "x86_64").as_deref(),
-            Some("omp-deck-gpui-0.9.0-x86_64-windows.zip")
-        );
-        assert_eq!(asset_for_arch(&win, v, "aarch64"), None);
-        for kind in [&appimage, &InstallKind::Deb, &InstallKind::Rpm] {
-            assert_eq!(asset_for_arch(kind, v, "x86_64"), None);
-        }
-        return;
-    }
     assert_eq!(
         asset_for_arch(&user, v, "x86_64").as_deref(),
         Some("omp-deck-0.9.0-x86_64-linux.tar.gz")
@@ -536,11 +521,7 @@ fn mode(path: &Path) -> u32 {
 #[test]
 fn user_dir_update_replaces_gui_gateway_and_host_with_executable_files() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let gui = if cfg!(feature = "gpui-bundle") {
-        "omp-deck-gpui"
-    } else {
-        "omp-deck"
-    };
+    let gui = "omp-deck";
     std::fs::write(dir.path().join(gui), "old gui").expect("write");
     std::fs::write(dir.path().join("omp-deck-host"), "old host").expect("write");
     std::fs::write(dir.path().join("omp-deck-gateway"), "old gateway").expect("write");
@@ -748,12 +729,7 @@ fn windows_update_works_on_a_fresh_folder() {
         &zip,
     )
     .expect("apply");
-    let gui = if cfg!(feature = "gpui-bundle") {
-        "omp-deck-gpui.exe"
-    } else {
-        "omp-deck.exe"
-    };
-    assert_eq!(applied.executable, dir.path().join(gui));
+    assert_eq!(applied.executable, dir.path().join("omp-deck.exe"));
     assert_eq!(std::fs::read(applied.executable).unwrap(), b"new gui");
     assert_eq!(names(dir.path()).len(), 5);
 }

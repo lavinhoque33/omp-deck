@@ -1,6 +1,6 @@
 #!/bin/sh
 # Passes only when the code of <commit> (default HEAD) has a green CI run: the commit itself, or its
-# parent when the commit only sets the version (Cargo.toml, Cargo.lock).
+# parent when the commit only sets the version (root Cargo.toml and both workspaces' lockfiles).
 # release.yml runs it before anything is built. Locally, before setting a version and tagging:
 #   packaging/release-gate.sh --wait     # follows a CI run that is still going to its end first
 # Needs git and an authenticated gh.
@@ -52,7 +52,9 @@ if green "$sha"; then
   exit 0
 fi
 if parent=$(git rev-parse --verify -q "$sha^") \
-  && [ -z "$(git diff --name-only "$parent" "$sha" -- . ':!Cargo.toml' ':!Cargo.lock')" ]; then
+  && [ -z "$(git diff --name-only "$parent" "$sha" -- . ':!Cargo.toml' ':!Cargo.lock' ':!crates/omp-deck-gpui/Cargo.lock')" ] \
+  && ! git diff -U0 "$parent" "$sha" -- crates/omp-deck-gpui/Cargo.lock \
+    | grep -E '^[-+][^-+]' | grep -Ev '^[-+]version = "[0-9]+\.[0-9]+\.[0-9]+"$' >/dev/null; then
   echo "$sha only sets the version: checking its parent" >&2
   if green "$parent"; then
     exit 0

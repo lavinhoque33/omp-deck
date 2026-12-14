@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../omp-deck/build.rs");
     println!("cargo:rerun-if-changed=../../.github/workflows/ci.yml");
     let Some(pin) = include_str!("../../.github/workflows/ci.yml")
         .lines()
@@ -15,7 +15,8 @@ fn main() {
         panic!("missing CI omp version pin");
     };
     println!("cargo:rustc-env=OMPDECK_VERIFIED_OMP={pin}");
-    println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=../omp-deck/assets/icon.ico");
+    println!("cargo:rerun-if-changed=../../Cargo.toml");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -24,8 +25,12 @@ fn main() {
         return;
     };
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let icon = PathBuf::from(&manifest).join("assets").join("icon.ico");
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
+    let icon = PathBuf::from(&manifest).join("../omp-deck/assets/icon.ico");
+    // Both launchers use the product version, not the standalone workspace's package version.
+    let version = include_str!("../../Cargo.toml")
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+        .expect("workspace package version");
     let mut parts = version
         .split(['.', '-', '+'])
         .map(|p| p.parse::<u16>().unwrap_or(0));
@@ -65,7 +70,7 @@ fn main() {
         );
         return;
     }
-    let outcome = embed_resource::compile(&rc_path, embed_resource::NONE);
+    let outcome = embed_resource::compile_for(&rc_path, ["omp-deck"], embed_resource::NONE);
     // A Windows target built from another OS (cargo xwin) may lack a resource compiler; only a
     // native Windows build must have one.
     if let Err(e) = outcome.manifest_optional() {

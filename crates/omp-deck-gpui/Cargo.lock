@@ -5186,6 +5186,7 @@ dependencies = [
  "deck-service",
  "deck-term",
  "deck-tsp",
+ "embed-resource",
  "gpui",
  "gpui_platform_linux",
  "gpui_platform_windows",

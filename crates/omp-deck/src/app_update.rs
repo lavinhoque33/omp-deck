@@ -126,8 +126,7 @@ impl AppUpdateTracker {
 
     /// Takes the gateway's view.
     pub fn adopt(&mut self, v: &AppUpdateView) -> Adopted {
-        // A stable desktop and a preview may share a gateway, but not an update
-        // archive. In particular, an older gateway only knows the stable assets.
+        // A shared gateway must offer the archive this installation can restart.
         let other_bundle =
             v.asset
                 .as_deref()
@@ -1061,14 +1060,10 @@ mod tests {
         let Some(ours) = selfupdate::asset_for(&v.install, "999.0.0") else {
             return;
         };
-        v.asset = Some(ours.clone());
+        v.asset = Some(ours);
         t.adopt(&v);
         assert_eq!(t.kind.as_ref(), Some(&v.install));
-        let other = if ours.starts_with("omp-deck-gpui-") {
-            "omp-deck"
-        } else {
-            "omp-deck-gpui"
-        };
+        let other = "omp-deck-gpui";
         v.asset = Some(format!("{other}-999.0.0-x86_64-linux.tar.gz"));
         t.adopt(&v);
         assert!(matches!(t.kind, Some(InstallKind::Unsupported { .. })));

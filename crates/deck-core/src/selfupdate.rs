@@ -35,15 +35,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest `.sha256` file read.
 const MAX_SHA_FILE: u64 = 4096;
-// The standalone workspace builds the gateway as well as the GUI. Keep the archive
-// prefix, extraction allowlist and restart target tied to that same build.
-#[cfg(feature = "gpui-bundle")]
-const GUI: &str = "omp-deck-gpui";
-#[cfg(not(feature = "gpui-bundle"))]
+// Existing updaters extract and restart these exact names, independent of renderer.
 const GUI: &str = "omp-deck";
-#[cfg(feature = "gpui-bundle")]
-const WINDOWS_GUI: &str = "omp-deck-gpui.exe";
-#[cfg(not(feature = "gpui-bundle"))]
 const WINDOWS_GUI: &str = "omp-deck.exe";
 /// Names of the installed files, in replacement order. The host goes first so a half-finished
 /// update never leaves a new GUI talking to an old daemon launcher; the gateway sits between the
@@ -411,13 +404,11 @@ fn asset_for_arch(kind: &InstallKind, v: &str, arch: &str) -> Option<String> {
     let x64 = arch == "x86_64";
     match kind {
         InstallKind::UserDir { .. } if x64 => Some(format!("{GUI}-{v}-x86_64-linux.tar.gz")),
-        InstallKind::WindowsDir { .. } if x64 => Some(format!("{GUI}-{v}-x86_64-windows.zip")),
-        _ if cfg!(feature = "gpui-bundle") => None,
         InstallKind::AppImage { .. } if x64 => Some(format!("omp-deck-{v}-x86_64.AppImage")),
         InstallKind::Deb if x64 => Some(format!("omp-deck_{v}_amd64.deb")),
         InstallKind::Rpm if x64 => Some(format!("omp-deck-{v}-1.x86_64.rpm")),
-        InstallKind::WindowsDir { .. } if arch == "aarch64" => {
-            Some(format!("omp-deck-{v}-{arch}-windows.zip"))
+        InstallKind::WindowsDir { .. } if x64 || arch == "aarch64" => {
+            Some(format!("{GUI}-{v}-{arch}-windows.zip"))
         }
         _ => None,
     }

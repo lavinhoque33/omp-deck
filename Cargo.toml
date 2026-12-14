@@ -87,6 +87,4 @@ russh-sftp = "3"
 opt-level = 2
 
 [profile.release]
-# Package the same stripped binary as the tarball: the deb and rpm assets are built
-# with --no-build from target/release/omp-deck.
 strip = true

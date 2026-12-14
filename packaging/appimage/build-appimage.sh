@@ -9,11 +9,12 @@ cd "$root"
 
 version=${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)}
 tool=${APPIMAGETOOL:-appimagetool}
-bin=target/release/omp-deck
-host=target/release/omp-deck-host
-gateway=target/release/omp-deck-gateway
+release=crates/omp-deck-gpui/target/release
+bin=$release/omp-deck
+host=$release/omp-deck-host
+gateway=$release/omp-deck-gateway
 for executable in "$bin" "$host" "$gateway"; do
-    [ -x "$executable" ] || { echo "build-appimage: $executable missing; run cargo build --release --workspace" >&2; exit 1; }
+    [ -x "$executable" ] || { echo "build-appimage: $executable missing; build the GPUI desktop and helpers first" >&2; exit 1; }
 done
 
 appdir=dist/OmpDeck.AppDir
