@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{borrow::Cow, ops::Range};
 
 pub(crate) type Highlights = Vec<(Range<usize>, HighlightStyle)>;
-pub(super) type Links = Vec<(Range<usize>, String)>;
+pub(crate) type Links = Vec<(Range<usize>, String)>;
 
 pub(super) struct Shown {
     pub text: String,
@@ -869,17 +869,33 @@ fn line_end(out: &mut String) {
 }
 
 pub(super) fn markdown_links(source: &str) -> (String, Highlights, Links) {
-    parse_markdown(source, None)
+    if let Some(doc) = rich_markdown::Markdown::parse_rich(source) {
+        (doc.text, doc.spans, doc.links)
+    } else {
+        parse_markdown(source, None)
+    }
 }
 
 pub(super) fn parse_markdown(
     source: &str,
-    mut blocks: Option<&mut Vec<rich_markdown::Block>>,
+    blocks: Option<&mut Vec<rich_markdown::Block>>,
 ) -> (String, Highlights, Links) {
-    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
     let mut out = String::with_capacity(source.len());
-    let mut spans: Highlights = Vec::new();
-    let mut links: Links = Vec::new();
+    let mut spans = Vec::new();
+    let mut links = Vec::new();
+    append_markdown(source, blocks, &mut out, &mut spans, &mut links);
+    (out, spans, links)
+}
+
+pub(super) fn append_markdown(
+    source: &str,
+    mut blocks: Option<&mut Vec<rich_markdown::Block>>,
+    out: &mut String,
+    spans: &mut Highlights,
+    links: &mut Links,
+) {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+    let base = out.len();
     let mut bold = 0usize;
     let mut italic = false;
     let mut strike = false;
@@ -892,27 +908,35 @@ pub(super) fn parse_markdown(
     let mut quote = 0usize;
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut link: Option<(usize, String)> = None;
-    for e in Parser::new_ext(
+    // Only unresolved shortcut references qualify. Real links and literal
+    // examples inside code never reach this callback.
+    let mut inference = None;
+    for e in Parser::new_with_broken_link_callback(
         source,
         pulldown_cmark::Options::ENABLE_TABLES
             | pulldown_cmark::Options::ENABLE_TASKLISTS
             | pulldown_cmark::Options::ENABLE_STRIKETHROUGH,
+        Some(|broken: pulldown_cmark::BrokenLink<'_>| {
+            (broken.link_type == pulldown_cmark::LinkType::Shortcut
+                && broken.reference.eq_ignore_ascii_case("inference"))
+            .then(|| ("".into(), "".into()))
+        }),
     ) {
         let start = out.len();
         let mut inline_code = false;
         match e {
             Event::Start(Tag::Paragraph) => {
                 if lists.is_empty() {
-                    block(&mut out);
+                    block(out);
                 } else {
-                    line_end(&mut out);
+                    line_end(out);
                 }
                 if quote > 0 {
                     out.push_str("▎ ");
                 }
             }
             Event::Start(Tag::Heading { .. }) => {
-                block(&mut out);
+                block(out);
                 bold += 1;
             }
             Event::End(TagEnd::Heading(_)) => {
@@ -920,15 +944,15 @@ pub(super) fn parse_markdown(
                 out.push('\n');
             }
             Event::Start(Tag::BlockQuote(_)) => {
-                block(&mut out);
+                block(out);
                 quote += 1;
             }
             Event::End(TagEnd::BlockQuote(_)) => quote = quote.saturating_sub(1),
             Event::Start(Tag::List(first)) => {
                 if lists.is_empty() {
-                    block(&mut out);
+                    block(out);
                 } else {
-                    line_end(&mut out);
+                    line_end(out);
                 }
                 lists.push(first);
             }
@@ -936,7 +960,7 @@ pub(super) fn parse_markdown(
                 lists.pop();
             }
             Event::Start(Tag::Item) => {
-                line_end(&mut out);
+                line_end(out);
                 for _ in 1..lists.len() {
                     out.push_str("  ");
                 }
@@ -948,7 +972,7 @@ pub(super) fn parse_markdown(
                     _ => out.push_str("• "),
                 }
             }
-            Event::End(TagEnd::Item) => line_end(&mut out),
+            Event::End(TagEnd::Item) => line_end(out),
             Event::Start(Tag::Strong) => bold += 1,
             Event::End(TagEnd::Strong) => bold = bold.saturating_sub(1),
             Event::Start(Tag::Emphasis) => italic = true,
@@ -956,7 +980,7 @@ pub(super) fn parse_markdown(
             Event::Start(Tag::Strikethrough) => strike = true,
             Event::End(TagEnd::Strikethrough) => strike = false,
             Event::Start(Tag::CodeBlock(kind)) => {
-                block(&mut out);
+                block(out);
                 code_block = true;
                 let language = match &kind {
                     CodeBlockKind::Indented => "",
@@ -972,7 +996,7 @@ pub(super) fn parse_markdown(
             Event::End(TagEnd::CodeBlock) => {
                 code_block = false;
                 if let Some(from) = diff_start.take() {
-                    highlight_diff(&out[from..], 0..out.len() - from, from, &mut spans);
+                    highlight_diff(&out[from..], 0..out.len() - from, from, spans);
                 }
                 if let Some(blocks) = &mut blocks
                     && let Some((start, language)) = code.take()
@@ -983,10 +1007,10 @@ pub(super) fn parse_markdown(
                         language,
                     });
                 }
-                line_end(&mut out);
+                line_end(out);
             }
             Event::Start(Tag::Table(alignment)) => {
-                block(&mut out);
+                block(out);
                 if blocks.is_some() {
                     table = Some((out.len(), alignment, Vec::new(), Vec::new()));
                 }
@@ -1020,7 +1044,7 @@ pub(super) fn parse_markdown(
                     && let Some((start, alignment, rows, _)) = table.take()
                 {
                     blocks.push(rich_markdown::Block::Table {
-                        range: start..out.len(),
+                        range: start..out.len() - 1,
                         alignment,
                         rows,
                     });
@@ -1028,11 +1052,33 @@ pub(super) fn parse_markdown(
             }
             Event::TaskListMarker(done) => out.push_str(if done { "☑ " } else { "☐ " }),
             Event::Rule => {
-                block(&mut out);
+                block(out);
                 out.push_str("────────────────");
                 out.push('\n');
             }
+            Event::Start(Tag::Link {
+                link_type: pulldown_cmark::LinkType::ShortcutUnknown,
+                ..
+            }) => {
+                inference = Some(out.len());
+                out.push('[');
+                continue;
+            }
             Event::Start(Tag::Link { dest_url, .. }) => link = Some((out.len(), dest_url.into())),
+            Event::End(TagEnd::Link) if inference.is_some() => {
+                out.push(']');
+                if let Some(from) = inference.take() {
+                    spans.push((
+                        from..out.len(),
+                        HighlightStyle {
+                            color: Some(rgb(GOLD).into()),
+                            background_color: Some(rgb(GOLD).alpha(0.10).into()),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                continue;
+            }
             Event::End(TagEnd::Link) => {
                 if let Some((from, url)) = link.take()
                     && out.len() > from
@@ -1049,7 +1095,7 @@ pub(super) fn parse_markdown(
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => out.push_str(&s),
             _ => {}
         }
-        if out.len() > start && diff_start.is_none() {
+        if out.len() > start && diff_start.is_none() && inference.is_none() {
             let mut st = HighlightStyle::default();
             if bold > 0 {
                 st.font_weight = Some(FontWeight::BOLD);
@@ -1083,23 +1129,40 @@ pub(super) fn parse_markdown(
             }
         }
     }
-    let end = out.trim_end_matches('\n').len();
+    let end = base + out[base..].trim_end_matches('\n').len();
     out.truncate(end);
-    spans.retain_mut(|(r, _)| {
-        r.end = r.end.min(end);
-        r.start < r.end
-    });
-    links.retain_mut(|(r, _)| {
-        r.end = r.end.min(end);
-        r.start < r.end
-    });
-    (out, spans, links)
+    fn trim<T>(items: &mut Vec<(Range<usize>, T)>, end: usize) {
+        while items.last().is_some_and(|(range, _)| range.start >= end) {
+            items.pop();
+        }
+        if let Some((range, _)) = items.last_mut() {
+            range.end = range.end.min(end);
+        }
+    }
+    trim(spans, end);
+    trim(links, end);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Clamp, DiffInput, DiffKind};
     use serde_json::json;
+
+    #[test]
+    fn inference_badges_leave_links_and_code_alone() {
+        let (text, spans, links) =
+            super::markdown_links("[INFERENCE] `[INFERENCE]` [INFERENCE](https://example.org)");
+        assert_eq!(text, "[INFERENCE] [INFERENCE] INFERENCE");
+        assert_eq!(&text[links[0].0.clone()], "INFERENCE");
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|(_, style)| style.color == Some(super::rgb(super::GOLD).into()))
+                .map(|(r, _)| &text[r.clone()])
+                .collect::<Vec<_>>(),
+            ["[INFERENCE]"]
+        );
+    }
 
     #[test]
     fn markdown_diff_preserves_copy_and_colors_only_changed_lines() {

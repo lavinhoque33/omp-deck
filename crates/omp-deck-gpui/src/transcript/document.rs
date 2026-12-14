@@ -5,15 +5,71 @@ use super::{
 use crate::{
     Deck,
     chrome::*,
-    live::explorer::{Finder, Place, Scope, reveal_layout},
+    live::{
+        explorer::{Finder, Place, Scope, reveal_layout},
+        rich_markdown::{Choices, Controls, Markdown as RichMarkdown},
+    },
 };
 use desktop::Tok;
 use gpui::{prelude::*, *};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use std::ops::Range;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ops::Range,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 const MONO: &str = "JetBrains Mono";
 type Spans = Vec<(Range<usize>, HighlightStyle)>;
+
+/// UI state outlives the parsed-document cache. Its key is the reader's source item, not the
+/// position of a history fragment, which can move when earlier items expand.
+#[derive(Default)]
+pub(super) struct RichRows(RefCell<HashMap<u64, RichRow>>);
+
+#[derive(Clone)]
+pub(super) struct RichRow {
+    node: u32,
+    choices: Choices,
+}
+
+impl RichRows {
+    pub fn row(&self, key: u64) -> RichRow {
+        // Live Markdown uses the TSP node ordinal; reader IDs occupy their own range.
+        static NEXT_NODE: AtomicU32 = AtomicU32::new(1 << 31);
+        self.0
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| RichRow {
+                node: NEXT_NODE.fetch_add(1, Ordering::Relaxed),
+                choices: Choices::default(),
+            })
+            .clone()
+    }
+
+    pub fn choices(&self, key: u64) -> Option<Choices> {
+        self.0.borrow().get(&key).map(|row| row.choices.clone())
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) {
+        self.0.get_mut().retain(|&key, _| keep(key));
+    }
+}
+
+impl RichRow {
+    pub fn controls(
+        &self,
+        reveal: Option<usize>,
+        remeasure: impl Fn(&mut App) + 'static,
+    ) -> Controls<'_> {
+        let choices = self.choices.clone();
+        Controls::new(self.node, &self.choices, reveal, move |id, value, cx| {
+            choices.set(id, value);
+            remeasure(cx);
+        })
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Format(u8);
@@ -151,6 +207,7 @@ enum Kind {
         alignment: Vec<Alignment>,
         rows: Vec<Vec<Inline>>,
     },
+    Rich(Box<RichMarkdown>),
     Rule,
 }
 
@@ -174,6 +231,9 @@ struct Markdown {
 
 impl Document {
     pub fn markdown(source: &str) -> Self {
+        if let Some(markdown) = RichMarkdown::parse_rich(source) {
+            return Self(vec![Block(Kind::Rich(Box::new(markdown)))]);
+        }
         let mut md = Markdown::default();
         for event in Parser::new_ext(
             source,
@@ -195,10 +255,17 @@ impl Document {
         })])
     }
 
-    pub fn copy(&self, out: &mut CopyText, row: usize, start: usize, end: usize) {
+    pub fn copy(
+        &self,
+        out: &mut CopyText,
+        row: usize,
+        start: usize,
+        end: usize,
+        choices: Option<&Choices>,
+    ) {
         for block in start..=end.min(self.0.len().saturating_sub(1)) {
             if let Some(content) = self.0.get(block) {
-                content.copy(out, row, block);
+                content.copy(out, row, block, choices);
             }
         }
     }
@@ -434,6 +501,7 @@ impl Block {
         match &self.0 {
             Kind::Prose { body, .. } if piece == 0 => Some(&body.text),
             Kind::Code { text, .. } if piece == 0 => Some(text),
+            Kind::Rich(markdown) if piece == 0 => Some(&markdown.text),
             Kind::Table { rows, .. } => rows
                 .iter()
                 .flatten()
@@ -443,11 +511,26 @@ impl Block {
         }
     }
 
-    pub fn copy(&self, out: &mut CopyText, row: usize, block: usize) {
-        self.copy_fragment(&Fragment::Whole, out, row, block);
+    pub fn reveal(&self, rows: &RichRows, row: usize, offset: usize) -> bool {
+        if let Kind::Rich(markdown) = &self.0 {
+            markdown.reveal(&rows.row(row as u64).choices, offset)
+        } else {
+            false
+        }
     }
 
-    pub fn copy_fragment(&self, part: &Fragment, out: &mut CopyText, row: usize, block: usize) {
+    pub fn copy(&self, out: &mut CopyText, row: usize, block: usize, choices: Option<&Choices>) {
+        self.copy_fragment(&Fragment::Whole, out, row, block, choices);
+    }
+
+    pub fn copy_fragment(
+        &self,
+        part: &Fragment,
+        out: &mut CopyText,
+        row: usize,
+        block: usize,
+        choices: Option<&Choices>,
+    ) {
         let mut at = Mark {
             row,
             block,
@@ -500,6 +583,14 @@ impl Block {
                         at.piece += 1;
                     }
                 }
+            }
+            Kind::Rich(markdown) => {
+                let hidden = if let Some(choices) = choices {
+                    markdown.hidden_ranges(choices)
+                } else {
+                    markdown.hidden_ranges(&Choices::default())
+                };
+                out.push_visible(at, &markdown.text, &hidden);
             }
             Kind::Rule => {}
         }
@@ -638,6 +729,7 @@ impl Block {
                 }
                 table
             }
+            Kind::Rich(markdown) => draw.rich(markdown, at),
             Kind::Rule => div().h(px(1.)).bg(rgb(LINE)),
         }
     }
@@ -658,6 +750,9 @@ pub(super) enum Target {
 pub(super) struct Draw<'a> {
     pub view: WeakEntity<Deck>,
     pub target: Target,
+    pub list: &'a ListState,
+    pub rich_rows: &'a RichRows,
+    pub rich_key: u64,
     /// The item and block holding this text, independent of the row of a mounted fragment.
     pub syntax_origin: Option<(usize, usize)>,
     pub selection: Option<Selection>,
@@ -667,7 +762,90 @@ pub(super) struct Draw<'a> {
     pub desktop: &'a desktop::Desktop,
 }
 
+struct TextFragment {
+    control_title: bool,
+    at: Mark,
+    offset: usize,
+    len: usize,
+    pending: Option<(Scope, (u64, Place))>,
+}
+
 impl Draw<'_> {
+    fn rich(&self, markdown: &RichMarkdown, at: Mark) -> Div {
+        let row = self.rich_rows.row(self.rich_key);
+        let view = self.view.clone();
+        let list = self.list.clone();
+        let target = self.target;
+        let text_len = markdown.text.len();
+        let search = self.search(at);
+        let pending = search.and_then(|(finder, scope, part)| Some((scope, finder.pending(part)?)));
+        let matches = search.map_or_else(Vec::new, |(finder, _, part)| {
+            finder.highlights(part, text_len, None)
+        });
+        let selection = self.selection.and_then(|s| s.range(at, &markdown.text));
+        let controls = row.controls(pending.map(|(_, (_, at))| at.start), move |cx| {
+            let _ = view.update(cx, |deck, cx| {
+                if let Target::History { epoch, revision } = target
+                    && deck.trails_reader((epoch, revision)).is_none()
+                {
+                    return;
+                }
+                if at.row < list.item_count() {
+                    list.remeasure_items(at.row..at.row + 1);
+                    cx.notify();
+                }
+            });
+        });
+        markdown.render(controls, |el, text, mut spans, links, range| {
+            if !matches.is_empty() {
+                let first = matches.partition_point(|(hit, _)| hit.end <= range.start);
+                let hits = matches[first..]
+                    .iter()
+                    .take_while(|(hit, _)| hit.start < range.end)
+                    .filter_map(|(hit, style)| Some((relative_range(hit, &range)?, *style)));
+                spans = combine_highlights(spans, hits).collect();
+            }
+            if let Some(selection) = selection.as_ref().and_then(|s| relative_range(s, &range)) {
+                spans = selected_spans(spans, selection);
+            }
+            let pending = pending
+                .filter(|(_, (_, at))| range.contains(&at.start))
+                .map(|(scope, (stamp, mut at))| {
+                    at.start -= range.start;
+                    (scope, (stamp, at))
+                });
+            let fragment = TextFragment {
+                control_title: markdown.control_title(&range),
+                at,
+                offset: range.start,
+                len: text_len,
+                pending,
+            };
+            let empty = text.is_empty();
+            let styled = StyledText::new(text).with_highlights(spans);
+            if empty {
+                let layout = styled.layout().clone();
+                (el.child(styled), layout)
+            } else {
+                self.interactive(el, styled, links, fragment)
+            }
+        })
+    }
+
+    fn search(&self, at: Mark) -> Option<(&Finder, Scope, Place)> {
+        match (self.finder, self.target) {
+            (Some(finder), Target::Agent(tab)) if finder.painting() => {
+                let block = at.block + usize::from(tab == desktop::fleet::PopupTab::Transcript);
+                Some((
+                    finder,
+                    Scope::Agent(tab),
+                    Place::at(at.row, block, at.piece),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn inline(&self, el: Div, inline: &Inline, at: Mark) -> Div {
         let spans = inline
             .formats
@@ -720,17 +898,7 @@ impl Draw<'_> {
         if text.is_empty() {
             return el;
         }
-        let search = match (self.finder, self.target) {
-            (Some(finder), Target::Agent(tab)) if finder.painting() => {
-                let block = at.block + usize::from(tab == desktop::fleet::PopupTab::Transcript);
-                Some((
-                    finder,
-                    Scope::Agent(tab),
-                    Place::at(at.row, block, at.piece),
-                ))
-            }
-            _ => None,
-        };
+        let search = self.search(at);
         let spans = if let Some((finder, _, part)) = search {
             combine_highlights(spans, finder.highlights(part, text.len(), None)).collect()
         } else {
@@ -749,23 +917,43 @@ impl Draw<'_> {
         let styled = StyledText::new(text)
             .with_highlights(spans)
             .with_font_family_overrides(mono);
-        let hit = styled.layout().clone();
-        let motion = hit.clone();
-        let click = hit.clone();
-        let search_layout = search
-            .and_then(|(finder, scope, part)| Some((scope, finder.pending(part)?, hit.clone())));
+        let fragment = TextFragment {
+            control_title: false,
+            at,
+            offset: 0,
+            len,
+            pending: search.and_then(|(finder, scope, part)| Some((scope, finder.pending(part)?))),
+        };
+        self.interactive(el.whitespace_normal(), styled, links.to_vec(), fragment)
+            .0
+    }
+
+    fn interactive(
+        &self,
+        el: Div,
+        styled: StyledText,
+        links: Vec<(Range<usize>, impl AsRef<str> + 'static)>,
+        fragment: TextFragment,
+    ) -> (Div, TextLayout) {
+        let TextFragment {
+            control_title,
+            at,
+            offset,
+            len,
+            pending,
+        } = fragment;
+        let layout = styled.layout().clone();
+        let hit = layout.clone();
+        let motion = layout.clone();
         let start = self.view.clone();
         let drag = self.view.clone();
         let target = self.target;
         let el = el
             .cursor(CursorStyle::IBeam)
-            .whitespace_normal()
             .child(styled)
             .on_mouse_down(MouseButton::Left, move |e, w, cx| {
-                let byte = hit
-                    .index_for_position(e.position)
-                    .unwrap_or_else(|i| i)
-                    .min(len);
+                let byte =
+                    (offset + hit.index_for_position(e.position).unwrap_or_else(|i| i)).min(len);
                 w.prevent_default();
                 let _ = start.update(cx, |d, cx| match target {
                     Target::Agent(tab) => d.detail_select(tab, Mark { byte, ..at }, len, e, w, cx),
@@ -778,13 +966,17 @@ impl Draw<'_> {
                         cx,
                     ),
                 });
+                // The reader owns text drags, but a short click must also reach
+                // the enclosing tab or disclosure, not just its icon.
+                if control_title {
+                    cx.propagate();
+                }
             })
             .on_mouse_move(move |e, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
-                    let byte = motion
-                        .index_for_position(e.position)
-                        .unwrap_or_else(|i| i)
-                        .min(len);
+                    let byte = (offset
+                        + motion.index_for_position(e.position).unwrap_or_else(|i| i))
+                    .min(len);
                     let _ = drag.update(cx, |d, cx| match target {
                         Target::Agent(tab) => d.detail_extend(tab, Mark { byte, ..at }, cx),
                         Target::History { epoch, revision } => {
@@ -793,35 +985,45 @@ impl Draw<'_> {
                     });
                 }
             });
-        let el = if let Some((scope, pending, layout)) = search_layout {
-            reveal_layout(el, Some(scope), Some(pending), layout, self.view.clone())
+        let el = if let Some((scope, pending)) = pending {
+            reveal_layout(
+                el,
+                Some(scope),
+                Some(pending),
+                layout.clone(),
+                self.view.clone(),
+            )
         } else {
             el
         };
         if links.is_empty() {
-            return el;
+            return (el, layout);
         }
-        let links = std::rc::Rc::new(links.to_vec());
+        let links = std::rc::Rc::new(links);
+        let click = layout.clone();
         let el = crate::live::rich_markdown::link_cursor(el, click.clone(), links.clone());
         let open = self.view.clone();
-        el.on_mouse_up(MouseButton::Left, move |e, _, cx| {
+        let el = el.on_mouse_up(MouseButton::Left, move |e, _, cx| {
             let Ok(byte) = click.index_for_position(e.position) else {
                 return;
             };
+            let mark = Mark {
+                byte: offset + byte,
+                ..at
+            };
             if let Some(deck) = open.upgrade()
                 && match target {
-                    Target::Agent(tab) => {
-                        deck.read(cx).detail_plain_click(tab, Mark { byte, ..at })
-                    }
+                    Target::Agent(tab) => deck.read(cx).detail_plain_click(tab, mark),
                     Target::History { epoch, revision } => deck
                         .read(cx)
-                        .trails_reader_plain_click((epoch, revision), Mark { byte, ..at }),
+                        .trails_reader_plain_click((epoch, revision), mark),
                 }
                 && let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&byte))
             {
-                cx.open_url(url);
+                cx.open_url(url.as_ref());
             }
-        })
+        });
+        (el, layout)
     }
 
     fn syntax(
@@ -908,7 +1110,40 @@ impl Draw<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CopyText, Document, Mark, Selection};
+    use super::{CopyText, Document, Mark, RichRows, Selection};
+
+    #[test]
+    fn copy_uses_the_revealed_tab_without_moving_selection_offsets() {
+        let doc = Document::markdown(
+            "🧪before\n\n:::tabs\n:::tab First\nvisible initially\n:::\n:::tab Second\nsearch target\n:::\n:::\n\nAfter! remainder",
+        );
+        let block = &doc.0[0];
+        let text = block.text_at(0).unwrap();
+        let start = Mark {
+            byte: "🧪".len(),
+            ..Mark::edge(0, false)
+        };
+        let end = Mark {
+            byte: text.find("After!").unwrap() + "After!".len(),
+            ..start
+        };
+        let rows = RichRows::default();
+        let copy = || {
+            let mut out = CopyText::new(Selection(end, start));
+            block.copy(&mut out, 0, 0, rows.choices(0).as_ref());
+            out.finish().unwrap()
+        };
+
+        let first = copy();
+        assert!(first.contains("visible initially"));
+        assert!(!first.contains("search target"));
+        assert!(block.reveal(&rows, 0, text.find("search target").unwrap()));
+        let second = copy();
+        assert!(second.starts_with("before"));
+        assert!(second.contains("search target"));
+        assert!(second.ends_with("After!"));
+        assert!(!second.contains("visible initially"));
+    }
 
     #[test]
     fn copies_a_backward_selection_across_table_cells_and_unmounted_rows() {
@@ -929,8 +1164,8 @@ mod tests {
             byte: 4,
         };
         let mut copy = CopyText::new(Selection(end, start));
-        table.copy(&mut copy, 45, 1, usize::MAX);
-        prose.copy(&mut copy, 90, 0, 0);
+        table.copy(&mut copy, 45, 1, usize::MAX, None);
+        prose.copy(&mut copy, 90, 0, 0, None);
         assert_eq!(copy.finish().as_deref(), Some("one\ttwo\n\nlast"));
     }
 
@@ -946,7 +1181,7 @@ mod tests {
             },
             Mark::edge(0, true),
         ));
-        doc.copy(&mut copy, 0, 0, usize::MAX);
+        doc.copy(&mut copy, 0, 0, usize::MAX, None);
         assert_eq!(copy.finish().as_deref(), Some("keep"));
     }
 
@@ -967,7 +1202,7 @@ mod tests {
             Mark::edge(0, false),
         ));
         for (index, fragment) in rows.iter().enumerate() {
-            block.copy_fragment(fragment, &mut copy, index, 0);
+            block.copy_fragment(fragment, &mut copy, index, 0, None);
         }
         assert_eq!(copy.finish().as_deref(), Some(source.as_str()));
     }

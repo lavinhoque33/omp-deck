@@ -320,10 +320,20 @@ impl Conversation {
         let Some(n) = self.get_place(at) else {
             return;
         };
+        if n.kind == "md"
+            && let Some(doc) = rich_markdown::Markdown::parse_rich(n.text())
+            && doc.reveal(&self.markdown_choices(&n.id), at.start)
+        {
+            self.remeasure(&n.id);
+        }
         let mut node = Some(n);
         let mut unfold = Vec::new();
+        let mut recap = None;
         let mut nested = Vec::new();
         while let Some(n) = node {
+            if n.role() == "omp.recap" && self.folded_recaps.contains(&n.id) {
+                recap = Some(n.id.clone());
+            }
             if collapsible(n) && self.collapsed(n) {
                 unfold.push(n.id.clone());
             }
@@ -334,6 +344,10 @@ impl Conversation {
                 );
             }
             node = self.snap.parent_of(&n.id);
+        }
+        if let Some(id) = recap {
+            self.folded_recaps.remove(&id);
+            self.remeasure(&id);
         }
         for id in unfold {
             // Search is a reading action. Never send a TSP toggle or change history.

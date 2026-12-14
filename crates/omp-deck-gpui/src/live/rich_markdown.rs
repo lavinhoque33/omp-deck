@@ -1,13 +1,90 @@
 //! One Markdown projection for painting, copy and search. Code and table slices use
 //! byte ranges in the same text as the virtualized transcript, not separate documents.
+use super::directives::{Kind, Part};
 use super::{
     text::{Highlights, Links, parse_markdown},
     *,
 };
 use pulldown_cmark::Alignment;
-use std::{cell::Cell, ops::Range};
+use std::{cell::Cell, ops::Range, sync::Mutex};
 
-pub(super) enum Block {
+#[derive(Default, Clone)]
+pub(crate) struct Choices(Arc<Mutex<HashMap<usize, usize>>>);
+
+impl Choices {
+    pub(crate) fn get(&self, id: usize) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+    }
+
+    pub(crate) fn set(&self, id: usize, value: usize) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, value);
+    }
+}
+
+type Change = Rc<dyn Fn(usize, usize, &mut App)>;
+
+pub(crate) struct Controls<'a> {
+    pub node: u32,
+    pub choices: &'a Choices,
+    pub reveal: Option<usize>,
+    change: Option<Change>,
+}
+
+impl<'a> Controls<'a> {
+    pub(crate) fn new(
+        node: u32,
+        choices: &'a Choices,
+        reveal: Option<usize>,
+        change: impl Fn(usize, usize, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            node,
+            choices,
+            reveal,
+            change: Some(Rc::new(change)),
+        }
+    }
+
+    pub(super) fn plain(node: u32) -> Self {
+        static EMPTY: std::sync::LazyLock<Choices> = std::sync::LazyLock::new(Choices::default);
+        Self {
+            node,
+            choices: &EMPTY,
+            reveal: None,
+            change: None,
+        }
+    }
+
+    pub(crate) fn action(
+        &self,
+        id: usize,
+        value: usize,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<> {
+        // Only a directive can request a state transition.
+        let change = self.change.clone().expect("directive controls");
+        move |_, _, cx| {
+            cx.stop_propagation();
+            change(id, value, cx);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Block {
+    Directive {
+        id: usize,
+        range: Range<usize>,
+        kind: Kind,
+        title: Range<usize>,
+        children: Vec<Block>,
+    },
     Code {
         range: Range<usize>,
         language: String,
@@ -19,28 +96,177 @@ pub(super) enum Block {
     },
 }
 
-pub(super) struct Markdown {
+impl Block {
+    pub(crate) fn range(&self) -> &Range<usize> {
+        match self {
+            Self::Code { range, .. }
+            | Self::Table { range, .. }
+            | Self::Directive { range, .. } => range,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Markdown {
+    // History can be parsed on a worker and remain mounted across theme changes.
+    palette: Option<Palette>,
     pub text: String,
     pub spans: Highlights,
     pub links: Links,
     pub blocks: Vec<Block>,
 }
 
+const TONES: [u32; 6] = [MUTED, BLUE, TEAL, DANGER, GOLD, SELECT];
+type Palette = [Hsla; TONES.len()];
+
+fn palette() -> Palette {
+    TONES.map(|token| rgb(token).into())
+}
+
+fn recolor(mut style: HighlightStyle, from: &Palette, to: &Palette) -> HighlightStyle {
+    for color in [&mut style.color, &mut style.background_color]
+        .into_iter()
+        .flatten()
+    {
+        let opaque = Hsla { a: 1., ..*color };
+        if let Some(i) = from.iter().position(|c| *c == opaque) {
+            *color = Hsla {
+                a: color.a,
+                ..to[i]
+            };
+        }
+    }
+    style
+}
+
 impl Markdown {
     pub fn new(source: &str) -> Self {
+        Self::parse_rich(source).unwrap_or_else(|| {
+            let mut blocks = Vec::new();
+            let (text, spans, links) = parse_markdown(source, Some(&mut blocks));
+            Self {
+                text,
+                spans,
+                links,
+                blocks,
+                palette: None,
+            }
+        })
+    }
+
+    pub(crate) fn parse_rich(source: &str) -> Option<Self> {
+        let parts = directives::parse(source)?;
+        let mut doc = Self {
+            text: String::with_capacity(source.len()),
+            palette: Some(palette()),
+            ..Default::default()
+        };
+        doc.blocks = doc.project(parts, &mut 0);
+        Some(doc)
+    }
+
+    /// One byte space for every nested fragment, including titles. Project to
+    /// the same text regardless of which tab the reader happens to be viewing.
+    fn project(&mut self, parts: Vec<Part<'_>>, serial: &mut usize) -> Vec<Block> {
         let mut blocks = Vec::new();
-        let (text, spans, links) = parse_markdown(source, Some(&mut blocks));
-        Self {
-            text,
-            spans,
-            links,
-            blocks,
+        for part in parts {
+            if let Part::Markdown(s) = &part
+                && s.trim().is_empty()
+            {
+                continue;
+            }
+            if !self.text.is_empty() && !self.text.ends_with('\n') {
+                self.text.push_str("\n\n");
+            }
+            let start = self.text.len();
+            match part {
+                Part::Markdown(s) => {
+                    text::append_markdown(
+                        &s,
+                        Some(&mut blocks),
+                        &mut self.text,
+                        &mut self.spans,
+                        &mut self.links,
+                    );
+                }
+                Part::Block {
+                    kind,
+                    title,
+                    children,
+                } => {
+                    let id = *serial;
+                    *serial += 1;
+                    if !title.is_empty() {
+                        text::append_markdown(
+                            &title,
+                            None,
+                            &mut self.text,
+                            &mut self.spans,
+                            &mut self.links,
+                        );
+                    }
+                    let title = start..self.text.len();
+                    let children = self.project(children, serial);
+                    blocks.push(Block::Directive {
+                        id,
+                        range: start..self.text.len(),
+                        kind,
+                        title,
+                        children,
+                    });
+                }
+            }
+        }
+        blocks
+    }
+
+    /// Only these text fragments live inside a clickable disclosure or tab.
+    pub(crate) fn control_title(&self, range: &Range<usize>) -> bool {
+        let mut blocks = self.blocks.as_slice();
+        loop {
+            let i = blocks.partition_point(|b| b.range().end <= range.start);
+            let Some(Block::Directive {
+                kind,
+                title,
+                children,
+                ..
+            }) = blocks.get(i)
+            else {
+                return false;
+            };
+            if title == range {
+                return matches!(kind, Kind::Tab | Kind::Card | Kind::Details);
+            }
+            blocks = children;
         }
     }
 
+    pub(crate) fn reveal(&self, choices: &Choices, offset: usize) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| rich_widgets::reveal(b, choices, offset))
+    }
+
+    pub(crate) fn hidden_ranges(&self, choices: &Choices) -> Vec<Range<usize>> {
+        let mut hidden = Vec::new();
+        for block in &self.blocks {
+            rich_widgets::hidden_ranges(block, choices, &mut hidden);
+        }
+        hidden
+    }
+
     pub fn render(
-        self,
-        node: u32,
+        &self,
+        controls: Controls<'_>,
+        text_view: impl FnMut(Div, String, Highlights, Links, Range<usize>) -> (Div, TextLayout),
+    ) -> Div {
+        self.render_inset(controls, px(0.), text_view)
+    }
+
+    pub(super) fn render_inset(
+        &self,
+        controls: Controls<'_>,
+        inset: Pixels,
         mut text_view: impl FnMut(Div, String, Highlights, Links, Range<usize>) -> (Div, TextLayout),
     ) -> Div {
         let Self {
@@ -48,18 +274,12 @@ impl Markdown {
             spans,
             links,
             blocks,
+            ..
         } = self;
-        if blocks.is_empty() {
-            let len = text.len();
-            return text_view(
-                div().min_w_0().whitespace_normal(),
-                text,
-                spans,
-                links,
-                0..len,
-            )
-            .0;
-        }
+        let change = self.palette.as_ref().and_then(|old| {
+            let current = palette();
+            (*old != current).then_some((old, current))
+        });
         let mut fragment = |view: Div, range: Range<usize>| {
             let clip = |span: &Range<usize>| {
                 let start = span.start.max(range.start);
@@ -69,7 +289,16 @@ impl Markdown {
             let spans = spans[spans.partition_point(|(span, _)| span.end <= range.start)..]
                 .iter()
                 .take_while(|(span, _)| span.start < range.end)
-                .filter_map(|(span, style)| clip(span).map(|span| (span, *style)))
+                .filter_map(|(span, style)| {
+                    clip(span).map(|span| {
+                        (
+                            span,
+                            change
+                                .as_ref()
+                                .map_or(*style, |(old, new)| recolor(*style, old, new)),
+                        )
+                    })
+                })
                 .collect();
             let links = links[links.partition_point(|(span, _)| span.end <= range.start)..]
                 .iter()
@@ -78,123 +307,151 @@ impl Markdown {
                 .collect();
             text_view(view, text[range.clone()].to_owned(), spans, links, range)
         };
-        let prose = |range: Range<usize>| {
-            let section = &text[range.clone()];
-            let trimmed = section.trim_matches('\n');
-            let start = range.start + section.len() - section.trim_start_matches('\n').len();
-            start..start + trimmed.len()
-        };
-        let mut body = column().min_w_0().w_full().gap_2();
-        let mut next = 0;
-        for (i, block) in blocks.into_iter().enumerate() {
-            let range = match &block {
-                Block::Code { range, .. } | Block::Table { range, .. } => range,
-            };
-            let before = prose(next..range.start.min(text.len()));
-            if !before.is_empty() {
-                body = body.child(fragment(div().min_w_0().whitespace_normal(), before).0);
+        section(
+            column().w_full().gap_2(),
+            text,
+            0..text.len(),
+            blocks,
+            &controls,
+            inset,
+            &mut fragment,
+        )
+    }
+}
+
+fn section(
+    mut body: Div,
+    text: &str,
+    range: Range<usize>,
+    blocks: &[Block],
+    controls: &Controls<'_>,
+    inset: Pixels,
+    fragment: &mut dyn FnMut(Div, Range<usize>) -> (Div, TextLayout),
+) -> Div {
+    let node = controls.node;
+    let prose = |range: Range<usize>| {
+        let section = &text[range.clone()];
+        let trimmed = section.trim_matches('\n');
+        let start = range.start + section.len() - section.trim_start_matches('\n').len();
+        start..start + trimmed.len()
+    };
+    let mut next = range.start;
+    for block in blocks {
+        let i = block.range().start;
+        let before = prose(next..i.min(range.end));
+        if !before.is_empty() {
+            body = body.child(fragment(div().min_w_0().whitespace_normal().px(inset), before).0);
+        }
+        next = block.range().end.min(range.end);
+        match block {
+            Block::Directive { .. } => {
+                body = body.child(rich_widgets::directive(
+                    block,
+                    text,
+                    controls,
+                    &mut |base, r, children| {
+                        section(base, text, r, children, controls, px(0.), fragment)
+                    },
+                ));
             }
-            next = range.end.min(text.len());
-            match block {
-                Block::Code { range, language } => {
-                    let (line, layout) = fragment(
-                        div()
-                            .font_family("JetBrains Mono")
-                            .whitespace_nowrap()
-                            .text_size(rems(0.82))
-                            .line_height(rems(1.25))
-                            .p_2(),
-                        range.start.min(text.len())..range.end.min(text.len()),
-                    );
-                    body = body.child(
-                        panel()
-                            .overflow_hidden()
-                            .min_w_0()
-                            .child(
-                                row()
-                                    .bg(code_wash())
-                                    .px_2()
-                                    .py_1()
-                                    .border_b_1()
-                                    .border_color(rgb(LINE))
-                                    .child(icon("\u{e181}").text_color(rgb(BLUE)))
-                                    .child(
-                                        label(if language.is_empty() {
-                                            "Code".into()
-                                        } else {
-                                            language
-                                        })
-                                        .truncate()
-                                        .flex_1(),
-                                    )
-                                    .child(copy_block(
-                                        format!("copy-code-{node}-{i}"),
-                                        "Copy code",
-                                        move |_| Some(layout.text()),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id(format!("markdown-code-{node}-{i}"))
-                                    .overflow_x_scroll()
-                                    .child(line),
-                            ),
-                    );
-                }
-                Block::Table {
-                    alignment, rows, ..
-                } => {
-                    let columns = alignment.len();
-                    let grid = column().min_w(rems(5.25 * columns as f32)).children(
-                        rows.into_iter().enumerate().map(|(r, cells)| {
+            Block::Code { range, language } => {
+                let (line, layout) = fragment(
+                    div()
+                        .font_family("JetBrains Mono")
+                        .whitespace_nowrap()
+                        .text_size(rems(0.82))
+                        .line_height(rems(1.25))
+                        .p_2(),
+                    range.start.min(text.len())..range.end.min(text.len()),
+                );
+                body = body.child(
+                    panel()
+                        .overflow_hidden()
+                        .min_w_0()
+                        .child(
+                            row()
+                                .bg(code_wash())
+                                .px_2()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(rgb(LINE))
+                                .child(icon("\u{e181}").text_color(rgb(BLUE)))
+                                .child(
+                                    label(if language.is_empty() {
+                                        "Code".into()
+                                    } else {
+                                        language.clone()
+                                    })
+                                    .truncate()
+                                    .flex_1(),
+                                )
+                                .child(copy_block(
+                                    format!("copy-code-{node}-{i}"),
+                                    "Copy code",
+                                    move |_| Some(layout.text()),
+                                )),
+                        )
+                        .child(
                             div()
-                                .flex()
-                                .w_full()
-                                .items_stretch()
-                                .when(r == 0, |d| {
-                                    d.bg(rgb(SELECT)).font_weight(FontWeight::SEMIBOLD)
-                                })
-                                .when(r != 0, |d| d.border_t_1().border_color(rgb(LINE)))
-                                .when(r % 2 == 1, |d| d.bg(rgb(SELECT).alpha(0.28)))
-                                .children(cells.into_iter().enumerate().map(|(c, range)| {
-                                    let cell = div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .whitespace_normal()
-                                        .text_size(rems(0.83))
-                                        .line_height(rems(1.2))
-                                        .when(alignment.get(c) == Some(&Alignment::Right), |d| {
-                                            d.text_right()
-                                        })
-                                        .when(alignment.get(c) == Some(&Alignment::Center), |d| {
-                                            d.text_center()
-                                        });
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .p_2()
-                                        .when(c != 0, |d| d.border_l_1().border_color(rgb(LINE)))
-                                        .child(fragment(cell, range).0)
-                                }))
-                        }),
-                    );
-                    body = body.child(
-                        panel().min_w_0().overflow_hidden().child(
-                            div()
-                                .id(format!("markdown-table-{node}-{i}"))
+                                .id(format!("markdown-code-{node}-{i}"))
                                 .overflow_x_scroll()
-                                .child(grid),
+                                .child(line),
                         ),
-                    );
-                }
+                );
+            }
+            Block::Table {
+                alignment, rows, ..
+            } => {
+                let columns = alignment.len();
+                let grid = column().min_w(rems(5.25 * columns as f32)).children(
+                    rows.iter().enumerate().map(|(r, cells)| {
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_stretch()
+                            .when(r == 0, |d| {
+                                d.bg(rgb(SELECT)).font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(r != 0, |d| d.border_t_1().border_color(rgb(LINE)))
+                            .when(r % 2 == 1, |d| d.bg(rgb(SELECT).alpha(0.28)))
+                            .children(cells.iter().enumerate().map(|(c, range)| {
+                                let cell = div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(rems(0.83))
+                                    .line_height(rems(1.2))
+                                    .when(alignment.get(c) == Some(&Alignment::Right), |d| {
+                                        d.text_right()
+                                    })
+                                    .when(alignment.get(c) == Some(&Alignment::Center), |d| {
+                                        d.text_center()
+                                    });
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p_2()
+                                    .when(c != 0, |d| d.border_l_1().border_color(rgb(LINE)))
+                                    .child(fragment(cell, range.clone()).0)
+                            }))
+                    }),
+                );
+                body = body.child(
+                    panel().mx(inset).min_w_0().overflow_hidden().child(
+                        div()
+                            .id(format!("markdown-table-{node}-{i}"))
+                            .overflow_x_scroll()
+                            .child(grid),
+                    ),
+                );
             }
         }
-        let after = prose(next..text.len());
-        if after.is_empty() {
-            body
-        } else {
-            body.child(fragment(div().min_w_0().whitespace_normal(), after).0)
-        }
+    }
+    let after = prose(next..range.end);
+    if after.is_empty() {
+        body
+    } else {
+        body.child(fragment(div().min_w_0().whitespace_normal().px(inset), after).0)
     }
 }
 
@@ -238,40 +495,62 @@ pub(crate) fn link_cursor<T: 'static>(
     )
 }
 
-pub(crate) fn hosted(source: &str, ord: u32) -> Div {
-    Markdown::new(source).render(ord, |line, text, spans, links, _| {
-        let styled = StyledText::new(text).with_highlights(spans);
-        let layout = styled.layout().clone();
-        if links.is_empty() {
-            return (line.child(styled), layout);
-        }
-        let down_layout = layout.clone();
-        let up_layout = layout.clone();
-        let links = Rc::new(links);
-        let line = link_cursor(line.child(styled), layout.clone(), links.clone());
-        let down = Rc::new(Cell::new(None));
-        let up = down.clone();
-        let line = line
-            .on_mouse_down(MouseButton::Left, move |event, _, _| {
-                down.set(down_layout.index_for_position(event.position).ok());
-            })
-            .on_mouse_up(MouseButton::Left, move |event, _, cx| {
-                if let Some(start) = up.take()
-                    && let Ok(end) = up_layout.index_for_position(event.position)
-                    && let Some((_, url)) = links
-                        .iter()
-                        .find(|(range, _)| range.contains(&start) && range.contains(&end))
-                {
-                    cx.open_url(url);
-                }
-            });
-        (line, layout)
-    })
+pub(crate) fn hosted(source: &str, controls: Controls<'_>) -> Div {
+    Markdown::new(source).render_hosted(controls)
+}
+
+impl Markdown {
+    pub(crate) fn render_hosted(&self, controls: Controls<'_>) -> Div {
+        self.render(controls, |line, text, spans, links, _| {
+            let styled = StyledText::new(text).with_highlights(spans);
+            let layout = styled.layout().clone();
+            if links.is_empty() {
+                return (line.child(styled), layout);
+            }
+            let down_layout = layout.clone();
+            let up_layout = layout.clone();
+            let links = Rc::new(links);
+            let line = link_cursor(line.child(styled), layout.clone(), links.clone());
+            let down = Rc::new(Cell::new(None));
+            let up = down.clone();
+            let line = line
+                .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                    down.set(down_layout.index_for_position(event.position).ok());
+                })
+                .on_mouse_up(MouseButton::Left, move |event, _, cx| {
+                    if let Some(start) = up.take()
+                        && let Ok(end) = up_layout.index_for_position(event.position)
+                        && let Some((_, url)) = links
+                            .iter()
+                            .find(|(range, _)| range.contains(&start) && range.contains(&end))
+                    {
+                        cx.open_url(url);
+                    }
+                });
+            (line, layout)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Block, Markdown};
+
+    #[test]
+    fn cards_keep_unicode_links_diff_and_tables_in_one_searchable_document() {
+        let source = ":::cards\n::: card A: compute the auto IP directly\n[α](https://example.org)\n\n```diff\n-old\n+β\n```\n:::\n::: card B: keep auto through validation\n|x|y|\n|-|-|\n|猫|dog|\n:::\n:::";
+        let doc = Markdown::new(source);
+        assert_eq!(doc.text, super::super::markdown(source).0);
+        assert!(!doc.text.contains(":::"));
+        assert_eq!(&doc.text[doc.links[0].0.clone()], "α");
+        assert!(doc.text.contains("猫\tdog"));
+        let at = doc.text.find("+β").unwrap();
+        assert!(
+            doc.spans
+                .iter()
+                .any(|(r, s)| r.contains(&at) && s.color == Some(super::rgb(super::TEAL).into()))
+        );
+    }
 
     #[test]
     fn table_cells_and_code_use_the_offsets_of_copied_markdown() {

@@ -1,6 +1,6 @@
 use super::{
-    Entry, Item,
-    document::{Document, Draw, Target},
+    DOC_SLOTS, Entry, Item,
+    document::{Document, Draw, RichRows, Target},
     explorer as index, images,
     selection::{CopyText, Mark, SelectionState},
 };
@@ -25,8 +25,6 @@ use std::{
     sync::Arc,
 };
 
-const DOC_SLOTS: usize = 32;
-
 struct CachedRow {
     index: usize,
     document: Rc<Document>,
@@ -35,6 +33,7 @@ struct CachedRow {
 struct Report {
     list: ListState,
     document: Arc<Document>,
+    rich: RichRows,
 }
 
 impl Report {
@@ -42,11 +41,13 @@ impl Report {
         Self {
             list: ListState::new(0, ListAlignment::Top, px(200.)),
             document: Arc::default(),
+            rich: RichRows::default(),
         }
     }
 
     fn show(&mut self, source: &str) {
         self.document = Arc::new(Document::markdown(source));
+        self.rich.retain(|_| false);
         let old = self.list.item_count();
         let len = self.document.0.len();
         let common = old.min(len);
@@ -73,6 +74,7 @@ pub(crate) struct Detail {
     items: Arc<Vec<Item>>,
     expanded: HashSet<usize>,
     rows: RefCell<[Option<CachedRow>; DOC_SLOTS]>,
+    rich: RichRows,
     pub(super) images: images::Cache,
     syntax: desktop::SyntaxCache,
     generation: u64,
@@ -112,6 +114,7 @@ impl Detail {
             items: Arc::default(),
             expanded: HashSet::new(),
             rows: RefCell::new(std::array::from_fn(|_| None)),
+            rich: RichRows::default(),
             images: Default::default(),
             syntax: Default::default(),
             generation: 0,
@@ -213,12 +216,29 @@ impl Detail {
                 return;
             };
             self.tool_runs.open(at.row, &list);
-            if Entry::new(item).foldable() && self.expanded.insert(at.row) {
+            let entry = Entry::new(item);
+            let expanded = entry.foldable() && self.expanded.insert(at.row);
+            let revealed = at.block.checked_sub(1).is_some_and(|block| {
+                self.row(at.row, &entry)
+                    .0
+                    .get(block)
+                    .is_some_and(|block| block.reveal(&self.rich, at.row, at.start))
+            });
+            if expanded || revealed {
                 list.remeasure_items(at.row..at.row + 1);
             }
             // Do not let an older externally requested anchor steal the reader back.
             self.anchor = None;
             self.anchor_row = None;
+        } else if self.tab == PopupTab::Output
+            && self
+                .output
+                .document
+                .0
+                .get(at.row)
+                .is_some_and(|block| block.reveal(&self.output.rich, at.row, at.start))
+        {
+            list.remeasure_items(at.row..at.row + 1);
         }
         if let Some(finder) = self.explorer_finder_mut(self.tab) {
             finder.jump(&list, at);
@@ -287,6 +307,7 @@ impl Detail {
             if common < self.items.len() {
                 self.generation = self.generation.wrapping_add(1);
                 self.expanded.retain(|row| *row < common);
+                self.rich.retain(|row| row < common as u64);
                 for slot in self.rows.get_mut() {
                     if slot.as_ref().is_some_and(|r| r.index >= common) {
                         *slot = None;
@@ -384,21 +405,23 @@ impl Detail {
                 } else {
                     usize::MAX
                 };
+                let choices = self.rich.choices(row as u64);
                 if let Some(doc) = self.cached(row) {
-                    doc.copy(&mut copy, row, start, end);
+                    doc.copy(&mut copy, row, start, end, choices.as_ref());
                 } else {
-                    parsed(&entry).copy(&mut copy, row, start, end);
+                    parsed(&entry).copy(&mut copy, row, start, end, choices.as_ref());
                 }
             }
         } else {
-            let doc = if self.tab == PopupTab::Output {
-                &self.output.document
+            let report = if self.tab == PopupTab::Output {
+                &self.output
             } else {
-                &self.task.document
+                &self.task
             };
-            for row in first.row..=last.row.min(doc.0.len().saturating_sub(1)) {
-                if let Some(block) = doc.0.get(row) {
-                    block.copy(&mut copy, row, 0);
+            for row in first.row..=last.row.min(report.document.0.len().saturating_sub(1)) {
+                if let Some(block) = report.document.0.get(row) {
+                    let choices = report.rich.choices(row as u64);
+                    block.copy(&mut copy, row, 0, choices.as_ref());
                 }
             }
         }
@@ -1281,6 +1304,13 @@ impl Deck {
             let draw = Draw {
                 view: view.clone(),
                 target: Target::Agent(tab),
+                list: state.list(),
+                rich_rows: match tab {
+                    PopupTab::Transcript => &state.rich,
+                    PopupTab::Output => &state.output.rich,
+                    PopupTab::Task => &state.task.rich,
+                },
+                rich_key: index as u64,
                 syntax_origin: None,
                 selection: state.selection.range,
                 finder: finder.as_deref(),

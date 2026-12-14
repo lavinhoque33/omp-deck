@@ -81,14 +81,40 @@ impl CopyText {
         let Some(range) = self.selection.range(at, text) else {
             return;
         };
+        self.append(at, &text[range], separator, row_separator);
+    }
+
+    /// Copy the visible parts of one selectable Markdown piece without changing its coordinates.
+    pub fn push_visible(&mut self, at: Mark, text: &str, hidden: &[Range<usize>]) {
+        let Some(mut range) = self.selection.range(at, text) else {
+            return;
+        };
+        let mut separator = "\n\n";
+        let first = hidden.partition_point(|hole| hole.end <= range.start);
+        for hole in &hidden[first..] {
+            if hole.start >= range.end {
+                break;
+            }
+            if range.start < hole.start {
+                self.append(at, &text[range.start..hole.start], separator, separator);
+                separator = "";
+            }
+            range.start = hole.end;
+        }
+        if !range.is_empty() {
+            self.append(at, &text[range], separator, separator);
+        }
+    }
+
+    fn append(&mut self, at: Mark, text: &str, separator: &str, row_separator: &str) {
         if let Some(last) = self.last {
-            self.value.push_str(if last.row != at.row {
-                row_separator
-            } else {
+            self.value.push_str(if last.row == at.row {
                 separator
+            } else {
+                row_separator
             });
         }
-        self.value.push_str(&text[range]);
+        self.value.push_str(text);
         self.last = Some(at);
     }
 

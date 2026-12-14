@@ -51,6 +51,7 @@ struct Reader {
     snapshot: TranscriptWindow,
     list: ListState,
     expanded: HashSet<u64>,
+    rich: transcript::WorkspaceRich,
 }
 
 struct Deck {
@@ -335,6 +336,7 @@ impl Deck {
                 snapshot,
                 list,
                 expanded: HashSet::new(),
+                rich: transcript::WorkspaceRich::default(),
             });
         }
     }

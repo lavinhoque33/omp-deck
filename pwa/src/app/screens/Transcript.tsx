@@ -3,14 +3,15 @@
 // Tool output and diffs render as text nodes inside the renderers; only the vendored Markdown's
 // escaped output and highlighter output use innerHTML.
 
-import { type ReactNode, memo, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { ToolRenderHost } from '../../vendor/omp-collab/tool-render/index.ts';
 import { ToolView } from '../../vendor/omp-collab/tool-render/index.ts';
 import { Markdown } from '../../vendor/omp-collab/transcript/Markdown.tsx';
 import '../../vendor/omp-collab/transcript/transcript.css';
 import { highlightReady, loadHighlight, onHighlightReady } from '../highlight.ts';
 import { type ReplyImage, type TranscriptEntry, outReply } from '../transcript/adapter.ts';
-import { splitReply } from '../transcript/previews.ts';
+import { type ReplyPart, splitReply } from '../transcript/previews.ts';
 import { age, tokens } from '../ui/format.ts';
 import { type ImageSource, ImageStrip, ReplyPreview } from './conversation/Images.tsx';
 import { IrcCard, NoticeCard } from './conversation/Notice.tsx';
@@ -22,11 +23,38 @@ import { IrcCard, NoticeCard } from './conversation/Notice.tsx';
 function Reply({ text, previews, source }: { text: string; previews: readonly ReplyImage[] | undefined; source: ImageSource | null }): ReactNode {
   const parts = useMemo(() => source === null || !previews?.length ? null : splitReply(text, previews), [text, previews, source]);
   if (parts === null) return <Markdown text={text} />;
+  if (/(?:^|\n) {0,3}(?::::|>\s*\[!|<details\b)/i.test(text) && parts.some(part => part.kind === 'image')) {
+    return <RichReply parts={parts} source={source} />;
+  }
   return (
     <>
       {parts.map((part, index) =>
         part.kind === 'text' ? <Markdown key={index} text={part.text} /> : <ReplyPreview key={`${index}:${part.preview.image.blob}`} preview={part.preview} source={source} />,
       )}
+    </>
+  );
+}
+
+// Keep one Markdown document across resolved images. A split at the image
+// line would close every ancestor (notably the current tab and details).
+function RichReply({ parts, source }: { parts: readonly ReplyPart[]; source: ImageSource | null }): ReactNode {
+  const [prefix] = useState(() => `ompimage${crypto.randomUUID().replaceAll('-', '')}`);
+  const text = useMemo(() => parts.map((part, index) =>
+    part.kind === 'text' ? part.text : `${prefix}${index}`,
+  ).join('\n\n'), [parts, prefix]);
+  const [slots, setSlots] = useState<HTMLElement[]>([]);
+  const mounted = useCallback((root: HTMLDivElement | null) => {
+    setSlots(root ? Array.from(root.querySelectorAll<HTMLElement>('[data-reply-slot]')) : []);
+  }, []);
+  return (
+    <>
+      <Markdown text={text} slotPrefix={prefix} onRendered={mounted} />
+      {slots.map(slot => {
+        const part = parts[Number(slot.dataset['replySlot'])];
+        return part?.kind === 'image'
+          ? createPortal(<ReplyPreview preview={part.preview} source={source} />, slot, slot.dataset['replySlot'])
+          : null;
+      })}
     </>
   );
 }

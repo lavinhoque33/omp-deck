@@ -14,15 +14,17 @@ use std::{
 mod cards;
 pub(crate) use cards::{spinner, tint};
 mod diff;
+pub(crate) mod directives;
 pub(crate) mod explorer;
 mod find_source;
 mod interaction;
 mod menu;
 pub(crate) mod rich_markdown;
+mod rich_widgets;
 mod side;
 mod table;
 pub(crate) use menu::{ChatMenu, action_glyph, action_label, offered_actions};
-mod text;
+pub(crate) mod text;
 use interaction::Selection;
 pub(crate) use text::{
     ansi, ansi_source, diff_language, diff_rows, highlight_diff, markdown, spans,
@@ -146,6 +148,9 @@ pub(super) struct Conversation {
     folds: HashMap<String, (bool, bool)>,
     /// Local "more lines" choices within a compact tool, independent of sibling blocks.
     expanded_blocks: HashSet<String>,
+    /// Local presentation only. Keyed by stable TSP id, not the row's transient ordinal.
+    rich_choices: RefCell<HashMap<String, rich_markdown::Choices>>,
+    folded_recaps: HashSet<String>,
     /// Checklist phases flipped against their default, by `(checklist, phase)`.
     phases: HashSet<(String, usize)>,
     /// The model each assistant block started under, kept when the composer's model changes.
@@ -259,6 +264,8 @@ impl Conversation {
             }),
             folds: std::mem::take(&mut self.folds),
             expanded_blocks: std::mem::take(&mut self.expanded_blocks),
+            rich_choices: std::mem::take(&mut self.rich_choices),
+            folded_recaps: std::mem::take(&mut self.folded_recaps),
             phases: std::mem::take(&mut self.phases),
             nested_tools: std::mem::take(&mut self.nested_tools),
             selection: self.selection.take(),
@@ -474,6 +481,8 @@ impl Conversation {
             if resume.is_none() {
                 self.folds.clear();
                 self.expanded_blocks.clear();
+                self.rich_choices.get_mut().clear();
+                self.folded_recaps.clear();
                 self.phases.clear();
                 self.nested_tools.clear();
                 self.selection = None;
@@ -554,6 +563,14 @@ impl Conversation {
         self.phases.retain(|(id, _)| snap.get(id).is_some());
         self.diff_modes.retain(|id, _| snap.get(id).is_some());
         self.expanded_blocks.retain(|id| snap.get(id).is_some());
+        self.rich_choices.get_mut().retain(|id, _| {
+            snap.get(id).is_some()
+                || self
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| page.get(id).is_some())
+        });
+        self.folded_recaps.retain(|id| snap.get(id).is_some());
         self.nested_tools.retain(|id| snap.get(id).is_some());
     }
     pub(super) fn view(&self, other: Option<u64>, cx: &Context<Deck>) -> Div {

@@ -673,9 +673,14 @@ impl Conversation {
                         .border_color(rgb(CONTROL_LINE))
                         .rounded_md()
                         .bg(mixc(rgb(PANEL), rgb(BLUE), 0.035))
-                        .when_some(n.str("title"), |d, title| {
-                            d.tooltip(crate::inventory::tip(title))
-                        });
+                        .when_some(
+                            if n.click().is_some_and(|a| a.starts_with("fleet.open=")) {
+                                Some("Open transcript in Agents")
+                            } else {
+                                n.str("title")
+                            },
+                            |d, title| d.tooltip(crate::inventory::tip(title)),
+                        );
                     let tile_pass = Pass {
                         in_action: n.click().is_some() && !n.flag("disabled"),
                         ..*p
@@ -689,6 +694,7 @@ impl Conversation {
                             .cursor_pointer()
                             .hover(|s| lift(s).bg(rgb(SELECT)))
                             .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
                                 target.update(cx, |d, cx| d.chat_click(uid, &id, stamp, cx))
                             });
                     }
@@ -730,6 +736,7 @@ impl Conversation {
                     }
                     Some(tile.into_any_element())
                 }
+                "row" if n.role() == "omp.recap" => self.recap(n, p),
                 "row" if n.role_under("omp.notice") => {
                     let tone = n.role().strip_prefix("omp.notice.").or(n.tone());
                     let color = tint(tone_token(tone));
@@ -897,6 +904,87 @@ impl Conversation {
         }
     }
 
+    /// A later, idle-time summary from omp, not another assistant turn.
+    fn recap(&self, n: &SNode, p: &Pass) -> Option<AnyElement> {
+        let content = self.snap.find(n, &|c| {
+            matches!(c.kind.as_str(), "text" | "md") && !blank(&self.snap, c)
+        })?;
+        let folded = self.folded_recaps.contains(&n.id);
+        let deck = p.deck.downgrade();
+        let (uid, id, reset) = (p.uid, n.id.clone(), self.snap.resets);
+        let accent = rgb(BLUE);
+        let header = row()
+            .id(("recap", n.ord as usize))
+            .w_full()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .bg(accent.alpha(0.08))
+            .hover(move |s| s.bg(accent.alpha(0.16)))
+            .child(glyph(desktop::chat_glyph("history"), 13., accent))
+            .child(
+                heading(
+                    n.str("title")
+                        .unwrap_or("Recap while you were away")
+                        .to_owned(),
+                )
+                .flex_1()
+                .min_w_0()
+                .text_size(rems(0.86))
+                .text_color(accent),
+            )
+            .child(chevron(!folded, rgb(MUTED)))
+            .on_navigate(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = deck.update(cx, |d, cx| {
+                    if d.desktop.active() != uid
+                        || d.live.snap.resets != reset
+                        || !d
+                            .live
+                            .snap
+                            .get(&id)
+                            .is_some_and(|r| r.role() == "omp.recap")
+                    {
+                        return;
+                    }
+                    if !d.live.folded_recaps.remove(&id) {
+                        d.live.folded_recaps.insert(id.clone());
+                    }
+                    d.live.clear_selection();
+                    d.live.remeasure(&id);
+                    cx.notify();
+                });
+            });
+        Some(
+            column()
+                .w_full()
+                .mt_1()
+                .rounded_md()
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(CONTROL_LINE))
+                .bg(rgb(PANEL))
+                .child(header)
+                .when(!folded, |card| {
+                    let body = div()
+                        .px_2()
+                        .py_1()
+                        .min_w_0()
+                        .text_size(rems(0.94))
+                        .line_height(rems(1.4))
+                        .italic()
+                        .text_color(rgb(MUTED));
+                    card.child(if content.kind == "md" {
+                        self.semantic_markdown(content, body, p)
+                    } else {
+                        self.selectable(content, body, p).0
+                    })
+                })
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn tool_of<'a>(&'a self, n: &SNode) -> Option<&'a SNode> {
         let mut cur = self.snap.parent_of(&n.id);
         while let Some(p) = cur {
@@ -952,8 +1040,9 @@ impl Conversation {
         ) && n.click().is_some();
         if let Some(action) = n.click().filter(|_| n.kind != "image" && !question) {
             let id = n.id.clone();
-            let name = n
-                .str("label")
+            let name = (n.role() == "omp.wait.agent" && action.starts_with("fleet.open="))
+                .then_some("Open transcript in Agents")
+                .or_else(|| n.str("label"))
                 .or_else(|| n.str("title"))
                 .or_else(|| n.str("text"))
                 .filter(|s| !s.is_empty())
@@ -1203,11 +1292,18 @@ impl Conversation {
         } else {
             body.child(line)
         };
+        let background = rgb(0x09111d);
+        let bash_output = matches!(n.kind.as_str(), "ansi" | "rows")
+            && owner.is_some_and(|tool| tool.str("name") == Some("bash"));
         let frame = column()
             .w_full()
             .rounded_md()
             .overflow_hidden()
-            .bg(rgb(0x09111d))
+            .bg(if bash_output {
+                mixc(background, gpui::rgb(0x808080), 0.10)
+            } else {
+                background
+            })
             .border_1()
             .border_color(wash(rgb(LINE), 0.8));
         if eval {

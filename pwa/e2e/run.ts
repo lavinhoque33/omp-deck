@@ -14,7 +14,7 @@ import * as fixtures from '../test/smoke/fixtures.ts';
 
 const OUT = process.env['E2E_OUT'] ?? '/tmp/pwa-smoke/e2e';
 const TIMEOUT = 15_000;
-const group = ['tree', 'draft', 'images', 'agents'].find((name) => process.argv.includes(`--${name}`));
+const group = ['tree', 'draft', 'images', 'agents', 'rich'].find((name) => process.argv.includes(`--${name}`));
 const only = group ? `${group}:` : null;
 mkdirSync(OUT, { recursive: true });
 
@@ -577,6 +577,67 @@ try {
     content: `Out reply start\n<img src="out/shot.png" alt="${imagesOutAlt}">\nOut reply **tail** text.`,
   };
   const extraBeforeImages = gw.extraItems.get(imagesSession);
+  if (only === null || only === 'rich:') {
+    const lines = [
+      ':::cards', '::: card A: compute the auto IP directly', '**Local** routing', ':::',
+      '::: card B: keep auto through validation', 'Use `auto` at first.', ':::', ':::',
+      ':::tip Recommended', 'Keep existing settings.', ':::',
+      '::::tabs', ':::tab Local', 'Local panel', ':::',
+      ':::tab Remote', ':::details Connection details', 'See [example](https://example.org)',
+      '<img src="demo.png" alt="Remote preview">', 'Remote **tail**', ':::', ':::', '::::',
+      ':::columns', ':::column Before', 'Original', ':::', ':::column After', 'Updated', ':::', ':::',
+      ':::steps', '- ✓ Read configuration', '- ✗ Retry', '- ○ Deploy', ':::',
+      ':::stats', '- 40 → 20 · Requests', '- 2 ms · Latency', ':::',
+      ':::tree', '- config/', '  - server.json', ':::',
+      ':::warning <script>bad()</script>', '[blocked](javascript:alert)', ':::',
+      '```md', ':::card Literal code', '```',
+    ];
+    gw.extraItems.set(imagesSession, [{
+      type: 'assistant', text: lines.join('\n'), model: 'demo', at_unix_ms: null,
+      previews: [{ line: lines.findIndex(line => line.startsWith('<img')), alt: 'Remote preview',
+        image: { blob: 'p-0123456789abcdef', mime: 'image/png', bytes: 0 } }],
+    }]);
+    await scenario('rich: phone cards, nested tabs, image folds and responsive layout', imagesConversation, async page => {
+      const doc = page.locator('.tr-md').filter({ hasText: 'compute the auto IP' }).last();
+      const cards = doc.locator('.tr-rich-card');
+      await doc.locator('.reply-img').waitFor({ state: 'attached' });
+      await cards.first().getByText('Local', { exact: true }).waitFor();
+      await cards.first().locator('summary').tap();
+      if (await cards.first().locator('strong').isVisible()) throw new Error('card stayed open');
+      await cards.nth(1).locator('code').waitFor();
+      await cards.first().locator('summary').tap();
+      await doc.getByRole('tab', { name: 'Remote' }).tap();
+      const fold = doc.locator('.tr-rich-fold');
+      if (await fold.locator('strong').isVisible()) throw new Error('details started open');
+      await fold.locator('summary').tap();
+      await fold.locator('.reply-img img').waitFor();
+      await fold.locator('strong').filter({ hasText: 'tail' }).waitFor();
+      await doc.getByRole('tab', { name: 'Local' }).tap();
+      if (await fold.isVisible()) throw new Error('inactive panel remained visible');
+      await doc.getByRole('tab', { name: 'Remote' }).tap();
+      await fold.locator('strong').waitFor();
+      await doc.locator('.tr-rich-callout').first().scrollIntoViewIfNeeded();
+      await page.screenshot({ path: join(OUT, 'rich-phone.png'), scale: 'css' });
+      await doc.locator('.tr-rich-step[data-status="failed"]').filter({ hasText: 'Retry' }).waitFor();
+      await doc.locator('.tr-rich-stat').filter({ hasText: 'Requests' }).waitFor();
+      await doc.locator('.tr-rich-tree-list .tr-rich-tree-list').getByText('server.json').waitFor();
+      await doc.locator('pre code').filter({ hasText: ':::card Literal code' }).waitFor();
+      if (await doc.locator('script, a[href^="javascript:"]').count()) throw new Error('unsafe markup survived');
+      if (await doc.evaluate(el => el.scrollWidth > el.clientWidth + 1)) throw new Error('phone overflow');
+      const columns = doc.locator('.tr-rich-column');
+      if (await columns.count() !== 2) throw new Error('missing columns');
+      if (!await columns.evaluateAll(cols => cols[0]!.getBoundingClientRect().top < cols[1]!.getBoundingClientRect().top))
+        throw new Error('phone columns did not stack');
+      await doc.locator('.tr-rich-stats').scrollIntoViewIfNeeded();
+      await page.screenshot({ path: join(OUT, 'rich-lists.png'), scale: 'css' });
+      await page.setViewportSize({ width: 820, height: 900 });
+      await page.waitForFunction(() => window.innerWidth >= 820);
+      if (!await columns.evaluateAll(cols => cols[0]!.getBoundingClientRect().top === cols[1]!.getBoundingClientRect().top))
+        throw new Error('wide columns did not share a row');
+    });
+    if (extraBeforeImages) gw.extraItems.set(imagesSession, extraBeforeImages);
+    else gw.extraItems.delete(imagesSession);
+  }
   gw.extraItems.set(imagesSession, [
     {
       type: 'assistant',

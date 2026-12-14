@@ -253,6 +253,9 @@ impl Conversation {
     }
     /// Whether the fold `a` keeps `child` out of sight.
     pub(super) fn hides(&self, a: &SNode, child: &SNode) -> bool {
+        if a.role() == "omp.recap" {
+            return self.folded_recaps.contains(&a.id);
+        }
         if a.kind == "tool" {
             return self.tool_body_hidden(a);
         }
@@ -338,6 +341,24 @@ impl Conversation {
                 out.push_str(text);
                 previous_row = Some(row);
             };
+            if n.kind == "md"
+                && let Some(doc) = rich_markdown::Markdown::parse_rich(n.text())
+            {
+                if let Some(mut visible) = selected(ends, ord, 0, 0, &doc.text) {
+                    let choices = self.markdown_choices(&n.id);
+                    for hidden in doc.hidden_ranges(&choices) {
+                        if hidden.end <= visible.start || hidden.start >= visible.end {
+                            continue;
+                        }
+                        if hidden.start > visible.start {
+                            append(&doc.text[visible.start..hidden.start]);
+                        }
+                        visible.start = hidden.end.min(visible.end);
+                    }
+                    append(&doc.text[visible]);
+                }
+                continue;
+            }
             if n.kind == "diff" && self.split_diff(n) {
                 for (piece, column) in self.diff_columns(n).into_iter().enumerate() {
                     if let Some(range) = selected(ends, ord, piece, 0, &column.shown.text) {
@@ -412,11 +433,26 @@ impl Conversation {
         )
     }
 
+    pub(crate) fn markdown_choices(&self, id: &str) -> rich_markdown::Choices {
+        let mut choices = self.rich_choices.borrow_mut();
+        if let Some(c) = choices.get(id) {
+            return c.clone();
+        }
+        let entry = rich_markdown::Choices::default();
+        choices.insert(id.to_owned(), entry.clone());
+        entry
+    }
+
     pub(super) fn semantic_markdown(&self, n: &SNode, line: Div, p: &cards::Pass) -> Div {
         let mut markdown = rich_markdown::Markdown::new(n.text());
         let (spans, pending) = self.decorate(n, &markdown.text, markdown.spans);
         markdown.spans = spans;
-        line.child(markdown.render(n.ord, |line, text, spans, links, range| {
+        let assistant = self
+            .snap
+            .parent_of(&n.id)
+            .is_some_and(|parent| parent.role() == "omp.assistant");
+        let inset = px(if assistant { 8. } else { 0. });
+        let paint = |line, text, spans, links, range: Range<usize>| {
             let pending =
                 pending
                     .filter(|(_, at)| range.contains(&at.start))
@@ -437,7 +473,54 @@ impl Conversation {
                 pending,
                 p,
             )
-        }))
+        };
+        if markdown.blocks.is_empty() {
+            let len = markdown.text.len();
+            return line.child(
+                paint(
+                    div().min_w_0().whitespace_normal().px(inset),
+                    markdown.text,
+                    markdown.spans,
+                    markdown.links,
+                    0..len,
+                )
+                .0,
+            );
+        }
+        if !markdown
+            .blocks
+            .iter()
+            .any(|b| matches!(b, rich_markdown::Block::Directive { .. }))
+        {
+            return line.child(markdown.render_inset(
+                rich_markdown::Controls::plain(n.ord),
+                inset,
+                paint,
+            ));
+        }
+        let choices = self.markdown_choices(&n.id);
+        let deck = p.deck.downgrade();
+        let (uid, resets, id) = (p.uid, self.snap.resets, n.id.clone());
+        let controls = rich_markdown::Controls::new(
+            n.ord,
+            &choices,
+            pending.map(|(_, at)| at.start),
+            move |key, value, cx| {
+                let _ = deck.update(cx, |d, cx| {
+                    if uid.is_some()
+                        && d.desktop.active() == uid
+                        && d.live.snap.resets == resets
+                        && d.live.snap.get(&id).is_some()
+                    {
+                        d.live.markdown_choices(&id).set(key, value);
+                        d.live.clear_selection();
+                        d.live.remeasure(&id);
+                        cx.notify();
+                    }
+                });
+            },
+        );
+        line.child(markdown.render_inset(controls, inset, paint))
     }
 
     pub(super) fn command_text<'a>(&'a self, n: &SNode) -> Option<&'a str> {
@@ -660,6 +743,30 @@ mod tests {
     }
 
     #[test]
+    fn copy_tracks_nested_tab_disclosures_and_idle_recaps() {
+        let source = ":::tabs\n:::tab α\nfirst body\n:::\n:::tab β\n:::details More\nhidden β\n:::\n:::\n:::";
+        let mut live = reader(json!([
+            ["add","answer","main",null,{"id":"answer","k":"md","p":{"text":source}}],
+            ["add","later","main",null,{"id":"later","k":"row","p":{"role":"omp.recap"},"c":[
+                {"id":"summary","k":"text","p":{"text":"away summary"}}
+            ]}]
+        ]));
+        live.select_all();
+        let copied = live.selection_text().unwrap();
+        assert!(copied.contains("first body") && copied.contains("away summary"));
+        assert!(!copied.contains("hidden β") && !copied.contains(":::"));
+        live.folded_recaps.insert("later".into());
+        let doc = super::rich_markdown::Markdown::new(source);
+        let choices = live.markdown_choices("answer");
+        let target = doc.text.find("hidden β").unwrap();
+        assert!(doc.reveal(&choices, target));
+        assert!(!doc.reveal(&choices, target));
+        let copied = live.selection_text().unwrap();
+        assert!(copied.contains("hidden β"));
+        assert!(!copied.contains("away summary") && !copied.contains("first body"));
+    }
+
+    #[test]
     fn edit_copy_uses_one_compact_budget_for_all_files_then_restores_full_diffs() {
         let mut live = reader(json!([
             ["add","edit","main",null,{"id":"edit","k":"tool","p":{
@@ -802,20 +909,37 @@ impl Deck {
             return;
         }
         let Some(name) = n.click() else { return };
-        // A settled job can outlive omp's fleet entry. Open its registered agent
-        // through the inspector's composer focus route, not the old tile action.
-        if n.role() == "omp.job.tile"
-            && name.starts_with("fleet.open=")
-            && let Some(path) = self
+        // fleet.open can unfold a task in the source conversation. These rows
+        // are reader shortcuts, never focus commands, even while the registry loads.
+        if matches!(n.role(), "omp.job.tile" | "omp.wait.agent")
+            && let Some(id) = name.strip_prefix("fleet.open=")
+        {
+            if let Some(path) = self
                 .tabs
                 .iter()
-                .find(|tab| tab.uid == uid)
-                .and_then(|tab| tab.path.as_deref())
-            && let Some(agent) = self.desktop.chat_agent(path, &self.live.snap, n)
-        {
-            let id = agent.id.clone();
-            self.desktop.inspect_agent(uid, path, &id, None);
-            cx.notify();
+                .find(|t| t.uid == uid)
+                .and_then(|t| t.path.as_deref())
+                && let Some(agent) = self.desktop.inspector_agents(path).and_then(|v| {
+                    v.agents().iter().find(|a| a.id == id).or_else(|| {
+                        v.agents().iter().find(|a| {
+                            a.id.chars()
+                                .map(|c| if c == '.' { '>' } else { c })
+                                .eq(id.chars())
+                        })
+                    })
+                })
+            {
+                let id = agent.id.clone();
+                self.desktop.inspect_agent(
+                    uid,
+                    path,
+                    &id,
+                    Some(desktop::fleet::PopupTab::Transcript),
+                );
+                cx.notify();
+            } else {
+                self.command(desktop::NativeAction::Agents, cx);
+            }
             return;
         }
         use desktop::NativeAction;

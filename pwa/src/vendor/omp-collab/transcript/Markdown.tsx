@@ -1,13 +1,14 @@
 // Vendored from oh-my-pi packages/collab-web/src/components/transcript/Markdown.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
-// Local change: `Markdown` renders math through the lazily loaded KaTeX (`math.ts`) and renders
-// again once it has loaded.
+// Local changes: lazy KaTeX, omp rich blocks and tags, and a settled prefix for streaming.
 import type { Token } from "../pi-utils/marked";
 import { Marked } from "../pi-utils/marked";
 import { listMayContinueAt } from "../pi-utils/marked-list";
 import type { ReactNode } from "react";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { escapeHtml } from "../lib/format";
+import { alertExtension, detailsExtension, directiveExtension, inlineTagExtension, isDirective } from "./directives";
 import { loadKatex, mathExtension, takeMathPending } from "./math";
+import { activateRichTab, richRenderers, setRichHtml } from "./rich";
 
 function unescapeHtml(raw: string): string {
 	const parseCodePoint = (value: number): string => {
@@ -79,7 +80,7 @@ const md = new Marked({
 	},
 	breaks: true,
 });
-md.use(mathExtension);
+md.use(mathExtension, { extensions: [directiveExtension, alertExtension, detailsExtension, inlineTagExtension] }, richRenderers);
 
 function renderMarkdown(text: string): string {
 	try {
@@ -89,24 +90,19 @@ function renderMarkdown(text: string): string {
 	}
 }
 
-export const Markdown = memo(function Markdown({ text }: { text: string }): ReactNode {
-	const [mathLoaded, setMathLoaded] = useState(0);
-	const { html, needsMath } = useMemo(() => {
-		takeMathPending();
-		const html = renderMarkdown(text);
-		return { html, needsMath: takeMathPending() };
-	}, [text, mathLoaded]);
-	useEffect(() => {
-		if (!needsMath) return;
-		let live = true;
-		void loadKatex().then(() => {
-			if (live) setMathLoaded(n => n + 1);
-		});
-		return () => {
-			live = false;
-		};
-	}, [needsMath]);
-	return <div className="tr-md" dangerouslySetInnerHTML={{ __html: html }} />;
+interface MarkdownProps {
+	text: string;
+	/** Reports the root after HTML changes and null before replacing the callback or cleaning up. */
+	onRendered?: (root: HTMLDivElement | null) => void;
+}
+
+interface SettledMarkdownProps extends MarkdownProps {
+	/** Trusted, per-document alphanumeric prefix of standalone reply-image markers. */
+	slotPrefix?: string;
+}
+
+export const Markdown = memo(function Markdown(props: SettledMarkdownProps): ReactNode {
+	return <MarkdownDocument {...props} />;
 });
 
 /**
@@ -125,6 +121,8 @@ const NO_PREFIX: FrozenMarkdownPrefix = { source: "", html: "" };
  * it on into one block across blank lines, so nothing at or past it freezes.
  */
 const MATH_OPENER_LINE = /^ {0,3}(?:\$\$|\\\[)[ \t]*$/m;
+/** The HTML details opener can have attributes that continue on another line. */
+const PARTIAL_DETAILS_OPENER = /^ {0,3}<details(?=[ \t]|$)[^>\n]*$/im;
 /** A whitespace-only line from the sticky offset, capturing its terminator ("\n", or "" at end of text). */
 const WHITESPACE_LINE = /[^\S\n]*(\n|$)/y;
 
@@ -135,27 +133,30 @@ const WHITESPACE_LINE = /[^\S\n]*(\n|$)/y;
  * append-only extension of it. 0 when there is none.
  */
 function stableTokenCount(src: string, tokens: readonly Token[]): { count: number; end: number } {
-	const opener = MATH_OPENER_LINE.exec(src);
-	const mathLimit = opener === null ? src.length : opener.index;
 	let pos = 0;
 	let count = 0;
 	let end = 0;
+	let previousBlock: Token | undefined;
 	for (let i = 0; i < tokens.length; i++) {
-		const raw = tokens[i]!.raw;
+		const token = tokens[i]!;
+		const raw = token.raw;
 		const tokenEnd = pos + raw.length;
-		if (tokenEnd > mathLimit) break;
+		const bounded = token.type === "code" || token.type === "math" || (isDirective(token) && token.closed);
+		if (!bounded && (MATH_OPENER_LINE.test(raw) || PARTIAL_DETAILS_OPENER.test(raw))) break;
+		if (token.type !== "space") previousBlock = token;
 		// The break must be followed by real block content: at end of text the
 		// next line is unknown; a leading space or newline, or a line of other
-		// whitespace, joins the blank run in front of the cut.
+		// whitespace, joins the blank run in front of the cut. A partial `:::`
+		// opener can still join an implicit tabs/columns/cards group.
 		if (raw.endsWith("\n\n") && tokenEnd < src.length) {
 			const next = src.charCodeAt(tokenEnd);
 			WHITESPACE_LINE.lastIndex = tokenEnd;
-			const prev = i > 0 ? tokens[i - 1] : undefined;
 			if (
 				next !== 0x20 &&
 				next !== 0x0a &&
 				WHITESPACE_LINE.exec(src) === null &&
-				(prev?.type !== "list" || !listMayContinueAt(src, tokenEnd, prev.raw))
+				(previousBlock?.type !== "list" || !listMayContinueAt(src, tokenEnd, previousBlock.raw)) &&
+				!(isDirective(previousBlock) && previousBlock.implicit && next === 0x3a && !src.includes("\n", tokenEnd))
 			) {
 				count = i + 1;
 				end = tokenEnd;
@@ -211,12 +212,59 @@ export function renderStreamingMarkdown(
  * tail instead of the whole growing block. Output is identical to
  * {@link Markdown} for the same text.
  */
-export const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { text: string }): ReactNode {
-	const prefixRef = useRef(NO_PREFIX);
-	const html = useMemo(() => {
-		const rendered = renderStreamingMarkdown(text, prefixRef.current);
-		prefixRef.current = rendered.prefix;
-		return rendered.html;
-	}, [text]);
-	return <div className="tr-md" dangerouslySetInnerHTML={{ __html: html }} />;
+export const StreamingMarkdown = memo(function StreamingMarkdown(props: MarkdownProps): ReactNode {
+	return <MarkdownDocument {...props} streaming />;
 });
+
+function MarkdownDocument({ text, onRendered, slotPrefix, streaming }: SettledMarkdownProps & { streaming?: boolean }): ReactNode {
+	const root = useRef<HTMLDivElement>(null);
+	const id = useId();
+	const prefixRef = useRef<{ text: string; prefix: FrozenMarkdownPrefix } | null>(null);
+	const [mathLoaded, setMathLoaded] = useState(0);
+	const { html, needsMath, prefix } = useMemo(() => {
+		takeMathPending();
+		const prior = prefixRef.current;
+		const rendered = streaming
+			? renderStreamingMarkdown(text, prior && text.startsWith(prior.text) ? prior.prefix : NO_PREFIX)
+			: { html: renderMarkdown(text), prefix: NO_PREFIX };
+		const needsMath = takeMathPending();
+		// Do not freeze fallback math markup while the typesetter is loading.
+		const prefix = needsMath ? NO_PREFIX : rendered.prefix;
+		const html = slotPrefix && !/[^a-z0-9]/i.test(slotPrefix)
+			? rendered.html.replace(new RegExp(`<p>${slotPrefix}([0-9]+)</p>`, "g"), '<div data-reply-slot="$1"></div>')
+			: rendered.html;
+		return { html, needsMath, prefix };
+	}, [text, streaming, mathLoaded, slotPrefix]);
+	useEffect(() => {
+		if (!needsMath) return;
+		let live = true;
+		void loadKatex().then(() => {
+			if (live) setMathLoaded(n => n + 1);
+		});
+		return () => {
+			live = false;
+		};
+	}, [needsMath]);
+	useLayoutEffect(() => {
+		if (streaming) prefixRef.current = { text, prefix };
+	}, [streaming, text, prefix]);
+	useLayoutEffect(() => {
+		// Snapshot the native controls before replacing their generated markup.
+		if (root.current) setRichHtml(root.current, html, id);
+	}, [html, id]);
+	useLayoutEffect(() => {
+		if (!onRendered) return;
+		onRendered(root.current);
+		return () => onRendered(null);
+	}, [html, onRendered]);
+	return (
+		<div
+			className="tr-md"
+			ref={root}
+			onClick={event => { activateRichTab(event.currentTarget, event.target); }}
+			onKeyDown={event => {
+				if (activateRichTab(event.currentTarget, event.target, event.key)) event.preventDefault();
+			}}
+		/>
+	);
+}

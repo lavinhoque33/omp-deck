@@ -1,8 +1,8 @@
 use super::{Deck, PAGE, Reader, chrome::*};
-use crate::chrome::ink as rgb;
+use crate::{chrome::ink as rgb, live::rich_markdown::Markdown};
 use deck_core::agents::TranscriptItem as Item;
 use gpui::{prelude::*, *};
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 mod agent;
 mod document;
@@ -14,6 +14,52 @@ mod selection;
 pub(super) use agent::Detail;
 pub(crate) use history::History;
 pub(crate) use selection::Mark;
+
+const DOC_SLOTS: usize = 32;
+
+struct CachedRich {
+    position: u64,
+    document: Option<Box<Markdown>>,
+}
+
+#[derive(Default)]
+pub(super) struct WorkspaceRich {
+    documents: RefCell<[Option<CachedRich>; DOC_SLOTS]>,
+    rows: document::RichRows,
+}
+
+impl WorkspaceRich {
+    fn retain(&mut self, keep: impl Fn(u64) -> bool) {
+        self.rows.retain(&keep);
+        for slot in self.documents.get_mut() {
+            if slot.as_ref().is_some_and(|cached| !keep(cached.position)) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn render(
+        &self,
+        position: u64,
+        source: &str,
+        remeasure: impl Fn(&mut App) + 'static,
+    ) -> Option<Div> {
+        let mut documents = self.documents.borrow_mut();
+        let slot = &mut documents[(position % DOC_SLOTS as u64) as usize];
+        if slot
+            .as_ref()
+            .is_none_or(|cached| cached.position != position)
+        {
+            *slot = Some(CachedRich {
+                position,
+                document: Markdown::parse_rich(source).map(Box::new),
+            });
+        }
+        let markdown = slot.as_ref()?.document.as_ref()?;
+        let row = self.rows.row(position);
+        Some(markdown.render_hosted(row.controls(None, remeasure)))
+    }
+}
 
 impl Reader {
     pub fn refresh(&mut self) {
@@ -27,6 +73,7 @@ impl Reader {
         if next.epoch != self.snapshot.epoch || next.first >= end || new_end < end {
             self.list.reset(next.items.len());
             self.expanded.clear();
+            self.rich.retain(|_| false);
         } else {
             if next.first < start {
                 self.list.splice(0..0, (start - next.first) as usize);
@@ -38,6 +85,9 @@ impl Reader {
                 self.list.splice(len..len, (new_end - end) as usize);
             }
             self.expanded.retain(|id| *id >= next.first);
+            if next.first > start {
+                self.rich.retain(|id| id >= next.first);
+            }
         }
         self.snapshot = next;
     }
@@ -54,12 +104,19 @@ impl Deck {
         };
         let items = reader.snapshot.items.clone();
         let first = reader.snapshot.first;
+        let epoch = reader.snapshot.epoch;
         let mut content = column().flex_1();
         if items.is_empty() {
             content = content.child(label("No recorded messages yet").p_4());
         }
         self.reader_body(
-            content.child(Self::item_list(reader.list.clone(), items, first, cx)),
+            content.child(Self::item_list(
+                reader.list.clone(),
+                items,
+                first,
+                epoch,
+                cx,
+            )),
             first,
             cx,
         )
@@ -69,6 +126,7 @@ impl Deck {
         state: ListState,
         items: Arc<Vec<Item>>,
         first: u64,
+        epoch: u64,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let view = cx.entity().downgrade();
@@ -77,11 +135,10 @@ impl Deck {
                 return div().into_any();
             };
             let pos = first + i as u64;
-            let expanded = deck
-                .read(cx)
-                .reader
-                .as_ref()
-                .is_some_and(|r| r.expanded.contains(&pos));
+            let Some(reader) = deck.read(cx).reader.as_ref() else {
+                return div().into_any();
+            };
+            let expanded = reader.expanded.contains(&pos);
             let Some(item) = items.get(i) else {
                 return div().into_any();
             };
@@ -115,21 +172,24 @@ impl Deck {
                         .py_2()
                         .child(head)
                         .child(icon(if expanded { "\u{e06d}" } else { "\u{e06f}" }))
-                        .on_click(move |_, _, cx| {
-                            deck.update(cx, |d, cx| {
-                                let Some(reader) = d
-                                    .reader
-                                    .as_mut()
-                                    .filter(|r| r.snapshot.first + i as u64 == pos)
-                                else {
-                                    return;
-                                };
-                                if !reader.expanded.remove(&pos) {
-                                    reader.expanded.insert(pos);
-                                }
-                                reader.list.remeasure_items(i..i + 1);
-                                cx.notify();
-                            });
+                        .on_click({
+                            let deck = deck.clone();
+                            move |_, _, cx| {
+                                deck.update(cx, |d, cx| {
+                                    let Some(reader) = d
+                                        .reader
+                                        .as_mut()
+                                        .filter(|r| r.snapshot.first + i as u64 == pos)
+                                    else {
+                                        return;
+                                    };
+                                    if !reader.expanded.remove(&pos) {
+                                        reader.expanded.insert(pos);
+                                    }
+                                    reader.list.remeasure_items(i..i + 1);
+                                    cx.notify();
+                                });
+                            }
                         }),
                 );
             } else {
@@ -142,8 +202,26 @@ impl Deck {
                     .line_height(rems(1.5));
                 card = card.child(
                     if matches!(item, Item::Assistant { .. } | Item::Irc { .. }) {
-                        let (text, highlights) = crate::live::markdown(body);
-                        content.child(StyledText::new(text).with_highlights(highlights))
+                        let view = view.clone();
+                        if let Some(rich) = reader.rich.render(pos, body, move |cx| {
+                            let _ = view.update(cx, |d, cx| {
+                                let Some(reader) = &d.reader else {
+                                    return;
+                                };
+                                if reader.snapshot.epoch == epoch
+                                    && reader.snapshot.first + i as u64 == pos
+                                    && i < reader.list.item_count()
+                                {
+                                    reader.list.remeasure_items(i..i + 1);
+                                    cx.notify();
+                                }
+                            });
+                        }) {
+                            content.child(rich)
+                        } else {
+                            let (text, highlights) = crate::live::markdown(body);
+                            content.child(StyledText::new(text).with_highlights(highlights))
+                        }
                     } else {
                         content
                             .when(foldable, |b| {

@@ -872,6 +872,148 @@ textarea.input {
   background: none;
   padding: 0;
 }
+
+/* Rich Markdown stays inside the reading column, including nested groups. */
+.tr-md .tr-rich {
+  min-width: 0;
+  margin-block: 10px;
+  overflow-wrap: anywhere;
+}
+.tr-md .tr-rich table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.tr-rich :is(.tr-rich-body, .tr-rich-tabpanel, .tr-rich-title, .tr-rich-tree-label) {
+  min-width: 0;
+}
+.tr-rich-body > :first-child, .tr-rich-tabpanel > :first-child { margin-top: 0; }
+.tr-rich-body > :last-child, .tr-rich-tabpanel > :last-child { margin-bottom: 0; }
+.tr-rich-title {
+  font-weight: 650;
+  color: var(--heading);
+  margin-bottom: 5px;
+}
+.tr-rich-callout, .tr-rich-fold, .tr-rich-card, .tr-rich-column, .tr-rich-stat {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface);
+}
+.tr-rich-callout, .tr-rich-tag { --tone: var(--accent); }
+.tr-md [data-tone='success'] { --tone: var(--ok); }
+.tr-md [data-tone='warning'] { --tone: var(--warn); }
+.tr-md [data-tone='error'] { --tone: var(--danger-text); }
+.tr-md [data-tone='violet'] { --tone: #c4a7ff; }
+.tr-md [data-tone='teal'] { --tone: #5ce4ce; }
+.tr-rich-callout {
+  padding: 9px 11px;
+  border-inline-start: 3px solid var(--tone);
+  background: color-mix(in srgb, var(--tone) 6%, var(--surface));
+}
+.tr-rich-callout > .tr-rich-title, .tr-rich-tag { color: var(--tone); }
+.tr-rich-icon { margin-inline-end: 6px; }
+.tr-rich-tag, .tr-rich-stat-delta {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 11%, transparent);
+  font-size: .9em;
+  font-weight: 600;
+}
+.tr-rich-fold > summary, .tr-rich-card > summary {
+  padding: 10px;
+  margin: 0;
+  background: var(--raised);
+  border-radius: calc(var(--r) - 1px);
+  cursor: pointer;
+  box-shadow: inset 0 1px #ffffff12;
+}
+.tr-rich-fold > summary::marker, .tr-rich-card > summary::marker { color: var(--accent); }
+.tr-rich-fold[open] > summary, .tr-rich-card[open] > summary {
+  border-bottom: 1px solid var(--border);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+:is(.tr-rich-fold, .tr-rich-card) > .tr-rich-body, .tr-rich-column { padding: 10px; }
+.tr-rich-tablist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.tr-rich-tablist .tr-rich-tab {
+  max-width: 100%;
+  min-height: 39px;
+  padding: 6px 11px;
+  border-radius: var(--r);
+  border: 1px solid var(--border);
+  color: var(--text);
+  background: var(--raised);
+  box-shadow: inset 0 1px #ffffff12, 0 2px 3px #0004;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tr-rich-tablist .tr-rich-tab[aria-selected='true'] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: none;
+}
+.tr-rich-tabpanel { padding: 9px 2px 2px; }
+.tr-rich-tabpanel[hidden] { display: none; }
+.tr-rich-columns, .tr-rich-cards, .tr-rich-stat-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 8px;
+  align-items: start;
+}
+.tr-md :is(.tr-rich-columns, .tr-rich-cards) > * { grid-column: 1 / -1; min-width: 0; }
+.tr-md .tr-rich-columns > .tr-rich-column, .tr-md .tr-rich-cards > .tr-rich-card {
+  grid-column: auto;
+  margin: 0;
+}
+.tr-rich-column > .tr-rich-title {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 6px;
+  color: var(--accent);
+}
+.tr-rich-stat-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 139px), 1fr)); }
+.tr-rich-stat { min-width: 0; padding: 9px; font-variant-numeric: tabular-nums; }
+.tr-rich-stat-value { color: var(--heading); font-size: 1.2em; font-weight: 650; }
+.tr-rich-stat-before { color: var(--muted); font-weight: 400; font-size: .85em; }
+.tr-rich-stat-delta { margin-inline-start: 5px; color: var(--accent); }
+.tr-rich-stat-label { display: block; color: var(--muted); margin-top: 3px; }
+.tr-md .tr-rich-step-list, .tr-md .tr-rich-tree-list { padding: 0; margin: 0; list-style: none; }
+.tr-md .tr-rich-step, .tr-md .tr-rich-tree-node { white-space: normal; position: relative; }
+.tr-md .tr-rich-step {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding-block: 4px;
+}
+.tr-rich-step-status {
+  flex: none;
+  color: var(--muted);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.tr-rich-step[data-status='done'] > .tr-rich-step-status { color: var(--ok); }
+.tr-rich-step[data-status='failed'] > .tr-rich-step-status { color: var(--danger-text); }
+.tr-md .tr-rich-tree-list .tr-rich-tree-list {
+  padding-left: 12px;
+  margin-left: 5px;
+  border-left: 1px solid var(--border);
+}
+.tr-rich-tree-label { font-family: var(--mono); }
+.tr-rich-tree-node[data-kind='folder'] > .tr-rich-tree-label { color: var(--accent); }
+.tr-rich-tree-list .tr-rich-tree-list > li::before {
+  content: '';
+  position: absolute;
+  left: -12px;
+  top: .75em;
+  width: 8px;
+  border-top: 1px solid var(--border);
+}
 .thinking {
   border-left: 2px solid var(--border);
   padding: 2px 0 2px 10px;

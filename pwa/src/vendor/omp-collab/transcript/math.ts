@@ -84,8 +84,7 @@ export const mathExtension: MarkedExtension = {
 		{
 			name: "math",
 			level: "block",
-			// No `start` hint: this parser probes block extensions only at a block
-			// boundary and never consults their hints.
+			// No start hint: display math must begin at a block boundary.
 			tokenizer(source) {
 				const block = mathBlockInContext(this, source);
 				if (!block) return undefined;

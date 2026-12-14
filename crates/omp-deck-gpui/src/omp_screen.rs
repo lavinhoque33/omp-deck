@@ -758,7 +758,19 @@ impl Surface<'_> {
             body = body.child(data);
         } else if !action {
             let text = if n.kind == "md" && !n.text().is_empty() {
-                Some(crate::live::rich_markdown::hosted(n.text(), n.ord).into_any_element())
+                let choices = self.live.markdown_choices(&n.id);
+                let state = choices.clone();
+                let view = cx.weak_entity();
+                let controls = crate::live::rich_markdown::Controls::new(
+                    n.ord,
+                    &choices,
+                    None,
+                    move |id, value, cx| {
+                        state.set(id, value);
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    },
+                );
+                Some(crate::live::rich_markdown::hosted(n.text(), controls).into_any_element())
             } else {
                 data::node_text(n)
             };

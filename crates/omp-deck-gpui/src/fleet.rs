@@ -148,7 +148,7 @@ fn blend(base: u32, tint: u32, strength: f32) -> Rgba {
     }
 }
 
-/// The raised card surface is shared by Sessions and Orchestration.
+/// Session and subagent cards share a neutral surface; only the outer frame is raised.
 fn shell(id: impl Into<ElementId>, body: Div, raised: bool) -> Stateful<Div> {
     column()
         .id(id)
@@ -157,11 +157,7 @@ fn shell(id: impl Into<ElementId>, body: Div, raised: bool) -> Stateful<Div> {
         .border_1()
         .border_color(blend(LINE, INK, if raised { 0.22 } else { 0.12 }))
         .hover(lift)
-        .bg(if raised {
-            blend(PANEL, SELECT, 0.3)
-        } else {
-            rgb(PANEL)
-        })
+        .bg(rgb(PANEL))
         .text_size(px(13.))
         .text_color(rgb(INK))
         .when(raised, |s| s.shadow_md())

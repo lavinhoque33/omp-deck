@@ -862,6 +862,10 @@ and talk to your desktop through a **relay you host yourself**; see the [phone s
 The relay only forwards end-to-end encrypted frames (Noise); it never sees your sessions, keys or content,
 and there is no public relay.
 
+Both phone apps render omp’s Markdown cards, callouts, tabs, columns, steps, stats, trees
+and details. Tap a tab to switch panels or a card or details heading to fold it.
+Columns stack when space is tight.
+
 On the phone, tap an image in a reply to enlarge it. For a standalone `<img>` line pointing to
 a PNG, JPEG, GIF or WebP inside the session's project, the desktop sends the current file through
 the encrypted connection. The file must still exist. Links, hidden files and paths outside the
@@ -962,8 +966,13 @@ Compact eval cards show the first lines of code and the last lines of output. Cl
 or **earlier lines** to expand just that block. **Show JSON** reveals one structured result without
 opening the other outputs. **Copy** takes the whole block, including hidden lines. Use
 **Split** or **Unified** on an edit preview to compare changes side by side or in one column.
-Click an agent's job tile to open its chat; press Esc to return. **Details → Agents** lists
-running agents first, keeping their existing order.
+Click an agent's job tile to read its **Agents → Transcript** without unfolding the original
+Task card or leaving your place in chat. **Details → Agents** lists running agents first,
+keeping their existing order.
+
+Chat and agent transcripts render omp’s Markdown cards, callouts, tabs, columns, steps,
+stats, trees and details. Switch tabs or fold a card locally. Find opens the matching tab
+and any enclosing folds. Idle summaries appear separately as **Recap while you were away**.
 
 The Agents heading in Details folds the list. **Agents** on the session bar opens
 the dashboard with the current session expanded first. Choose **Orchestration** to follow child

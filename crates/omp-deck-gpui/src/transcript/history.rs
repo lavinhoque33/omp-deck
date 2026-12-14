@@ -1,7 +1,7 @@
 use super::{
     Deck, Entry, Item, Mark,
     agent::{entry_heading, entry_images, fold_header, parsed},
-    document::{Document, Draw, Fragment, Target},
+    document::{Document, Draw, Fragment, RichRows, Target},
     images, rgb,
     selection::{CopyText, SelectionState},
 };
@@ -16,6 +16,7 @@ pub(crate) struct History {
     list: ListState,
     items: Option<Arc<Vec<Item>>>,
     documents: Vec<Option<Document>>,
+    rich: RichRows,
     rows: Vec<ReadingRow>,
     images: images::Cache,
     syntax: desktop::SyntaxCache,
@@ -42,6 +43,7 @@ impl Default for History {
             list: ListState::new(0, ListAlignment::Top, px(160.)),
             items: None,
             documents: Vec::new(),
+            rich: RichRows::default(),
             rows: Vec::new(),
             images: Default::default(),
             syntax: Default::default(),
@@ -64,6 +66,7 @@ impl History {
         }
         self.items = items.cloned();
         self.documents.clear();
+        self.rich.retain(|_| false);
         self.rows.clear();
         if let Some(items) = self.items.as_ref() {
             for (i, item) in items.iter().enumerate() {
@@ -153,7 +156,8 @@ impl History {
                 && let Part::Body(block, fragment) = &row.kind
                 && let Some(doc) = &self.documents[row.item]
             {
-                doc.0[*block].copy_fragment(fragment, &mut copy, index, 0);
+                let choices = self.rich.choices(row.item as u64);
+                doc.0[*block].copy_fragment(fragment, &mut copy, index, 0, choices.as_ref());
             }
         }
         copy.finish()
@@ -251,6 +255,9 @@ impl History {
                             epoch: key.0,
                             revision: key.1,
                         },
+                        list: &reader.list,
+                        rich_rows: &reader.rich,
+                        rich_key: row.item as u64,
                         syntax_origin: Some((row.item, *block)),
                         selection: reader.selection.range,
                         finder: None,

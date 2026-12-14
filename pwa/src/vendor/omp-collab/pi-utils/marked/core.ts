@@ -801,7 +801,7 @@ function isHtmlStart(line: string): boolean {
 		line,
 	);
 }
-function isBlockStart(lines: string[], index: number): boolean {
+function isBlockStart(lines: string[], index: number, lexer: Lexer): boolean {
 	const line = lines[index] ?? "";
 	if (/^\n+$/.test(line)) return true;
 	if (
@@ -822,7 +822,37 @@ function isBlockStart(lines: string[], index: number): boolean {
 		splitTableRow(lines[index + 1]!).every(c => /^:?-{1,}:?$/.test(c))
 	)
 		return true;
+	for (const extension of lexer.extensions.block) {
+		if (extension.start?.call({ lexer }, line) === 0) return true;
+	}
 	return false;
+}
+
+/** Scans a blockquote, including lazy continuation lines, without lexing its body. */
+function scanBlockquote(lines: string[], index: number, lexer: Lexer): { raw: string; text: string; end: number } {
+	let raw = "";
+	let text = "";
+	let end = index;
+	while (end < lines.length) {
+		const line = lines[end]!;
+		if (isBlockquote(line)) {
+			raw += line;
+			text += line.replace(/^ {0,3}>[ \t]?/, "");
+		} else {
+			if (/^\s*\n$/.test(line) || isBlockStart(lines, end, lexer)) break;
+			raw += line;
+			text += line;
+		}
+		end++;
+	}
+	return { raw, text: stripFinalNewline(text), end };
+}
+
+/** Source and unquoted text of the blockquote at the start of `src`, when present. */
+export function blockquoteAt(src: string, lexer: Lexer): { raw: string; text: string } | undefined {
+	if (!isBlockquote(src)) return undefined;
+	const { raw, text } = scanBlockquote(lineArray(src), 0, lexer);
+	return { raw, text };
 }
 
 // `[^\n]`, not `.`: `.` stops at U+2028 and U+2029, which end no Markdown line,
@@ -903,7 +933,7 @@ function parseList(lines: string[], index: number, lexer: Lexer): { token: Token
 		while (cursor < lines.length) {
 			const next = lines[cursor]!;
 			const indent = /^ */.exec(next)![0].length;
-			if (!/^\s*\n?$/.test(next) && indent <= first[1]!.length && isBlockStart(lines, cursor)) break;
+			if (!/^\s*\n?$/.test(next) && indent <= first[1]!.length && isBlockStart(lines, cursor, lexer)) break;
 			if (!/^\s/.test(next) && !/^\n$/.test(next)) break;
 			if (/^\s*\n$/.test(next)) {
 				let lookahead = cursor + 1;
@@ -1079,26 +1109,9 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 			continue;
 		}
 		if (isBlockquote(line)) {
-			let raw = "";
-			let text = "";
-			while (i < lines.length) {
-				const next = lines[i]!;
-				if (isBlockquote(next)) {
-					raw += next;
-					text += next.replace(/^ {0,3}>[ \t]?/, "");
-					i++;
-					continue;
-				}
-				if (!/^\s*\n$/.test(next) && !isBlockStart(lines, i)) {
-					raw += next;
-					text += next;
-					i++;
-					continue;
-				}
-				break;
-			}
-			text = stripFinalNewline(text);
+			const { raw, text, end } = scanBlockquote(lines, i, lexer);
 			output.push({ type: "blockquote", raw, tokens: lexer.blockTokens(text, []), text });
+			i = end;
 			continue;
 		}
 		const list = parseList(lines, i, lexer);
@@ -1186,7 +1199,7 @@ function blockTokens(src: string, lexer: Lexer, output: Token[]): Token[] {
 		while (i < lines.length) {
 			const next = lines[i]!;
 			const indented = next.trim() !== "" && /^ {4}/.test(next);
-			if (indented ? prevBlankish : isBlockStart(lines, i)) break;
+			if (indented ? prevBlankish : isBlockStart(lines, i, lexer)) break;
 			prevBlankish = next.trim() === "";
 			raw += next;
 			i++;
@@ -1265,7 +1278,7 @@ export class Lexer {
 	constructor(options: MarkedOptions = {}) {
 		this.options = { ...DEFAULTS, ...options };
 		this.tokens = tokenList();
-		this.extensions = options.extensions ?? { block: [], inline: [], renderers: {}, childTokens: {} };
+		this.extensions = options.extensions ?? freshExtensions();
 		this.tokenizer = options.tokenizer instanceof Tokenizer ? options.tokenizer : new Tokenizer(this.options);
 		this.tokenizer.lexer = this;
 		this.tokenizerOverrides =
@@ -1401,7 +1414,7 @@ export class Parser {
 	/** Creates a parser. */
 	constructor(options: MarkedOptions = {}) {
 		this.options = options;
-		this.extensions = options.extensions ?? { block: [], inline: [], renderers: {}, childTokens: {} };
+		this.extensions = options.extensions ?? freshExtensions();
 		const rendererOption = options.renderer;
 		this.renderer = rendererOption instanceof Renderer ? rendererOption : new Renderer(options, rendererOption ?? {});
 		this.renderer.parser = this;
@@ -1542,7 +1555,7 @@ export class Parser {
 }
 
 function freshExtensions(): ExtensionRegistry {
-	return { block: [], inline: [], renderers: {}, childTokens: {} };
+	return { block: [], inline: [], renderers: Object.create(null), childTokens: Object.create(null) };
 }
 function mergeExtensions(
 	current: ExtensionRegistry | null | undefined,
@@ -1568,7 +1581,8 @@ function walkTokenTree(
 	for (const token of tokens) {
 		values.push(callback(token));
 		const children: Token[][] = [];
-		if ("tokens" in token && token.tokens) children.push(token.tokens);
+		const childKeys = registry.childTokens[token.type];
+		if (!childKeys && "tokens" in token && token.tokens) children.push(token.tokens);
 		if (isKnownToken(token)) {
 			if (token.type === "list") for (const item of token.items) children.push([item]);
 			if (token.type === "table") {
@@ -1576,7 +1590,7 @@ function walkTokenTree(
 				for (const row of token.rows) for (const cell of row) children.push(cell.tokens);
 			}
 		}
-		for (const key of registry.childTokens[token.type] ?? []) {
+		for (const key of childKeys ?? []) {
 			const value: unknown = Reflect.get(token, key);
 			if (Array.isArray(value)) children.push(value);
 		}
