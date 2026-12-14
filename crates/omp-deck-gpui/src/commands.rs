@@ -21,7 +21,7 @@ enum View {
         search: Entity<Search>,
         scroll: UniformListScrollHandle,
     },
-    Inbox,
+    Inbox(std::collections::HashSet<desktop::InboxGroup>),
 }
 
 /// The open overlay. `Deck::commands` is `Some` while it is up and then owns the keyboard.
@@ -39,7 +39,7 @@ impl Deck {
             return;
         }
         let (view, focus) = match action {
-            NativeAction::Notifications => (View::Inbox, None),
+            NativeAction::Notifications => (View::Inbox(Default::default()), None),
             _ => {
                 // None while a modal holds the keyboard: the shortcut does nothing then either.
                 let Some(list) = self.desktop.command_palette(action) else {
@@ -74,13 +74,16 @@ impl Deck {
         // The composer must not take the focus back from the search box in the next frame.
         self.request_focus = false;
         self.commands = Some(Commands { action, view });
-        if let Some(search) = focus
-            && let Some(window) = cx.active_window()
-        {
-            // No window in reach here: focus once this update ended.
+        if let Some(window) = cx.active_window() {
+            // Opening the inbox from the palette unmounts its focused search box.
+            let workspace = self.workspace_focus.clone();
             cx.defer(move |cx| {
                 let _ = window.update(cx, |_, window, cx| {
-                    search.update(cx, |s, cx| s.focus(window, cx));
+                    if let Some(search) = focus {
+                        search.update(cx, |s, cx| s.focus(window, cx));
+                    } else {
+                        workspace.focus(window, cx);
+                    }
                 });
             });
         }
@@ -169,7 +172,7 @@ impl Deck {
                 search,
                 scroll,
             } => (self.palette_panel(list, search, scroll, cx), false),
-            View::Inbox => (self.inbox_panel(cx), true),
+            View::Inbox(folded) => (self.inbox_panel(folded, cx), true),
         };
         let backdrop = div()
             .absolute()

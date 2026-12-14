@@ -940,6 +940,13 @@ for the same actions with labels. Right-click the conversation or composer for s
 commands. The Agents heading in Details folds the list. **Agents** on the session bar opens
 the dashboard with the current session expanded first. Choose **Orchestration** to follow child
 sessions and dependencies. Only linked worktree sessions show branch badges in the sidebar.
+
+Drag the right edge of Projects to resize it, or double-click the divider to reset. Hover a tab
+for session details and bookmark controls. **Needs You** (Ctrl+Shift+I) keeps pending decisions
+together; the bell groups activity by event type. In the agent reader, use Ctrl+A and Ctrl+C to
+select and copy across the document. Open **Mobile access** from the command palette to manage
+paired devices. Compare the phone fingerprint with the one on the phone before approving access.
+
 The preview is not part of the release build.
 
 <details><summary>Build commands, architecture, mobile protocol and release checks</summary>

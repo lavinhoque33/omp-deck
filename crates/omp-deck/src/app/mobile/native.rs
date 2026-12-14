@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::native_host::Desktop;
 pub use crate::mobile_view::{
-    MobileAction as Action, QrGrid, can_reconnect, countdown, link_label, pair_block,
+    MobileAction as Action, QrGrid, can_reconnect, countdown, link_label, pair_block, presence_text,
 };
 use std::sync::Arc;
 pub const EXPLANATIONS: [&str; 3] = [VIEW_TEXT, CONTROL_TEXT, MANAGE_TEXT];

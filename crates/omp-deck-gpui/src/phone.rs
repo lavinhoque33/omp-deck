@@ -1,9 +1,10 @@
+use crate::inventory::{pill, tip};
 use crate::{
     Deck,
     chrome::{ink as rgb, *},
     search::Search,
 };
-use deck_service::gateway::protocol::PairingState;
+use deck_service::gateway::protocol::{DeviceView, MobileView, PairingState, RelayLink};
 use desktop::phone::{self, Action, Form};
 use gpui::{prelude::*, *};
 #[derive(Default)]
@@ -13,15 +14,211 @@ pub(super) struct Phone {
     value: Option<Entity<Search>>,
     secret: Option<Entity<Search>>,
     focus: Option<FocusHandle>,
+    expanded: std::collections::HashSet<String>,
+    timer: Option<Task<()>>,
 }
+
+fn panel_state_key(form: Option<&Form>) -> &'static str {
+    match form {
+        None => "device-overview",
+        Some(Form::Pair(pair)) if matches!(pair.state, PairingState::Waiting) => "device-scan",
+        Some(Form::Pair(_)) => "device-verify",
+        Some(_) => "device-edit",
+    }
+}
+
+const DANGER: u32 = 0xff7b86;
+const SURFACE: u32 = 0x192a3f;
+
+fn card() -> Div {
+    column()
+        .flex_shrink_0()
+        .p_3()
+        .gap_2()
+        .rounded_xl()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(LINE))
+}
+
+fn key_value(key: &'static str, value: &str) -> Div {
+    column()
+        .gap_1()
+        .flex_1()
+        .min_w(px(210.))
+        .rounded_lg()
+        .p_2()
+        .bg(rgb(SURFACE))
+        .child(label(key))
+        .child(
+            div()
+                .font_family("JetBrains Mono")
+                .text_size(px(13.))
+                .text_color(rgb(INK))
+                .child(value.to_owned()),
+        )
+}
+
+fn notice(text: impl Into<SharedString>, color: u32) -> Div {
+    row()
+        .items_start()
+        .rounded_lg()
+        .p_3()
+        .bg(rgb(color).alpha(0.08))
+        .border_1()
+        .border_color(rgb(color).alpha(0.45))
+        .child(icon("\u{e193}").text_color(rgb(color)))
+        .child(label(text).min_w_0().flex_1().text_color(rgb(color)))
+}
+
 fn action(name: &'static str, action: Action, cx: &Context<Deck>) -> Stateful<Div> {
+    let tone = match action {
+        Action::Revoke(_) | Action::ClearRelay => DANGER,
+        Action::Pair | Action::Reconnect => BLUE,
+        _ => INK,
+    };
     button(name)
+        .text_color(rgb(tone))
+        .border_color(rgb(LINE))
+        .shadow_sm()
+        .when(action == Action::Pair, |b| {
+            b.bg(rgb(SELECT)).border_color(rgb(BLUE))
+        })
         .child(name)
         .on_click(cx.listener(move |d, _, _, cx| {
             d.desktop.mobile_action(action.clone());
             cx.notify();
         }))
 }
+impl Phone {
+    fn device(&self, device: &DeviceView, now: u64, cx: &Context<Deck>) -> Stateful<Div> {
+        let id = &device.id;
+        let expanded = self.expanded.contains(id);
+        let toggle = id.clone();
+        let perms = device.permissions;
+        let status = if device.online { TEAL } else { MUTED };
+        card()
+            .id(id.clone())
+            .child(
+                button("device-details")
+                    .px_1()
+                    .py_1()
+                    .text_color(rgb(INK))
+                    .child(icon(if expanded { "\u{e06d}" } else { "\u{e06f}" }))
+                    .child(heading(device.name.clone()).min_w_0().flex_1())
+                    .child(label(device.platform.clone()).truncate())
+                    .child(pill(phone::presence_text(device, now), status))
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        if !d.phone.expanded.remove(&toggle) {
+                            d.phone.expanded.insert(toggle.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_y_2()
+                    .child(pill("View", BLUE))
+                    .when(perms.control, |r| r.child(pill("Control", GOLD)))
+                    .when(perms.manage, |r| r.child(pill("Manage", DANGER)))
+                    .child(if device.push {
+                        pill("Push on", TEAL)
+                    } else {
+                        pill("Push off", MUTED)
+                    })
+                    .child(div().flex_1())
+                    .child(action("Rename…", Action::Rename(id.clone()), cx))
+                    .child(action("Permissions…", Action::Permissions(id.clone()), cx))
+                    .child(action("Revoke…", Action::Revoke(id.clone()), cx)),
+            )
+            .when(expanded, |c| {
+                c.child(row().child(key_value("Device fingerprint", &device.fingerprint)))
+            })
+    }
+
+    fn overview(&self, v: &MobileView, off: bool, up: bool, now: u64, cx: &Context<Deck>) -> Div {
+        let link = phone::link_label(&v.link, off);
+        let color = match v.link {
+            RelayLink::Up if up => TEAL,
+            RelayLink::Refused { .. } => DANGER,
+            _ => GOLD,
+        };
+        let block = phone::pair_block(Some(v), off, up);
+        let connection = card()
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(heading("Connection").flex_1())
+                    .child(if !up {
+                        pill("Gateway offline", DANGER)
+                    } else if off {
+                        pill("Mobile access off", GOLD)
+                    } else {
+                        pill("Gateway online", TEAL)
+                    })
+                    .child(pill(format!("Relay · {}", link.text), color)),
+            )
+            .when_some(link.detail, |c, why| c.child(notice(why, color)))
+            .when_some(v.relay.as_ref(), |c, r| {
+                c.child(
+                    row()
+                        .items_stretch()
+                        .flex_wrap()
+                        .child(key_value("Relay address", &r.url))
+                        .child(key_value("Room ID", &r.room_id)),
+                )
+            })
+            .when(!v.fingerprint.is_empty(), |c| {
+                c.child(row().child(key_value("This desktop’s fingerprint", &v.fingerprint)))
+            })
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        button("mobile-settings")
+                            .border_color(rgb(LINE))
+                            .child(icon("\u{e154}"))
+                            .child(if off {
+                                "Enable mobile access…"
+                            } else {
+                                "Gateway settings…"
+                            })
+                            .on_click(cx.listener(|d, _, _, cx| d.mobile_preferences(cx))),
+                    )
+                    .child(action(
+                        if v.relay.is_some() {
+                            "Change relay…"
+                        } else {
+                            "Set relay…"
+                        },
+                        Action::EditRelay,
+                        cx,
+                    ))
+                    .when(v.relay.is_some(), |r| {
+                        r.child(action("Clear relay…", Action::ClearRelay, cx))
+                    })
+                    .when(phone::can_reconnect(Some(v), off) && up, |r| {
+                        r.child(action("Reconnect", Action::Reconnect, cx))
+                    }),
+            );
+        let mut content = column().gap_3().child(connection)
+            .child(row().mt_1().flex_wrap().child(heading("Paired devices"))
+                .child(pill(v.devices.len().to_string(),BLUE)).child(div().flex_1())
+                .when(block.is_none(), |r| r.child(action("Pair device",Action::Pair,cx)))
+                .when(v.pairing.is_some(), |r| r.child(section_header("restore-pair").child("Show pairing")
+                    .on_click(cx.listener(|d,_,_,cx| {d.desktop.mobile_restore();cx.notify();})))))
+            .when_some(block.filter(|_| v.pairing.is_none()), |c,why| c.child(label(why.text())))
+            .when(v.devices.is_empty(), |c| c.child(card().items_center().py_5()
+                .child(heading("No devices paired"))
+                .child(label("Pair your phone to view sessions through your encrypted relay connection."))));
+        for device in &v.devices {
+            content = content.child(self.device(device, now, cx));
+        }
+        content
+    }
+}
+
 impl Deck {
     pub(super) fn phone_reply(&mut self, answer: Option<bool>, cx: &mut Context<Self>) {
         if let Some(form) = &self.phone.form {
@@ -57,14 +254,23 @@ impl Deck {
         });
         let mut b = panel()
             .track_focus(focus)
-            .max_h(relative(0.9))
-            .w(px(704.))
+            .max_h(relative(0.92))
+            .w(px(808.))
             .max_w(relative(0.94))
-            .gap_3()
-            .p_4()
+            .shadow_lg()
             .child(
                 row()
+                    .p_4()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
                     .flex_shrink_0()
+                    .child(
+                        div()
+                            .rounded_lg()
+                            .p_2()
+                            .bg(rgb(SELECT))
+                            .child(icon("\u{e10b}").text_color(rgb(BLUE))),
+                    )
                     .child(
                         heading(
                             panel_state
@@ -76,11 +282,32 @@ impl Deck {
                     )
                     .child(
                         button("dismiss-phone")
-                            .child("Close")
+                            .tooltip(tip(if matches!(form, Some(Form::Pair(_))) {
+                                "Hide pairing"
+                            } else {
+                                "Close"
+                            }))
+                            .child(icon("\u{e1b2}"))
                             .on_click(cx.listener(|d, _, _, cx| d.phone_reply(None, cx))),
                     ),
             );
-        let mut list = column().id("phone-body").overflow_y_scroll().gap_3();
+        let mut list = column().gap_3();
+        let mut footer = None;
+        if matches!(form, Some(Form::Pair(_))) {
+            if self.phone.timer.is_none() {
+                self.phone.timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let _ = this.update(cx, |d, cx| {
+                        d.phone.timer = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.phone.timer = None;
+        }
         if self.phone.form.as_ref() != form {
             self.phone.form = form.cloned();
             self.phone.value = None;
@@ -99,9 +326,22 @@ impl Deck {
                         });
                         e
                     });
-                    list = list.child(input.clone());
-                    if p.form == Form::Relay {
-                        list=list.child(label("Relay URL · use wss:// unless the relay is on this computer")).child(self.phone.secret.get_or_insert_with(||cx.new(Search::masked)).clone()).child(label("Room key · stored on this computer only. Trust the relay host before using its web app."));
+                    let relay = p.form == Form::Relay;
+                    list = list.child(card()
+                        .child(heading(if relay { "Relay URL" } else { "Device name" }))
+                        .when(relay, |c| c.child(label("Use wss:// for remote connections. Plain ws:// is limited to this computer.")))
+                        .child(input.clone()));
+                    if relay {
+                        let key = self
+                            .phone
+                            .secret
+                            .get_or_insert_with(|| cx.new(Search::masked))
+                            .clone();
+                        list = list.child(card()
+                            .child(row().child(heading("Room key")).child(pill("Write only", GOLD)))
+                            .child(key)
+                            .child(label("Enter the room key each time you change the relay. It stays on this computer.")))
+                            .child(notice("Only use a relay host you trust. It serves the web app that runs on your phone.",GOLD));
                     }
                 }
                 Form::Revoke(_) | Form::Clear => {
@@ -110,16 +350,27 @@ impl Deck {
                     } else {
                         "Revoke"
                     };
-                    list = list.child(p.value.to_owned());
+                    list = list.child(notice(p.value.to_owned(), DANGER));
                 }
-                Form::Permissions(_) => list = list.child(p.value.to_owned()),
+                Form::Permissions(_) => list = list.child(heading(p.value.to_owned())),
                 Form::Pair(pair) => {
+                    let waiting = matches!(pair.state, PairingState::Waiting);
                     list = list.child(
-                        label(format!(
-                            "Expires in {}",
-                            phone::countdown(pair.expires_unix_ms, now)
-                        ))
-                        .text_color(rgb(GOLD)),
+                        row()
+                            .flex_wrap()
+                            .child(pill("1   Scan code", if waiting { BLUE } else { TEAL }))
+                            .child(pill(
+                                "2   Verify & allow",
+                                if waiting { MUTED } else { BLUE },
+                            ))
+                            .child(div().flex_1())
+                            .child(pill(
+                                format!(
+                                    "Expires in {}",
+                                    phone::countdown(pair.expires_unix_ms, now)
+                                ),
+                                GOLD,
+                            )),
                     );
                     match &pair.state {
                         PairingState::Approval {
@@ -129,21 +380,34 @@ impl Deck {
                         } => {
                             yes = "Approve";
                             no = "Deny";
-                            list=list.child(heading(format!("{name} · {platform}"))).child(heading(fingerprint.clone()).text_color(rgb(TEAL))).child(label("Approve only if the fingerprint on your phone matches exactly.").text_color(rgb(GOLD)));
+                            let mut keys = row()
+                                .flex_wrap()
+                                .items_stretch()
+                                .child(key_value("Phone · compare this code", fingerprint));
+                            if let Some(v) = view.as_deref().filter(|v| !v.fingerprint.is_empty()) {
+                                keys = keys
+                                    .child(key_value("Desktop · for reference", &v.fingerprint));
+                            }
+                            list = list.child(card().child(row().child(heading(name.clone()).flex_1())
+                                .child(pill(platform.clone(), BLUE))).child(keys))
+                                .child(notice("Deny if the phone codes don’t match or you didn’t start pairing.", GOLD));
                         }
                         PairingState::Waiting => {
                             yes = "Copy pairing link";
                             no = "Cancel pairing";
-                            list = list
-                                .child("Scan with the phone, then compare fingerprints.")
-                                .child(p.value.to_owned());
+                            let instructions = column().min_w(px(210.)).flex_1().gap_3()
+                                .child(heading("Connect your phone"))
+                                .child(label("Open the companion on your phone and scan this code, or copy the pairing link to your phone."))
+                                .child(label("Keep this window open. You’ll compare the phone fingerprint before granting access."))
+                                .child(notice("Keep the code and link private. They are single-use credentials.",GOLD));
+                            let mut scan = row().flex_wrap().justify_center().gap_4();
                             if let Some(grid) = p.grid {
                                 let total = grid.total();
                                 let weak = cx.weak_entity();
                                 let id = pair.pairing.clone();
                                 let scale = w.scale_factor();
-                                let module = (342. * scale / total as f32).floor().max(1.) / scale;
-                                list = list.child(
+                                let module = (314. * scale / total as f32).floor().max(1.) / scale;
+                                scan = scan.child(
                                     canvas(
                                         |_, _, _| {},
                                         move |bounds, _, window, cx| {
@@ -193,26 +457,45 @@ impl Deck {
                                     .flex_shrink_0(),
                                 );
                             }
+                            list = list.child(card().child(if p.value.is_empty() {
+                                scan.child(instructions)
+                            } else {
+                                scan.child(label(p.value.to_owned()))
+                            }));
                         }
                     }
                 }
             }
             if let Some(perms) = p.permissions {
-                list = list.child(label(phone::EXPLANATIONS[0]));
+                list = list
+                    .child(
+                        row()
+                            .child(heading("Access"))
+                            .child(pill("View always on", BLUE)),
+                    )
+                    .child(label(phone::EXPLANATIONS[0]));
                 for (i, name, on) in [(1, "Control", perms.control), (2, "Manage", perms.manage)] {
                     let expected = p.form.clone();
                     list = list.child(
-                        row()
+                        card()
+                            .when(on, |c| c.border_color(rgb(GOLD)))
                             .child(
-                                button(name)
-                                    .child(format!("{name} · {}", if on { "On" } else { "Off" }))
-                                    .when(on, |b| b.bg(rgb(SELECT)))
-                                    .on_click(cx.listener(move |d, _, _, cx| {
-                                        d.desktop.mobile_toggle(&expected, i == 2);
-                                        cx.notify();
-                                    })),
+                                row().child(heading(name).flex_1()).child(
+                                    button(name)
+                                        .border_color(rgb(LINE))
+                                        .child(if on { "Enabled" } else { "Disabled" })
+                                        .when(on, |b| b.bg(rgb(SELECT)).text_color(rgb(BLUE)))
+                                        .on_click(cx.listener(move |d, _, _, cx| {
+                                            d.desktop.mobile_toggle(&expected, i == 2);
+                                            cx.notify();
+                                        })),
+                                ),
                             )
-                            .child(label(phone::EXPLANATIONS[i]).flex_1()),
+                            .child(label(phone::EXPLANATIONS[i]).text_color(rgb(if on {
+                                GOLD
+                            } else {
+                                MUTED
+                            }))),
                     );
                 }
             }
@@ -220,83 +503,68 @@ impl Deck {
                 list = list.child(label(err.to_owned()).text_color(rgb(GOLD)));
             }
             if !p.busy {
-                list =
-                    list.child(
+                let expired = matches!(&p.form,Form::Pair(pair) if now >= pair.expires_unix_ms);
+                let destructive = matches!(p.form, Form::Revoke(_) | Form::Clear);
+                footer =
+                    Some(
                         row()
+                            .flex_wrap()
                             .justify_end()
                             .child(button("phone-no").child(no).on_click(
                                 cx.listener(|d, _, _, cx| d.phone_reply(Some(false), cx)),
                             ))
-                            .when(yes != "Copy pairing link" || p.value.is_empty(), |r| {
-                                r.child(button("phone-yes").child(yes).bg(rgb(SELECT)).on_click(
-                                    cx.listener(|d, _, _, cx| d.phone_reply(Some(true), cx)),
-                                ))
-                            }),
+                            .when(
+                                !expired && (yes != "Copy pairing link" || p.value.is_empty()),
+                                |r| {
+                                    r.child(
+                                        section_header("phone-yes")
+                                            .child(yes)
+                                            .when(destructive, |b| {
+                                                b.bg(rgb(0x3a2029))
+                                                    .text_color(rgb(DANGER))
+                                                    .border_color(rgb(DANGER))
+                                            })
+                                            .on_click(cx.listener(|d, _, _, cx| {
+                                                d.phone_reply(Some(true), cx)
+                                            })),
+                                    )
+                                },
+                            ),
                     );
             } else {
-                list = list.child("Waiting for gateway…");
+                footer = Some(
+                    row()
+                        .child(busy_ring())
+                        .child(label("Waiting for gateway…")),
+                );
             }
         } else if let Some(v) = view.as_deref() {
-            let link = phone::link_label(&v.link, off);
-            list = list
-                .child(heading(link.text))
-                .when_some(link.detail, |l, t| l.child(label(t)))
-                .child(label(v.fingerprint.clone()));
-            if let Some(r) = &v.relay {
-                list = list.child(r.url.clone()).child(label(r.room_id.clone()));
-            }
-            list =
-                list.child(
-                    row()
-                        .flex_wrap()
-                        .child(action("Set relay…", Action::EditRelay, cx))
-                        .when(v.relay.is_some(), |r| {
-                            r.child(action("Clear relay…", Action::ClearRelay, cx))
-                        })
-                        .when(phone::can_reconnect(Some(v), off) && up, |r| {
-                            r.child(action("Reconnect", Action::Reconnect, cx))
-                        })
-                        .when(phone::pair_block(Some(v), off, up).is_none(), |r| {
-                            r.child(action("Pair device", Action::Pair, cx))
-                        })
-                        .when(v.pairing.is_some(), |r| {
-                            r.child(button("restore-pair").child("Show pairing").on_click(
-                                cx.listener(|d, _, _, cx| {
-                                    d.desktop.mobile_restore();
-                                    cx.notify();
-                                }),
-                            ))
-                        }),
-                );
-            for device in &v.devices {
-                let id = &device.id;
-                list = list.child(
-                    column()
-                        .id(id.clone())
-                        .gap_1()
-                        .border_t_1()
-                        .border_color(rgb(LINE))
-                        .py_2()
-                        .child(heading(format!("{} · {}", device.name, device.platform)))
-                        .child(label(device.fingerprint.clone()))
-                        .child(
-                            row()
-                                .flex_wrap()
-                                .child(if device.online {
-                                    "Connected"
-                                } else {
-                                    "Offline"
-                                })
-                                .child(action("Rename…", Action::Rename(id.clone()), cx))
-                                .child(action("Permissions…", Action::Permissions(id.clone()), cx))
-                                .child(action("Revoke…", Action::Revoke(id.clone()), cx)),
-                        ),
-                );
-            }
+            list = self.phone.overview(v, off, up, now, cx);
+        } else if !up {
+            list = list.child(notice(
+                "Gateway is offline. Device information is unavailable.",
+                GOLD,
+            ));
         } else {
             list = list.child("Waiting for mobile access status…");
         }
-        b = b.child(list);
+        b = b
+            .child(
+                column()
+                    .id(panel_state_key(self.phone.form.as_ref()))
+                    .overflow_y_scroll()
+                    .bg(rgb(0x09111d))
+                    .child(list.flex_shrink_0().p_4()),
+            )
+            .when_some(footer, |b, f| {
+                b.child(
+                    f.flex_shrink_0()
+                        .px_4()
+                        .py_3()
+                        .border_t_1()
+                        .border_color(rgb(LINE)),
+                )
+            });
         div()
             .absolute()
             .inset_0()

@@ -353,6 +353,10 @@ impl Deck {
                 E::Close(want) => close = want,
             },
         );
+        // The host can dismiss the reader even while the window is hidden.
+        if !self.desktop.detail_open() {
+            self.release_detail(cx);
+        }
         if close {
             window.remove_window();
         }

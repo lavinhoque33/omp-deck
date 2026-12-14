@@ -12,7 +12,9 @@ pub use destination::{Destination, DestinationField};
 pub mod inventory;
 pub mod trails;
 pub mod usage;
-pub use commands::{InboxId, InboxRow, InboxTone, NativePalette, PaletteRow, PaletteRun};
+pub use commands::{
+    InboxGroup, InboxId, InboxRow, InboxTone, NativePalette, PaletteRow, PaletteRun,
+};
 mod preferences;
 pub use preferences::{NotifyToggle, PreferenceChange, PreferencePage, PreferenceStatus};
 
@@ -51,8 +53,10 @@ pub struct NativeTab {
     pub busy: bool,
     /// The process behind the tab ended.
     pub exited: bool,
-    /// Omp waits for the user, or a turn finished in a tab that is not shown.
+    /// Omp is waiting for the user.
     pub attention: bool,
+    /// A background turn ended without being viewed.
+    pub bell: bool,
     /// The tab is a plain terminal (not a TSP chat session, or not a session at all).
     pub terminal: bool,
     /// The session generation the tab views; pass it back to [`Desktop::submit`].
@@ -65,6 +69,7 @@ pub struct NativeTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeAction {
     Settings,
+    MobileAccess,
     Models,
     Usage,
     Agents,
@@ -298,8 +303,8 @@ impl Desktop {
                         && t.label(&app.labels) == p.label
                         && activity.is_busy() == p.busy
                         && t.terminal().is_exited() == p.exited
-                        && (activity == Activity::Attention || (t.bell && i != app.active))
-                            == p.attention
+                        && (activity == Activity::Attention) == p.attention
+                        && (t.bell && i != app.active) == p.bell
                         && (t.role != TabRole::Session
                             || t.view() == deck_core::config::SessionView::Terminal)
                             == p.terminal
@@ -322,7 +327,8 @@ impl Desktop {
                         label: t.label(&app.labels).to_owned(),
                         busy: activity.is_busy(),
                         exited: t.terminal().is_exited(),
-                        attention: activity == Activity::Attention || (t.bell && i != app.active),
+                        attention: activity == Activity::Attention,
+                        bell: t.bell && i != app.active,
                         terminal: t.role != TabRole::Session
                             || t.view() == deck_core::config::SessionView::Terminal,
                         target: t.target().clone(),
@@ -820,6 +826,14 @@ impl Desktop {
         path.and_then(|p| index.of_path(p))
             .or_else(|| name.and_then(|n| index.of_name(n)))
             .and_then(crate::progress_view::counts_text)
+    }
+
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        let width = width.clamp(220., 600.);
+        if self.app.cfg.sidebar_width != width {
+            self.app.cfg.sidebar_width = width;
+            self.app.dirty = true;
+        }
     }
 
     pub fn set_dock(&mut self, collapsed: bool, height: f32) {

@@ -306,25 +306,45 @@ impl Deck {
         let owner = cx.entity();
         for (i, s) in self.tabs.iter().enumerate() {
             let active = self.active == Some(i);
+            let mood = Mood::of(s);
             let project = s.path.as_deref().and_then(|p| self.nav.lookup(p));
             let uid = s.uid;
+            let tone = rgb(mood.tone());
+            let (fill, edge) = if active {
+                (rgb(SELECT), rgb(BLUE))
+            } else {
+                match mood {
+                    Mood::Attention => (rgb(0x2a2414), tone.alpha(0.75)),
+                    Mood::Working | Mood::Unread => (rgb(PANEL), tone.alpha(0.5)),
+                    Mood::Idle | Mood::Exited => (rgb(PANEL), rgb(LINE)),
+                }
+            };
             let mut tab = row()
                 .id(("tab", uid))
+                .group("tab")
                 .cursor_pointer()
                 .flex_shrink_0()
                 .gap_2()
                 .h(px(38.))
-                .px_2()
-                .max_w(px(254.))
-                .bg(rgb(PANEL))
+                .pl_2()
+                .pr_1()
+                .min_w(px(132.))
+                .max_w(px(272.))
+                .bg(fill)
                 .rounded_xl()
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(edge)
                 .shadow_sm()
-                .when(active, |t| {
-                    t.bg(rgb(SELECT)).border_color(rgb(BLUE)).shadow_md()
-                })
+                .when(active, |t| t.shadow_md())
+                .when(mood == Mood::Exited, |t| t.opacity(0.62))
                 .hover(|s| crate::chrome::lift(s).bg(rgb(0x213a55)))
+                .tooltip({
+                    let owner = owner.clone();
+                    move |_, cx| {
+                        let card = owner.read(cx).tab_card(uid).unwrap_or_default();
+                        cx.new(|_| card).into()
+                    }
+                })
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |d, e: &MouseDownEvent, w, cx| {
@@ -362,47 +382,86 @@ impl Deck {
                         cx.notify();
                     }
                 }));
-            if let Some((p, e)) = project {
-                tab = tab
-                    .child(
-                        div()
-                            .rounded_md()
-                            .p_1()
-                            .bg(rgb(0x0d1929))
-                            .child(self.nav.badge(p)),
-                    )
-                    .when(e.bookmarked, |t| {
-                        t.child(icon("\u{e060}").text_size(px(13.)).text_color(rgb(BLUE)))
-                    });
-            }
-            tabs = tabs.child(
-                tab.when(!s.exited, |t| {
-                    t.child(if s.busy {
-                        busy_ring()
-                    } else {
-                        row().size(px(14.)).flex_none().justify_center().child(
-                            div().size(px(7.)).rounded_full().bg(rgb(if s.attention {
-                                GOLD
-                            } else {
-                                TEAL
-                            })),
-                        )
-                    })
-                })
-                .child(
+            if let Some((p, _)) = project {
+                tab = tab.child(
                     div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .text_color(rgb(if active { INK } else { 0xb8c9de }))
-                        .child(session_title(&s.label)),
-                )
-                .child(
-                    button(("close", uid))
+                        .rounded_md()
+                        .p_1()
+                        .bg(rgb(0x0d1929))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .child(self.nav.badge(p)),
+                );
+            }
+            let mark = match mood {
+                Mood::Working => busy_ring(),
+                Mood::Attention | Mood::Unread => row()
+                    .size(px(14.))
+                    .flex_none()
+                    .justify_center()
+                    .child(icon("\u{e077}").text_size(px(13.)).text_color(tone)),
+                Mood::Idle => row()
+                    .size(px(14.))
+                    .flex_none()
+                    .justify_center()
+                    .child(div().size(px(7.)).rounded_full().bg(tone)),
+                Mood::Exited => row().size(px(14.)).flex_none().justify_center().child(
+                    div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(tone),
+                ),
+            };
+            tab = tab.child(mark).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .when(active, |t| t.font_weight(FontWeight::SEMIBOLD))
+                    .text_color(rgb(if active { INK } else { 0xb8c9de }))
+                    .child(session_title(&s.label)),
+            );
+            if let Some((_, e)) = project {
+                let (id, pinned) = (e.session.id.clone(), !e.bookmarked);
+                tab = tab.child(
+                    button(("tab-bookmark", uid))
                         .flex_none()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .px(px(3.))
                         .py(px(3.))
+                        .text_color(rgb(if e.bookmarked { BLUE } else { MUTED }))
+                        .when(!e.bookmarked, |b| {
+                            b.invisible().group_hover("tab", |s| s.visible())
+                        })
+                        .tooltip(crate::inventory::tip(if e.bookmarked {
+                            "Remove bookmark"
+                        } else {
+                            "Bookmark session"
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(icon("\u{e060}").text_size(px(13.)))
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            cx.stop_propagation();
+                            d.desktop.sidebar_action(desktop::SidebarAction::Bookmark {
+                                id: id.clone(),
+                                pinned,
+                            });
+                            cx.notify();
+                        })),
+                );
+            }
+            tabs = tabs.child(
+                tab.child(
+                    button(("close", uid))
+                        .flex_none()
+                        .px(px(3.))
+                        .py(px(3.))
+                        .when(!active, |b| {
+                            b.invisible().group_hover("tab", |s| s.visible())
+                        })
+                        .tooltip(crate::inventory::tip("Close tab"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(icon("\u{e1b2}").text_size(px(13.)))
                         .on_click(cx.listener(move |d, _, _, cx| {
                             cx.stop_propagation();
@@ -427,5 +486,252 @@ impl Deck {
                         })),
                 )
             })
+    }
+
+    /// A snapshot of what a tab is, for its hover card.
+    fn tab_card(&self, uid: u64) -> Option<TabCard> {
+        let tab = self.tabs.iter().find(|t| t.uid == uid)?;
+        let mood = Mood::of(tab);
+        let hit = tab.path.as_deref().and_then(|p| self.nav.lookup(p));
+        let project = hit
+            .map(|(p, _)| self.nav.groups[p].name.clone())
+            .or_else(|| {
+                tab.cwd
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| tab.cwd.display().to_string());
+        let mut activity = match mood {
+            Mood::Exited => "Process ended".to_owned(),
+            Mood::Attention => "Waiting for you".to_owned(),
+            Mood::Working => "Working on a turn".to_owned(),
+            Mood::Unread => "Turn ended · unread".to_owned(),
+            Mood::Idle => "Idle · ready for a prompt".to_owned(),
+        };
+        if let Some((_, e)) = hit {
+            let age = crate::sidebar::age_label(
+                e.session.modified.elapsed().unwrap_or_default().as_secs(),
+            );
+            activity.push_str(&if age == "now" {
+                " · updated just now".to_owned()
+            } else {
+                format!(" · updated {age} ago")
+            });
+        }
+        let model = if tab.terminal && tab.model.is_none() {
+            "Plain terminal".to_owned()
+        } else {
+            let name = tab.model.as_deref().unwrap_or("Unknown model");
+            match tab.thinking.as_deref().filter(|t| !t.is_empty()) {
+                Some(effort) => format!("{name} · {effort}"),
+                None => name.to_owned(),
+            }
+        };
+        Some(TabCard {
+            title: tab.label.clone().into(),
+            state: mood.name(),
+            tone: mood.tone(),
+            project: project.into(),
+            location: deck_core::sessions::abbreviate_home(&tab.cwd).into(),
+            model: model.into(),
+            activity: activity.into(),
+            branch: hit.and_then(|(_, e)| e.branch.clone()).map(Into::into),
+            progress: self
+                .desktop
+                .progress_badge(tab.path.as_deref(), None)
+                .map(Into::into),
+            session: hit.map(|(_, e)| {
+                let id = &e.session.id;
+                id.chars().take(8).collect::<String>().into()
+            }),
+            bookmarked: hit.is_some_and(|(_, e)| e.bookmarked),
+        })
+    }
+}
+
+/// The one state a tab is in; drives its outline, indicator and hover card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mood {
+    Exited,
+    Attention,
+    Working,
+    Unread,
+    Idle,
+}
+
+impl Mood {
+    fn of(tab: &desktop::NativeTab) -> Self {
+        if tab.exited {
+            Self::Exited
+        } else if tab.attention {
+            Self::Attention
+        } else if tab.busy {
+            Self::Working
+        } else if tab.bell {
+            Self::Unread
+        } else {
+            Self::Idle
+        }
+    }
+    fn tone(self) -> u32 {
+        match self {
+            Self::Exited => MUTED,
+            Self::Attention => GOLD,
+            Self::Working => BLUE,
+            Self::Idle | Self::Unread => TEAL,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exited => "Exited",
+            Self::Attention => "Needs you",
+            Self::Working => "Working",
+            Self::Unread => "Unread",
+            Self::Idle => "Idle",
+        }
+    }
+}
+
+/// Hover card for a tab: who it is, where it lives, what model runs it and
+/// what it is doing.
+#[derive(Default)]
+struct TabCard {
+    title: SharedString,
+    state: &'static str,
+    tone: u32,
+    project: SharedString,
+    location: SharedString,
+    model: SharedString,
+    activity: SharedString,
+    branch: Option<SharedString>,
+    progress: Option<SharedString>,
+    session: Option<SharedString>,
+    bookmarked: bool,
+}
+
+fn fact(key: &'static str, value: impl IntoElement) -> Div {
+    row()
+        .items_start()
+        .gap_3()
+        .child(label(key).w(px(62.)).flex_none())
+        .child(div().flex_1().min_w_0().whitespace_normal().child(value))
+}
+
+fn chip(text: SharedString, tone: u32) -> Div {
+    div()
+        .px_2()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(tone).alpha(0.45))
+        .bg(rgb(SELECT))
+        .text_color(rgb(tone))
+        .child(text)
+}
+
+impl Render for TabCard {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if self.title.is_empty() {
+            return div().into_any_element();
+        }
+        let tone = rgb(self.tone);
+        let mut body = column()
+            .gap_2()
+            .p_3()
+            .child(fact(
+                "Project",
+                column()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.project.clone()),
+                    )
+                    .child(
+                        label(self.location.clone())
+                            .font_family("JetBrains Mono")
+                            .text_size(px(11.))
+                            .whitespace_normal(),
+                    ),
+            ))
+            .child(fact("Model", chip(self.model.clone(), BLUE)))
+            .child(fact(
+                "Activity",
+                div().text_color(tone).child(self.activity.clone()),
+            ));
+        if let Some(progress) = &self.progress {
+            body = body.child(fact("Progress", chip(progress.clone(), TEAL)));
+        }
+        if let Some(branch) = &self.branch {
+            body = body.child(fact("Branch", chip(branch.clone(), TEAL)));
+        }
+        if let Some(id) = &self.session {
+            body = body.child(fact(
+                "Session",
+                row()
+                    .gap_2()
+                    .child(
+                        chip(id.clone(), MUTED)
+                            .font_family("JetBrains Mono")
+                            .text_size(px(11.)),
+                    )
+                    .when(self.bookmarked, |r| {
+                        r.child(
+                            row()
+                                .gap_1()
+                                .text_color(rgb(BLUE))
+                                .child(icon("\u{e060}").text_size(px(12.)))
+                                .child("Bookmarked"),
+                        )
+                    }),
+            ));
+        }
+        column()
+            .w(px(330.))
+            .font(Font {
+                fallbacks: Some(symbol_fallbacks()),
+                ..font(family())
+            })
+            .text_size(px(12.))
+            .text_color(rgb(INK))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(0x405f80))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                row()
+                    .items_start()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(0x1b3049))
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .mt(px(5.))
+                            .size(px(8.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(tone),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.))
+                            .child(session_title(&self.title)),
+                    )
+                    .child(
+                        chip(self.state.into(), self.tone)
+                            .flex_none()
+                            .bg(rgb(PANEL))
+                            .text_size(px(11.)),
+                    ),
+            )
+            .child(body)
+            .into_any_element()
     }
 }

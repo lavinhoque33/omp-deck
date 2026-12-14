@@ -230,6 +230,12 @@ impl Deck {
         }
     }
 
+    pub(super) fn mobile_preferences(&mut self, cx: &mut Context<Self>) {
+        self.phone = Default::default();
+        self.open_preferences(cx);
+        self.select_section(Section::Mobile, cx);
+    }
+
     pub(super) fn preferences_page(&mut self, page: PreferencePage, cx: &mut Context<Self>) {
         self.open_preferences(cx);
         self.select_section(

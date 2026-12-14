@@ -129,8 +129,8 @@ use crate::app::App;
 pub use crate::app::AppInit;
 #[cfg(feature = "gpui-host")]
 pub use crate::app::native_host::{
-    Desktop, DockSession, InboxId, InboxRow, InboxTone, NativeAction, NativePalette, NativeTab,
-    PaletteRow, PaletteRun, WindowEffect,
+    Desktop, DockSession, InboxGroup, InboxId, InboxRow, InboxTone, NativeAction, NativePalette,
+    NativeTab, PaletteRow, PaletteRun, WindowEffect,
 };
 #[cfg(feature = "gpui-host")]
 pub use crate::app::native_host::{

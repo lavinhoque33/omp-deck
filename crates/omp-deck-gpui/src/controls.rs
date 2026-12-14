@@ -1178,9 +1178,7 @@ impl Deck {
             return;
         }
         if self.desktop.detail_open() {
-            if k.key == "escape" {
-                self.close_detail(cx);
-            }
+            self.detail_key(k, cx);
             cx.stop_propagation();
             return;
         }

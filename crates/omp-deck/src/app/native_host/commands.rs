@@ -120,6 +120,7 @@ impl NativePalette {
 fn screen_of(id: &str) -> Option<NativeAction> {
     Some(match id {
         "app.settings" => NativeAction::Settings,
+        "mobile.settings" => NativeAction::MobileAccess,
         "model.switch" => NativeAction::Models,
         "view.usage" => NativeAction::Usage,
         "view.dashboard" => NativeAction::Agents,
@@ -152,10 +153,21 @@ pub enum InboxTone {
     Accent,
 }
 
+/// Presentation only. An agent warning is still a message, not a failed turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InboxGroup {
+    Attention,
+    Failures,
+    Messages,
+    Finished,
+    Ended,
+}
+
 /// One row of the inbox.
 #[derive(Clone, Debug)]
 pub struct InboxRow {
     pub id: InboxId,
+    pub group: InboxGroup,
     pub tone: InboxTone,
     /// Lucide glyph.
     pub icon: &'static str,
@@ -294,6 +306,7 @@ impl Desktop {
             let e = &note.entry;
             rows.push(InboxRow {
                 id: InboxId::Review(note.request),
+                group: InboxGroup::Attention,
                 tone: InboxTone::Warn,
                 icon: ICON_MESSAGES_SQUARE.codepoint,
                 title: e.title.clone(),
@@ -307,6 +320,16 @@ impl Desktop {
             let (icon, tone) = look(&e.kind);
             rows.push(InboxRow {
                 id: InboxId::Entry(e.target.clone()),
+                group: match &e.kind {
+                    Kind::Attention => InboxGroup::Attention,
+                    Kind::Error(_) => InboxGroup::Failures,
+                    Kind::Exited {
+                        code: Some(0) | None,
+                    } => InboxGroup::Ended,
+                    Kind::Exited { .. } => InboxGroup::Failures,
+                    Kind::AgentMessage { .. } => InboxGroup::Messages,
+                    Kind::Finished => InboxGroup::Finished,
+                },
                 tone,
                 icon,
                 title: e.title.clone(),

@@ -49,6 +49,32 @@ struct Position {
     folded: HashSet<Section>,
     scroll: UniformListScrollHandle,
 }
+const MIN_WIDTH: f32 = 252.;
+const MAX_WIDTH: f32 = 600.;
+
+/// A divider drag in progress. The width follows the pointer live and is
+/// persisted once, when the button is released.
+#[derive(Clone, Copy)]
+struct SidebarDrag {
+    start: Pixels,
+    from: Pixels,
+    live: Pixels,
+}
+
+fn clamp_width(width: Pixels, viewport: Pixels) -> Pixels {
+    let min = px(MIN_WIDTH);
+    width.clamp(min, (viewport * 0.5).min(px(MAX_WIDTH)).max(min))
+}
+
+pub(super) fn age_label(secs: u64) -> String {
+    match secs {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86400),
+    }
+}
+
 #[derive(Default, PartialEq, Eq)]
 enum Mode {
     #[default]
@@ -105,6 +131,7 @@ pub(super) struct Navigation {
     rail: UniformListScrollHandle,
     rail_indices: Vec<usize>,
     dock_drag: Option<(Pixels, Pixels)>,
+    sidebar_drag: Option<SidebarDrag>,
     hovered_session: Option<PathBuf>,
     pub tabs: ScrollHandle,
     mode: Mode,
@@ -136,6 +163,7 @@ impl Navigation {
             rail: UniformListScrollHandle::new(),
             rail_indices: Vec::new(),
             dock_drag: None,
+            sidebar_drag: None,
             hovered_session: None,
             tabs: ScrollHandle::new(),
             mode: Mode::Compact,
@@ -280,7 +308,7 @@ impl Deck {
                     entry.activity == deck_service::statusfmt::Activity::Attention,
                 )
             },
-            |t| (!t.exited && t.busy, !t.exited && t.attention),
+            |t| (!t.exited && t.busy, !t.exited && (t.attention || t.bell)),
         );
         if busy {
             busy_ring()
@@ -359,15 +387,7 @@ impl Deck {
                 )
             })
             .when(actions.is_empty(), |b| {
-                b.child(
-                    label(match age {
-                        0..60 => "now".into(),
-                        60..3600 => format!("{}m", age / 60),
-                        3600..86400 => format!("{}h", age / 3600),
-                        _ => format!("{}d", age / 86400),
-                    })
-                    .text_size(px(11.)),
-                )
+                b.child(label(age_label(age)).text_size(px(11.)))
             })
             .on_mouse_down(
                 MouseButton::Right,
@@ -499,12 +519,116 @@ impl Deck {
             }
         }
     }
+    /// The persisted width, or the live drag width, fitted to the window.
+    pub(super) fn sidebar_extent(&self, viewport: Pixels) -> Pixels {
+        let width = self.nav.sidebar_drag.map_or_else(
+            || {
+                let saved = self.desktop.preferences().sidebar_width;
+                px(if saved.is_finite() {
+                    saved
+                } else {
+                    deck_core::config::AppConfig::default().sidebar_width
+                })
+            },
+            |drag| drag.live,
+        );
+        clamp_width(width, viewport)
+    }
+
+    pub(super) fn sidebar_dragging(&self) -> bool {
+        self.nav.sidebar_drag.is_some()
+    }
+
+    pub(crate) fn drag_sidebar(&mut self, x: Pixels, viewport: Pixels) -> bool {
+        let Some(drag) = self.nav.sidebar_drag.as_mut() else {
+            return false;
+        };
+        let live = clamp_width(drag.from + x - drag.start, viewport);
+        std::mem::replace(&mut drag.live, live) != live
+    }
+
+    /// Persist the dragged width (once) and leave drag mode.
+    pub(crate) fn end_sidebar_drag(&mut self) -> bool {
+        let Some(drag) = self.nav.sidebar_drag.take() else {
+            return false;
+        };
+        let width: f32 = drag.live.into();
+        if (width - self.desktop.preferences().sidebar_width).abs() >= 1. {
+            self.desktop.set_sidebar_width(width);
+        }
+        true
+    }
+
+    /// The sidebar panel plus a draggable divider that sits in the gutter to
+    /// its right. Double-click restores the default width.
     pub(super) fn project_sidebar(
         &mut self,
         width: Pixels,
         height: Pixels,
+        gutter: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
+        let panel = self.sidebar_panel(width, height, cx);
+        let dragging = self.nav.sidebar_drag.is_some();
+        div()
+            .relative()
+            .flex()
+            .flex_shrink_0()
+            .min_h_0()
+            .w(width)
+            .child(panel)
+            .child(
+                row()
+                    .id("sidebar-grip")
+                    .group("sidebar-grip")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(-gutter)
+                    .w(gutter + px(4.))
+                    .pl(px(4.))
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .child(
+                        div()
+                            .w(px(3.))
+                            .h_full()
+                            .rounded_full()
+                            .bg(if dragging {
+                                rgb(BLUE)
+                            } else {
+                                rgb(BLUE).alpha(0.)
+                            })
+                            .group_hover("sidebar-grip", |s| s.bg(rgb(BLUE).alpha(0.75))),
+                    )
+                    .when(!dragging, |g| {
+                        g.tooltip(crate::inventory::tip(
+                            "Drag to resize · Double-click to reset",
+                        ))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |d, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if e.click_count == 2 {
+                                d.nav.sidebar_drag = None;
+                                d.desktop.set_sidebar_width(
+                                    deck_core::config::AppConfig::default().sidebar_width,
+                                );
+                            } else {
+                                d.nav.sidebar_drag = Some(SidebarDrag {
+                                    start: e.position.x,
+                                    from: width,
+                                    live: width,
+                                });
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            )
+    }
+
+    fn sidebar_panel(&mut self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
         let dock = self.running_dock(height, cx);
         let mut shell = panel().w(width).flex_shrink_0();
         let n = &mut self.nav;

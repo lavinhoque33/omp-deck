@@ -322,6 +322,11 @@ impl Deck {
                 return;
             }
             NativeAction::Settings => return self.open_preferences(cx),
+            NativeAction::MobileAccess => {
+                self.phone.open = true;
+                cx.notify();
+                return;
+            }
             NativeAction::Palette | NativeAction::Switcher | NativeAction::Notifications => {
                 return self.open_commands(action, cx);
             }

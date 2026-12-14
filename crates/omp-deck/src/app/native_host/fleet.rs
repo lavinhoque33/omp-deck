@@ -81,6 +81,8 @@ impl Desktop {
                 Ok(text) => a.ctx.copy_text(text),
                 Err(e) => a.toasts.error(&a.ctx, e),
             }
+            // The host already drained this frame's clipboard events before drawing the reader.
+            a.ctx.request_repaint();
         }
         let output = (st.tab == PopupTab::Output).then(|| st.output.native(&a.ctx, agent));
         Some(AgentDetail {

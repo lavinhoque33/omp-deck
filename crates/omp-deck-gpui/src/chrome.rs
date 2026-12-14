@@ -87,7 +87,6 @@ pub(super) fn session_heading(title: &str) -> Div {
         .child(session_title(title))
 }
 
-const SIDEBAR_WIDTH: Pixels = px(412.);
 const INSPECTOR_WIDTH: Pixels = px(258.);
 pub const INK: u32 = 0xe1ebfa;
 pub const MUTED: u32 = 0x9bacbf;
@@ -576,7 +575,7 @@ impl Render for Deck {
             }
         }
         let mut tab_width = window.viewport_size().width - rem;
-        let sidebar_width = SIDEBAR_WIDTH.min(window.viewport_size().width * 0.46);
+        let sidebar_width = self.sidebar_extent(window.viewport_size().width);
         if left {
             tab_width -= sidebar_width + rem * 0.5;
         }
@@ -618,27 +617,41 @@ impl Render for Deck {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|d, _, _, _| {
+                cx.listener(|d, _, _, cx| {
                     d.live.end_drag();
                     d.nav.end_dock_drag();
+                    if d.end_sidebar_drag() {
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|d, _, _, _| {
+                cx.listener(|d, _, _, cx| {
                     d.live.end_drag();
                     d.nav.end_dock_drag();
+                    if d.end_sidebar_drag() {
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(|d, e: &MouseMoveEvent, w, cx| {
                 if e.pressed_button != Some(MouseButton::Left) {
                     d.nav.end_dock_drag();
                     d.live.end_drag();
-                } else if d.drag_dock(e.position.y, w.viewport_size().height, cx) || d.live.dragging
+                    if d.end_sidebar_drag() {
+                        cx.notify();
+                    }
+                } else if d.drag_dock(e.position.y, w.viewport_size().height, cx)
+                    | d.drag_sidebar(e.position.x, w.viewport_size().width)
+                    | d.live.dragging
                 {
                     cx.notify();
                 }
             }))
+            .when(self.sidebar_dragging(), |s| {
+                s.cursor(CursorStyle::ResizeLeftRight)
+            })
             .bg(rgb(0x09111d))
             .font(Font {
                 fallbacks: Some(symbol_fallbacks()),
@@ -675,6 +688,7 @@ impl Render for Deck {
                         r.child(self.project_sidebar(
                             sidebar_width,
                             window.viewport_size().height,
+                            rem * 0.5,
                             cx,
                         ))
                     })
