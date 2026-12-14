@@ -146,7 +146,7 @@ impl Deck {
             if let Some(e) = v.error {
                 root = root.child(
                     banner(format!("Could not read the agents: {e}"), DANGER).child(
-                        button("ext-agents-retry")
+                        crate::chrome::raised_button("ext-agents-retry")
                             .child("Retry")
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.desktop.agents_reload();
@@ -194,21 +194,25 @@ impl Deck {
                     })),
             );
             if let Some(target) = g.create_target {
-                head = head.child(button(("ext-agent-new", gi)).child("+ New").on_click(
-                    cx.listener(move |d, _, _, cx| {
-                        d.desktop.agents_new(target);
-                        cx.notify();
-                    }),
-                ));
+                head = head.child(
+                    crate::chrome::raised_button(("ext-agent-new", gi))
+                        .child("+ New")
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            d.desktop.agents_new(target);
+                            cx.notify();
+                        })),
+                );
             }
             if g.openable {
                 let dir = g.dir.to_path_buf();
-                head = head.child(button(("ext-agent-folder", gi)).child("Open").on_click(
-                    cx.listener(move |d, _, _, cx| {
-                        d.desktop.agents_open_folder(dir.clone());
-                        cx.notify();
-                    }),
-                ));
+                head = head.child(
+                    crate::chrome::raised_button(("ext-agent-folder", gi))
+                        .child("Open")
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            d.desktop.agents_open_folder(dir.clone());
+                            cx.notify();
+                        })),
+                );
             }
             let mut group = panel().flex_shrink_0().p_1().gap_1().child(head);
             if folded {
@@ -256,7 +260,7 @@ impl Deck {
                         .role(Role::Button)
                         .tab_index(0)
                         .tooltip(tip(&r.tip))
-                        .when(r.selected, |b| b.bg(rgb(SELECT)).text_color(rgb(TEAL)))
+                        .when(r.selected, crate::chrome::chosen)
                         .when(r.muted && !r.selected, |b| b.opacity(0.6))
                         .child(
                             column()
@@ -331,7 +335,7 @@ impl Deck {
                 row()
                     .child(div().flex_1().child(self.extensions.fields.element(FILTER)))
                     .child(
-                        button("ext-agents-reload")
+                        crate::chrome::raised_button("ext-agents-reload")
                             .child("Reload")
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.desktop.agents_reload();
@@ -358,7 +362,7 @@ impl Deck {
                 root = root
                     .child(
                         row().flex_shrink_0().child(
-                            button("ext-agent-list-back")
+                            crate::chrome::raised_button("ext-agent-list-back")
                                 .child("‹ Agent list")
                                 .on_click(cx.listener(|d, _, _, cx| {
                                     d.extensions.agents.compact_editor = false;
@@ -460,14 +464,16 @@ impl Deck {
                     .child(
                         row()
                             .justify_end()
-                            .child(button("ext-agent-delete-no").child("Cancel").on_click(
-                                cx.listener(|d, _, _, cx| {
-                                    d.desktop.agents_cancel_delete();
-                                    cx.notify();
-                                }),
-                            ))
                             .child(
-                                button("ext-agent-delete-yes")
+                                crate::chrome::raised_button("ext-agent-delete-no")
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|d, _, _, cx| {
+                                        d.desktop.agents_cancel_delete();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                crate::chrome::toned_button("ext-agent-delete-yes", DANGER)
                                     .child("Delete")
                                     .text_color(rgb(DANGER))
                                     .on_click(cx.listener(|d, _, _, cx| {
@@ -503,7 +509,7 @@ impl Deck {
             let (p1, p2) = (path.clone(), path.clone());
             head = head
                 .child(
-                    button("ext-agent-open")
+                    crate::chrome::raised_button("ext-agent-open")
                         .child("Open file")
                         .on_click(cx.listener(move |dk, _, _, cx| {
                             dk.desktop.agents_open_file(p1.clone());
@@ -511,7 +517,7 @@ impl Deck {
                         })),
                 )
                 .child(
-                    button("ext-agent-copy")
+                    crate::chrome::raised_button("ext-agent-copy")
                         .child("Copy path")
                         .on_click(cx.listener(move |dk, _, _, cx| {
                             dk.desktop.agents_copy_path(&p2);
@@ -543,7 +549,7 @@ impl Deck {
         if let Some(f) = &d.failure {
             body = body.child(
                 banner(f.clone(), DANGER).child(
-                    button("ext-agent-dismiss")
+                    crate::chrome::raised_button("ext-agent-dismiss")
                         .child("Dismiss")
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.desktop.agents_dismiss_failure();
@@ -559,7 +565,7 @@ impl Deck {
             let p = r.path.to_path_buf();
             body = body.child(
                 banner(r.text.clone(), GOLD).child(
-                    button("ext-agent-replacement")
+                    crate::chrome::raised_button("ext-agent-replacement")
                         .child("Show")
                         .on_click(cx.listener(move |dk, _, _, cx| {
                             dk.desktop.agents_select(&p);
@@ -601,7 +607,7 @@ impl Deck {
         if d.model_editable {
             let (current, level, set) = (chip.current.clone(), chip.level.clone(), chip.set);
             model = model.child(
-                button("ext-agent-model")
+                crate::chrome::raised_button("ext-agent-model")
                     .child("Change…")
                     .on_click(cx.listener(move |dk, _, w, cx| {
                         dk.extensions_open_picker(
@@ -617,7 +623,7 @@ impl Deck {
         }
         if let Some(o) = &d.overridden {
             model = model.child(tag(format!("Overridden · {o}"), BLUE)).child(
-                button("ext-agent-unoverride")
+                crate::chrome::raised_button("ext-agent-unoverride")
                     .child("Remove override")
                     .on_click(cx.listener(|dk, _, _, cx| {
                         dk.desktop.agents_remove_override();
@@ -631,13 +637,13 @@ impl Deck {
             let open = self.extensions.agents.customize;
             body = body.child(
                 row().child(
-                    button("ext-agent-customize")
+                    crate::chrome::raised_button("ext-agent-customize")
                         .child(if d.customizing {
                             "Customizing…"
                         } else {
                             "Customize…"
                         })
-                        .when(open, |b| b.bg(rgb(SELECT)))
+                        .when(open, crate::chrome::chosen)
                         .on_click(cx.listener(|dk, _, _, cx| {
                             dk.extensions.agents.customize = !dk.extensions.agents.customize;
                             cx.notify();
@@ -684,18 +690,22 @@ impl Deck {
                 if p.disk_changed {
                     body = body.child(
                         banner("The file changed on disk while you were editing.", GOLD)
-                            .child(button("ext-agent-keep").child("Keep my edits").on_click(
-                                cx.listener(|dk, _, _, cx| {
-                                    dk.desktop.agents_keep_edits();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(button("ext-agent-usefile").child("Use the file").on_click(
-                                cx.listener(|dk, _, _, cx| {
-                                    dk.desktop.agents_revert_prompt();
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                crate::chrome::raised_button("ext-agent-keep")
+                                    .child("Keep my edits")
+                                    .on_click(cx.listener(|dk, _, _, cx| {
+                                        dk.desktop.agents_keep_edits();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                crate::chrome::raised_button("ext-agent-usefile")
+                                    .child("Use the file")
+                                    .on_click(cx.listener(|dk, _, _, cx| {
+                                        dk.desktop.agents_revert_prompt();
+                                        cx.notify();
+                                    })),
+                            ),
                     );
                 }
                 let can_save = p.dirty && !p.saving && !p.disk_changed;
@@ -706,7 +716,7 @@ impl Deck {
                             .child(
                                 inactive_when(
                                     !can_save,
-                                    button("ext-agent-save")
+                                    crate::chrome::toned_button("ext-agent-save", TEAL)
                                         .child("Save")
                                         .text_color(rgb(if can_save { TEAL } else { MUTED })),
                                 )
@@ -721,11 +731,17 @@ impl Deck {
                                 )),
                             )
                             .child(
-                                inactive_when(!p.dirty, button("ext-agent-revert").child("Revert"))
-                                    .on_click(cx.listener(|dk, _, _, cx| {
+                                inactive_when(
+                                    !p.dirty,
+                                    crate::chrome::raised_button("ext-agent-revert")
+                                        .child("Revert"),
+                                )
+                                .on_click(cx.listener(
+                                    |dk, _, _, cx| {
                                         dk.desktop.agents_revert_prompt();
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child(label(if p.saving {
                                 "Saving…"
@@ -753,7 +769,7 @@ impl Deck {
         if d.deletable {
             body = body.child(
                 row().child(
-                    button("ext-agent-ask-delete")
+                    crate::chrome::toned_button("ext-agent-ask-delete", DANGER)
                         .child("Delete agent")
                         .text_color(rgb(DANGER))
                         .on_click(cx.listener(|dk, _, _, cx| {
@@ -802,16 +818,19 @@ impl Deck {
                 row()
                     .justify_end()
                     .child(
-                        inactive_when(c.busy, button("ext-agent-create-no").child("Cancel"))
-                            .on_click(cx.listener(|d, _, _, cx| {
-                                d.desktop.agents_create_cancel();
-                                cx.notify();
-                            })),
+                        inactive_when(
+                            c.busy,
+                            crate::chrome::raised_button("ext-agent-create-no").child("Cancel"),
+                        )
+                        .on_click(cx.listener(|d, _, _, cx| {
+                            d.desktop.agents_create_cancel();
+                            cx.notify();
+                        })),
                     )
                     .child(
                         inactive_when(
                             !can,
-                            button("ext-agent-create-yes")
+                            crate::chrome::toned_button("ext-agent-create-yes", TEAL)
                                 .child(if c.busy { "Creating…" } else { "Create" })
                                 .text_color(rgb(if can { TEAL } else { MUTED })),
                         )

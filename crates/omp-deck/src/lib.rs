@@ -49,8 +49,8 @@ pub mod updates {
 pub use chat_view::redirect::{Latch, catch_layer, catch_page};
 #[cfg(feature = "gpui-host")]
 pub use chat_view::{
-    ChatToast, DiffKind, chat_glyph, classify_diff, fold_preview, merge_toasts, parse_diff_hunk,
-    thinking_level, toast_of,
+    ChatToast, DiffKind, chat_glyph, classify_diff, fold_preview, irc_tool, merge_toasts,
+    parse_diff_hunk, thinking_level, toast_of,
 };
 #[cfg(feature = "gpui-host")]
 pub use chat_view::{

@@ -19,7 +19,6 @@ use std::{
 };
 
 const FIELD: u32 = 0x0b1523;
-const HEAD: u32 = 0x1b3049;
 const EDITING: u32 = 0x10223a;
 
 /// Lucide glyphs of this view.
@@ -429,8 +428,7 @@ impl Deck {
                 .child(heading("omp is not installed"))
                 .child(label("Install it to load its settings."))
                 .child(
-                    focusable(button("settings-install"))
-                        .border_color(rgb(LINE))
+                    focusable(crate::chrome::raised_button("settings-install"))
                         .child("Install omp")
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.desktop.install_omp_from_settings();
@@ -650,8 +648,7 @@ impl Deck {
             )
             .when_some(full, |r, full| {
                 r.child(
-                    focusable(button("copy-load-error"))
-                        .border_color(rgb(LINE))
+                    focusable(crate::chrome::raised_button("copy-load-error"))
                         .child("Copy details")
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(full.clone()))
@@ -659,8 +656,7 @@ impl Deck {
                 )
             })
             .child(
-                focusable(button("retry-load"))
-                    .border_color(rgb(LINE))
+                focusable(crate::chrome::raised_button("retry-load"))
                     .child("Retry")
                     .on_click(cx.listener(|d, _, _, cx| {
                         d.desktop.load_settings(true);
@@ -707,11 +703,7 @@ impl Deck {
                         .flex_shrink_0()
                         .gap_2()
                         .border_color(rgb(LINE))
-                        .when(on, |b| {
-                            b.bg(rgb(SELECT))
-                                .border_color(rgb(BLUE))
-                                .text_color(rgb(INK))
-                        })
+                        .when(on, chosen)
                         .when(quiet, |b| b.opacity(0.5))
                         .child(
                             icon(tab_glyph(&t.id))
@@ -774,15 +766,12 @@ impl Deck {
                     .w_full()
                     .px_1()
                     .child(
-                        focusable(button("omp-setting-group"))
+                        focusable(crate::chrome::section_header("omp-setting-group"))
                             .w_full()
                             .gap_2()
                             .px_3()
                             .py_2()
-                            .rounded_none()
                             .rounded_t_lg()
-                            .border_color(rgb(LINE))
-                            .bg(rgb(HEAD))
                             .child(icon(
                                 if self.advanced.folded_settings.contains(&(tab, section)) {
                                     "\u{e06f}"
@@ -995,8 +984,7 @@ impl Deck {
             if s.secret || !matches!(s.kind, K::Bool | K::Enum(_)) {
                 let k = key.clone();
                 ctrl = ctrl.child(
-                    focusable(button("edit"))
-                        .border_color(rgb(LINE))
+                    focusable(crate::chrome::raised_button("edit"))
                         .gap_1()
                         .child(icon(if s.secret { g::KEY } else { g::PENCIL }).text_size(px(13.)))
                         .child(if s.secret { "Set…" } else { "Edit" })
@@ -1006,8 +994,7 @@ impl Deck {
             if s.is_modified() {
                 let k = key.clone();
                 ctrl = ctrl.child(
-                    focusable(button("reset"))
-                        .border_color(rgb(LINE))
+                    focusable(crate::chrome::raised_button("reset"))
                         .gap_1()
                         .tooltip(tip(if s.secret {
                             "Remove the stored value"
@@ -1069,8 +1056,7 @@ impl Deck {
                     )
                     .when_some(full, |r, full| {
                         r.child(
-                            focusable(button("copy-error"))
-                                .border_color(rgb(LINE))
+                            focusable(crate::chrome::raised_button("copy-error"))
                                 .child("Copy details")
                                 .tooltip(tip("Copy the full message to the clipboard"))
                                 .on_click(move |_, _, cx| {

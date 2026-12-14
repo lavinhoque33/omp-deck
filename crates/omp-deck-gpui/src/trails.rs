@@ -23,8 +23,8 @@ use super::{
     transcript::{History, Mark},
 };
 use crate::chrome::{
-    BLUE, GOLD, INK, LINE, MUTED, PANEL, SELECT, TEAL, button, column, heading, icon, ink as rgb,
-    label, row,
+    BLUE, GOLD, INK, LINE, MUTED, PANEL, TEAL, button, column, heading, icon, ink as rgb, label,
+    row,
 };
 
 const MAX_W: f32 = 1496.;
@@ -1103,13 +1103,9 @@ fn toolbar(open: &Open, cx: &Context<Deck>) -> Div {
     let mut tabs = row().gap_1().flex_shrink_0();
     for (i, f) in Filter::ALL.into_iter().enumerate() {
         tabs = tabs.child(
-            button(("trails-filter", i))
+            crate::chrome::raised_button(("trails-filter", i))
                 .text_size(px(12.))
-                .when(f == active, |b| {
-                    b.bg(rgb(SELECT))
-                        .border_color(rgb(BLUE))
-                        .text_color(rgb(INK))
-                })
+                .when(f == active, crate::chrome::chosen)
                 .child(f.title())
                 .on_click(cx.listener(move |d, _, _, cx| d.trails_filter(f, cx))),
         );
@@ -1129,7 +1125,7 @@ fn toolbar(open: &Open, cx: &Context<Deck>) -> Div {
                 .child(label(active.hint()).truncate().text_size(px(11.)))
                 .when(to_leaf, |r| {
                     r.child(
-                        button("trails-current")
+                        crate::chrome::toned_button("trails-current", TEAL)
                             .flex_shrink_0()
                             .text_color(rgb(TEAL))
                             .child(icon("\u{e0ac}").text_size(px(13.)))
@@ -1138,7 +1134,7 @@ fn toolbar(open: &Open, cx: &Context<Deck>) -> Div {
                     )
                 })
                 .child(
-                    button("trails-preview-toggle")
+                    crate::chrome::raised_button("trails-preview-toggle")
                         .flex_shrink_0()
                         .child(if open.preview_visible {
                             "Hide preview"
@@ -1181,9 +1177,8 @@ fn busy_strip(text: &'static str, summarizing: bool, cx: &Context<Deck>) -> Div 
         .child(div().flex_1().text_color(rgb(GOLD)).child(text))
         .when(summarizing, |r| {
             r.child(
-                button("trails-cancel-summary")
+                crate::chrome::toned_button("trails-cancel-summary", GOLD)
                     .text_color(rgb(GOLD))
-                    .border_color(rgb(GOLD))
                     .child("Cancel summary")
                     .on_click(
                         cx.listener(|d, _, _, cx| {

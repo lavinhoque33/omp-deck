@@ -202,6 +202,42 @@ pub(super) fn web_link(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
 }
 
+/// Match the click handler's byte ranges even when a link wraps. The text
+/// still owns presses and drags; only a cursor change needs a repaint.
+pub(crate) fn link_cursor<T: 'static>(
+    line: Div,
+    layout: TextLayout,
+    links: Rc<Vec<(Range<usize>, T)>>,
+) -> Div {
+    line.relative().child(
+        canvas(
+            |bounds, w, _| w.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hit, w, _| {
+                let on_link = move |pos| {
+                    layout
+                        .index_for_position(pos)
+                        .is_ok_and(|byte| links.iter().any(|(range, _)| range.contains(&byte)))
+                };
+                let pointed = on_link(w.mouse_position());
+                if pointed {
+                    w.set_cursor_style(CursorStyle::PointingHand, &hit);
+                }
+                let view = w.current_view();
+                w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && hit.is_hovered(w)
+                        && pointed != on_link(e.position)
+                    {
+                        cx.notify(view);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
 pub(crate) fn hosted(source: &str, ord: u32) -> Div {
     Markdown::new(source).render(ord, |line, text, spans, links, _| {
         let styled = StyledText::new(text).with_highlights(spans);
@@ -211,10 +247,11 @@ pub(crate) fn hosted(source: &str, ord: u32) -> Div {
         }
         let down_layout = layout.clone();
         let up_layout = layout.clone();
+        let links = Rc::new(links);
+        let line = link_cursor(line.child(styled), layout.clone(), links.clone());
         let down = Rc::new(Cell::new(None));
         let up = down.clone();
         let line = line
-            .child(styled)
             .on_mouse_down(MouseButton::Left, move |event, _, _| {
                 down.set(down_layout.index_for_position(event.position).ok());
             })
@@ -224,7 +261,6 @@ pub(crate) fn hosted(source: &str, ord: u32) -> Div {
                     && let Some((_, url)) = links
                         .iter()
                         .find(|(range, _)| range.contains(&start) && range.contains(&end))
-                    && web_link(url)
                 {
                     cx.open_url(url);
                 }

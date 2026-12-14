@@ -106,7 +106,7 @@ impl Deck {
             head = head.child(label("Loading…"));
         }
         head = head.child(
-            button("ext-plugins-reload")
+            crate::chrome::raised_button("ext-plugins-reload")
                 .child("Reload")
                 .on_click(cx.listener(|d, _, _, cx| {
                     d.desktop.plugins_reload();
@@ -116,19 +116,20 @@ impl Deck {
         root = root.child(head);
         let focus = self.extensions.plugin_focus.as_deref();
         if let Some(target) = focus {
-            root =
-                root.child(
-                    row()
-                        .gap_2()
-                        .child(label(format!("Showing {target}")))
-                        .child(button("ext-plugins-show-all").child("Show all").on_click(
-                            cx.listener(|d, _, _, cx| {
+            root = root.child(
+                row()
+                    .gap_2()
+                    .child(label(format!("Showing {target}")))
+                    .child(
+                        crate::chrome::raised_button("ext-plugins-show-all")
+                            .child("Show all")
+                            .on_click(cx.listener(|d, _, _, cx| {
                                 d.extensions.plugin_focus = None;
                                 d.extensions.plugin_setting_focus = None;
                                 cx.notify();
-                            }),
-                        )),
-                );
+                            })),
+                    ),
+            );
         }
         if self.desktop.plugins_live() {
             root = root.child(label(
@@ -189,7 +190,7 @@ impl Deck {
                         row()
                             .justify_end()
                             .child(
-                                button("ext-secret-no")
+                                crate::chrome::raised_button("ext-secret-no")
                                     .child("Cancel")
                                     .on_click(cx.listener(|d, _, _, cx| {
                                         d.desktop.plugins_modal_cancel();
@@ -197,7 +198,7 @@ impl Deck {
                                     })),
                             )
                             .child(
-                                button("ext-secret-yes")
+                                crate::chrome::toned_button("ext-secret-yes", TEAL)
                                     .child("Save")
                                     .text_color(rgb(TEAL))
                                     .on_click(cx.listener(|d, _, _, cx| {
@@ -217,14 +218,16 @@ impl Deck {
                         .child(
                             row()
                                 .justify_end()
-                                .child(button("ext-clear-no").child("Cancel").on_click(
-                                    cx.listener(|d, _, _, cx| {
-                                        d.desktop.plugins_modal_cancel();
-                                        cx.notify();
-                                    }),
-                                ))
                                 .child(
-                                    button("ext-clear-yes")
+                                    crate::chrome::raised_button("ext-clear-no")
+                                        .child("Cancel")
+                                        .on_click(cx.listener(|d, _, _, cx| {
+                                            d.desktop.plugins_modal_cancel();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    crate::chrome::toned_button("ext-clear-yes", DANGER)
                                         .child("Clear")
                                         .text_color(rgb(DANGER))
                                         .on_click(cx.listener(|d, _, _, cx| {
@@ -256,7 +259,7 @@ impl Deck {
         if p.expandable {
             let n = name.clone();
             head = head.child(
-                button(eid("ext-pl-open", p.name, ""))
+                crate::chrome::raised_button(eid("ext-pl-open", p.name, ""))
                     .child(if p.open { "Hide" } else { "Details" })
                     .on_click(cx.listener(move |d, _, _, cx| {
                         d.desktop.plugins_toggle_open(&n);
@@ -379,7 +382,7 @@ impl Deck {
         let (package, key) = (pkg.to_owned(), s.key.to_owned());
         let reset = |cx: &Context<Self>| {
             let (package, key) = (package.clone(), key.clone());
-            button(eid("ext-ps-reset", pkg, s.key))
+            crate::chrome::raised_button(eid("ext-ps-reset", pkg, s.key))
                 .child("Reset to default")
                 .on_click(cx.listener(move |d, _, _, cx| {
                     d.desktop.plugins_set(&package, &key, None);
@@ -399,9 +402,12 @@ impl Deck {
                             .child(
                                 inactive_when(
                                     !can,
-                                    button(eid("ext-ps-save", pkg, s.key))
-                                        .child("Save")
-                                        .text_color(rgb(if can { TEAL } else { MUTED })),
+                                    crate::chrome::toned_button(
+                                        eid("ext-ps-save", pkg, s.key),
+                                        TEAL,
+                                    )
+                                    .child("Save")
+                                    .text_color(rgb(if can { TEAL } else { MUTED })),
                                 )
                                 .on_click(cx.listener(
                                     move |d, _, _, cx| {
@@ -414,7 +420,7 @@ impl Deck {
                                 )),
                             )
                             .child(
-                                button(eid("ext-ps-cancel", pkg, s.key))
+                                crate::chrome::raised_button(eid("ext-ps-cancel", pkg, s.key))
                                     .child("Cancel")
                                     .on_click(cx.listener(move |d, _, _, cx| {
                                         d.desktop.plugins_field_cancel(&p2, &k2);
@@ -484,7 +490,7 @@ impl Deck {
                     if set { TEAL } else { MUTED },
                 ));
                 r = r.child(
-                    button(eid("ext-ps-secret", pkg, s.key))
+                    crate::chrome::raised_button(eid("ext-ps-secret", pkg, s.key))
                         .child(if set { "Replace…" } else { "Set…" })
                         .on_click(cx.listener(move |d, _, _, cx| {
                             d.desktop.plugins_secret_open(&p1, &k1);
@@ -493,7 +499,7 @@ impl Deck {
                 );
                 if set {
                     r = r.child(
-                        button(eid("ext-ps-clear", pkg, s.key))
+                        crate::chrome::toned_button(eid("ext-ps-clear", pkg, s.key), DANGER)
                             .child("Clear…")
                             .text_color(rgb(DANGER))
                             .on_click(cx.listener(move |d, _, _, cx| {

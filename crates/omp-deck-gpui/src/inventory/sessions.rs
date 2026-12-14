@@ -263,7 +263,7 @@ impl Deck {
             let shown = self.inventory.layout.shown(c);
             let active = c == sort.col;
             let enabled = !is_columns || c != Column::Title;
-            button(("inv-library-option", i))
+            crate::chrome::raised_button(("inv-library-option", i))
                 .h(rems(1.86))
                 .flex_shrink_0()
                 .text_size(rems(12.5 / 14.))
@@ -406,8 +406,8 @@ impl Deck {
                             .h(rems(1.86))
                             .rounded_lg()
                             .border_1()
-                            .border_color(rgb(if active { BLUE } else { LINE }))
-                            .when(active, |r| r.bg(rgb(SELECT)))
+                            .border_color(rgb(LINE))
+                            .when(active, crate::chrome::chosen)
                             .child(
                                 button(("inv-filter", i))
                                     .h_full()
@@ -1748,10 +1748,9 @@ fn preview_metric(key: &str, value: impl Into<SharedString>) -> Div {
 }
 
 fn preview_section(id: &'static str, title: &'static str, open: bool) -> Stateful<Div> {
-    button(id)
+    crate::chrome::section_header(id)
         .px_1()
         .py_0()
-        .flex_shrink_0()
         .child(caption(title))
         .child(div().flex_1())
         .child(
@@ -1827,8 +1826,8 @@ pub(super) fn row_base(id: impl Into<ElementId>, selected: bool, active: bool) -
         .gap_0()
         .rounded_md()
         .border_1()
-        .border_color(rgb(if active { BLUE } else { PANE_EDGE }))
-        .when(active, |d| d.bg(rgb(SELECT)))
+        .border_color(rgb(PANE_EDGE))
+        .when(active, crate::chrome::chosen)
         .when(selected && !active, |d| d.bg(rgb(0x182f4a)))
         .cursor_pointer()
         .hover(|s| crate::chrome::lift(s).bg(rgb(HOVER_BG)))
@@ -1856,8 +1855,8 @@ fn project_row(
         .rounded_md()
         .border_1()
         .cursor_pointer()
-        .border_color(rgb(if on { BLUE } else { PANE_EDGE }))
-        .when(on, |d| d.bg(rgb(SELECT)))
+        .border_color(rgb(PANE_EDGE))
+        .when(on, crate::chrome::chosen)
         .hover(|s| crate::chrome::lift(s).bg(rgb(HOVER_BG)))
         .child(
             icon(glyph)

@@ -141,12 +141,14 @@ impl Deck {
                 })
                 .child(div().flex_1())
                 .child(
-                    inactive_when(v.dirty, button("ext-advisor-reread").child("Reread")).on_click(
-                        cx.listener(|d, _, _, cx| {
-                            d.desktop.advisor_reread();
-                            cx.notify();
-                        }),
-                    ),
+                    inactive_when(
+                        v.dirty,
+                        crate::chrome::raised_button("ext-advisor-reread").child("Reread"),
+                    )
+                    .on_click(cx.listener(|d, _, _, cx| {
+                        d.desktop.advisor_reread();
+                        cx.notify();
+                    })),
                 ),
         );
         if v.enabled == Some(false) {
@@ -155,7 +157,7 @@ impl Deck {
                     "Advisors are switched off in omp (advisor.enabled): saved advisors do not run.",
                     GOLD,
                 )
-                .child(button("ext-advisor-setting").child("Open setting").on_click(
+                .child(crate::chrome::raised_button("ext-advisor-setting").child("Open setting").on_click(
                     cx.listener(|d, _, _, cx| {
                         d.flush_advisor_fields(cx);
                         d.desktop.advisor_open_setting();
@@ -175,7 +177,7 @@ impl Deck {
                     GOLD,
                 )
                 .child(
-                    button("ext-advisor-foreign-save")
+                    crate::chrome::raised_button("ext-advisor-foreign-save")
                         .child("Save them")
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.flush_advisor_fields(cx);
@@ -184,7 +186,7 @@ impl Deck {
                         })),
                 )
                 .child(
-                    button("ext-advisor-foreign-drop")
+                    crate::chrome::raised_button("ext-advisor-foreign-drop")
                         .child("Discard them")
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.desktop.advisor_discard();
@@ -229,12 +231,14 @@ impl Deck {
             scope_row = scope_row.child(tag("empty document", MUTED));
         }
         if v.path.is_some() {
-            scope_row = scope_row.child(button("ext-advisor-copy").child("Copy path").on_click(
-                cx.listener(|d, _, _, cx| {
-                    d.desktop.advisor_copy_path();
-                    cx.notify();
-                }),
-            ));
+            scope_row = scope_row.child(
+                crate::chrome::raised_button("ext-advisor-copy")
+                    .child("Copy path")
+                    .on_click(cx.listener(|d, _, _, cx| {
+                        d.desktop.advisor_copy_path();
+                        cx.notify();
+                    })),
+            );
         }
         root = root.child(scope_row);
         if !v.has_project {
@@ -250,7 +254,7 @@ impl Deck {
         if let Some(e) = v.load_error {
             root = root.child(
                 banner(format!("Could not read the advisors: {e}"), DANGER).child(
-                    button("ext-advisor-retry")
+                    crate::chrome::raised_button("ext-advisor-retry")
                         .child("Retry")
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.desktop.advisor_reread();
@@ -288,7 +292,7 @@ impl Deck {
             .when(focus.is_some(), |list| {
                 list.child(
                     row().flex_shrink_0().child(
-                        button("ext-advisor-show-all")
+                        crate::chrome::raised_button("ext-advisor-show-all")
                             .child("Show all")
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.extensions.advisor_focus = None;
@@ -308,16 +312,17 @@ impl Deck {
                 list = list.child(self.advisor_card(e, cx).flex_shrink_0());
             }
         }
-        list =
-            list.child(
-                row().child(button("ext-advisor-add").child("+ Add advisor").on_click(
-                    cx.listener(|d, _, _, cx| {
+        list = list.child(
+            row().child(
+                crate::chrome::raised_button("ext-advisor-add")
+                    .child("+ Add advisor")
+                    .on_click(cx.listener(|d, _, _, cx| {
                         d.extensions.advisor_focus = None;
                         d.desktop.advisor_add();
                         cx.notify();
-                    }),
-                )),
-            );
+                    })),
+            ),
+        );
         let can = v.dirty && !v.saving;
         root = root.child(list).child(
             row()
@@ -328,7 +333,7 @@ impl Deck {
                 .child(
                     inactive_when(
                         !can,
-                        button("ext-advisor-save")
+                        crate::chrome::toned_button("ext-advisor-save", TEAL)
                             .child("Save")
                             .text_color(rgb(if can { TEAL } else { MUTED })),
                     )
@@ -341,14 +346,16 @@ impl Deck {
                     })),
                 )
                 .child(
-                    inactive_when(!can, button("ext-advisor-revert").child("Revert")).on_click(
-                        cx.listener(move |d, _, _, cx| {
-                            if can {
-                                d.desktop.advisor_revert();
-                            }
-                            cx.notify();
-                        }),
-                    ),
+                    inactive_when(
+                        !can,
+                        crate::chrome::raised_button("ext-advisor-revert").child("Revert"),
+                    )
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        if can {
+                            d.desktop.advisor_revert();
+                        }
+                        cx.notify();
+                    })),
                 )
                 .child(label(if v.saving {
                     "Saving…"
@@ -375,14 +382,16 @@ impl Deck {
                     .child(
                         row()
                             .justify_end()
-                            .child(button("ext-advisor-del-no").child("Cancel").on_click(
-                                cx.listener(|d, _, _, cx| {
-                                    d.desktop.advisor_cancel_delete();
-                                    cx.notify();
-                                }),
-                            ))
                             .child(
-                                button("ext-advisor-del-yes")
+                                crate::chrome::raised_button("ext-advisor-del-no")
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|d, _, _, cx| {
+                                        d.desktop.advisor_cancel_delete();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                crate::chrome::toned_button("ext-advisor-del-yes", DANGER)
                                     .child("Delete")
                                     .text_color(rgb(DANGER))
                                     .on_click(cx.listener(|d, _, _, cx| {
@@ -425,7 +434,7 @@ impl Deck {
             None => head = head.child(tag("Inherited", BLUE)),
         }
         head = head.child(
-            button(("ext-adv-remove", i))
+            crate::chrome::toned_button(("ext-adv-remove", i), DANGER)
                 .child("Remove")
                 .text_color(rgb(DANGER))
                 .on_click(cx.listener(move |d, _, _, cx| {
@@ -447,17 +456,19 @@ impl Deck {
         }
         let uid = e.uid;
         let (current, level, has_model) = (e.current.clone(), e.level.clone(), a.model.is_some());
-        card =
-            card.child(self.advisor_flags(i, uid, "enabled", Flag::Enabled, a.enabled, cx))
-                .child(caption("Name"))
-                .child(fields.element(&key(uid, "name")))
-                .child(caption("Model"))
-                .child(
-                    row()
-                        .gap_2()
-                        .child(div().truncate().child(e.model.clone()))
-                        .child(button(("ext-adv-model", i)).child("Change…").on_click(
-                            cx.listener(move |d, _, w, cx| {
+        card = card
+            .child(self.advisor_flags(i, uid, "enabled", Flag::Enabled, a.enabled, cx))
+            .child(caption("Name"))
+            .child(fields.element(&key(uid, "name")))
+            .child(caption("Model"))
+            .child(
+                row()
+                    .gap_2()
+                    .child(div().truncate().child(e.model.clone()))
+                    .child(
+                        crate::chrome::raised_button(("ext-adv-model", i))
+                            .child("Change…")
+                            .on_click(cx.listener(move |d, _, w, cx| {
                                 d.extensions_open_picker(
                                     Target::Advisor(i),
                                     current.clone(),
@@ -466,56 +477,56 @@ impl Deck {
                                     w,
                                     cx,
                                 );
-                            }),
-                        )),
-                )
-                .child(caption("Review mode"))
-                .child(advisor_choice(
-                    i,
-                    uid,
-                    "mode",
-                    Choice::ReviewMode,
-                    a.review_mode.as_deref(),
-                    cx,
-                ))
-                .child(caption("Review interval"))
-                .child(fields.element(&key(uid, "interval")))
-                .when(e.interval_invalid, |c| {
-                    c.child(label("Whole number expected").text_color(rgb(DANGER)))
-                })
-                .child(caption("Sync backlog"))
-                .child(advisor_choice(
-                    i,
-                    uid,
-                    "backlog",
-                    Choice::SyncBacklog,
-                    a.sync_backlog.as_deref(),
-                    cx,
-                ))
-                .child(caption("Notes kept"))
-                .child(fields.element(&key(uid, "notes")))
-                .when(e.notes_invalid, |c| {
-                    c.child(label("Whole number expected").text_color(rgb(DANGER)))
-                })
-                .child(caption("Scope"))
-                .child(advisor_choice(
-                    i,
-                    uid,
-                    "scope",
-                    Choice::Scope,
-                    a.scope.as_deref(),
-                    cx,
-                ))
-                .child(caption("Include reasoning"))
-                .child(self.advisor_flags(
-                    i,
-                    uid,
-                    "reasoning",
-                    Flag::Reasoning,
-                    a.include_reasoning,
-                    cx,
-                ))
-                .child(caption("Tools"));
+                            })),
+                    ),
+            )
+            .child(caption("Review mode"))
+            .child(advisor_choice(
+                i,
+                uid,
+                "mode",
+                Choice::ReviewMode,
+                a.review_mode.as_deref(),
+                cx,
+            ))
+            .child(caption("Review interval"))
+            .child(fields.element(&key(uid, "interval")))
+            .when(e.interval_invalid, |c| {
+                c.child(label("Whole number expected").text_color(rgb(DANGER)))
+            })
+            .child(caption("Sync backlog"))
+            .child(advisor_choice(
+                i,
+                uid,
+                "backlog",
+                Choice::SyncBacklog,
+                a.sync_backlog.as_deref(),
+                cx,
+            ))
+            .child(caption("Notes kept"))
+            .child(fields.element(&key(uid, "notes")))
+            .when(e.notes_invalid, |c| {
+                c.child(label("Whole number expected").text_color(rgb(DANGER)))
+            })
+            .child(caption("Scope"))
+            .child(advisor_choice(
+                i,
+                uid,
+                "scope",
+                Choice::Scope,
+                a.scope.as_deref(),
+                cx,
+            ))
+            .child(caption("Include reasoning"))
+            .child(self.advisor_flags(
+                i,
+                uid,
+                "reasoning",
+                Flag::Reasoning,
+                a.include_reasoning,
+                cx,
+            ))
+            .child(caption("Tools"));
         let default = e.tools_default;
         card = card.child(chips(
             format!("ext-adv-tools-{uid}"),

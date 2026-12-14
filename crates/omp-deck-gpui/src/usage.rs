@@ -33,7 +33,7 @@ enum PageKey {
 }
 
 fn button(id: impl Into<ElementId>) -> Stateful<Div> {
-    crate::chrome::section_header(id)
+    crate::chrome::raised_button(id)
         .tab_index(0)
         .focus_visible(|s| s.border_color(rgb(BLUE)))
 }
@@ -225,11 +225,7 @@ impl Deck {
                         ]
                         .into_iter()
                         .map(|(name, tab)| {
-                            page_link(name, tab, cx).px_3().when(tab == page, |b| {
-                                b.bg(rgb(SELECT))
-                                    .border_color(rgb(BLUE))
-                                    .text_color(rgb(INK))
-                            })
+                            page_link(name, tab, cx).px_3().when(tab == page, chosen)
                         }),
                     ),
                 ),

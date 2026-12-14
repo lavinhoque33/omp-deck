@@ -977,6 +977,7 @@ pub(super) fn parse_markdown(
             Event::End(TagEnd::Link) => {
                 if let Some((from, url)) = link.take()
                     && out.len() > from
+                    && rich_markdown::web_link(&url)
                 {
                     links.push((from..out.len(), url));
                 }

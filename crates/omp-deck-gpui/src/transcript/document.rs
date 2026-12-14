@@ -801,7 +801,8 @@ impl Draw<'_> {
         if links.is_empty() {
             return el;
         }
-        let links = links.to_vec();
+        let links = std::rc::Rc::new(links.to_vec());
+        let el = crate::live::rich_markdown::link_cursor(el, click.clone(), links.clone());
         let open = self.view.clone();
         el.on_mouse_up(MouseButton::Left, move |e, _, cx| {
             let Ok(byte) = click.index_for_position(e.position) else {

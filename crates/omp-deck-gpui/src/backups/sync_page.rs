@@ -135,7 +135,10 @@ impl Deck {
                         .sync_action(SyncAction::Backup(BackupAction::OpenBackupSettings))
                 },
             )
-            .when(primary, |b| b.border_color(rgb(BLUE)).text_color(rgb(BLUE)))
+            .when(primary, |b| {
+                b.border_color(rgb(crate::chrome::CHOSEN_LINE))
+                    .text_color(rgb(INK))
+            })
         };
         let title = match account.destination {
             Destination::Drive => "Google account",
@@ -179,8 +182,8 @@ impl Deck {
                             .sync_action(SyncAction::Backup(BackupAction::SignIn))
                     },
                 )
-                .border_color(rgb(BLUE))
-                .text_color(rgb(BLUE)),
+                .border_color(rgb(crate::chrome::CHOSEN_LINE))
+                .text_color(rgb(INK)),
             )),
             DriveAccount::Waiting => c.child(setting(
                 "Waiting for the browser…",

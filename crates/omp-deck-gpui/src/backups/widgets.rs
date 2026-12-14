@@ -146,7 +146,8 @@ pub(super) fn steps(labels: &[&'static str], current: usize) -> Div {
                 .rounded_lg()
                 .border_1()
                 .border_color(rgb(if i == current { tone } else { LINE }))
-                .bg(rgb(if i == current { SELECT } else { SURFACE }))
+                .bg(rgb(SURFACE))
+                .when(i == current, chosen)
                 .child(
                     div()
                         .size(px(20.))
@@ -240,8 +241,9 @@ pub(super) fn item(selected: bool) -> Div {
         .py_2()
         .rounded_lg()
         .border_1()
-        .border_color(rgb(if selected { BLUE } else { LINE }))
-        .bg(rgb(if selected { SELECT } else { SURFACE }))
+        .border_color(rgb(CONTROL_LINE))
+        .bg(button_face(SURFACE))
+        .when(selected, chosen)
 }
 
 pub(super) fn marker(selected: bool) -> Div {
@@ -305,7 +307,7 @@ fn styled_action(
     enabled: bool,
     primary: Option<u32>,
 ) -> Stateful<Div> {
-    let tone = primary.unwrap_or(LINE);
+    let tone = primary.unwrap_or(CONTROL_LINE);
     let base = row()
         .id(id)
         .flex_shrink_0()
@@ -313,20 +315,20 @@ fn styled_action(
         .py_1p5()
         .rounded_lg()
         .border_1()
-        .border_color(rgb(tone).alpha(if primary.is_some() { 0.8 } else { 1. }))
-        .bg(rgb(primary.unwrap_or(PANEL)).alpha(if primary.is_some() { 0.15 } else { 1. }))
+        .border_color(rgb(tone).alpha(if primary.is_some() { 0.45 } else { 1. }))
+        .bg(button_face(PANEL))
         .text_color(rgb(primary.unwrap_or(INK)))
         .when(primary.is_some(), |d| d.font_weight(FontWeight::SEMIBOLD))
         .when_some(glyph, |d, g| {
             d.child(icon(g).text_size(px(14.)).flex_none())
         })
         .child(text.into());
-    if enabled {
-        base.shadow_sm().cursor_pointer().hover(move |s| {
-            crate::chrome::lift(s)
-                .border_color(rgb(primary.unwrap_or(BLUE)))
-                .bg(rgb(primary.unwrap_or(BLUE)).alpha(0.23))
-        })
+    if enabled && let Some(tone) = primary {
+        crate::chrome::toned(base.cursor_pointer(), tone)
+    } else if enabled {
+        base.shadow_sm()
+            .cursor_pointer()
+            .hover(|s| crate::chrome::lift(s).bg(rgb(BLUE).alpha(0.23)))
     } else {
         base.opacity(0.4)
     }
@@ -346,7 +348,8 @@ pub(super) fn tool(
         .justify_center()
         .rounded_lg()
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(CONTROL_LINE))
+        .bg(button_face(PANEL))
         .text_color(rgb(tone))
         .child(icon(glyph));
     if enabled {
@@ -386,8 +389,9 @@ pub(super) fn switch(id: impl Into<ElementId>, on: bool, enabled: bool) -> State
         .px(px(3.))
         .rounded_full()
         .border_1()
-        .border_color(rgb(if on { BLUE } else { LINE }))
-        .bg(rgb(if on { SELECT } else { PANEL }))
+        .border_color(rgb(CONTROL_LINE))
+        .bg(rgb(PANEL))
+        .when(on, chosen)
         .when(on, |d| d.justify_end())
         .child(
             div()
@@ -418,8 +422,9 @@ pub(super) fn check(
         .justify_center()
         .rounded_sm()
         .border_1()
-        .border_color(rgb(if on { BLUE } else { LINE }))
-        .bg(rgb(if on { SELECT } else { PANEL }))
+        .border_color(rgb(CONTROL_LINE))
+        .bg(rgb(PANEL))
+        .when(on, chosen)
         .text_color(rgb(BLUE))
         .when(on, |d| d.child(icon("\u{e06c}").text_size(px(12.))));
     let line = row()
@@ -471,13 +476,11 @@ pub(super) fn chip_toned(
         .py_1()
         .rounded_lg()
         .border_1()
-        .border_color(rgb(if selected { tone } else { LINE }))
-        .bg(if selected {
-            rgb(tone).alpha(0.17)
-        } else {
-            rgb(SURFACE).alpha(1.)
-        })
-        .text_color(rgb(if selected { tone } else { MUTED }))
+        .border_color(rgb(CONTROL_LINE))
+        .bg(button_face(SURFACE))
+        .text_color(rgb(MUTED))
+        .when(selected, crate::chrome::chosen)
+        .when(selected && tone != BLUE, |b| b.text_color(rgb(tone)))
         .cursor_pointer()
         .hover(move |s| s.border_color(rgb(tone)).text_color(rgb(INK)))
         .when(selected, |b| {

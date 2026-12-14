@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     Deck,
-    chrome::{BLUE, INK, LINE, MUTED, PANEL, SELECT, column, ink as rgb, label, row},
+    chrome::{BLUE, INK, MUTED, PANEL, column, ink as rgb, label, row},
 };
 use deck_core::{
     config::{
@@ -847,8 +847,9 @@ impl Deck {
             .rounded_lg()
             .overflow_hidden()
             .border_1()
-            .border_color(rgb(if selected { BLUE } else { LINE }))
-            .bg(rgb(if selected { SELECT } else { PANEL }))
+            .border_color(rgb(crate::chrome::CONTROL_LINE))
+            .bg(crate::chrome::button_face(PANEL))
+            .when(selected, crate::chrome::chosen)
             .cursor_pointer()
             .hover(crate::chrome::lift)
             .child(preview)

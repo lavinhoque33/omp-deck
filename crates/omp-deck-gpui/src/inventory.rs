@@ -152,12 +152,12 @@ pub(super) fn chip(
         .cursor_pointer()
         .text_size(px(12.5))
         .hover(|s| crate::chrome::lift(s).text_color(rgb(INK)))
-        .when(on, |c| {
-            c.bg(rgb(SELECT))
-                .border_color(rgb(BLUE))
-                .text_color(rgb(INK))
+        .when(on, chosen)
+        .when(!on, |c| {
+            c.bg(crate::chrome::button_face(PANEL))
+                .border_color(rgb(CONTROL_LINE))
+                .text_color(rgb(MUTED))
         })
-        .when(!on, |c| c.border_color(rgb(LINE)).text_color(rgb(MUTED)))
         .child(text.into())
 }
 
@@ -178,28 +178,33 @@ pub(super) fn action_button(
         .flex_shrink_0()
         .rounded_lg()
         .border_1()
-        .border_color(rgb(if danger { 0x6e3a44 } else { LINE }))
+        .border_color(rgb(if danger {
+            0x6e3a44
+        } else {
+            crate::chrome::CONTROL_LINE
+        }))
         .bg(rgb(RAISED))
+        .when(!danger, |b| b.bg(crate::chrome::button_face(RAISED)))
         .shadow_sm()
         .text_size(px(13.))
         .text_color(rgb(ink))
         .child(icon(glyph).text_size(px(15.)))
         .child(text.to_owned())
-        .when(enabled, |b| {
+        .when(enabled && danger, |b| {
+            crate::chrome::toned(b.cursor_pointer(), DANGER)
+        })
+        .when(enabled && !danger, |b| {
             b.cursor_pointer()
                 .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)))
         })
         .when(!enabled, |b| b.opacity(0.4))
 }
 
-/// A flat text button ("Clear").
+/// Compact action for a filter or toolbar.
 pub(super) fn link(id: impl Into<ElementId>, text: &str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .cursor_pointer()
+    crate::chrome::raised_button(id)
         .text_size(px(12.5))
-        .text_color(rgb(MUTED))
-        .hover(|s| s.text_color(rgb(BLUE)))
+        .py(px(2.))
         .child(text.to_owned())
 }
 
@@ -272,8 +277,8 @@ pub(super) fn checkbox(state: u8) -> Div {
         .justify_center()
         .rounded_sm()
         .border_1()
-        .border_color(rgb(if state == 0 { MUTED } else { BLUE }))
-        .when(state > 0, |d| d.bg(rgb(SELECT)))
+        .border_color(rgb(if state == 0 { MUTED } else { CHOSEN_LINE }))
+        .when(state > 0, chosen)
         .text_color(rgb(BLUE))
         .child(
             icon(if state == 1 { ic::MINUS } else { ic::CHECK })
@@ -938,7 +943,7 @@ impl Deck {
             .child(list)
             .child(div().h(px(1.)).bg(rgb(LINE)))
             .child(
-                button("inv-transfer-choose")
+                crate::chrome::raised_button("inv-transfer-choose")
                     .h(px(30.))
                     .flex_shrink_0()
                     .child(icon(ic::FOLDER_OPEN).text_size(px(14.)))

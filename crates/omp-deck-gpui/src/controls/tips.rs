@@ -463,14 +463,10 @@ impl Deck {
             ["Context", "Tokens", "Cost", "Progress", "Usage"]
                 .into_iter()
                 .map(|kind| {
-                    crate::chrome::button(kind)
+                    crate::chrome::raised_button(kind)
                         .text_size(px(12.))
                         .px_2()
-                        .when(kind == active, |b| {
-                            b.bg(rgb(SELECT))
-                                .text_color(rgb(BLUE))
-                                .border_color(rgb(BLUE))
-                        })
+                        .when(kind == active, crate::chrome::chosen)
                         .child(kind)
                         .on_click(cx.listener(move |d, _, _, cx| {
                             d.insights.open = Some(kind);
@@ -531,7 +527,7 @@ fn disclosure(
     tone_box()
         .flex_shrink_0()
         .child(
-            crate::chrome::button(key)
+            crate::chrome::section_header(key)
                 .w_full()
                 .gap_2()
                 .child(icon(if folded { "\u{e06f}" } else { "\u{e06d}" }))
@@ -569,7 +565,7 @@ fn insight_content(deck: &Deck, kind: &str, cx: Option<&Context<Deck>>) -> Div {
         })
         .when_some(cx, |d, cx| {
             d.child(
-                crate::chrome::button("full-usage")
+                crate::chrome::raised_button("full-usage")
                     .child("Usage and accounts")
                     .on_click(cx.listener(|d, _, _, cx| d.command(crate::NativeAction::Usage, cx))),
             )

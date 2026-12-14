@@ -44,7 +44,7 @@ impl Deck {
             .child(heading("Activity").flex_1())
             .when(count > 0, |d| d.child(pill(count.to_string(), BLUE)))
             .child(
-                button("inbox-clear")
+                crate::chrome::raised_button("inbox-clear")
                     .child("Clear all")
                     .tooltip(tip(
                         "Dismiss notifications. Review requests stay until answered.",
@@ -100,13 +100,15 @@ impl Deck {
                         .child(
                             row()
                                 .child(heading(p.label).flex_1().text_color(rgb(GOLD)))
-                                .child(button("resume-pairing").child("Review").on_click(
-                                    cx.listener(|d, _, _, cx| {
-                                        d.close_commands(cx);
-                                        d.desktop.mobile_restore();
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(
+                                    crate::chrome::raised_button("resume-pairing")
+                                        .child("Review")
+                                        .on_click(cx.listener(|d, _, _, cx| {
+                                            d.close_commands(cx);
+                                            d.desktop.mobile_restore();
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                         .when_some(p.device, |card, (name, platform)| {
                             card.child(label(format!("{name} · {platform} · {} left", p.expires)))
@@ -160,22 +162,27 @@ impl Deck {
                                     row()
                                         .when_some(job.amount.clone(), |r, s| r.child(label(s)))
                                         .child(div().flex_1())
-                                        .child(button("job-detail").child("Details").on_click(
-                                            cx.listener(|d, _, _, cx| {
-                                                d.close_commands(cx);
-                                                d.desktop.open_backup_activity();
-                                            }),
-                                        ))
+                                        .child(
+                                            crate::chrome::raised_button("job-detail")
+                                                .child("Details")
+                                                .on_click(cx.listener(|d, _, _, cx| {
+                                                    d.close_commands(cx);
+                                                    d.desktop.open_backup_activity();
+                                                })),
+                                        )
                                         .when(job.cancelling, |r| r.child(label("Cancelling…")))
                                         .when(job.can_cancel(), |r| {
                                             r.child(
-                                                button("cancel-backup")
-                                                    .text_color(rgb(DANGER))
-                                                    .child("Cancel job")
-                                                    .on_click(cx.listener(move |d, _, _, cx| {
-                                                        d.desktop.cancel_current_backup(started);
-                                                        cx.notify();
-                                                    })),
+                                                crate::chrome::toned_button(
+                                                    "cancel-backup",
+                                                    DANGER,
+                                                )
+                                                .text_color(rgb(DANGER))
+                                                .child("Cancel job")
+                                                .on_click(cx.listener(move |d, _, _, cx| {
+                                                    d.desktop.cancel_current_backup(started);
+                                                    cx.notify();
+                                                })),
                                             )
                                         }),
                                 )

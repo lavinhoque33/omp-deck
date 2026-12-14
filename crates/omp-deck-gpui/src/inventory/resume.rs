@@ -518,7 +518,7 @@ fn hints(items: &[(&str, &str)]) -> Div {
     r
 }
 
-/// A filled, primary-coloured button.
+/// A primary action with the full accent reserved for hover.
 pub(super) fn primary_button(
     id: impl Into<ElementId>,
     glyph: &'static str,
@@ -532,18 +532,17 @@ pub(super) fn primary_button(
         .flex_shrink_0()
         .rounded_lg()
         .border_1()
-        .border_color(rgb(BLUE))
-        .bg(rgb(BLUE))
-        .shadow_sm()
+        .map(crate::chrome::raised)
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(FIELD_INK))
+        .text_color(rgb(INK))
         .child(icon(glyph).text_size(px(15.)))
         .child(text.to_owned())
         .when(enabled, |b| {
             b.cursor_pointer().hover(|s| {
                 crate::chrome::lift(s)
                     .bg(rgb(0xa6d0ff))
+                    .text_color(rgb(FIELD_INK))
                     .border_color(rgb(0xa6d0ff))
             })
         })

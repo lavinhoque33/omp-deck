@@ -77,18 +77,16 @@ fn action(name: &'static str, action: Action, cx: &Context<Deck>) -> Stateful<Di
         Action::Pair | Action::Reconnect => BLUE,
         _ => INK,
     };
-    button(name)
-        .text_color(rgb(tone))
-        .border_color(rgb(LINE))
-        .shadow_sm()
-        .when(action == Action::Pair, |b| {
-            b.bg(rgb(SELECT)).border_color(rgb(BLUE))
-        })
-        .child(name)
-        .on_click(cx.listener(move |d, _, _, cx| {
-            d.desktop.mobile_action(action.clone());
-            cx.notify();
-        }))
+    (if tone == DANGER {
+        toned_button(name, tone)
+    } else {
+        raised_button(name).text_color(rgb(tone))
+    })
+    .child(name)
+    .on_click(cx.listener(move |d, _, _, cx| {
+        d.desktop.mobile_action(action.clone());
+        cx.notify();
+    }))
 }
 impl Phone {
     fn device(&self, device: &DeviceView, now: u64, cx: &Context<Deck>) -> Stateful<Div> {
@@ -206,7 +204,7 @@ impl Phone {
             .child(row().mt_1().flex_wrap().child(heading("Paired devices"))
                 .child(pill(v.devices.len().to_string(),BLUE)).child(div().flex_1())
                 .when(block.is_none(), |r| r.child(action("Pair device",Action::Pair,cx)))
-                .when(v.pairing.is_some(), |r| r.child(section_header("restore-pair").child("Show pairing")
+                .when(v.pairing.is_some(), |r| r.child(raised_button("restore-pair").child("Show pairing")
                     .on_click(cx.listener(|d,_,_,cx| {d.desktop.mobile_restore();cx.notify();})))))
             .when_some(block.filter(|_| v.pairing.is_none()), |c,why| c.child(label(why.text())))
             .when(v.devices.is_empty(), |c| c.child(card().items_center().py_5()
@@ -482,9 +480,10 @@ impl Deck {
                             .child(
                                 row().child(heading(name).flex_1()).child(
                                     button(name)
-                                        .border_color(rgb(LINE))
+                                        .border_color(rgb(CONTROL_LINE))
+                                        .bg(button_face(PANEL))
                                         .child(if on { "Enabled" } else { "Disabled" })
-                                        .when(on, |b| b.bg(rgb(SELECT)).text_color(rgb(BLUE)))
+                                        .when(on, chosen)
                                         .on_click(cx.listener(move |d, _, _, cx| {
                                             d.desktop.mobile_toggle(&expected, i == 2);
                                             cx.notify();
@@ -505,32 +504,32 @@ impl Deck {
             if !p.busy {
                 let expired = matches!(&p.form,Form::Pair(pair) if now >= pair.expires_unix_ms);
                 let destructive = matches!(p.form, Form::Revoke(_) | Form::Clear);
-                footer =
-                    Some(
-                        row()
-                            .flex_wrap()
-                            .justify_end()
-                            .child(button("phone-no").child(no).on_click(
+                footer = Some(
+                    row()
+                        .flex_wrap()
+                        .justify_end()
+                        .child(
+                            crate::chrome::raised_button("phone-no").child(no).on_click(
                                 cx.listener(|d, _, _, cx| d.phone_reply(Some(false), cx)),
-                            ))
-                            .when(
-                                !expired && (yes != "Copy pairing link" || p.value.is_empty()),
-                                |r| {
-                                    r.child(
-                                        section_header("phone-yes")
-                                            .child(yes)
-                                            .when(destructive, |b| {
-                                                b.bg(rgb(0x3a2029))
-                                                    .text_color(rgb(DANGER))
-                                                    .border_color(rgb(DANGER))
-                                            })
-                                            .on_click(cx.listener(|d, _, _, cx| {
-                                                d.phone_reply(Some(true), cx)
-                                            })),
-                                    )
-                                },
                             ),
-                    );
+                        )
+                        .when(
+                            !expired && (yes != "Copy pairing link" || p.value.is_empty()),
+                            |r| {
+                                r.child(
+                                    (if destructive {
+                                        toned_button("phone-yes", DANGER)
+                                    } else {
+                                        raised_button("phone-yes")
+                                    })
+                                    .child(yes)
+                                    .on_click(
+                                        cx.listener(|d, _, _, cx| d.phone_reply(Some(true), cx)),
+                                    ),
+                                )
+                            },
+                        ),
+                );
             } else {
                 footer = Some(
                     row()

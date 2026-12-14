@@ -35,9 +35,7 @@ impl Deck {
             .py_1()
             .px_2()
             .when(matches!(action, Act::ReturnReview | Act::SendReview), |b| {
-                b.bg(rgb(SELECT))
-                    .border_color(rgb(BLUE))
-                    .text_color(rgb(BLUE))
+                b.map(crate::chrome::raised)
             })
             .child(title)
             .on_click(cx.listener(move |d, _, _, cx| {
@@ -260,8 +258,7 @@ impl Deck {
                         control("save-comment")
                             .py_1()
                             .px_2()
-                            .bg(rgb(SELECT))
-                            .border_color(rgb(BLUE))
+                            .map(crate::chrome::raised)
                             .child("Save comment")
                             .on_click(save),
                     )

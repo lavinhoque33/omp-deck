@@ -166,10 +166,10 @@ impl Deck {
                 .unwrap_or_else(|| item.id.rsplit('/').next().unwrap_or_default().to_owned());
             let ask = matches!(item.role(), "omp.ask.option" | "omp.ask.check");
             let marked = item.tone() == Some("accent");
-            let mut b = button(("choice", item.ord as usize))
+            let mut b = crate::chrome::raised_button(("choice", item.ord as usize))
                 .flex_shrink_0()
                 .w_full()
-                .when(active, |b| b.bg(rgb(SELECT)).border_color(rgb(BLUE)))
+                .when(active, crate::chrome::chosen)
                 .when(ask, |b| {
                     b.items_start().child(
                         glyph(match (item.role(), marked) {
@@ -266,11 +266,9 @@ impl Surface<'_> {
                     chat_events::action_value(&s.sf, &n.id, action, Some(id))
                 };
                 chips = chips.child(
-                    button((*key, i))
+                    crate::chrome::raised_button((*key, i))
                         .child(name)
-                        .when(n.str(action) == Some(id), |b| {
-                            b.bg(rgb(SELECT)).text_color(rgb(BLUE))
-                        })
+                        .when(n.str(action) == Some(id), crate::chrome::chosen)
                         .map(|b| {
                             if n.flag("disabled") || it.get("disabled") == Some(&Value::Bool(true))
                             {
@@ -350,9 +348,9 @@ impl Surface<'_> {
                             .child(primary)
                             .when_some(it.get("detail"), |d, v| d.child(label(prop_value(v))))
                             .children(picker_facts(n, it));
-                        let mut item = button(("picker-option", i))
+                        let mut item = crate::chrome::raised_button(("picker-option", i))
                             .flex_shrink_0()
-                            .when(active, |b| b.border_color(rgb(BLUE)).bg(rgb(SELECT)))
+                            .when(active, |b| b.map(crate::chrome::chosen))
                             .child(content);
                         count += 1;
                         if n.flag("disabled") || it.get("disabled") == Some(&Value::Bool(true)) {
@@ -389,7 +387,7 @@ impl Surface<'_> {
                 .child(
                     row()
                         .child(
-                            button("confirm-picker")
+                            crate::chrome::raised_button("confirm-picker")
                                 .child("Confirm")
                                 .on_click(self.choice(
                                     s,
@@ -399,7 +397,7 @@ impl Surface<'_> {
                                 )),
                         )
                         .child(
-                            button("cancel-picker")
+                            crate::chrome::raised_button("cancel-picker")
                                 .child("Cancel")
                                 .on_click(self.choice(
                                     s,
@@ -418,7 +416,7 @@ impl Surface<'_> {
                 if a.get("on") == Some(&Value::Bool(false)) {
                     continue;
                 }
-                let mut action = button(("picker-action", i)).child(
+                let mut action = crate::chrome::raised_button(("picker-action", i)).child(
                     a.get("label")
                         .and_then(Value::as_str)
                         .unwrap_or(id)

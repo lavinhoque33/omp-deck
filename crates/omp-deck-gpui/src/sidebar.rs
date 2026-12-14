@@ -539,8 +539,8 @@ impl Deck {
                     button("session-menu")
                         .p(px(2.))
                         .flex_none()
-                        .bg(rgb(0x1a304a))
-                        .border_color(rgb(LINE))
+                        .bg(button_face(0x1a304a))
+                        .border_color(rgb(CONTROL_LINE))
                         .shadow_sm()
                         .child(icon("\u{e0b6}").text_size(rems(0.86)))
                         .tooltip(tip("Session actions"))
@@ -617,11 +617,7 @@ impl Deck {
             .px_1()
             .py_0()
             .text_size(rems(12. / 14.))
-            .when(selected, |b| {
-                b.bg(rgb(SELECT))
-                    .border_color(rgb(0x527fab))
-                    .text_color(rgb(INK))
-            })
+            .when(selected, chosen)
             .child(
                 row()
                     .gap_1()
@@ -847,8 +843,8 @@ impl Deck {
             .px_1()
             .py_0()
             .flex_none()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
+            .border_color(rgb(CONTROL_LINE))
+            .bg(button_face(PANEL))
             .shadow_sm()
             .child(icon("\u{e0b6}").text_size(rems(0.9)))
             .tooltip(tip("Project actions"))
@@ -1011,7 +1007,7 @@ impl Deck {
                             })),
                     )
                     .child(
-                        button("reset-scope")
+                        crate::chrome::raised_button("reset-scope")
                             .px_1()
                             .text_size(rems(0.78))
                             .child("All projects")

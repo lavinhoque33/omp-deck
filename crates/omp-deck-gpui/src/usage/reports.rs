@@ -90,14 +90,12 @@ pub(super) fn disclosure(
     let key = (kind, id);
     let folded = ui.collapsed.contains(&key);
     let title = title.into();
-    let toggle = button("toggle-card")
+    let toggle = section_header("toggle-card")
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(BLUE)))
         .w_full()
         .min_w_0()
-        .px_2()
         .py_2()
-        .bg(rgb(SELECT).alpha(0.42))
-        .border_color(rgb(LINE))
-        .text_color(rgb(INK))
         .aria_label(format!(
             "{} {title}",
             if folded { "Expand" } else { "Collapse" }

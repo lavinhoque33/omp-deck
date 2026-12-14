@@ -504,9 +504,10 @@ impl Conversation {
         )
         .absolute()
         .inset_0();
+        // A child text cursor wins over its clickable tile's cursor in GPUI.
         let line = line
             .relative()
-            .cursor(CursorStyle::IBeam)
+            .when(!p.in_action, |line| line.cursor(CursorStyle::IBeam))
             .child(styled)
             .child(hitbox)
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
@@ -557,6 +558,8 @@ impl Conversation {
         } else {
             // A press that selected nothing is a click: open the link under it.
             let node = n.id.clone();
+            let links = Rc::new(links);
+            let line = rich_markdown::link_cursor(line, layout.clone(), links.clone());
             line.on_mouse_up(MouseButton::Left, move |ev, _, cx| {
                 let Ok(pos) = click.index_for_position(ev.position) else {
                     return;
@@ -564,9 +567,6 @@ impl Conversation {
                 let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&pos)) else {
                     return;
                 };
-                if !rich_markdown::web_link(url) {
-                    return;
-                }
                 let d = open.read(cx);
                 let plain = d.desktop.active() == Some(uid)
                     && !d.was_modal
@@ -758,6 +758,22 @@ impl Deck {
             return;
         }
         let Some(name) = n.click() else { return };
+        // A settled job can outlive omp's fleet entry. Open its registered agent
+        // through the inspector's composer focus route, not the old tile action.
+        if n.role() == "omp.job.tile"
+            && name.starts_with("fleet.open=")
+            && let Some(path) = self
+                .tabs
+                .iter()
+                .find(|tab| tab.uid == uid)
+                .and_then(|tab| tab.path.as_deref())
+            && let Some(agent) = self.desktop.chat_agent(path, &self.live.snap, n)
+        {
+            let id = agent.id.clone();
+            self.desktop.inspect_agent(uid, path, &id, None);
+            cx.notify();
+            return;
+        }
         use desktop::NativeAction;
         match name {
             "status.model" => return self.command(NativeAction::Models, cx),

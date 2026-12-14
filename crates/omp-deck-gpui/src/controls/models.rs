@@ -305,7 +305,7 @@ impl Deck {
             .when(empty, |d| d.child(label("No providers")))
             .child(list)
             .child(
-                button("all-providers")
+                crate::chrome::raised_button("all-providers")
                     .child("Clear filter")
                     .on_click(cx.listener(|d, _, w, cx| {
                         if let Some(p) = &d.picker {

@@ -1,4 +1,4 @@
-use super::{A, Load, Page, PageKey, UsageUi, action, button, disabled, group, page_link, reports};
+use super::{A, Load, PageKey, UsageUi, action, button, disabled, group, reports};
 use crate::{
     Deck,
     chrome::{ink as rgb, *},
@@ -244,8 +244,9 @@ pub(super) fn render(
             .min_w_0()
             .justify_between()
             .when(!narrow, |b| b.w_full())
-            .bg(rgb(if active { SELECT } else { PANEL }))
-            .border_color(rgb(if active { BLUE } else { LINE }))
+            .bg(button_face(PANEL))
+            .when(active, chosen)
+            .border_color(rgb(if active { CHOSEN_LINE } else { CONTROL_LINE }))
             .child(heading(p.name.to_owned()).min_w_0())
             .when_some(status, |b, (text, tone)| {
                 b.child(reports::badge(text, tone))
@@ -366,10 +367,8 @@ pub(super) fn render(
         .gap_2()
         .child(
             row()
-                .flex_wrap()
                 .flex_shrink_0()
-                .child(action("Add account", A::Login(None), cx))
-                .child(page_link("Saved resets", Page::Resets, cx)),
+                .child(action("Add account", A::Login(None), cx)),
         )
         .child(
             column()

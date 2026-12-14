@@ -173,13 +173,15 @@ impl Deck {
                 .border_color(rgb(LINE))
                 .p_2()
                 .when(first != 0, |r| {
-                    r.child(button("older").child("Load earlier").on_click(cx.listener(
-                        |d, _, _, _| {
-                            if let Some(r) = &d.reader {
-                                r.watch.set_window(r.snapshot.items.len() + PAGE);
-                            }
-                        },
-                    )))
+                    r.child(
+                        crate::chrome::raised_button("older")
+                            .child("Load earlier")
+                            .on_click(cx.listener(|d, _, _, _| {
+                                if let Some(r) = &d.reader {
+                                    r.watch.set_window(r.snapshot.items.len() + PAGE);
+                                }
+                            })),
+                    )
                 })
                 .child(label(format!(
                     "{} entries in view",
@@ -187,7 +189,7 @@ impl Deck {
                 )))
                 .child(div().flex_1())
                 .child(
-                    button("latest")
+                    crate::chrome::raised_button("latest")
                         .text_color(rgb(BLUE))
                         .child(icon("\u{e042}"))
                         .child("Latest")

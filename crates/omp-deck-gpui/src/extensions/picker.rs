@@ -89,9 +89,9 @@ impl Deck {
         {
             let name = name.map(str::to_owned);
             providers = providers.child(
-                button(("ext-provider", i))
+                crate::chrome::raised_button(("ext-provider", i))
                     .flex_shrink_0()
-                    .when(provider == name.as_deref(), |b| b.bg(rgb(SELECT)))
+                    .when(provider == name.as_deref(), crate::chrome::chosen)
                     .child(name.clone().unwrap_or_else(|| "All".into()))
                     .on_click(cx.listener(move |d, _, _, cx| {
                         d.desktop
@@ -107,10 +107,8 @@ impl Deck {
         if let Some(model) = p.current.as_deref().and_then(|s| catalog.get(s)) {
             for (i, l) in desktop::level_options(Some(model)).into_iter().enumerate() {
                 levels = levels.child(
-                    button(("ext-level", i))
-                        .when(p.level.as_ref() == Some(&l), |b| {
-                            b.bg(rgb(SELECT)).text_color(rgb(TEAL))
-                        })
+                    crate::chrome::raised_button(("ext-level", i))
+                        .when(p.level.as_ref() == Some(&l), crate::chrome::chosen)
                         .child(l.clone())
                         .on_click(cx.listener(move |d, _, _, cx| {
                             d.extensions_choose(ModelPick::Effort(l.clone()), cx);
@@ -143,7 +141,7 @@ impl Deck {
                 row()
                     .child(heading("Model & effort").flex_1())
                     .child(
-                        button("ext-model-refresh")
+                        crate::chrome::raised_button("ext-model-refresh")
                             .child("Refresh")
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.desktop.extensions_model_control(PickerAction::Refresh);
@@ -151,7 +149,7 @@ impl Deck {
                             })),
                     )
                     .child(
-                        button("ext-model-login")
+                        crate::chrome::raised_button("ext-model-login")
                             .child("Log in")
                             .on_click(cx.listener(|d, _, _, cx| {
                                 let previous = d.extensions.picker.take().and_then(|p| p.previous);
@@ -255,9 +253,7 @@ impl Deck {
         line.child(
             button(("ext-pick", i))
                 .flex_1()
-                .when(current == Some(selector.as_str()), |b| {
-                    b.bg(rgb(SELECT)).text_color(rgb(TEAL))
-                })
+                .when(current == Some(selector.as_str()), crate::chrome::chosen)
                 .child(div().truncate().child(name))
                 .on_click(cx.listener(move |d, _, _, cx| {
                     let pick = if selector.is_empty() {

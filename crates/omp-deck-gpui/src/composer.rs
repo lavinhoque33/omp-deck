@@ -1280,7 +1280,7 @@ fn action_button(id: &'static str, glyph: &'static str, text: &'static str) -> S
         .flex_shrink_0()
         .rounded_lg()
         .border_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(crate::chrome::CONTROL_LINE))
         .text_size(px(12.))
         .whitespace_nowrap()
         .child(icon(glyph).text_size(px(14.)))
@@ -1293,13 +1293,15 @@ fn primary(glyph: &'static str, text: &'static str, active: bool) -> Stateful<Di
         .font_weight(FontWeight::SEMIBOLD);
     if active {
         base.cursor_pointer()
-            .bg(rgb(BLUE))
-            .border_color(rgb(BLUE))
-            .text_color(rgb(FIELD))
-            .shadow_sm()
-            .hover(|style| crate::chrome::lift(style).border_color(rgb(INK)))
+            .map(crate::chrome::raised)
+            .hover(|style| {
+                crate::chrome::lift(style)
+                    .bg(rgb(BLUE))
+                    .border_color(rgb(INK))
+                    .text_color(rgb(FIELD))
+            })
     } else {
-        base.bg(rgb(SELECT)).text_color(rgb(MUTED))
+        base.bg(rgb(FIELD)).text_color(rgb(MUTED))
     }
 }
 
@@ -1312,13 +1314,13 @@ fn secondary(
 ) -> Stateful<Div> {
     let base = action_button(id, glyph, text).bg(rgb(FIELD));
     if active {
-        base.text_color(rgb(accent))
+        if accent != INK {
+            return crate::chrome::toned(base.cursor_pointer(), accent);
+        }
+        base.bg(crate::chrome::button_face(FIELD))
+            .text_color(rgb(INK))
             .cursor_pointer()
-            .hover(move |style| {
-                crate::chrome::lift(style)
-                    .bg(rgb(SELECT))
-                    .border_color(rgb(accent))
-            })
+            .hover(|style| crate::chrome::lift(style).bg(rgb(SELECT)))
     } else {
         base.text_color(rgb(MUTED)).opacity(0.65)
     }

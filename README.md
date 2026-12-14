@@ -951,13 +951,18 @@ shown on hover to change the current model’s effort. Prices and capabilities c
 Chat and the composer share a centered reading column. Use the double chevron in the composer to
 expand it for longer drafts. **Details** toggles the session inspector; on smaller screens it starts
 closed to leave more room for chat. Running agents expand in Details and collapse when they finish.
-Hover the lightning bolt to the right of the composer for a vertical shortcut bar, or open **Details**
+An unfolded agent thread separates its recent tool calls and output from the assignment. **Fold**
+hides the live stream without stopping the agent.
+Hover the lightning bolt to the right of the composer for a vertical shortcut bar. Compact, Shake
+and More open a horizontal row to the left. Use ↑/↓ on the bar and ←/→ in the row, or open **Details**
 for the same actions with labels. Right-click the conversation or composer for selection and editing
 commands. Up on the first line recalls recent prompts from the current omp profile. Down on the last
 line moves forward to your draft. Drag past the conversation edge to select across screens.
 Compact eval cards show the first lines of code and the last lines of output. Click **more lines**
 or **earlier lines** to expand just that block. **Copy** takes the whole block, including hidden lines. Use
 **Split** or **Unified** on an edit preview to compare changes side by side or in one column.
+Click an agent's job tile to open its chat; press Esc to return. **Details → Agents** lists
+running agents first, keeping their existing order.
 
 The Agents heading in Details folds the list. **Agents** on the session bar opens
 the dashboard with the current session expanded first. Choose **Orchestration** to follow child

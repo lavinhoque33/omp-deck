@@ -93,8 +93,7 @@ impl Deck {
                         b.child(
                             button("start-workspace")
                                 .self_start()
-                                .bg(rgb(BLUE))
-                                .text_color(rgb(0x09111d))
+                                .map(raised)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .py_2()
                                 .px_3()

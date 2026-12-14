@@ -24,11 +24,12 @@ pub(super) fn ink(token: u32) -> gpui::Rgba {
         GOLD => p.warn,
         BLUE | 0xa6cdff | 0xa6d0ff => p.accent,
         LINE => p.stroke,
+        CONTROL_LINE => theme::mix(p.stroke, p.accent, 0.36),
         PANEL | 0x0e1929 | 0x0d1929 | 0x0f1a2a => p.panel,
-        SELECT | 0x1a304a | 0x192e49 | 0x1b3049 | 0x182f4a | 0x10223a => p.raised,
-        0x0b1523 | 0x192a3f | 0x16263a | 0x091221 | 0x142238 | 0x1a2b42 | 0x101d30 | 0x18283e => {
-            p.surface
-        }
+        SELECT | 0x182f4a | 0x10223a => p.raised,
+        CHOSEN_LINE => theme::mix(p.stroke, p.accent, 0.65),
+        0x1a304a | 0x1b3049 | 0x0b1523 | 0x192a3f | 0x16263a | 0x091221 | 0x142238 | 0x1a2b42
+        | 0x101d30 | 0x18283e => p.surface,
         0x09111d => p.window,
         0x0e1724 => p.bg,
         0x213a55 => p.hover_bg,
@@ -94,7 +95,10 @@ pub const BLUE: u32 = 0x82baff;
 pub const TEAL: u32 = 0x65deca;
 pub const PANEL: u32 = 0x131e2d;
 pub const LINE: u32 = 0x30445e;
+pub(super) const CONTROL_LINE: u32 = 0x46759a;
 pub const SELECT: u32 = 0x203b5b;
+// Persistent selections stay quieter than the full hover fill and outline.
+pub(super) const CHOSEN_LINE: u32 = 0x53718c;
 pub const GOLD: u32 = 0xffcb78;
 pub fn row() -> Div {
     div().flex().items_center().gap_2()
@@ -161,6 +165,12 @@ pub(super) fn busy_ring() -> Div {
     )
 }
 
+pub(super) fn running_pulse() -> Animation {
+    Animation::new(std::time::Duration::from_millis(1300))
+        .repeat()
+        .with_easing(pulsating_between(0.3, 1.0))
+}
+
 pub fn panel() -> Div {
     column()
         .bg(rgb(PANEL))
@@ -172,8 +182,12 @@ pub fn panel() -> Div {
 /// Apply the bevel in the same paint as the outline. No extra layout child,
 /// hitbox or animation frames for each control.
 pub(super) fn lift(style: StyleRefinement) -> StyleRefinement {
-    style.border_color(rgb(BLUE)).shadow(vec![
-        BoxShadow::new(px(0.), px(2.), rgb(BLUE).alpha(0.34).into())
+    bevel(style, rgb(BLUE))
+}
+
+fn bevel(style: StyleRefinement, accent: Rgba) -> StyleRefinement {
+    style.border_color(accent).shadow(vec![
+        BoxShadow::new(px(0.), px(2.), accent.alpha(0.34).into())
             .blur_radius(px(5.))
             .inset(),
         BoxShadow::new(px(0.), px(-2.), gpui::black().alpha(0.25))
@@ -205,14 +219,69 @@ pub(super) trait NavigationPress: StatefulInteractiveElement {
 impl NavigationPress for Stateful<Div> {}
 
 pub(super) fn section_header(id: impl Into<ElementId>) -> Stateful<Div> {
+    let light = COLORS.get().bg.r > 128;
     button(id)
         .flex_shrink_0()
-        .bg(rgb(0x1b3049))
-        .border_color(rgb(0x405f80))
+        .rounded_md()
+        .bg(gpui::white().alpha(if light { 0.55 } else { 0.055 }))
+        .border_color(rgb(CONTROL_LINE))
         .text_color(rgb(INK))
         .shadow(vec![
-            BoxShadow::new(px(0.), px(1.), rgb(INK).alpha(0.14).into()).inset(),
-            BoxShadow::new(px(0.), px(2.), gpui::black().alpha(0.26)).blur_radius(px(4.)),
+            BoxShadow::new(
+                px(0.),
+                px(1.),
+                gpui::white().alpha(if light { 0.75 } else { 0.11 }),
+            )
+            .inset(),
+            BoxShadow::new(px(0.), px(-1.), gpui::black().alpha(0.07)).inset(),
+            BoxShadow::new(px(0.), px(2.), gpui::black().alpha(0.12)).blur_radius(px(3.)),
+        ])
+}
+
+/// A flat selection reads as persistent state, not another raised action.
+pub(super) fn chosen<T: Styled>(style: T) -> T {
+    let light = COLORS.get().bg.r > 128;
+    style
+        .bg(if light {
+            gpui::black().alpha(0.04)
+        } else {
+            gpui::white().alpha(0.04)
+        })
+        .border_color(rgb(CHOSEN_LINE))
+        .text_color(rgb(INK))
+        .shadow(Vec::new())
+}
+
+/// Keep the lower edge close to the surface and let the accent catch the top edge.
+pub(super) fn button_face(surface: u32) -> Background {
+    gradient(rgb(surface), rgb(BLUE))
+}
+
+fn gradient(base: Rgba, accent: Rgba) -> Background {
+    let (top, bottom) = if COLORS.get().bg.r > 128 {
+        (0.01, 0.065)
+    } else {
+        (0.095, 0.01)
+    };
+    linear_gradient(
+        180.,
+        linear_color_stop(base.blend(accent.alpha(top)), 0.),
+        linear_color_stop(base.blend(accent.alpha(bottom)), 1.),
+    )
+}
+
+pub(super) fn raised_button(id: impl Into<ElementId>) -> Stateful<Div> {
+    raised(button(id).flex_shrink_0())
+}
+
+pub(super) fn raised<T: Styled>(style: T) -> T {
+    style
+        .bg(button_face(0x0b1523))
+        .border_color(rgb(CONTROL_LINE))
+        .text_color(rgb(INK))
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(1.), gpui::white().alpha(0.09)).inset(),
+            BoxShadow::new(px(0.), px(2.), gpui::black().alpha(0.16)).blur_radius(px(4.)),
         ])
 }
 
@@ -267,8 +336,8 @@ pub(crate) fn copy_block(
         .px_2()
         .py(px(2.))
         .gap_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(PANEL))
+        .border_color(rgb(CONTROL_LINE))
+        .bg(button_face(PANEL))
         .child(icon(desktop::chat_glyph("copy")).text_size(rems(0.86)))
         .child(label("Copy"))
         .tooltip(crate::inventory::tip(title))
@@ -281,7 +350,27 @@ pub(crate) fn copy_block(
         })
 }
 
+/// Semantic actions keep their own hue in both the face and the hover bevel.
+pub(super) fn toned(style: Stateful<Div>, tone: u32) -> Stateful<Div> {
+    let accent = rgb(tone);
+    let surface = rgb(0x0b1523);
+    style
+        .bg(gradient(surface, accent))
+        .text_color(accent)
+        .border_color(rgb(LINE).blend(accent.alpha(0.46)))
+        .shadow_sm()
+        .hover(move |s| bevel(s, accent).bg(surface.blend(accent.alpha(0.22))))
+}
+
+pub(super) fn toned_button(id: impl Into<ElementId>, tone: u32) -> Stateful<Div> {
+    toned(button_base(id), tone)
+}
+
 pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
+    button_base(id).hover(|s| lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+}
+
+fn button_base(id: impl Into<ElementId>) -> Stateful<Div> {
     row()
         .id(id)
         .px_2()
@@ -291,7 +380,6 @@ pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
         .text_color(rgb(MUTED))
         .border_1()
         .border_color(transparent_black())
-        .hover(|s| lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
 }
 fn bar() -> Div {
     row()
@@ -412,11 +500,14 @@ impl Deck {
                 if agents.is_empty() && !folded {
                     body = body.child(label("No subagents in this session."));
                 }
-                for (i, (a, info)) in agents.iter().zip(&snapshot.cards).enumerate() {
-                    if folded {
-                        break;
-                    }
-                    use deck_core::agents::AgentStatus;
+                use deck_core::agents::AgentStatus;
+                // Keep snapshot indices and order within each group, including nested agents.
+                let rows = agents.iter().zip(&snapshot.cards).enumerate();
+                let running_first = rows
+                    .clone()
+                    .filter(|(_, (a, _))| a.status == AgentStatus::Running)
+                    .chain(rows.filter(|(_, (a, _))| a.status != AgentStatus::Running));
+                for (i, (a, info)) in running_first.take(if folded { 0 } else { agents.len() }) {
                     let running = a.status == AgentStatus::Running;
                     if self
                         .agent_folds
@@ -439,72 +530,100 @@ impl Deck {
                         AgentStatus::Done => MUTED,
                     };
                     let id = a.id.clone();
-                    body = body.child(
-                        panel()
-                            .id(("inspector-agent", i))
-                            .flex_shrink_0()
-                            .bg(rgb(if running { 0x192a3f } else { 0x0b1523 }))
-                            .when(running, |card| card.border_color(rgb(TEAL)))
-                            .p_1()
-                            .gap_1()
-                            .child(
-                                button(("agent", i))
-                                    .text_color(rgb(INK))
-                                    .child(icon("\u{e1bb}").text_color(rgb(tone)))
-                                    .child(heading(a.id.clone()).min_w_0().flex_1())
-                                    .child(label(status).text_color(rgb(tone)).flex_shrink_0())
-                                    .child(icon(if folded { "\u{e06f}" } else { "\u{e06d}" }))
-                                    .on_navigate(cx.listener(move |d, _, _, cx| {
-                                        if d.agent_folds.remove(&id).is_none() {
-                                            d.agent_folds.insert(id.clone(), running);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                label(format!(
-                                    "{} · {}",
-                                    if info.short_model.is_empty() {
-                                        "Unknown model"
-                                    } else {
-                                        &info.short_model
-                                    },
-                                    a.thinking.as_deref().unwrap_or_else(|| {
-                                        if info.thinking.is_empty() {
-                                            "Default effort"
-                                        } else {
-                                            &info.thinking
-                                        }
-                                    })
-                                ))
+                    let card = panel()
+                        .id(("inspector-agent", i))
+                        .flex_shrink_0()
+                        .bg(rgb(if running { 0x192a3f } else { 0x0b1523 }))
+                        .p_1()
+                        .gap_1()
+                        .child(
+                            button(("agent", i))
+                                .text_color(rgb(INK))
+                                .child(icon("\u{e1bb}").text_color(rgb(tone)))
+                                .child(heading(a.id.clone()).min_w_0().flex_1())
+                                .child(label(status).text_color(rgb(tone)).flex_shrink_0())
+                                .child(icon(if folded { "\u{e06f}" } else { "\u{e06d}" }))
+                                .on_navigate(cx.listener(move |d, _, _, cx| {
+                                    if d.agent_folds.remove(&id).is_none() {
+                                        d.agent_folds.insert(id.clone(), running);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .min_w_0()
                                 .px_2()
                                 .pb_1()
-                                .truncate(),
-                            )
-                            .when(!folded, |card| {
-                                card.child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .border_t_1()
-                                        .border_color(rgb(LINE))
-                                        .child(a.task_gist.clone()),
+                                .gap_1()
+                                .when_some(
+                                    a.agent.as_deref().filter(|kind| !kind.is_empty()),
+                                    |r, kind| {
+                                        r.child(
+                                            crate::inventory::pill(
+                                                kind.to_owned(),
+                                                crate::live::TASK_ROSE,
+                                            )
+                                            .max_w_full()
+                                            .truncate(),
+                                        )
+                                    },
                                 )
-                                .child(label(format!(
-                                    "{} tools   ·   {} tokens   ·   ${:.2}",
-                                    a.tool_calls, a.tokens, a.cost
-                                )))
-                                .when(!blocked, |card| {
-                                    card.child(self.reader_actions(
-                                        &desktop::fleet::CardKey::Tab(tab.uid),
-                                        session,
-                                        a,
-                                        true,
-                                        cx,
+                                .child(
+                                    label(format!(
+                                        "{} · {}",
+                                        if info.short_model.is_empty() {
+                                            "Unknown model"
+                                        } else {
+                                            &info.short_model
+                                        },
+                                        a.thinking.as_deref().unwrap_or_else(|| {
+                                            if info.thinking.is_empty() {
+                                                "Default effort"
+                                            } else {
+                                                &info.thinking
+                                            }
+                                        })
                                     ))
-                                })
-                            }),
-                    );
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .truncate(),
+                                ),
+                        )
+                        .when(!folded, |card| {
+                            card.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .border_t_1()
+                                    .border_color(rgb(LINE))
+                                    .child(a.task_gist.clone()),
+                            )
+                            .child(label(format!(
+                                "{} tools   ·   {} tokens   ·   ${:.2}",
+                                a.tool_calls, a.tokens, a.cost
+                            )))
+                            .when(!blocked, |card| {
+                                card.child(self.reader_actions(
+                                    &desktop::fleet::CardKey::Tab(tab.uid),
+                                    session,
+                                    a,
+                                    true,
+                                    cx,
+                                ))
+                            })
+                        });
+                    body = if running && !parked {
+                        let edge = rgb(tone);
+                        body.child(card.with_animation(
+                            ("inspector-pulse", i),
+                            running_pulse(),
+                            move |card, phase| card.border_color(edge.alpha(phase)),
+                        ))
+                    } else {
+                        body.child(card)
+                    };
                 }
             }
         } else {
@@ -519,8 +638,6 @@ impl Deck {
             .child(
                 bar()
                     .bg(rgb(0x1b3049))
-                    .border_color(rgb(0x405f80))
-                    .shadow_sm()
                     .child(icon("\u{e40d}").text_color(rgb(BLUE)))
                     .child(heading("Session details").flex_1())
                     .child(
@@ -1011,7 +1128,7 @@ impl Render for Deck {
                                         .border_color(rgb(LINE))
                                         .justify_end()
                                         .child(
-                                            button("reject")
+                                            raised_button("reject")
                                                 .child(if draft.is_some() {
                                                     "Keep draft"
                                                 } else {
@@ -1024,20 +1141,20 @@ impl Render for Deck {
                                                 })),
                                         )
                                         .child(
-                                            button("approve")
-                                                .child(q.confirm_label.clone())
-                                                .px_3()
-                                                .py_2()
-                                                .bg(tone.alpha(0.13))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .border_color(tone)
-                                                .text_color(tone)
-                                                .shadow_sm()
-                                                .on_click(cx.listener(|d, _, _, cx| {
-                                                    d.desktop.confirm(true);
-                                                    d.request_focus = true;
-                                                    cx.notify();
-                                                })),
+                                            (if q.danger {
+                                                toned_button("approve", 0xff8f8f)
+                                            } else {
+                                                raised_button("approve")
+                                            })
+                                            .child(q.confirm_label.clone())
+                                            .px_3()
+                                            .py_2()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .on_click(cx.listener(|d, _, _, cx| {
+                                                d.desktop.confirm(true);
+                                                d.request_focus = true;
+                                                cx.notify();
+                                            })),
                                         ),
                                 ),
                         ),

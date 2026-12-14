@@ -164,7 +164,7 @@ pub(super) fn pane(
         )
         .when(!open.history.is_empty(), |m| {
             m.child(
-                button("history-select-all")
+                crate::chrome::raised_button("history-select-all")
                     .px_1()
                     .py_0()
                     .text_size(rems(0.76))

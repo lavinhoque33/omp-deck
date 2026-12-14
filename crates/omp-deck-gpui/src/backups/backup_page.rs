@@ -119,8 +119,8 @@ impl Deck {
                             cx,
                             |d, _| d.desktop.backup_action(BackupAction::SignIn),
                         )
-                        .border_color(rgb(BLUE))
-                        .text_color(rgb(BLUE)),
+                        .border_color(rgb(crate::chrome::CHOSEN_LINE))
+                        .text_color(rgb(INK)),
                     ))
                     .child(pane().child(note(
                         "Stored in a private app folder only OmpDeck can see. Logins and sessions \

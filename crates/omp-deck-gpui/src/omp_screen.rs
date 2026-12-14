@@ -362,7 +362,7 @@ impl Deck {
                     .child(icon(if page { "\u{e181}" } else { "\u{e1f9}" }).text_color(rgb(BLUE)))
                     .child(heading(name).text_size(rems(0.93)).flex_1().truncate())
                     .child(
-                        action::focusable(button("omp-back"))
+                        action::focusable(crate::chrome::raised_button("omp-back"))
                             .child(if page { "Back to chat · Esc" } else { "Esc" })
                             .tooltip(crate::inventory::tip(
                                 "Close this screen (Esc) · Focus controls (F6)",
@@ -525,6 +525,30 @@ impl Surface<'_> {
         }
         let action = n.click().is_some() || n.dblclick().is_some();
         let offered = self.offered_controls(s, n, cx);
+        // The working row's title repeats its text and keycap. Render the children
+        // as one interrupt target instead of appending them to that title.
+        if n.role() == "omp.working.stop" && n.click() == Some("interrupt") {
+            let mut stop = toned_button(("omp-action", n.ord as usize), crate::live::DANGER)
+                .flex_none()
+                .gap_1()
+                .child("Stop");
+            if s.kids(n).any(|c| {
+                !c.hidden() && c.kind == "kbd" && c.arr("keys").iter().any(|key| key == "escape")
+            }) {
+                stop = stop.child(
+                    div()
+                        .text_size(rems(10. / 14.))
+                        .text_color(rgb(MUTED))
+                        .child("Esc"),
+                );
+            }
+            let stop = if n.flag("disabled") {
+                stop.cursor_not_allowed().opacity(0.5)
+            } else {
+                self.bind_screen_action(stop, s, n, Gesture::Click, cx)
+            };
+            return row().flex_none().child(stop).children(offered);
+        }
         if n.kind == "spinner" {
             return row()
                 .child(crate::live::spinner(("omp-spinner", n.ord as usize)))
@@ -624,8 +648,10 @@ impl Surface<'_> {
             .min_w_0()
             .flex_shrink_0()
             .gap_1()
-            .when(selected || picked, |d| d.bg(rgb(SELECT)).rounded_md())
-            .when(picked, |d| d.border_1().border_color(rgb(BLUE)).p_1())
+            .when(selected || picked, |d| d.map(chosen).rounded_md())
+            .when(picked, |d| {
+                d.border_1().border_color(rgb(CHOSEN_LINE)).p_1()
+            })
             .when(n.str("mark") == Some("drop"), |d| d.opacity(0.56));
 
         if framed || fold {

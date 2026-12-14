@@ -164,7 +164,24 @@ impl Surface<'_> {
                         .filter(|s| !s.is_empty())
                 })
         };
-        let mut b = if enabled {
+        // omp also sends named actions (including the subagent composer's Stop)
+        // as clickable text, not just button nodes.
+        let labeled = name.is_some() && matches!(n.kind.as_str(), "button" | "text");
+        let semantic = if n.str("variant") == Some("danger") || n.role() == "omp.composer.stop" {
+            Some(crate::live::DANGER)
+        } else if labeled
+            && matches!(
+                n.tone(),
+                Some("success" | "ok" | "warning" | "warn" | "danger" | "error")
+            )
+        {
+            Some(tone(n))
+        } else {
+            None
+        };
+        let mut b = if let Some(color) = semantic.filter(|_| enabled && !pressed) {
+            toned_button(("omp-action", n.ord as usize), color)
+        } else if enabled {
             button(("omp-action", n.ord as usize))
         } else {
             row()
@@ -179,15 +196,14 @@ impl Surface<'_> {
         b = b
             .flex_none()
             .when(
-                !toggle && (pressed || (n.kind == "button" && n.str("variant") != Some("quiet"))),
-                |b| {
-                    b.bg(rgb(SELECT))
-                        .border_color(rgb(if pressed { BLUE } else { LINE }))
-                },
+                !toggle
+                    && (pressed
+                        || (semantic.is_none()
+                            && (labeled
+                                || (n.kind == "button" && n.str("variant") != Some("quiet"))))),
+                |b| if pressed { chosen(b) } else { raised(b) },
             )
-            .when(n.role() == "omp.composer.send" && enabled, |b| {
-                b.bg(rgb(BLUE)).text_color(rgb(0x09111d))
-            })
+            .when(n.role() == "omp.composer.send" && enabled, raised)
             .when(toggle, |b| {
                 let collapsed = n.flag("collapsed");
                 b.aria_expanded(!collapsed).child(glyph(if collapsed {

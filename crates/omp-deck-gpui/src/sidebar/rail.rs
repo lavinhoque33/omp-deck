@@ -38,7 +38,8 @@ impl Deck {
             .items_center()
             .justify_center()
             .rounded_lg()
-            .bg(rgb(if n.scope == i { SELECT } else { 0x18283e }))
+            .bg(rgb(0x18283e))
+            .when(n.scope == i, crate::chrome::chosen)
             .border_1()
             .border_color(rgb(if n.scope == i { tint } else { LINE }))
             .child(n.badge(i));
@@ -159,7 +160,7 @@ impl Deck {
                 .gap_0()
                 .flex_shrink_0()
                 .rounded_lg()
-                .when(n.scope == i, |r| r.bg(rgb(0x192e49)))
+                .when(n.scope == i, crate::chrome::chosen)
                 .child(target)
                 .child(self.project_menu_button(i, cx))
                 .child(
@@ -265,9 +266,7 @@ impl Deck {
                         .px(px(5.))
                         .py_0()
                         .justify_center()
-                        .border_color(rgb(0x527fab))
-                        .bg(rgb(SELECT))
-                        .text_color(rgb(BLUE))
+                        .map(crate::chrome::raised)
                         .child(icon("\u{e13d}").text_size(px(17.)).flex_none())
                         .when(expanded, |b| {
                             b.child(heading("New session in folder…").text_size(rems(0.88)))
@@ -322,7 +321,7 @@ impl Deck {
                 row()
                     .flex_wrap()
                     .child(
-                        button("browse-folder")
+                        crate::chrome::raised_button("browse-folder")
                             .tab_index(0)
                             .focus_visible(lift)
                             .child("Open folder…")
@@ -341,7 +340,7 @@ impl Deck {
                     .when(!path.is_empty(), |r| {
                         let session_path = path.clone();
                         r.child(
-                            button("new-session-path")
+                            crate::chrome::raised_button("new-session-path")
                                 .tab_index(0)
                                 .focus_visible(lift)
                                 .child(icon("\u{e13d}"))
@@ -351,7 +350,7 @@ impl Deck {
                                     cx.notify();
                                 })),
                         ).child(
-                            button("typed-folder")
+                            crate::chrome::raised_button("typed-folder")
                                 .tab_index(0)
                                 .focus_visible(lift)
                                 .child("Use path")

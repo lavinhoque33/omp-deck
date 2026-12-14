@@ -7,8 +7,8 @@ use gpui::{prelude::*, *};
 
 use super::{Deck, Open};
 use crate::chrome::{
-    BLUE, GOLD, INK, LINE, MUTED, PANEL, SELECT, TEAL, button, column, heading, icon, ink as rgb,
-    label, row,
+    BLUE, GOLD, LINE, MUTED, PANEL, SELECT, TEAL, button, column, heading, icon, ink as rgb, label,
+    row,
 };
 
 impl Deck {
@@ -91,11 +91,7 @@ fn summary(open: &Open, choice: SummaryChoice, cx: &Context<Deck>) -> Div {
                 .px_3()
                 .py_2()
                 .gap_3()
-                .when(on, |b| {
-                    b.bg(rgb(SELECT))
-                        .border_color(rgb(BLUE))
-                        .text_color(rgb(INK))
-                })
+                .when(on, crate::chrome::chosen)
                 .child(
                     div()
                         .text_size(px(14.))
@@ -145,16 +141,16 @@ fn summary(open: &Open, choice: SummaryChoice, cx: &Context<Deck>) -> Div {
             .border_t_1()
             .border_color(rgb(LINE))
             .child(
-                button("trails-summary-cancel")
+                crate::chrome::raised_button("trails-summary-cancel")
                     .shadow_sm()
                     .child("Cancel")
                     .on_click(cx.listener(|d, _, _, cx| d.trails_summary_cancel(cx))),
             )
             .child(
-                button("trails-summary-go")
+                crate::chrome::toned_button("trails-summary-go", TEAL)
                     .shadow_sm()
                     .text_color(rgb(TEAL))
-                    .border_color(rgb(TEAL))
+
                     .child(icon("\u{e049}").text_size(px(13.)))
                     .child("Move session")
                     .on_click(cx.listener(|d, _, _, cx| d.trails_summary_confirm(cx))),
@@ -194,16 +190,15 @@ fn label_field(open: &Open, cx: &Context<Deck>) -> Div {
             .border_t_1()
             .border_color(rgb(LINE))
             .child(
-                button("trails-label-cancel")
+                crate::chrome::raised_button("trails-label-cancel")
                     .shadow_sm()
                     .child("Cancel")
                     .on_click(cx.listener(|d, _, _, cx| d.trails_label_cancel(cx))),
             )
             .child(
-                button("trails-label-save")
+                crate::chrome::toned_button("trails-label-save", GOLD)
                     .shadow_sm()
                     .text_color(rgb(GOLD))
-                    .border_color(rgb(GOLD))
                     .child("Save")
                     .on_click(cx.listener(|d, _, _, cx| d.trails_label_apply(cx))),
             ),

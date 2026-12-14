@@ -632,11 +632,7 @@ impl Deck {
                     .px_2()
                     .role(Role::Button)
                     .tab_index(0)
-                    .when(on, |b| {
-                        b.bg(rgb(SELECT))
-                            .border_color(rgb(BLUE))
-                            .text_color(rgb(INK))
-                    })
+                    .when(on, chosen)
                     .when(locked, |b| b.opacity(0.5).cursor_default())
                     .child(
                         icon(target.glyph())

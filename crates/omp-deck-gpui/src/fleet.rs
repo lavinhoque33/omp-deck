@@ -20,8 +20,8 @@ pub(crate) use activity::ActivityMenu;
 
 const SURFACE: u32 = 0x0b1523;
 const DANGER: u32 = 0xff8f8f;
-const MONO: &str = "JetBrains Mono";
 const HOVER_LINE: u32 = 0x5282b8;
+const MONO: &str = "JetBrains Mono";
 
 /// Lucide glyphs of the dashboard.
 mod g {
@@ -239,7 +239,7 @@ fn chevron(open: bool) -> Div {
 
 /// A padded, outlined hit area that clearly responds to pointer movement.
 fn disclosure(id: impl Into<ElementId>, open: bool) -> Stateful<Div> {
-    button(id)
+    crate::chrome::raised_button(id)
         .role(Role::Button)
         .tab_index(0)
         .focus_visible(|s| lift(s).bg(rgb(SELECT)))
@@ -288,19 +288,20 @@ fn quote(text: &str, color: u32, lines: usize) -> Div {
 
 /// A compact bordered action; `danger` is the destructive kind.
 fn act(id: impl Into<ElementId>, glyph: &'static str, text: &str, danger: bool) -> Stateful<Div> {
-    button(id)
-        .h(px(26.))
-        .px(px(8.))
-        .gap_1()
-        .flex_shrink_0()
-        .rounded_md()
-        .bg(rgb(SURFACE))
-        .border_color(blend(LINE, if danger { DANGER } else { INK }, 0.22))
-        .shadow_sm()
-        .text_size(px(12.))
-        .text_color(rgb(if danger { DANGER } else { INK }))
-        .child(icon(glyph).text_size(px(13.)))
-        .when(!text.is_empty(), |b| b.child(text.to_owned()))
+    (if danger {
+        toned_button(id, DANGER)
+    } else {
+        raised_button(id)
+    })
+    .h(px(26.))
+    .px(px(8.))
+    .gap_1()
+    .rounded_md()
+    .shadow_sm()
+    .text_size(px(12.))
+    .text_color(rgb(if danger { DANGER } else { INK }))
+    .child(icon(glyph).text_size(px(13.)))
+    .when(!text.is_empty(), |b| b.child(text.to_owned()))
 }
 
 /// A filter or tab chip.
@@ -310,9 +311,9 @@ fn seg(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Sta
         .px(px(10.))
         .flex_shrink_0()
         .text_size(px(12.))
-        .border_color(rgb(if on { HOVER_LINE } else { LINE }))
+        .border_color(rgb(if on { CHOSEN_LINE } else { LINE }))
         .text_color(rgb(if on { INK } else { MUTED }))
-        .when(on, |b| b.bg(rgb(SELECT)))
+        .when(on, chosen)
         .child(text.into())
 }
 

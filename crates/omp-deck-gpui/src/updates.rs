@@ -26,9 +26,10 @@ fn key(name: &'static str, primary: bool) -> Stateful<Div> {
     focusable(button(name))
         .child(name)
         .text_size(rems(0.86))
-        .border_color(rgb(if primary { BLUE } else { LINE }))
-        .bg(rgb(if primary { SELECT } else { PANEL }))
+        .border_color(rgb(CONTROL_LINE))
+        .bg(button_face(PANEL))
         .shadow_sm()
+        .when(primary, raised)
         .flex_shrink_0()
 }
 

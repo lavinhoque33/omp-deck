@@ -231,14 +231,14 @@ impl Conversation {
         let modes = [(false, "Unified"), (true, "Split")].map(|(choice, title)| {
             let deck = deck.clone();
             let node = node.clone();
-            button((
+            crate::chrome::raised_button((
                 if choice { "diff-split" } else { "diff-unified" },
                 n.ord as usize,
             ))
             .px_2()
             .py(px(2.))
             .text_size(px(11.5))
-            .when(split == choice, |b| b.bg(rgb(SELECT)).text_color(rgb(INK)))
+            .when(split == choice, crate::chrome::chosen)
             .child(title)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();

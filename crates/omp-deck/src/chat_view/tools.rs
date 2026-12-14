@@ -949,7 +949,7 @@ fn clusters(
 // ---- tool -----------------------------------------------------------------------------------
 /// IRC is a view of `write`/`wait`, not necessarily a tool named `irc`. Match the
 /// upstream verb in the structured title, never message body text or a generic write target.
-fn irc_tool(role: &str, name: Option<&str>, title: Option<&Value>) -> bool {
+pub fn irc_tool(role: &str, name: Option<&str>, title: Option<&Value>) -> bool {
     if role == "omp.tool.irc" || name == Some("irc") {
         return true;
     }

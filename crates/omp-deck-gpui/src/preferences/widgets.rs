@@ -21,8 +21,9 @@ pub(super) fn switch(id: impl Into<ElementId>, on: bool, enabled: bool) -> State
         .px(px(3.))
         .rounded_full()
         .border_1()
-        .border_color(rgb(if on { BLUE } else { LINE }))
-        .bg(rgb(if on { SELECT } else { PANEL }))
+        .border_color(rgb(crate::chrome::CONTROL_LINE))
+        .bg(rgb(PANEL))
+        .when(on, crate::chrome::chosen)
         .role(Role::Switch)
         .when(enabled, |d| {
             d.tab_index(0).focus_visible(|s| s.border_color(rgb(BLUE)))
@@ -67,8 +68,9 @@ pub(super) fn chip(
         .focus_visible(|s| s.border_color(rgb(BLUE)))
         .px_3()
         .shadow_sm()
-        .border_color(rgb(if selected { BLUE } else { LINE }))
-        .when(selected, |b| b.bg(rgb(SELECT)).text_color(rgb(INK)))
+        .border_color(rgb(crate::chrome::CONTROL_LINE))
+        .bg(crate::chrome::button_face(PANEL))
+        .when(selected, crate::chrome::chosen)
         .child(text.into())
 }
 
@@ -93,7 +95,8 @@ pub(super) fn step(id: impl Into<ElementId>, glyph: &'static str, enabled: bool)
         .size(px(28.))
         .justify_center()
         .shadow_sm()
-        .border_color(rgb(LINE))
+        .border_color(rgb(crate::chrome::CONTROL_LINE))
+        .bg(crate::chrome::button_face(PANEL))
         .child(icon(glyph))
 }
 
@@ -126,7 +129,8 @@ pub(super) fn action(
         .focus_visible(|s| s.border_color(rgb(BLUE)))
         .px_3()
         .shadow_sm()
-        .border_color(rgb(LINE))
+        .border_color(rgb(crate::chrome::CONTROL_LINE))
+        .bg(crate::chrome::button_face(PANEL))
         .child(body)
 }
 
@@ -136,13 +140,9 @@ pub(super) fn card_header(
     title: &'static str,
     open: bool,
 ) -> Stateful<Div> {
-    row()
-        .id(id)
+    crate::chrome::section_header(id)
         .px_3()
         .py_2()
-        .cursor_pointer()
-        .bg(rgb(0x192a3f))
-        .hover(|s| s.bg(rgb(SELECT)))
         .child(icon(if open { "\u{e06d}" } else { "\u{e06f}" }).text_color(rgb(MUTED)))
         .child(heading(title).flex_1().text_color(rgb(INK)))
 }

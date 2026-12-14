@@ -159,15 +159,15 @@ impl Deck {
                             }))
                             .child(div().flex_1())
                             .child(
-                                button("cancel-action").child("Cancel").on_click(
-                                    cx.listener(|d, _, _, cx| d.finish_action(false, cx)),
-                                ),
+                                crate::chrome::raised_button("cancel-action")
+                                    .child("Cancel")
+                                    .on_click(
+                                        cx.listener(|d, _, _, cx| d.finish_action(false, cx)),
+                                    ),
                             )
                             .child(
                                 button("submit-action")
-                                    .bg(rgb(BLUE))
-                                    .text_color(rgb(0x09111d))
-                                    .shadow_sm()
+                                    .map(raised)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(action)
                                     .when(valid, |b| {
@@ -499,7 +499,7 @@ impl Deck {
                         .truncate(),
                     )
                     .child(
-                        button("compatibility-view")
+                        crate::chrome::raised_button("compatibility-view")
                             .child(if self.history_visible {
                                 "Terminal"
                             } else {

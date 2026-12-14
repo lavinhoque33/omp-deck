@@ -4,12 +4,12 @@
 use super::{text::*, *};
 use desktop::prop_value;
 use serde_json::Value;
-use std::time::Duration;
 
 pub(super) struct Pass<'a> {
     pub deck: &'a Entity<Deck>,
     pub cx: &'a App,
     pub uid: Option<u64>,
+    pub in_action: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -210,14 +210,8 @@ fn progress_ring(fraction: f32, color: Rgba) -> Div {
 }
 
 fn pulse(id: impl Into<ElementId>, el: Div) -> AnyElement {
-    el.with_animation(
-        id,
-        Animation::new(Duration::from_millis(1300))
-            .repeat()
-            .with_easing(pulsating_between(0.3, 1.0)),
-        |el, t| el.opacity(t),
-    )
-    .into_any_element()
+    el.with_animation(id, running_pulse(), |el, t| el.opacity(t))
+        .into_any_element()
 }
 
 pub(crate) fn spinner(id: impl Into<ElementId>) -> AnyElement {
@@ -245,8 +239,10 @@ fn line_control(ord: u32, hidden: Option<usize>, tail: bool) -> Stateful<Div> {
         .id(("more", ord as usize))
         .px_3()
         .py(px(4.))
-        .border_t_1()
-        .border_color(wash(rgb(LINE), 0.8))
+        .border_1()
+        .rounded_md()
+        .border_color(rgb(CONTROL_LINE))
+        .bg(button_face(PANEL))
         .text_size(px(11.5))
         .text_color(rgb(MUTED))
         .cursor_pointer()
@@ -297,7 +293,12 @@ impl Conversation {
         deck: &Entity<Deck>,
         cx: &App,
     ) -> AnyElement {
-        let p = Pass { deck, cx, uid };
+        let p = Pass {
+            deck,
+            cx,
+            uid,
+            in_action: false,
+        };
         // The first answer of a turn carries the byline; later segments after tools do not.
         let first_answer = || {
             self.rows[..i]
@@ -459,6 +460,19 @@ impl Conversation {
         let mut children = self.snap.kids(n).peekable();
         let mut body = Vec::new();
         while let Some(first) = children.next() {
+            if n.kind == "agent" && matches!(first.role(), "omp.agent.tail" | "omp.agent.out") {
+                let output = (first.role() == "omp.agent.tail")
+                    .then(|| children.next_if(|c| c.role() == "omp.agent.out"))
+                    .flatten();
+                let stream = [Some(first), output]
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| !blank(&self.snap, c));
+                if let Some(stream) = self.agent_stream(n, stream, p, flow) {
+                    body.push(stream);
+                }
+                continue;
+            }
             let tool = |node: &SNode| find_source::is_tool(node) && !node.hidden();
             if tool(first) && children.peek().is_some_and(|node| tool(node)) {
                 let mut run = vec![first];
@@ -653,13 +667,17 @@ impl Conversation {
                         .px_2()
                         .py_1()
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(CONTROL_LINE))
                         .rounded_md()
-                        .bg(rgb(PANEL))
+                        .bg(mixc(rgb(PANEL), rgb(BLUE), 0.035))
                         .when_some(n.str("title"), |d, title| {
                             d.tooltip(crate::inventory::tip(title))
                         });
-                    if n.click().is_some() {
+                    let tile_pass = Pass {
+                        in_action: n.click().is_some() && !n.flag("disabled"),
+                        ..*p
+                    };
+                    if tile_pass.in_action {
                         let target = p.deck.clone();
                         let uid = p.uid;
                         let id = n.id.clone();
@@ -672,7 +690,7 @@ impl Conversation {
                             });
                     }
                     for child in self.snap.kids(n) {
-                        if let Some(content) = self.node(child, p, f) {
+                        if let Some(content) = self.node(child, &tile_pass, f) {
                             if child.role() == "omp.job.tile.head"
                                 && let Some(meta) = meta
                             {
@@ -942,19 +960,27 @@ impl Conversation {
             let uid = p.uid;
             let toggle = action == "toggle";
             let collapsed = toggle && self.collapsed(n);
-            let b = button(("chat-action", n.ord as usize))
-                .when(toggle, |b| b.child(chevron(!collapsed, rgb(MUTED))))
-                .child(name.to_owned())
-                .on_click(move |e, w, cx| {
-                    cx.stop_propagation();
-                    target.update(cx, |d, cx| {
-                        if uid == d.desktop.active() {
-                            d.return_to_omp(e, w, cx);
-                            d.chat_click(uid, &id, stamp, cx);
-                        }
-                    });
-                })
-                .into_any_element();
+            let key = ("chat-action", n.ord as usize);
+            let b = if action.starts_with("tray.kill=")
+                || action.starts_with("tray.stop=")
+                || n.str("variant") == Some("danger")
+            {
+                toned_button(key, DANGER)
+            } else {
+                raised_button(key)
+            }
+            .when(toggle, |b| b.child(chevron(!collapsed, rgb(MUTED))))
+            .child(name.to_owned())
+            .on_click(move |e, w, cx| {
+                cx.stop_propagation();
+                target.update(cx, |d, cx| {
+                    if uid == d.desktop.active() {
+                        d.return_to_omp(e, w, cx);
+                        d.chat_click(uid, &id, stamp, cx);
+                    }
+                });
+            })
+            .into_any_element();
             if n.kind == "button" || collapsed {
                 return Some(b);
             }
@@ -1394,14 +1420,14 @@ impl Conversation {
         let running = status == "running";
         let errored = status == "error";
         let title = find_source::tool_title(n);
-        let irc = n.role() == "omp.tool.irc"
-            || (matches!(name, "write" | "wait") && title.trim().eq_ignore_ascii_case("irc"));
+        let irc = desktop::irc_tool(n.role(), Some(name), n.get("title"));
         let (code, token) = if irc {
             tool_style("irc")
         } else {
             tool_style(name)
         };
-        let accent = tint(if errored { DANGER } else { token });
+        let accent = tint(if errored && !irc { DANGER } else { token });
+        let highlighted = irc || token == BLUE;
         let compact = f.depth > 0 || n.str("frame") == Some("inline");
         let foldable = n.flag("collapsible");
         let collapsed = foldable && self.collapsed(n);
@@ -1442,6 +1468,7 @@ impl Conversation {
             .items_center()
             .gap(px(8.))
             .h(px(if compact { 28. } else { 32. }))
+            .when(highlighted, |h| h.bg(wash(accent, 0.08)))
             .pl(px(14.))
             .pr_3()
             .when(can_fold, |h| {
@@ -1460,7 +1487,7 @@ impl Conversation {
                         .flex_none()
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(INK)),
+                        .text_color(if highlighted { accent } else { rgb(INK) }),
                     p.deck,
                 ),
             )
@@ -1568,7 +1595,7 @@ impl Conversation {
             }
             col
         });
-        let fill = if errored || token == GOLD {
+        let fill = if errored || matches!(token, GOLD | TASK_ROSE | BLUE) {
             mixc(rgb(PANEL), accent, if compact { 0.04 } else { 0.07 })
         } else {
             rgb(0x09111d)
@@ -1581,13 +1608,15 @@ impl Conversation {
             .overflow_hidden()
             .rounded_lg()
             .border_1()
-            .border_color(if running {
-                mixc(rgb(LINE), accent, 0.5)
+            .border_color(if irc {
+                accent
             } else {
-                mixc(rgb(LINE), accent, 0.28)
+                mixc(rgb(LINE), accent, if running { 0.5 } else { 0.28 })
             })
             .bg(fill)
-            .hover(|s| s.border_color(mixc(rgb(LINE), accent, 0.8)))
+            .when(!irc, |card| {
+                card.hover(|s| s.border_color(mixc(rgb(LINE), accent, 0.8)))
+            })
             .when_some(p.uid, |c, uid| menu::wire_card(c, p.deck, uid, n, can_fold))
             .child(stripe)
             .child(head)
@@ -1734,6 +1763,104 @@ impl Conversation {
 
     // ---- subagents -------------------------------------------------------------------------------------
 
+    fn agent_stream<'a>(
+        &self,
+        agent: &SNode,
+        blocks: impl Iterator<Item = &'a SNode>,
+        p: &Pass,
+        flow: Flow,
+    ) -> Option<AnyElement> {
+        let live = agent.str("status") == Some("running");
+        let accent = if live { TASK_ROSE } else { MUTED };
+        let mut stream = column()
+            .w_full()
+            .min_w_0()
+            .rounded_md()
+            .border_1()
+            .border_color(mixc(rgb(LINE), rgb(accent), 0.3))
+            .bg(wash(rgb(accent), 0.04))
+            .child(
+                row()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .text_size(px(11.5))
+                    .text_color(rgb(accent))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(live, |r| r.child(spinner(("stream", agent.ord as usize))))
+                    .child(if live {
+                        "Live agent output"
+                    } else {
+                        "Agent output"
+                    }),
+            );
+        let mut visible = false;
+        for block in blocks {
+            visible = true;
+            if block.role() == "omp.agent.out" {
+                stream = stream.child(
+                    column()
+                        .px_2()
+                        .py_1()
+                        .gap(px(2.))
+                        .font_family("JetBrains Mono")
+                        .text_size(px(12.5))
+                        .bg(rgb(0x0b1523))
+                        .children(self.snap.kids(block).filter_map(|c| self.node(c, p, flow))),
+                );
+                continue;
+            }
+            for event in self.snap.kids(block).filter(|c| !blank(&self.snap, c)) {
+                if event.role() != "omp.agent.ev" {
+                    stream = stream.children(self.node(event, p, flow));
+                    continue;
+                }
+                let (symbol, color) = match event.str("state") {
+                    Some("ok") => ("\u{e06c}", TEAL),
+                    Some("err") => ("\u{e084}", DANGER),
+                    Some("run") => ("\u{e345}", BLUE),
+                    _ => ("\u{e076}", MUTED),
+                };
+                let mut line = row()
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .text_size(px(12.5))
+                    .child(glyph(symbol, 13., rgb(color)));
+                for (i, child) in self.snap.kids(event).enumerate() {
+                    if child.hidden() {
+                        continue;
+                    }
+                    if i == 0 && child.kind == "text" {
+                        let tool = div()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(11.5))
+                            .text_color(rgb(BLUE))
+                            .px_1()
+                            .rounded_sm()
+                            .bg(wash(rgb(BLUE), 0.1));
+                        line = line.child(self.selectable(child, tool, p).0);
+                    } else if child.kind == "elapsed" {
+                        line = line.children(self.node(
+                            child,
+                            p,
+                            Flow {
+                                tool: false,
+                                ..flow
+                            },
+                        ));
+                    } else if let Some(text) = self.node(child, p, flow) {
+                        line = line.child(div().flex_1().min_w_0().child(text));
+                    }
+                }
+                stream = stream.child(line);
+            }
+        }
+        visible.then(|| stream.into_any_element())
+    }
     fn agent(&self, n: &SNode, p: &Pass, f: Flow) -> AnyElement {
         let status = n.str("status").unwrap_or("pending");
         let running = status == "running";
@@ -1746,7 +1873,11 @@ impl Conversation {
             "idle" => ("\u{e076}", MUTED, "idle"),
             _ => ("\u{e076}", GOLD, "pending"),
         };
-        let accent = tint(if status == "failed" { DANGER } else { MUTED });
+        let accent = tint(if status == "failed" {
+            DANGER
+        } else {
+            TASK_ROSE
+        });
         let sc = tint(token);
         let foldable = n.flag("collapsible");
         let collapsed = foldable && self.collapsed(n);

@@ -242,9 +242,9 @@ fn markdown_preview(text: &str) -> Div {
 }
 
 fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
-    button(id)
+    crate::chrome::raised_button(id)
         .child(if on { "On" } else { "Off" })
-        .when(on, |b| b.bg(rgb(SELECT)).text_color(rgb(TEAL)))
+        .when(on, chosen)
 }
 
 /// A button drawn dim and not pointing when `off` (its click handler must check the same).
@@ -295,11 +295,11 @@ fn chips<T: Clone + 'static>(
     for (i, (text, on, value)) in items.into_iter().enumerate() {
         let pick = pick.clone();
         r = r.child(
-            button((id.clone(), i))
+            crate::chrome::raised_button((id.clone(), i))
                 .role(Role::Button)
                 .tab_index(0)
                 .child(text)
-                .when(on, |b| b.bg(rgb(SELECT)).text_color(rgb(TEAL)))
+                .when(on, chosen)
                 .on_click(cx.listener(move |d, _, _, cx| {
                     pick(d, value.clone(), cx);
                     cx.notify();

@@ -303,9 +303,7 @@ impl Deck {
                             button(("base", index))
                                 .h(px(32.))
                                 .w_full()
-                                .when(row == p.cursor, |b| {
-                                    b.bg(rgb(SELECT)).border_color(rgb(BLUE))
-                                })
+                                .when(row == p.cursor, chosen)
                                 .child(icon("\u{e0e2}"))
                                 .child(div().truncate().flex_1().child(name.to_owned()))
                                 .tooltip(crate::inventory::tip(name))
@@ -366,9 +364,7 @@ impl Deck {
                                 .gap_1()
                                 .h(rems(2.55))
                                 .w_full()
-                                .when(row == p.cursor, |b| {
-                                    b.bg(rgb(SELECT)).border_color(rgb(BLUE))
-                                })
+                                .when(row == p.cursor, chosen)
                                 .child(icon("\u{e247}").flex_none().text_color(rgb(TEAL)))
                                 .child(
                                     column()
@@ -649,14 +645,9 @@ impl Deck {
                                 .child(confirm)
                                 .shadow_sm()
                                 .when(ready, |b| {
-                                    b.bg(rgb(SELECT))
-                                        .border_color(rgb(BLUE))
-                                        .text_color(rgb(INK))
-                                        .on_click(
-                                            cx.listener(|d, _, _, cx| {
-                                                d.finish_destination(true, cx)
-                                            }),
-                                        )
+                                    b.map(raised).on_click(
+                                        cx.listener(|d, _, _, cx| d.finish_destination(true, cx)),
+                                    )
                                 })
                                 .when(!ready, |b| b.opacity(0.5).cursor_default()),
                         ),

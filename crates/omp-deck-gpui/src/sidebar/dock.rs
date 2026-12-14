@@ -181,9 +181,10 @@ impl Deck {
             .py_0()
             .gap_1()
             .text_size(rems(12. / 14.))
-            .when(live.tab.is_some() && live.tab == self.active, |b| {
-                b.bg(rgb(SELECT)).border_color(rgb(0x527fab))
-            })
+            .when(
+                live.tab.is_some() && live.tab == self.active,
+                crate::chrome::chosen,
+            )
             .child(mark.flex_none())
             .when(entry.is_some_and(|e| e.bookmarked), |b| {
                 b.child(icon("\u{e060}").text_color(rgb(BLUE)))

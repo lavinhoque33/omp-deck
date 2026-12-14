@@ -151,11 +151,9 @@ impl Controls<'_> {
         };
         let key = self.key.clone();
         let deck = self.deck.clone();
-        focusable(button(id))
+        focusable(crate::chrome::section_header(id))
             .w_full()
             .items_start()
-            .bg(rgb(PANEL))
-            .border_color(rgb(LINE))
             .child(heading.flex_1().min_w_0())
             .child(
                 label(if expanded { "−" } else { "+" })
@@ -226,8 +224,9 @@ impl Controls<'_> {
             .min_h(px(32.))
             .px_2()
             .py(px(5.))
-            .border_color(rgb(if selected { BLUE } else { LINE }))
-            .bg(rgb(if selected { SELECT } else { PANEL }))
+            .border_color(rgb(CONTROL_LINE))
+            .bg(button_face(PANEL))
+            .when(selected, chosen)
             .text_color(rgb(if unavailable { MUTED } else { INK }))
             .child(marker)
             .child(content.flex_1().min_w_0())
@@ -394,8 +393,9 @@ fn queue(
                 .p_2()
                 .items_start()
                 .when(compact, |b| b.w(px(196.)))
-                .bg(rgb(if active { SELECT } else { PANEL }))
-                .border_color(rgb(if active { BLUE } else { LINE }))
+                .bg(rgb(PANEL))
+                .when(active, chosen)
+                .border_color(rgb(if active { CHOSEN_LINE } else { CONTROL_LINE }))
                 .child(
                     div()
                         .mt(px(6.))

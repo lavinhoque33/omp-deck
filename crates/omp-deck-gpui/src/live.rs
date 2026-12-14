@@ -29,6 +29,7 @@ pub(crate) use text::{ansi, ansi_source, diff_rows, markdown, spans};
 pub(super) const DANGER: u32 = 0xff8f8f;
 pub(super) const VIOLET: u32 = 0xb79cff;
 pub(super) const SKY: u32 = 0x6cc8ff;
+pub(super) const TASK_ROSE: u32 = 0xf8a9d4;
 
 /// Lucide glyph and accent token of a tool, shared by every surface that shows tool calls.
 pub(crate) fn tool_style(name: &str) -> (&'static str, u32) {
@@ -43,11 +44,12 @@ pub(crate) fn tool_style(name: &str) -> (&'static str, u32) {
             ("\u{e151}", MUTED)
         }
         "todo" | "todo_write" | "checklist" | "plan" | "exit_plan_mode" => ("\u{e1d0}", MUTED),
-        "task" | "agent" | "subagent" => ("\u{e1bb}", MUTED),
+        "task" | "agent" | "subagent" => ("\u{e1bb}", TASK_ROSE),
         "web_search" | "fetch" | "browser" | "web" | "web_fetch" => ("\u{e0e8}", MUTED),
         "ask" | "question" => ("\u{e568}", GOLD),
         "irc" | "message" | "send_message" => ("\u{e40d}", GOLD),
-        "wait" | "await" | "job" | "jobs" | "sleep" => ("\u{e296}", MUTED),
+        "wait" | "await" | "job" | "jobs" => ("\u{e296}", BLUE),
+        "sleep" => ("\u{e296}", MUTED),
         "resolve" | "review" | "approve" => ("\u{e1ff}", MUTED),
         n if n.starts_with("todo") => ("\u{e1d0}", MUTED),
         n if n.starts_with("mcp") => ("\u{e129}", MUTED),

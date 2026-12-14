@@ -13,7 +13,6 @@ use gpui::{prelude::*, *};
 use model::Hue;
 
 const CARD: u32 = 0x0b1523;
-const HEAD: u32 = 0x1b3049;
 
 fn color(hue: Hue) -> u32 {
     match hue {
@@ -76,14 +75,12 @@ impl Deck {
             let collapsed = self.advanced.collapsed[i];
             let (roll, roll_color) = summary(&entries);
             let mut section = panel().flex_shrink_0().bg(rgb(CARD)).child(
-                focusable(button(("health-section", i)))
+                focusable(crate::chrome::section_header(("health-section", i)))
                     .w_full()
                     .flex_wrap()
                     .py_2()
                     .px_3()
                     .gap_2()
-                    .rounded_none()
-                    .bg(rgb(HEAD))
                     .child(icon(if collapsed { "\u{e06f}" } else { "\u{e06d}" }))
                     .child(heading(title).text_color(rgb(INK)))
                     .child(label(entries.len().to_string()))
@@ -118,8 +115,7 @@ impl Deck {
                             .child(pill(entry.status, color(entry.hue)))
                             .when_some(entry.review, |r, index| {
                                 r.child(
-                                    focusable(button("review-health"))
-                                        .border_color(rgb(LINE))
+                                    focusable(crate::chrome::toned_button("review-health", GOLD))
                                         .child("Restart…")
                                         .text_color(rgb(GOLD))
                                         .on_click(cx.listener(move |d, _, _, cx| {
@@ -136,8 +132,7 @@ impl Deck {
                 let mut actions = row().flex_wrap().border_t_1().border_color(rgb(LINE)).p_2();
                 if i == 0 {
                     actions = actions.child(
-                        focusable(button("health-updates"))
-                            .border_color(rgb(LINE))
+                        focusable(crate::chrome::raised_button("health-updates"))
                             .child("Updates")
                             .text_color(rgb(BLUE))
                             .on_click(cx.listener(|d, _, w, cx| {
@@ -147,8 +142,7 @@ impl Deck {
                     );
                     if self.desktop.needs_install() {
                         actions = actions.child(
-                            focusable(button("health-install"))
-                                .border_color(rgb(LINE))
+                            focusable(crate::chrome::raised_button("health-install"))
                                 .child("Install omp")
                                 .on_click(cx.listener(|d, _, _, cx| {
                                     d.desktop.install_omp_from_settings();
@@ -160,8 +154,7 @@ impl Deck {
                     let (view, off, up, _) = self.desktop.mobile_state();
                     let status = self.desktop.preference_status();
                     actions = actions.child(
-                        focusable(button("health-mobile"))
-                            .border_color(rgb(LINE))
+                        focusable(crate::chrome::raised_button("health-mobile"))
                             .child("Mobile access")
                             .text_color(rgb(BLUE))
                             .on_click(cx.listener(|d, _, _, cx| {

@@ -679,11 +679,7 @@ fn reader_header(
                             "All agents"
                         },
                     )
-                    .when(state.running_only, |b| {
-                        b.bg(rgb(SELECT))
-                            .border_color(rgb(BLUE))
-                            .text_color(rgb(BLUE))
-                    })
+                    .when(state.running_only, chosen)
                     .tooltip(tip(if state.running_only {
                         "Show all agents in Previous and Next"
                     } else {
@@ -1032,11 +1028,7 @@ impl Deck {
         ] {
             let active = state.tab == tab;
             tabs = tabs.child(detail_command(
-                reader_button(label, glyph, label).when(active, |b| {
-                    b.bg(rgb(SELECT))
-                        .border_color(rgb(BLUE))
-                        .text_color(rgb(BLUE))
-                }),
+                reader_button(label, glyph, label).when(active, chosen),
                 &state.path,
                 move || DetailAction::Tab(tab),
                 cx,
@@ -1224,11 +1216,7 @@ impl Deck {
                 )
             })
             .child(label(counts).flex_shrink_0());
-        let primary = reader_button("view-agent", "\u{e0ba}", "Open in chat")
-            .border_color(rgb(BLUE))
-            .bg(rgb(SELECT))
-            .text_color(rgb(INK))
-            .shadow_md();
+        let primary = reader_button("view-agent", "\u{e0ba}", "Open in chat").map(raised);
         let footer = row()
             .flex_shrink_0()
             .gap_1()
@@ -1540,16 +1528,10 @@ pub(super) fn entry_heading(entry: &Entry<'_>) -> Div {
 }
 
 pub(super) fn fold_header(id: impl Into<ElementId>, title: Div, expanded: bool) -> Stateful<Div> {
-    button(id)
+    crate::chrome::section_header(id)
         .w_full()
-        .rounded_none()
-        .border_0()
-        .shadow(Vec::new())
         .px_3()
         .py_2()
-        .when(expanded, |b| {
-            b.bg(rgb(SELECT)).border_b_1().border_color(rgb(LINE))
-        })
         .child(title.flex_1())
         .child(icon(if expanded { "\u{e06d}" } else { "\u{e06f}" }))
 }

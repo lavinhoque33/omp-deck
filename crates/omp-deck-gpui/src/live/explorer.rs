@@ -639,7 +639,7 @@ impl Finder {
         let ui = self.ui;
         let button =
             |id: &'static str, text: &'static str, action, enabled: bool, selected: bool| {
-                super::super::chrome::button(id)
+                crate::chrome::raised_button(id)
                     .text_size(px(12.))
                     .px_2()
                     .py_1()

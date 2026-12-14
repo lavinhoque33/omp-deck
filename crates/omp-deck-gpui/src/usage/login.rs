@@ -471,24 +471,32 @@ impl Wizard {
                     .child(heading(p.name.clone()))
                     .child(label(id.clone()))
                     .when_some(usage::origin_badge(p), |r, text| {
-                        r.child(reports::badge(text, BLUE))
+                        r.child(reports::badge(text, MUTED))
                     });
-                group()
-                    .id(format!("login-provider-{id}"))
-                    .p_2()
-                    .child(if available {
-                        button("start-provider-login")
-                            .w_full()
-                            .child(info)
-                            .on_click(cx.listener(move |d, _, _, cx| {
-                                d.desktop.login_action(L::Start(id.clone()));
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    } else {
-                        info.child(reports::badge("Unavailable", GOLD))
-                            .into_any_element()
+                let option = group().id(format!("login-provider-{id}")).p_2();
+                if !available {
+                    return option.child(info.child(reports::badge("Unavailable", GOLD)));
+                }
+                option
+                    .child(info)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .focus_visible(|s| s.border_color(rgb(INK)))
+                    .hover(|s| {
+                        s.bg(rgb(MUTED).alpha(0.16))
+                            .border_color(rgb(MUTED))
+                            .shadow(vec![
+                                BoxShadow::new(px(0.), px(1.), gpui::white().alpha(0.12))
+                                    .blur_radius(px(2.))
+                                    .inset(),
+                                BoxShadow::new(px(0.), px(3.), gpui::black().alpha(0.28))
+                                    .blur_radius(px(5.)),
+                            ])
                     })
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        d.desktop.login_action(L::Start(id.clone()));
+                        cx.notify();
+                    }))
             }));
         } else {
             pick = pick.child(row().child(busy_ring()).child(label("Reading providers…")));

@@ -321,11 +321,7 @@ impl Deck {
                     .py_0()
                     .px_2()
                     .child(name)
-                    .when(split == mode, |b| {
-                        b.bg(rgb(SELECT))
-                            .text_color(rgb(BLUE))
-                            .border_color(rgb(BLUE))
-                    })
+                    .when(split == mode, crate::chrome::chosen)
                     .on_click(cx.listener(move |d, _, _, cx| {
                         d.review.diff.change_layout(mode);
                         cx.notify();

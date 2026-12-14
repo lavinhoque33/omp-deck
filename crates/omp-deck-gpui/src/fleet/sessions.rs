@@ -119,9 +119,8 @@ impl Deck {
         };
         let session = std::sync::Arc::<std::path::Path>::from(session);
         if let Some(uid) = inspector_uid {
-            let chat = act("inspect-chat", g::OPEN, "Open in chat", false)
-                .bg(rgb(SELECT))
-                .border_color(rgb(BLUE));
+            let chat =
+                act("inspect-chat", g::OPEN, "Open in chat", false).map(crate::chrome::raised);
             actions = actions.child(
                 if let Some(why) = self.desktop.agent_chat_blocked(key, agent.advisor) {
                     off(chat, why)
@@ -902,9 +901,7 @@ impl Deck {
             .border_t_1()
             .border_color(rgb(LINE))
             .pt_2();
-        let view_btn = act(("view", j), g::OPEN, "Open in chat", false)
-            .bg(rgb(SELECT))
-            .border_color(rgb(BLUE));
+        let view_btn = act(("view", j), g::OPEN, "Open in chat", false).map(crate::chrome::raised);
         tools = tools.child(match self.desktop.agent_chat_blocked(&c.key, a.advisor) {
             Some(why) => off(view_btn, why),
             None => {

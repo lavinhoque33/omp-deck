@@ -33,8 +33,8 @@ fn dock_chip(id: impl Into<ElementId>, glyph: &'static str, color: u32) -> State
         .px(px(6.))
         .py_0()
         .gap(px(4.))
-        .bg(rgb(0x192a3f))
-        .border_color(rgb(0x527fab))
+        .bg(button_face(0x192a3f))
+        .border_color(rgb(CONTROL_LINE))
         .text_color(rgb(INK))
         .shadow_sm()
         .active(|s| s.bg(rgb(0x0b1523)))
@@ -52,8 +52,8 @@ fn readout(id: &'static str) -> Stateful<Div> {
         .gap(px(4.))
         .rounded_md()
         .border_1()
-        .border_color(rgb(0x405f80))
-        .bg(rgb(0x0b1523))
+        .border_color(rgb(CONTROL_LINE))
+        .bg(button_face(0x0b1523))
         .hover(|s| lift(s).bg(rgb(SELECT)))
 }
 
@@ -338,8 +338,8 @@ fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Statefu
         .h(px(29.))
         .rounded_md()
         .border_1()
-        .border_color(rgb(0x405f80))
-        .bg(rgb(0x192a3f))
+        .border_color(rgb(CONTROL_LINE))
+        .bg(button_face(0x192a3f))
         .shadow(vec![
             BoxShadow::new(px(0.), px(1.), rgb(INK).alpha(0.09).into()).inset(),
             BoxShadow::new(px(0.), px(2.), gpui::black().alpha(0.22)).blur_radius(px(3.)),
@@ -359,7 +359,10 @@ fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Statefu
             )
         })
         .when(disabled.is_some(), |b| b.cursor_not_allowed().opacity(0.48))
-        .when(disabled.is_none(), |b| {
+        .when(disabled.is_none() && tone == GOLD, |b| {
+            toned(b.cursor_pointer(), tone)
+        })
+        .when(disabled.is_none() && tone != GOLD, |b| {
             b.cursor_pointer()
                 .hover(|s| lift(s).bg(rgb(SELECT)))
                 .active(|s| s.bg(rgb(0x0b1523)).border_color(rgb(BLUE)))
@@ -375,6 +378,7 @@ const HOVER_CLOSE: Duration = Duration::from_millis(300);
 enum Over {
     Button,
     Panel,
+    Flyout,
 }
 
 /// The composer's upward Actions menu: opened by hover, pinned by click or keyboard.
@@ -384,6 +388,7 @@ struct ActionsMenu {
     pinned: bool,
     over_button: bool,
     over_panel: bool,
+    over_flyout: bool,
     selected: usize,
     expanded: Option<DockMenu>,
     focus: FocusHandle,
@@ -401,6 +406,7 @@ impl ActionsMenu {
             pinned: false,
             over_button: false,
             over_panel: false,
+            over_flyout: false,
             selected: 0,
             expanded: None,
             focus: cx.focus_handle(),
@@ -416,6 +422,7 @@ impl ActionsMenu {
         self.pinned = false;
         self.over_button = false;
         self.over_panel = false;
+        self.over_flyout = false;
         self.selected = 0;
         self.expanded = None;
         self.timer = None;
@@ -425,8 +432,9 @@ impl ActionsMenu {
         match over {
             Over::Button => self.over_button = inside,
             Over::Panel => self.over_panel = inside,
+            Over::Flyout => self.over_flyout = inside,
         }
-        let want = self.pinned || self.over_button || self.over_panel;
+        let want = self.pinned || self.over_button || self.over_panel || self.over_flyout;
         if want == self.open {
             self.timer = None;
             return;
@@ -438,7 +446,7 @@ impl ActionsMenu {
                 if let Some(task) = menu.timer.take() {
                     task.detach();
                 }
-                let want = menu.pinned || menu.over_button || menu.over_panel;
+                let want = menu.pinned || menu.over_button || menu.over_panel || menu.over_flyout;
                 if want != menu.open {
                     if want {
                         menu.open = true;
@@ -483,30 +491,54 @@ impl ActionsMenu {
         cx.notify();
     }
 
-    fn step(&mut self, key: &str, count: usize) {
+    fn expand(&mut self, menu: Option<DockMenu>, selected: usize) {
+        self.expanded = menu;
+        self.selected = selected;
+        self.over_flyout = false;
+    }
+
+    fn step(&mut self, key: &str, items: &[Item], count: usize, parent: Option<usize>) {
         if count == 0 {
             return;
         }
-        let at = self.selected.min(count - 1);
-        self.selected = match key {
-            "up" => (at + count - 1) % count,
-            "down" => (at + 1) % count,
-            "home" => 0,
-            _ => count - 1,
-        };
-        self.scroll.scroll_to_item(self.selected);
+        let at = self.selected.min(items.len() - 1);
+        let row = if at < count { at } else { parent.unwrap_or(0) };
+        match key {
+            "left" if at >= count => self.selected = (at + 1).min(items.len() - 1),
+            "left" => {
+                if let DockPick::Menu(group) = items[row].action.pick
+                    && items[row].disabled.is_none()
+                {
+                    self.expand(Some(group), count);
+                }
+            }
+            "right" if at > count => self.selected = at - 1,
+            "right" | "escape" => self.expand(None, row),
+            _ => {
+                let next = match key {
+                    "up" => (row + count - 1) % count,
+                    "down" => (row + 1) % count,
+                    "home" => 0,
+                    _ => count - 1,
+                };
+                self.expand(None, next);
+                self.scroll.scroll_to_item(next);
+            }
+        }
     }
 }
 
 #[derive(Clone, Copy)]
 struct Item {
     action: &'static DockAction,
-    nested: bool,
     disabled: Option<&'static str>,
 }
 
-fn items(context: &ActionCtx, expanded: Option<DockMenu>) -> Vec<Item> {
-    let mut items = Vec::with_capacity(DOCK_ACTIONS.len() + 4);
+/// Main actions have stable indices. Flyout items follow them, nearest first.
+fn items(context: &ActionCtx, expanded: Option<DockMenu>) -> (Vec<Item>, usize, Option<usize>) {
+    let mut items =
+        Vec::with_capacity(DOCK_ACTIONS.len() + expanded.map_or(0, |m| m.actions().len()));
+    let mut parent = None;
     for action in DOCK_ACTIONS {
         if action
             .kind
@@ -514,29 +546,27 @@ fn items(context: &ActionCtx, expanded: Option<DockMenu>) -> Vec<Item> {
         {
             continue;
         }
-        items.push(Item {
-            action,
-            nested: false,
-            disabled: action.disabled(context),
-        });
-        if let DockPick::Menu(menu) = action.pick
-            && expanded == Some(menu)
+        let disabled = action.disabled(context);
+        if let DockPick::Menu(group) = action.pick
+            && expanded == Some(group)
+            && disabled.is_none()
         {
-            for nested in menu.actions() {
-                // Skip duplicate commands, not the default Compact command
-                // whose title is also the name of its parent group.
-                if matches!(nested.kind, Some(Kind::Tree)) {
-                    continue;
-                }
+            parent = Some(items.len());
+        }
+        items.push(Item { action, disabled });
+    }
+    let count = items.len();
+    if let (Some(_), Some(group)) = (parent, expanded) {
+        for action in group.actions() {
+            if !matches!(action.kind, Some(Kind::Tree)) {
                 items.push(Item {
-                    action: nested,
-                    nested: true,
-                    disabled: nested.disabled(context),
+                    action,
+                    disabled: action.disabled(context),
                 });
             }
         }
     }
-    items
+    (items, count, parent)
 }
 
 fn run(deck: &mut Deck, pick: DockPick, cx: &mut Context<Deck>) {
@@ -684,7 +714,7 @@ impl DockActions {
             for (i, action) in menu.actions().iter().enumerate() {
                 let disabled = action.disabled(&context);
                 let item = dock_action_tip(
-                    button(("dock-menu-action", i))
+                    raised_button(("dock-menu-action", i))
                         .h(rems(1.86))
                         .py_0()
                         .gap_1()
@@ -719,8 +749,7 @@ impl DockActions {
         strip.id(key).w_full().into_any_element()
     }
 
-    /// The composer's Actions trigger and its upward menu. Every action stays reachable:
-    /// compound ones (Compact, Shake, More) unfold in place instead of opening a second menu.
+    /// The vertical action rail stays fixed while a submenu extends left from its row.
     fn quick(self, window: &mut Window, cx: &mut App) -> AnyElement {
         let Some((uid, context)) = self.uid.zip(self.context) else {
             return div().into_any_element();
@@ -742,8 +771,8 @@ impl DockActions {
             .justify_center()
             .p_0()
             .flex_shrink_0()
-            .bg(rgb(PANEL))
-            .border_color(rgb(LINE))
+            .bg(button_face(PANEL))
+            .border_color(rgb(CONTROL_LINE))
             .child(dock_glyph("\u{e1b4}", BLUE).text_size(rems(18. / 14.)))
             .when(!open, |b| {
                 b.tooltip(crate::inventory::tip("Session actions"))
@@ -752,11 +781,7 @@ impl DockActions {
             trigger = trigger.cursor_not_allowed().opacity(0.48);
         } else {
             trigger = trigger
-                .when(open, |b| {
-                    b.bg(rgb(SELECT))
-                        .border_color(rgb(BLUE))
-                        .text_color(rgb(INK))
-                })
+                .when(open, chosen)
                 .on_hover({
                     let state = state.clone();
                     move |inside, _, cx| {
@@ -807,7 +832,7 @@ impl DockActions {
             return host.into_any_element();
         }
 
-        let rows = items(&context, expanded);
+        let (rows, count, parent) = items(&context, expanded);
         let selected = selected.min(rows.len().saturating_sub(1));
         let viewport = window.viewport_size();
         let (focus, scroll, bounds) = {
@@ -819,13 +844,13 @@ impl DockActions {
 
         let activate = {
             let state = state.clone();
-            move |item: Item, window: &mut Window, cx: &mut App| {
+            move |i: usize, item: Item, window: &mut Window, cx: &mut App| {
                 if item.disabled.is_some() {
                     return;
                 }
                 if let DockPick::Menu(menu) = item.action.pick {
                     state.update(cx, |popup, cx| {
-                        popup.expanded = (popup.expanded != Some(menu)).then_some(menu);
+                        popup.expand((popup.expanded != Some(menu)).then_some(menu), i);
                         cx.notify();
                     });
                     return;
@@ -849,12 +874,10 @@ impl DockActions {
             .max_h((bounds.top() - px(16.)).max(px(64.)))
             .overflow_y_scroll()
             .track_scroll(&scroll);
-        for (i, item) in infos.iter().copied().enumerate() {
-            let Item {
-                action,
-                nested,
-                disabled,
-            } = item;
+        let chip = |i: usize| {
+            let item = infos[i];
+            let Item { action, disabled } = item;
+            let nested = i >= count;
             let tone = if matches!(action.kind, Some(Kind::Stop | Kind::Retry)) {
                 GOLD
             } else {
@@ -875,7 +898,15 @@ impl DockActions {
                 _ => action.glyph,
             };
             let chip = row()
-                .id(("composer-action", i))
+                // Drop the parent's pending tooltip when the flyout replaces it.
+                .id((
+                    if parent == Some(i) {
+                        "open-action"
+                    } else {
+                        "composer-action"
+                    },
+                    i,
+                ))
                 .relative()
                 .size(px(30.))
                 .flex_shrink_0()
@@ -883,7 +914,7 @@ impl DockActions {
                 .rounded_md()
                 .border_1()
                 .border_color(transparent_black())
-                .when(nested, |r| r.bg(rgb(SELECT)))
+                .when(parent == Some(i), chosen)
                 .when(selected == i && pinned, |r| r.border_color(rgb(BLUE)))
                 .when(disabled.is_none(), |r| r.hover(|s| lift(s).bg(rgb(SELECT))))
                 .child(
@@ -900,22 +931,54 @@ impl DockActions {
                             .bg(rgb(if expanded == Some(group) { TEAL } else { MUTED })),
                     )
                 });
-            list = list.child(
+            chip.when(parent != Some(i), |chip| {
                 dock_action_tip(chip, action, disabled)
-                    .when(disabled.is_some(), |r| r.cursor_not_allowed().opacity(0.48))
-                    .when(disabled.is_none(), |r| r.cursor_pointer())
-                    .on_hover(move |inside, _, cx| {
-                        if *inside {
-                            hover.update(cx, |popup, cx| {
-                                if popup.selected != i {
-                                    popup.selected = i;
-                                    cx.notify();
-                                }
-                            });
+            })
+            .when(disabled.is_some(), |r| r.cursor_not_allowed().opacity(0.48))
+            .when(disabled.is_none(), |r| r.cursor_pointer())
+            .on_hover(move |inside, _, cx| {
+                if *inside {
+                    hover.update(cx, |popup, cx| {
+                        if popup.selected != i {
+                            popup.selected = i;
+                            cx.notify();
                         }
+                    });
+                }
+            })
+            .on_click(move |_, window, cx| activate(i, item, window, cx))
+        };
+        for i in 0..count {
+            let mut entry = div().relative().size(px(30.)).flex_none().child(chip(i));
+            if parent == Some(i) {
+                let hover = state.clone();
+                // Anchor to the scrolled row. The transparent bridge covers the gap;
+                // defer to escape the vertical rail's scroll clip.
+                let flyout = div()
+                    .id("composer-submenu")
+                    .absolute()
+                    .right(px(34.))
+                    .top(px(-4.))
+                    .pr(px(5.))
+                    .occlude()
+                    .on_hover(move |inside, _, cx| {
+                        hover.update(cx, |popup, cx| popup.hover(Over::Flyout, *inside, cx));
                     })
-                    .on_click(move |_, window, cx| activate(item, window, cx)),
-            );
+                    .child(
+                        row()
+                            .flex_row_reverse()
+                            .gap(px(2.))
+                            .p(px(3.))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(CONTROL_LINE))
+                            .bg(rgb(PANEL))
+                            .shadow_lg()
+                            .children((count..infos.len()).map(&chip)),
+                    );
+                entry = entry.child(deferred(flyout).with_priority(3));
+            }
+            list = list.child(entry);
         }
 
         let keys_state = state.clone();
@@ -926,7 +989,7 @@ impl DockActions {
         let menu = panel()
             .track_focus(&focus)
             .w(px(38.))
-            .border_color(rgb(0x527fab))
+            .border_color(rgb(CONTROL_LINE))
             .shadow_lg()
             .on_key_down(move |event, window, cx| {
                 let k = &event.keystroke;
@@ -934,12 +997,12 @@ impl DockActions {
                     return;
                 }
                 match k.key.as_str() {
-                    "escape" | "tab" => {
+                    "tab" | "escape" if k.key == "tab" || parent.is_none() => {
                         keys_state.update(cx, |popup, cx| popup.close(window, cx));
                     }
-                    key @ ("up" | "down" | "home" | "end") => {
+                    key @ ("up" | "down" | "home" | "end" | "left" | "right" | "escape") => {
                         keys_state.update(cx, |popup, cx| {
-                            popup.step(key, keys_infos.len());
+                            popup.step(key, &keys_infos, count, parent);
                             cx.notify();
                         });
                     }
@@ -947,7 +1010,7 @@ impl DockActions {
                         let at = keys_state.read(cx).selected;
                         let last = keys_infos.len().saturating_sub(1);
                         if let Some(item) = keys_infos.get(at.min(last)).copied() {
-                            keys_activate(item, window, cx);
+                            keys_activate(at.min(last), item, window, cx);
                         }
                     }
                     _ => return,
@@ -1011,13 +1074,10 @@ fn picker_option(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .gap(px(5.))
         .flex_shrink_0()
         .text_size(rems(12. / 14.))
-        .border_color(rgb(LINE))
-        .bg(rgb(0x0b1523))
+        .border_color(rgb(CONTROL_LINE))
+        .bg(button_face(0x0b1523))
         .when(selected, |b| {
-            b.border_color(rgb(0x5282b8))
-                .bg(rgb(SELECT))
-                .text_color(rgb(BLUE))
-                .font_weight(FontWeight::SEMIBOLD)
+            b.map(chosen).font_weight(FontWeight::SEMIBOLD)
         })
 }
 
@@ -1962,8 +2022,9 @@ impl Deck {
                 .flex_shrink_0()
                 .justify_center()
                 .px_0()
-                .border_color(rgb(LINE))
-                .bg(rgb(if on { SELECT } else { PANEL }))
+                .border_color(rgb(CONTROL_LINE))
+                .bg(button_face(PANEL))
+                .when(on, chosen)
                 .text_color(rgb(if on { GOLD } else { MUTED }))
                 .child(
                     div()
@@ -1996,8 +2057,9 @@ impl Deck {
                 .min_w_0()
                 .flex_1()
                 .py_0()
-                .border_color(rgb(if current { 0x5282b8 } else { LINE }))
-                .bg(rgb(if current { SELECT } else { PANEL }))
+                .border_color(rgb(CONTROL_LINE))
+                .bg(button_face(PANEL))
+                .when(current, chosen)
                 .when(
                     self.picker.as_ref().and_then(|p| p.highlighted) == Some(i),
                     |b| b.bg(rgb(SELECT)).border_color(rgb(BLUE)).border_l_4(),
