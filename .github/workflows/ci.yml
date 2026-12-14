@@ -38,6 +38,8 @@ jobs:
         with:
           workspaces: crates/omp-deck-gpui
       - run: cargo check --release --locked --bins --manifest-path crates/omp-deck-gpui/Cargo.toml
+      - name: Check preview archive selection, replacement and rollback
+        run: cargo test --locked -p deck-core --features gpui-bundle --lib 'selfupdate::'
 
   check:
     runs-on: ubuntu-22.04

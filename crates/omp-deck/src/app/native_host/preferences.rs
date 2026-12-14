@@ -1,19 +1,21 @@
 //! What a native host's preferences panel reads and changes. Every change goes through the same
 //! `App` handler as its legacy Settings control (`SettingsAction` in `app.rs`), so the guards,
-//! the restyle, the dirty flag and the settings flush stay one policy. Pages that are whole
-//! workflows (health, backup, project sync, agents, plugins, advisor, omp's own catalog) stay
-//! in the legacy Settings window; [`Desktop::open_full_settings`] opens it on the named page.
+//! the restyle, the dirty flag and the settings flush stay one policy. The native host also
+//! uses the shared settings state to route workflow pages such as Health and the omp catalog.
 
 use deck_core::config::{
     AgentTools, AppConfig, Density, GatewayMode, MemoryConfig, SessionView, UiFont,
 };
 use deck_core::mux::{BackendChoice, MuxKind};
+use deck_core::selfupdate::InstallKind;
 
 use super::Desktop;
 use crate::app::{DEFAULT_FONT, MAX_FONT, MIN_FONT};
 use crate::app_update::{self, CURRENT, Phase};
 use crate::notify_view::NotifyAction;
-use crate::settings_page::OmpDeckPage;
+use crate::settings_page::{
+    OmpDeckPage, SettingsAction as A, effective_text, requested_text, supervision_text,
+};
 use crate::update::{UpdateState, status_line};
 
 /// One notification toggle of Settings → Notifications.
@@ -99,6 +101,8 @@ pub struct PreferenceStatus<'a> {
     pub app_update: String,
     /// A check, download or install of OmpDeck is running.
     pub app_busy: bool,
+    /// The gateway supports checking releases for this build, and no check or install is in flight.
+    pub app_checkable: bool,
     /// Version of a known newer release that this install can apply by itself.
     pub app_install: Option<&'a str>,
     /// The gateway's lifetime mode (what mobile access is, `Off` while unknown).
@@ -109,6 +113,12 @@ pub struct PreferenceStatus<'a> {
     pub gateway_error: Option<&'a str>,
     /// Smallest, largest and default terminal font size.
     pub terminal_font: (f32, f32, f32),
+}
+
+pub struct GatewayFact {
+    pub name: &'static str,
+    pub value: String,
+    pub detail: Option<String>,
 }
 
 impl Desktop {
@@ -179,6 +189,29 @@ impl Desktop {
         self.app.set_font_size(size);
     }
 
+    /// The gateway's live record, not the configured preference or a disconnected snapshot.
+    pub fn gateway_lifetime(&self) -> Option<[GatewayFact; 4]> {
+        let gw = self.app.gw.gateway().filter(|_| self.app.gw.is_up())?;
+        let jobs = match gw.jobs.len() {
+            0 => "No running jobs".to_owned(),
+            1 => "1 running job".to_owned(),
+            n => format!("{n} running jobs"),
+        };
+        Some(
+            [
+                ("Requested", (requested_text(gw.mode).to_owned(), None)),
+                ("Effective", effective_text(&gw.effective)),
+                ("Supervision", supervision_text(&gw.supervision)),
+                ("Jobs", (jobs, None)),
+            ]
+            .map(|(name, (value, detail))| GatewayFact {
+                name,
+                value,
+                detail,
+            }),
+        )
+    }
+
     pub fn preference_status(&self) -> PreferenceStatus<'_> {
         let app = &self.app;
         let gateway = app.gw.gateway();
@@ -187,12 +220,15 @@ impl Desktop {
             .map_or(&[][..], |g| g.backends.as_slice());
         let card = app.app_update.card(app.cfg.check_app_updates, 0);
         let app_update = match card.phase {
-            Phase::Downloading { .. } => "Downloading…".to_owned(),
+            Phase::Downloading { done, total } => app_update::percent(*done, *total).map_or_else(
+                || "Downloading…".to_owned(),
+                |p| format!("Downloading… {p}%"),
+            ),
             Phase::Applying => "Installing…".to_owned(),
             Phase::Restarting => "Restarting…".to_owned(),
             Phase::Failed(e) => format!("The update failed: {e}"),
             Phase::NeedsManual { .. } => {
-                "Downloaded; finishing it needs a command. Open the full Updates page.".to_owned()
+                "Downloaded. A command is needed to finish the update.".to_owned()
             }
             _ => match card.kind.and_then(app_update::cannot_update) {
                 Some(why) if matches!(card.state, app_update::CheckState::Unknown) => why,
@@ -200,6 +236,8 @@ impl Desktop {
             },
         };
         let link_up = app.gw.is_up();
+        let app_busy =
+            card.phase.is_busy() || matches!(card.state, app_update::CheckState::Checking);
         let mode = gateway.as_deref().map_or(GatewayMode::Off, |g| g.mode);
         let pending = app.mode_change.is_some();
         PreferenceStatus {
@@ -212,12 +250,16 @@ impl Desktop {
             omp_update: status_line(&app.update.state),
             omp_checking: app.update.state == UpdateState::Checking,
             app_version: CURRENT,
-            app_busy: card.phase.is_busy()
-                || matches!(card.state, app_update::CheckState::Checking),
+            app_busy,
+            app_checkable: link_up
+                && !app_busy
+                && card.kind.is_some_and(|k| !matches!(k, InstallKind::Dev)),
             app_install: card
                 .available
                 .filter(|_| {
-                    !card.phase.is_busy()
+                    link_up
+                        && !app_busy
+                        && matches!(card.phase, Phase::Idle | Phase::Failed(_))
                         && card
                             .kind
                             .is_some_and(|k| app_update::cannot_update(k).is_none())
@@ -241,37 +283,23 @@ impl Desktop {
     /// Applies `change` by the same handler the legacy Settings window uses; the app persists
     /// it with its next settings flush.
     pub fn change_preference(&mut self, change: PreferenceChange) {
-        let app = &mut self.app;
-        match change {
-            PreferenceChange::AppScale(v) => app.set_ui_scale(v),
-            PreferenceChange::TerminalFont(v) => app.set_font_size(v),
-            PreferenceChange::Theme(v) => app.set_native_theme(v),
-            PreferenceChange::Density(v) => app.set_density(v),
-            PreferenceChange::SeparatedPanels(v) => app.set_separated_panels(v),
-            PreferenceChange::UiFont(v) => app.set_ui_font(v),
-            PreferenceChange::NativeDecorations(v) => app.set_native_decorations(v),
-            PreferenceChange::SessionView(v) => {
-                app.cfg.session_view = v;
-                app.dirty = true;
-            }
-            PreferenceChange::SessionBackend(v) => app.set_session_backend(v),
-            PreferenceChange::Memory(v) => {
-                app.cfg.memory = v.normalized();
-                app.dirty = true;
-            }
-            PreferenceChange::AgentTools(v) => {
-                app.cfg.agent_tools = v;
-                app.dirty = true;
-            }
-            PreferenceChange::Checkpoints(v) => {
-                app.cfg.checkpoints = v;
-                app.dirty = true;
-            }
-            PreferenceChange::FollowAgentWorktree(v) => {
-                app.cfg.follow_agent_worktree = v;
-                app.dirty = true;
-            }
-            PreferenceChange::Notify(toggle, v) => app.apply_notify_action(match toggle {
+        use app_update::SettingsAction as Update;
+
+        let action = match change {
+            PreferenceChange::Theme(v) => return self.app.set_native_theme(v),
+            PreferenceChange::AppScale(v) => A::UiScale(v),
+            PreferenceChange::TerminalFont(v) => A::FontSize(v),
+            PreferenceChange::Density(v) => A::Density(v),
+            PreferenceChange::SeparatedPanels(v) => A::SeparatedPanels(v),
+            PreferenceChange::UiFont(v) => A::UiFont(v),
+            PreferenceChange::NativeDecorations(v) => A::NativeDecorations(v),
+            PreferenceChange::SessionView(v) => A::SessionView(v),
+            PreferenceChange::SessionBackend(v) => A::SessionBackend(v),
+            PreferenceChange::Memory(v) => A::Memory(v),
+            PreferenceChange::AgentTools(v) => A::AgentTools(v),
+            PreferenceChange::Checkpoints(v) => A::Checkpoints(v),
+            PreferenceChange::FollowAgentWorktree(v) => A::FollowAgentWorktree(v),
+            PreferenceChange::Notify(toggle, v) => A::Notify(match toggle {
                 NotifyToggle::Desktop => NotifyAction::Desktop(v),
                 NotifyToggle::TurnFinished => NotifyAction::TurnFinished(v),
                 NotifyToggle::Attention => NotifyAction::Attention(v),
@@ -281,23 +309,15 @@ impl Desktop {
                 NotifyToggle::WhileViewing => NotifyAction::WhileViewing(v),
                 NotifyToggle::Sound => NotifyAction::Sound(v),
             }),
-            PreferenceChange::TestNotification => app.apply_notify_action(NotifyAction::Test),
-            PreferenceChange::CheckOmpUpdates(v) => {
-                app.cfg.check_updates = v;
-                app.dirty = true;
-            }
-            PreferenceChange::CheckOmpUpdatesNow => app.check_updates_manually(),
-            PreferenceChange::CheckAppUpdates(v) => {
-                app.apply_app_update_setting(app_update::SettingsAction::SetCheck(v));
-            }
-            PreferenceChange::CheckAppUpdatesNow => {
-                app.apply_app_update_setting(app_update::SettingsAction::CheckNow);
-            }
-            PreferenceChange::InstallAppUpdate => {
-                app.apply_app_update_setting(app_update::SettingsAction::Install);
-            }
-            PreferenceChange::GatewayMode(v) => app.set_gateway_mode(v),
-        }
+            PreferenceChange::TestNotification => A::Notify(NotifyAction::Test),
+            PreferenceChange::CheckOmpUpdates(v) => A::SetCheckUpdates(v),
+            PreferenceChange::CheckOmpUpdatesNow => A::CheckUpdates,
+            PreferenceChange::CheckAppUpdates(v) => A::AppUpdate(Update::SetCheck(v)),
+            PreferenceChange::CheckAppUpdatesNow => A::AppUpdate(Update::CheckNow),
+            PreferenceChange::InstallAppUpdate => A::AppUpdate(Update::Install),
+            PreferenceChange::GatewayMode(v) => A::GatewayMode(v),
+        };
+        self.app.settings_action(action);
     }
 
     /// Opens the legacy Settings window on `page`. The host must show the legacy surface

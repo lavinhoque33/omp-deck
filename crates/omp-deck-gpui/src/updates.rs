@@ -15,8 +15,15 @@ pub(super) struct Center {
     folded: [bool; 3],
 }
 
+fn focusable(button: Stateful<Div>) -> Stateful<Div> {
+    button
+        .role(Role::Button)
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(BLUE)))
+}
+
 fn key(name: &'static str, primary: bool) -> Stateful<Div> {
-    button(name)
+    focusable(button(name))
         .child(name)
         .text_size(rems(0.86))
         .border_color(rgb(if primary { BLUE } else { LINE }))
@@ -58,7 +65,7 @@ impl Center {
         body: impl FnOnce() -> Div,
     ) -> Div {
         let folded = self.folded[index];
-        let header = button(("component", index))
+        let header = focusable(button(("component", index)))
             .w_full()
             .rounded_none()
             .p_3()
@@ -105,12 +112,41 @@ impl Deck {
         cx.notify();
     }
 
+    pub(super) fn updates_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = &event.keystroke;
+        match key.key.as_str() {
+            "escape" => {
+                self.updates = None;
+                self.request_focus = true;
+                cx.notify();
+            }
+            "tab" if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform => {
+                if key.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            }
+            "enter" | "space" => return,
+            _ => {}
+        }
+        cx.stop_propagation();
+    }
+
     pub(super) fn update_panel(&self, cx: &Context<Self>) -> Div {
         let Some(center) = &self.updates else {
             return div();
         };
         let st = self.desktop.preference_status();
         let card = self.desktop.update_detail();
+        let has_omp = st.omp_found;
+        let has_relay = card.relay.is_some();
+        let app_checkable = st.app_checkable;
         let action = |name, a: Action, primary| {
             key(name, primary).on_click(cx.listener(move |d, _, _, cx| {
                 d.desktop.update_action(a.clone());
@@ -177,7 +213,7 @@ impl Deck {
                         content = content.child(note("Updates the desktop, gateway and session host. OmpDeck restarts and restores your open tabs.",INK));
                         if st.link_up && !st.app_busy { actions = actions.child(action("Update and restart",Action::Install,true)); }
                     } else { content = content.child(note("Desktop, gateway and session host · See Health for running component versions.",MUTED)); }
-                    if !st.app_busy && st.link_up { actions = actions.child(action("Check now",Action::Check,false)); }
+                    if app_checkable { actions = actions.child(action("Check now",Action::Check,false)); }
                 }
             }
             if let Some(release) = card.available {
@@ -269,28 +305,30 @@ impl Deck {
             .child(heading("Software updates").flex_1())
             .child(key("Health", false).on_click(cx.listener(|d, _, _, cx| {
                 d.updates = None;
-                d.desktop.open_full_settings(PreferencePage::Health);
-                cx.notify();
+                d.preferences_page(PreferencePage::Health, cx);
             })))
             .when(
                 st.link_up
                     && !st.app_busy
                     && !st.omp_checking
                     && !card.relay_request
-                    && !card.relay.is_some_and(updates::relay_busy),
+                    && !card.relay.is_some_and(updates::relay_busy)
+                    && (has_omp || has_relay || app_checkable),
                 |h| {
-                    h.child(key("Check all", true).on_click(cx.listener(|d, _, _, cx| {
-                        if d.desktop.preference_status().omp_found {
-                            d.desktop.run_command_id("omp.check");
-                        }
-                        if d.desktop.update_detail().relay.is_some() {
-                            // The gateway's relay probe checks both releases, including on dev builds.
-                            d.desktop.refresh_relay();
-                        } else {
-                            d.desktop.update_action(Action::Check);
-                        }
-                        cx.notify();
-                    })))
+                    h.child(
+                        key("Check all", true).on_click(cx.listener(move |d, _, _, cx| {
+                            if has_omp {
+                                d.desktop.run_command_id("omp.check");
+                            }
+                            if has_relay {
+                                // The gateway's relay probe checks both releases, including on dev builds.
+                                d.desktop.refresh_relay();
+                            } else if app_checkable {
+                                d.desktop.update_action(Action::Check);
+                            }
+                            cx.notify();
+                        })),
+                    )
                 },
             )
             .child(key("Close", false).on_click(cx.listener(|d, _, _, cx| {
@@ -302,16 +340,19 @@ impl Deck {
             .absolute()
             .inset_0()
             .occlude()
-            .track_focus(&center.focus)
             .flex()
             .items_center()
             .justify_center()
             .bg(black().alpha(0.68))
             .child(
                 panel()
-                    .w(px(780.))
+                    .id("software-updates")
+                    .w(rems(55.7))
                     .max_w(relative(0.94))
                     .max_h(relative(0.92))
+                    .track_focus(&center.focus)
+                    .tab_group()
+                    .tab_stop(false)
                     .shadow_lg()
                     .child(header)
                     .child(body),

@@ -480,17 +480,7 @@ impl Deck {
             if let Some(range) = &selected {
                 let (a, b) = (offsets.display(range.start), offsets.display(range.end));
                 if a < b {
-                    spans = combine_highlights(
-                        spans,
-                        [(
-                            a..b,
-                            HighlightStyle {
-                                background_color: Some(rgb(BLUE).alpha(0.42).into()),
-                                ..Default::default()
-                            },
-                        )],
-                    )
-                    .collect();
+                    spans = selected_spans(spans, a..b);
                 }
             }
             let styled = StyledText::new(display).with_highlights(spans);
@@ -564,7 +554,7 @@ impl Deck {
                         .top_0()
                         .h_full()
                         .w(GLYPH)
-                        .bg(rgb(BLUE).alpha(0.36)),
+                        .bg(selection_fill()),
                 );
             }
             let number = |number: Option<u32>, side: Side| {

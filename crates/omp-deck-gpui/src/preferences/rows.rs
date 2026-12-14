@@ -3,7 +3,7 @@
 
 use super::{
     Env,
-    catalog::{FOLLOW_TOOL, Id, Item, TOOLS},
+    catalog::{Id, Item, TOOLS},
     memory,
     widgets::*,
 };
@@ -19,7 +19,7 @@ use deck_core::{
     mux::BackendChoice,
     theme::{NativeTheme, Rgba},
 };
-use desktop::{NotifyToggle, PreferenceChange as Change};
+use desktop::{NotifyToggle, PreferenceChange as Change, UpdateAction, UpdatePhase};
 use gpui::{prelude::*, *};
 
 /// A switchable limit of the custom memory profile (stored as 0 while off).
@@ -53,12 +53,14 @@ impl Deck {
                 crate::inventory::tip("Restore the default for this setting"),
             );
             let reset = if enabled {
-                reset.on_click(cx.listener(move |d, _, _, cx| {
+                reset.on_click(cx.listener(move |d, _, w, cx| {
                     let Some(p) = &d.preferences else { return };
                     let env = d.preference_env(p);
                     if super::reset::enabled(item.id, &env)
                         && let Some(change) = super::reset::change(item.id, &env)
                     {
+                        // Reset removes its own button. Keep keyboard events in the studio.
+                        p.focus.focus(w, cx);
                         d.pref(change, cx);
                     }
                 }))
@@ -76,7 +78,7 @@ impl Deck {
         };
         let tag = match item.id {
             Id::Tool(n) => Some(TOOLS[n].name),
-            Id::FollowWorktree => Some(FOLLOW_TOOL),
+            Id::GuessWorktree => Some("fallback · not a tool"),
             _ => None,
         };
         setting(
@@ -314,7 +316,7 @@ impl Deck {
                 self.toggle(i, on, true, Change::AgentTools(next), cx)
                     .into_any_element()
             }
-            Id::FollowWorktree => self
+            Id::GuessWorktree => self
                 .toggle(
                     i,
                     cfg.follow_agent_worktree,
@@ -515,6 +517,25 @@ impl Deck {
                 )
                 .into_any_element()
             }
+            Id::GatewayStatus => {
+                let mut facts = column().gap_1();
+                if let Some(status) = self.desktop.gateway_lifetime() {
+                    for entry in status {
+                        facts = facts
+                            .child(fact(entry.name, entry.value))
+                            .when_some(entry.detail, |block, detail| {
+                                block.child(label(detail).whitespace_normal())
+                            });
+                    }
+                } else {
+                    facts = facts.child(label(if st.link_up {
+                        "Waiting for the gateway’s status…"
+                    } else {
+                        "Gateway disconnected."
+                    }));
+                }
+                facts.into_any_element()
+            }
             Id::CheckApp => self
                 .toggle(
                     i,
@@ -525,25 +546,64 @@ impl Deck {
                 )
                 .into_any_element(),
             Id::AppVersion => {
-                extra = Some(label(st.app_update.clone()).into_any_element());
-                let mut line = row().gap_2().child(badge(format!("v{}", st.app_version)));
-                if let Some(version) = st.app_install {
-                    line = line.child(
+                extra = Some(
+                    label(st.app_update.clone())
+                        .whitespace_normal()
+                        .into_any_element(),
+                );
+                let line = row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(badge(format!("v{}", st.app_version)));
+                let phase = self.desktop.update_detail().phase;
+                let line = match phase {
+                    UpdatePhase::Downloading { .. } => line.child(
+                        action(eid(i, 0), Some("\u{e1b2}"), "Cancel download", true).on_click(
+                            cx.listener(|d, _, _, cx| {
+                                d.desktop.update_action(UpdateAction::Cancel);
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+                    UpdatePhase::NeedsManual { .. } => line.child(
                         action(
-                            eid(i, 1),
-                            Some("\u{e07b}"),
-                            format!("Update to {version} and restart"),
+                            eid(i, 0),
+                            Some("\u{e0b9}"),
+                            "Show update instructions",
                             true,
                         )
-                        .on_click(cx.listener(|d, _, _, cx| d.pref(Change::InstallAppUpdate, cx))),
-                    );
-                }
-                line.child(
-                    action(eid(i, 0), Some("\u{e145}"), "Check now", !st.app_busy).on_click(
-                        cx.listener(|d, _, _, cx| d.pref(Change::CheckAppUpdatesNow, cx)),
+                        .on_click(cx.listener(|d, _, w, cx| {
+                            d.close_preferences(cx);
+                            d.open_updates(w, cx);
+                        })),
                     ),
-                )
-                .into_any_element()
+                    UpdatePhase::Idle | UpdatePhase::Failed(_) if st.link_up && !st.app_busy => {
+                        line.when_some(st.app_install, |line, version| {
+                            line.child(
+                                action(
+                                    eid(i, 1),
+                                    Some("\u{e07b}"),
+                                    format!("Update to {version} and restart"),
+                                    true,
+                                )
+                                .on_click(
+                                    cx.listener(|d, _, _, cx| d.pref(Change::InstallAppUpdate, cx)),
+                                ),
+                            )
+                        })
+                        .when(st.app_checkable, |line| {
+                            line.child(
+                                action(eid(i, 0), Some("\u{e145}"), "Check now", true).on_click(
+                                    cx.listener(|d, _, _, cx| {
+                                        d.pref(Change::CheckAppUpdatesNow, cx)
+                                    }),
+                                ),
+                            )
+                        })
+                    }
+                    _ => line,
+                };
+                line.into_any_element()
             }
             Id::CheckOmp => self
                 .toggle(
@@ -556,24 +616,24 @@ impl Deck {
                 .into_any_element(),
             Id::OmpVersion => {
                 extra = Some(label(st.omp_update.clone()).into_any_element());
+                let enabled = st.link_up && st.omp_found && !st.omp_checking;
+                let check = action(eid(i, 0), Some("\u{e145}"), "Check now", enabled);
                 row()
+                    .flex_wrap()
                     .gap_2()
-                    .child(badge(match (st.omp_found, st.omp_version) {
-                        (false, _) => "omp not found on PATH".to_owned(),
-                        (true, Some(v)) => format!("omp {v}"),
-                        (true, None) => "omp".to_owned(),
+                    .child(badge(match (st.link_up, st.omp_found, st.omp_version) {
+                        (false, _, _) => "Gateway disconnected".to_owned(),
+                        (true, false, _) => "omp not found on PATH".to_owned(),
+                        (true, true, Some(v)) => format!("omp {v}"),
+                        (true, true, None) => "omp".to_owned(),
                     }))
-                    .child(
-                        action(
-                            eid(i, 0),
-                            Some("\u{e145}"),
-                            "Check now",
-                            st.omp_found && !st.omp_checking,
-                        )
-                        .on_click(
+                    .child(if enabled {
+                        check.on_click(
                             cx.listener(|d, _, _, cx| d.pref(Change::CheckOmpUpdatesNow, cx)),
-                        ),
-                    )
+                        )
+                    } else {
+                        check
+                    })
                     .into_any_element()
             }
             Id::Link(link) => {

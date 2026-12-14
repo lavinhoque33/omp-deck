@@ -5,7 +5,7 @@ use super::focusable;
 use crate::{
     Deck,
     chrome::{ink as rgb, *},
-    inventory::{DANGER, OK, pill},
+    inventory::{DANGER, OK, action_button, pill},
 };
 use desktop::advanced as model;
 use desktop::phone::{self, Action};
@@ -24,7 +24,7 @@ fn color(hue: Hue) -> u32 {
     }
 }
 
-/// The card's roll-up: problems first, then entries worth a look, else all good.
+/// Problems first, then entries worth a look. Unknown or pending is not a clean bill of health.
 fn summary(entries: &[model::Diagnostic]) -> (String, u32) {
     let bad = entries.iter().filter(|e| e.hue == Hue::Rose).count();
     if bad > 0 {
@@ -40,7 +40,14 @@ fn summary(entries: &[model::Diagnostic]) -> (String, u32) {
     if warn > 0 {
         return (format!("{warn} to review"), GOLD);
     }
-    ("OK".to_owned(), OK)
+    if entries
+        .iter()
+        .all(|e| matches!(e.hue, Hue::Green | Hue::Teal))
+    {
+        ("OK".to_owned(), OK)
+    } else {
+        ("Info".to_owned(), BLUE)
+    }
 }
 
 impl Deck {
@@ -54,14 +61,7 @@ impl Deck {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .gap_3()
-            .child(
-                label(
-                    "Refresh checks installed versions and running sessions without changing them.",
-                )
-                .flex_shrink_0()
-                .whitespace_normal(),
-            );
+            .gap_3();
         for (i, (title, entries)) in [
             ("Runtime", report.runtime),
             ("Session controls", report.sessions),
@@ -78,6 +78,7 @@ impl Deck {
             let mut section = panel().flex_shrink_0().bg(rgb(CARD)).child(
                 focusable(button(("health-section", i)))
                     .w_full()
+                    .flex_wrap()
                     .py_2()
                     .px_3()
                     .gap_2()
@@ -108,9 +109,10 @@ impl Deck {
                             .child(
                                 column()
                                     .flex_1()
-                                    .min_w(px(220.))
+                                    .min_w(rems(12.))
+                                    .max_w_full()
                                     .gap_1()
-                                    .child(session_heading(&entry.name))
+                                    .child(session_heading(&entry.name).whitespace_normal())
                                     .child(label(entry.detail).whitespace_normal()),
                             )
                             .child(pill(entry.status, color(entry.hue)))
@@ -121,8 +123,11 @@ impl Deck {
                                         .child("Restart…")
                                         .text_color(rgb(GOLD))
                                         .on_click(cx.listener(move |d, _, _, cx| {
-                                            d.desktop.health_review(index);
-                                            cx.notify();
+                                            if d.desktop.health_review(index) {
+                                                d.close_preferences(cx);
+                                            } else {
+                                                cx.notify();
+                                            }
                                         })),
                                 )
                             }),
@@ -146,8 +151,8 @@ impl Deck {
                                 .border_color(rgb(LINE))
                                 .child("Install omp")
                                 .on_click(cx.listener(|d, _, _, cx| {
-                                    d.leave_advanced(cx);
-                                    d.desktop.run_command_id("omp.install");
+                                    d.desktop.install_omp_from_settings();
+                                    d.close_preferences(cx);
                                 })),
                         );
                     }
@@ -189,31 +194,43 @@ impl Deck {
                             .when(phone::pair_block(Some(m), off, up).is_none(), |r| {
                                 r.child(mobile("Pair device…", Action::Pair))
                             })
-                            .when(report.check_relay, |r| {
-                                r.child(
-                                    focusable(button("health-probe"))
-                                        .border_color(rgb(LINE))
-                                        .child("Check version")
-                                        .on_click(cx.listener(|d, _, _, cx| {
-                                            d.desktop.refresh_relay();
-                                            cx.notify();
-                                        })),
-                                )
+                            .when(m.relay.is_some(), |r| {
+                                let check = action_button(
+                                    "health-probe",
+                                    "\u{e145}",
+                                    "Check version",
+                                    report.check_relay,
+                                    false,
+                                );
+                                r.child(if report.check_relay {
+                                    focusable(check).on_click(cx.listener(|d, _, _, cx| {
+                                        d.desktop.refresh_relay();
+                                        cx.notify();
+                                    }))
+                                } else {
+                                    check
+                                })
                             })
-                            .when(off && status.gateway_editable, |r| {
-                                r.child(
-                                    focusable(button("health-enable"))
-                                        .border_color(rgb(LINE))
-                                        .child("Enable mobile access")
-                                        .on_click(cx.listener(|d, _, _, cx| {
-                                            d.desktop.change_preference(
-                                                desktop::PreferenceChange::GatewayMode(
-                                                    deck_core::config::GatewayMode::Background,
-                                                ),
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
+                            .when(off, |r| {
+                                let enable = action_button(
+                                    "health-enable",
+                                    "\u{e088}",
+                                    "Enable mobile access",
+                                    status.gateway_editable,
+                                    false,
+                                );
+                                r.child(if status.gateway_editable {
+                                    focusable(enable).on_click(cx.listener(|d, _, _, cx| {
+                                        d.desktop.change_preference(
+                                            desktop::PreferenceChange::GatewayMode(
+                                                deck_core::config::GatewayMode::Background,
+                                            ),
+                                        );
+                                        cx.notify();
+                                    }))
+                                } else {
+                                    enable
+                                })
                             });
                     }
                     if let Some(error) = status.gateway_error {
@@ -227,5 +244,33 @@ impl Deck {
             list = list.child(section);
         }
         list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLUE, Hue, OK, model, summary};
+
+    #[test]
+    fn a_waiting_or_unknown_diagnostic_does_not_claim_the_card_is_healthy() {
+        let report = [
+            model::Diagnostic {
+                name: "Gateway".into(),
+                detail: "Installed version matches the desktop".into(),
+                status: "Matches".into(),
+                hue: Hue::Green,
+                review: None,
+            },
+            model::Diagnostic {
+                name: "Relay version".into(),
+                detail: "No version reported yet".into(),
+                status: "Unknown".into(),
+                hue: Hue::Blue,
+                review: None,
+            },
+        ];
+
+        assert_eq!(summary(&report).1, BLUE);
+        assert_eq!(summary(&report[..1]).1, OK);
     }
 }

@@ -147,6 +147,21 @@ fn assets_follow_the_release_naming_per_kind_and_arch() {
     let appimage = InstallKind::AppImage { file: dir.clone() };
     let win = InstallKind::WindowsDir { dir };
     let v = "0.9.0";
+    if cfg!(feature = "gpui-bundle") {
+        assert_eq!(
+            asset_for_arch(&user, v, "x86_64").as_deref(),
+            Some("omp-deck-gpui-0.9.0-x86_64-linux.tar.gz")
+        );
+        assert_eq!(
+            asset_for_arch(&win, v, "x86_64").as_deref(),
+            Some("omp-deck-gpui-0.9.0-x86_64-windows.zip")
+        );
+        assert_eq!(asset_for_arch(&win, v, "aarch64"), None);
+        for kind in [&appimage, &InstallKind::Deb, &InstallKind::Rpm] {
+            assert_eq!(asset_for_arch(kind, v, "x86_64"), None);
+        }
+        return;
+    }
     assert_eq!(
         asset_for_arch(&user, v, "x86_64").as_deref(),
         Some("omp-deck-0.9.0-x86_64-linux.tar.gz")
@@ -521,7 +536,12 @@ fn mode(path: &Path) -> u32 {
 #[test]
 fn user_dir_update_replaces_gui_gateway_and_host_with_executable_files() {
     let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("omp-deck"), "old gui").expect("write");
+    let gui = if cfg!(feature = "gpui-bundle") {
+        "omp-deck-gpui"
+    } else {
+        "omp-deck"
+    };
+    std::fs::write(dir.path().join(gui), "old gui").expect("write");
     std::fs::write(dir.path().join("omp-deck-host"), "old host").expect("write");
     std::fs::write(dir.path().join("omp-deck-gateway"), "old gateway").expect("write");
     std::fs::write(dir.path().join("keep.txt"), "mine").expect("write");
@@ -530,7 +550,7 @@ fn user_dir_update_replaces_gui_gateway_and_host_with_executable_files() {
     make_tar_gz(
         &tarball,
         &[
-            ("omp-deck-0.9.0-x86_64-linux/omp-deck", b"new gui"),
+            (&format!("release/{gui}"), b"new gui"),
             ("omp-deck-0.9.0-x86_64-linux/omp-deck-host", b"new host"),
             (
                 "omp-deck-0.9.0-x86_64-linux/omp-deck-gateway",
@@ -552,7 +572,7 @@ fn user_dir_update_replaces_gui_gateway_and_host_with_executable_files() {
     let applied = apply(&kind, &tarball).expect("apply");
 
     assert_eq!(
-        std::fs::read(dir.path().join("omp-deck")).expect("gui"),
+        std::fs::read(dir.path().join(gui)).expect("gui"),
         b"new gui"
     );
     assert_eq!(
@@ -569,16 +589,14 @@ fn user_dir_update_replaces_gui_gateway_and_host_with_executable_files() {
     );
     #[cfg(unix)]
     {
-        assert_eq!(mode(&dir.path().join("omp-deck")), 0o755);
+        assert_eq!(mode(&dir.path().join(gui)), 0o755);
         assert_eq!(mode(&dir.path().join("omp-deck-host")), 0o755);
         assert_eq!(mode(&dir.path().join("omp-deck-gateway")), 0o755);
     }
-    assert_eq!(
-        names(dir.path()),
-        ["keep.txt", "omp-deck", "omp-deck-gateway", "omp-deck-host"],
-        "no temp files left"
-    );
-    assert_eq!(applied.executable, dir.path().join("omp-deck"));
+    let mut expected = ["keep.txt", gui, "omp-deck-gateway", "omp-deck-host"];
+    expected.sort_unstable();
+    assert_eq!(names(dir.path()), expected, "no temp files left");
+    assert_eq!(applied.executable, dir.path().join(gui));
 }
 
 #[test]
@@ -669,7 +687,7 @@ fn full_zip(path: &Path) {
         path,
         &[
             ("README.md", b"docs"),
-            ("omp-deck.exe", b"new gui"),
+            (WINDOWS_GUI, b"new gui"),
             // Compress-Archive on Windows PowerShell 5 stores backslash separators.
             ("stage\\omp-deck-host.exe", b"new host"),
             ("omp-deck-gateway.exe", b"new gateway"),
@@ -688,7 +706,7 @@ fn windows_update_renames_files_aside_then_writes_the_new_ones() {
     full_zip(&zip);
     apply_windows_zip(dir.path(), &zip, STAMP).expect("apply");
     for (n, new) in [
-        ("omp-deck.exe", "new gui"),
+        (WINDOWS_GUI, "new gui"),
         ("omp-deck-host.exe", "new host"),
         ("omp-deck-gateway.exe", "new gateway"),
         ("conpty.dll", "new conpty"),
@@ -708,15 +726,11 @@ fn windows_update_renames_files_aside_then_writes_the_new_ones() {
         "only the managed files are installed"
     );
     sweep_dir(dir.path());
+    let mut expected = WINDOWS_FILES;
+    expected.sort_unstable();
     assert_eq!(
         names(dir.path()),
-        [
-            "OpenConsole.exe",
-            "conpty.dll",
-            "omp-deck-gateway.exe",
-            "omp-deck-host.exe",
-            "omp-deck.exe"
-        ],
+        expected,
         "the sweep removes exactly the aside files"
     );
 }
@@ -727,7 +741,20 @@ fn windows_update_works_on_a_fresh_folder() {
     let dl = tempfile::tempdir().expect("tempdir");
     let zip = dl.path().join("w.zip");
     full_zip(&zip);
-    apply_windows_zip(dir.path(), &zip, STAMP).expect("apply");
+    let applied = apply(
+        &InstallKind::WindowsDir {
+            dir: dir.path().to_owned(),
+        },
+        &zip,
+    )
+    .expect("apply");
+    let gui = if cfg!(feature = "gpui-bundle") {
+        "omp-deck-gpui.exe"
+    } else {
+        "omp-deck.exe"
+    };
+    assert_eq!(applied.executable, dir.path().join(gui));
+    assert_eq!(std::fs::read(applied.executable).unwrap(), b"new gui");
     assert_eq!(names(dir.path()).len(), 5);
 }
 
@@ -737,7 +764,7 @@ fn windows_update_rolls_everything_back_when_a_later_file_fails() {
     windows_install(dir.path());
     // The aside name of the last file (omp-deck.exe) is taken by a directory: its rename fails
     // after the first four files were already swapped.
-    std::fs::create_dir(dir.path().join(format!("omp-deck.exe.old-{STAMP}"))).expect("mkdir");
+    std::fs::create_dir(dir.path().join(format!("{WINDOWS_GUI}.old-{STAMP}"))).expect("mkdir");
     let dl = tempfile::tempdir().expect("tempdir");
     let zip = dl.path().join("w.zip");
     full_zip(&zip);
@@ -749,18 +776,10 @@ fn windows_update_rolls_everything_back_when_a_later_file_fails() {
             "{n} is back"
         );
     }
-    assert_eq!(
-        names(dir.path()),
-        [
-            "OpenConsole.exe",
-            "conpty.dll",
-            "omp-deck-gateway.exe",
-            "omp-deck-host.exe",
-            "omp-deck.exe",
-            "omp-deck.exe.old-20260102030405"
-        ],
-        "no stray aside or new files"
-    );
+    let mut expected = WINDOWS_FILES.map(str::to_owned).to_vec();
+    expected.push(format!("{WINDOWS_GUI}.old-{STAMP}"));
+    expected.sort_unstable();
+    assert_eq!(names(dir.path()), expected, "no stray aside or new files");
 }
 
 #[test]
@@ -781,8 +800,8 @@ fn a_zip_missing_a_file_is_rejected_before_anything_is_touched() {
     assert!(err.to_string().contains("conpty.dll"), "{err}");
     assert_eq!(names(dir.path()).len(), 5);
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("omp-deck.exe")).expect("gui"),
-        "old omp-deck.exe"
+        std::fs::read_to_string(dir.path().join(WINDOWS_GUI)).expect("gui"),
+        format!("old {WINDOWS_GUI}")
     );
 }
 
@@ -798,7 +817,7 @@ fn timestamps_are_utc_yyyymmddhhmmss() {
 
 #[test]
 fn only_aside_files_of_managed_names_are_leftovers() {
-    assert!(is_leftover("omp-deck.exe.old-20260102030405"));
+    assert!(is_leftover(&format!("{WINDOWS_GUI}.old-20260102030405")));
     assert!(is_leftover("conpty.dll.old-20260102030405"));
     assert!(is_leftover("omp-deck-host.old-20260102030405"));
     assert!(is_leftover("omp-deck-gateway.exe.old-20260102030405"));

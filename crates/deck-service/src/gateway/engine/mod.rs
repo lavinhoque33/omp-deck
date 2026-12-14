@@ -920,7 +920,13 @@ impl Engine {
     }
 
     fn on_hello(&mut self, conn: u64, hello: Hello, out: Arc<Outbox>) -> Result<Welcome, Refusal> {
-        if self.stopping {
+        // The grace period is for already connected clients to receive Applied.
+        // A successor restoring tabs against this idle owner would immediately
+        // lose its views (and could consume the same restart notification).
+        // A busy owner must stay accessible until its work can finish.
+        if self.stopping
+            || (hello.role == Role::Gui && self.update_retire.is_some() && self.idle_work())
+        {
             return Err(Refusal::ShuttingDown);
         }
         if !hello.profile.same_as(&self.profile) {
@@ -1265,7 +1271,6 @@ impl Engine {
         let exit = if self.exit_requested {
             self.idle_work() && self.journal.running() == 0
         } else if self.update_retire.is_some_and(|at| now >= at) && self.idle_work() {
-            // Checked and acted on in one step: no handshake is ever refused in between.
             log::info!("a newer OmpDeck is installed and nothing runs: handing over to it");
             true
         } else {

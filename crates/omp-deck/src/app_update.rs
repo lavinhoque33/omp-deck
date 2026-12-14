@@ -126,7 +126,22 @@ impl AppUpdateTracker {
 
     /// Takes the gateway's view.
     pub fn adopt(&mut self, v: &AppUpdateView) -> Adopted {
-        self.kind = Some(v.install.clone());
+        // A stable desktop and a preview may share a gateway, but not an update
+        // archive. In particular, an older gateway only knows the stable assets.
+        let other_bundle =
+            v.asset
+                .as_deref()
+                .zip(v.latest.as_ref())
+                .is_some_and(|(asset, release)| {
+                    selfupdate::asset_for(&v.install, &release.version).as_deref() != Some(asset)
+                });
+        self.kind = Some(if other_bundle {
+            InstallKind::Unsupported {
+                reason: "the connected gateway updates a different desktop build".into(),
+            }
+        } else {
+            v.install.clone()
+        });
         self.relay.clone_from(&v.relay);
         match &v.phase {
             UpdatePhase::Checking => {
@@ -149,6 +164,11 @@ impl AppUpdateTracker {
             UpdatePhase::Applied(applied) => {
                 self.settle(v);
                 let ours = std::mem::take(&mut self.installing);
+                if ours && other_bundle {
+                    self.phase =
+                        Phase::Failed("The gateway updated a different desktop build.".into());
+                    return Adopted::Nothing;
+                }
                 if self.phase != Phase::Restarting && (ours || self.runs_older_copy(v, applied)) {
                     self.phase = Phase::Restarting;
                     Adopted::Applied(applied.clone())
@@ -1029,6 +1049,35 @@ mod tests {
         assert_eq!(checked_text(None, 10_000), "never");
         assert_eq!(checked_text(Some(9_000), 10_000), "just now");
         assert_eq!(checked_text(Some(0), 300_000), "5m ago");
+    }
+
+    #[test]
+    fn different_desktop_bundle_cannot_be_installed_or_claim_our_restart() {
+        let mut t = AppUpdateTracker::default();
+        let mut v = idle(Some(newer()), Some(1));
+        v.install = InstallKind::UserDir {
+            dir: "/preview".into(),
+        };
+        let Some(ours) = selfupdate::asset_for(&v.install, "999.0.0") else {
+            return;
+        };
+        v.asset = Some(ours.clone());
+        t.adopt(&v);
+        assert_eq!(t.kind.as_ref(), Some(&v.install));
+        let other = if ours.starts_with("omp-deck-gpui-") {
+            "omp-deck"
+        } else {
+            "omp-deck-gpui"
+        };
+        v.asset = Some(format!("{other}-999.0.0-x86_64-linux.tar.gz"));
+        t.adopt(&v);
+        assert!(matches!(t.kind, Some(InstallKind::Unsupported { .. })));
+        t.installing = true;
+        v.phase = UpdatePhase::Applied(Applied {
+            executable: PathBuf::from("/other").join(other),
+        });
+        assert!(matches!(t.adopt(&v), Adopted::Nothing));
+        assert!(matches!(t.phase, Phase::Failed(_)));
     }
 
     #[test]

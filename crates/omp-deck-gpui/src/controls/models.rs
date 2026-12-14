@@ -88,16 +88,38 @@ impl Deck {
         cx.notify();
     }
 
-    pub(super) fn model_key(&mut self, key: &Keystroke, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn model_key(
+        &mut self,
+        event: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(p) = &self.picker else { return };
+        let key = &event.keystroke;
+        let m = key.modifiers;
         let k = key.key.as_str();
         let filtering = p.provider_filter.read(cx).focused(w);
-        if k == "escape" || (k == "p" && key.modifiers.alt) {
-            self.dismiss_models(cx);
+        let search = if filtering {
+            &p.provider_filter
+        } else {
+            &p.search
+        };
+        if event.prefer_character_input || search.read(cx).composing() {
+            return;
+        }
+        if (k == "escape" && !m.modified())
+            || matches!(
+                shortcuts::workspace(event),
+                Some(Shortcut::Open(NativeAction::Models))
+            )
+        {
+            if !event.is_held {
+                self.dismiss_models(cx);
+            }
             cx.stop_propagation();
             return;
         }
-        if k == "tab" && !key.modifiers.control && !key.modifiers.alt {
+        if k == "tab" && !m.control && !m.alt && !m.platform && !m.function {
             let target = if filtering {
                 &p.search
             } else {
@@ -108,8 +130,11 @@ impl Deck {
             cx.notify();
             return;
         }
-        if key.modifiers.control && k == "t" {
-            if let Some(p) = &mut self.picker {
+        let ctrl_only = m.control && !m.shift && !m.alt && !m.platform && !m.function;
+        if ctrl_only && k == "t" {
+            if !event.is_held
+                && let Some(p) = &mut self.picker
+            {
                 p.tasks = !p.tasks;
                 p.reset_results();
             }
@@ -117,12 +142,15 @@ impl Deck {
             cx.notify();
             return;
         }
-        if key.modifiers.control
+        if ctrl_only
             && !p.tasks
             && let Ok(n) = k.parse::<usize>()
             && n > 0
         {
             cx.stop_propagation();
+            if event.is_held {
+                return;
+            }
             let current = self
                 .desktop
                 .bar()
@@ -135,7 +163,7 @@ impl Deck {
             }
             return;
         }
-        let star = !filtering && key.modifiers.control && k == "d";
+        let star = !filtering && ctrl_only && k == "d";
         if !star
             && (key.modifiers.modified()
                 || !matches!(k, "up" | "down" | "pageup" | "pagedown" | "enter"))
@@ -143,6 +171,9 @@ impl Deck {
             return;
         }
         cx.stop_propagation();
+        if event.is_held && (star || k == "enter") {
+            return;
+        }
         if filtering {
             let providers = self.providers(p, cx);
             let Some(i) = navigate(k, Some(p.provider_index), providers.len()) else {

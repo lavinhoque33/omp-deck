@@ -124,8 +124,6 @@ pub struct AppInit {
     pub cfg: AppConfig,
     /// The gateway profile this window is a client of.
     pub profile: deck_service::gateway::Profile,
-    /// UI font bytes, read before the window opens.
-    pub ui_fonts: ui_fonts::UiFonts,
     /// The command-line folder, already resolved (`None` = none given).
     pub folder: Option<Result<PathBuf, String>>,
     /// Process working directory at startup: base of relative typed scope paths.
@@ -573,25 +571,27 @@ fn unix_ms() -> u128 {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, init: AppInit) -> App {
-        Self::create(&cc.egui_ctx, init, false)
-    }
-
-    /// The app on `ctx`: [`App::new`] for eframe's window, or hosted inside another window.
-    fn create(ctx: &egui::Context, init: AppInit, hosted: bool) -> App {
+    /// A hosted logic pass has no egui text or terminal grid to paint.
+    pub(crate) fn create(
+        ctx: &egui::Context,
+        init: AppInit,
+        fonts: Option<ui_fonts::UiFonts>,
+    ) -> App {
         let ctx = ctx.clone();
-        // Order matters: install_fonts replaces the whole font set; icons and the UI face are added after.
-        let report = deck_term::install_fonts(&ctx);
-        log::info!("terminal fonts: {report:?}");
+        let hosted = fonts.is_none();
+        if let Some(fonts) = fonts {
+            // Order matters: the terminal replaces the font set, then the UI adds its faces.
+            let report = deck_term::install_fonts(&ctx);
+            log::info!("terminal fonts: {report:?}");
+            ui_fonts::install(&ctx, fonts);
+        }
         let AppInit {
             cli,
             mut cfg,
             profile,
-            ui_fonts,
             folder,
             start_dir,
         } = init;
-        ui_fonts::install(&ctx, ui_fonts);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         if !cfg.font_size.is_finite() {
@@ -2831,8 +2831,8 @@ impl App {
 
     fn snapshot_config(&self) -> AppConfig {
         let mut cfg = self.cfg.clone();
-        // Before restore ran (or without a backend) the stored tab list is left untouched.
-        if self.backends_available() && self.pending_restore.is_none() {
+        // Never replace the saved layout with a partial list during asynchronous restore.
+        if self.backends_available() && !self.restoring_tabs() {
             // Update and installer tabs are never persisted; `active_tab` indexes the persisted list.
             let mut active_tab = None;
             let mut open_tabs = Vec::new();
@@ -2860,9 +2860,6 @@ impl App {
             let active_tab = active_tab.or_else(|| (!open_tabs.is_empty()).then_some(0));
             let split = if open_tabs.is_empty() {
                 None
-            } else if self.restore_split.is_some() {
-                // Restore still running: the stored layout stays as it was.
-                self.restore_split.clone()
             } else {
                 self.split.to_state(&persisted)
             };

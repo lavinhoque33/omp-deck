@@ -11,7 +11,7 @@ publish = false
 resolver = "3"
 
 [dependencies]
-deck-core = { path = "../deck-core", features = ["native-themes"] }
+deck-core = { path = "../deck-core", features = ["native-themes", "gpui-bundle"] }
 deck-host = { path = "../deck-host" }
 serde_json = "1"
 tempfile = "3"

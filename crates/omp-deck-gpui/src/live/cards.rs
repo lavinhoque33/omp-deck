@@ -52,7 +52,7 @@ fn mixc(a: Rgba, b: Rgba, t: f32) -> Rgba {
     }
 }
 
-fn wash(c: Rgba, a: f32) -> Rgba {
+pub(super) fn wash(c: Rgba, a: f32) -> Rgba {
     Rgba { a, ..c }
 }
 
@@ -233,7 +233,7 @@ fn toggler(p: &Pass, id: &str) -> impl Fn(&Point<Pixels>, &mut Window, &mut App)
     }
 }
 
-fn more_lines(p: &Pass, ord: u32, owner: &str, hidden: usize) -> AnyElement {
+pub(super) fn more_lines(p: &Pass, ord: u32, owner: &str, hidden: Option<usize>) -> AnyElement {
     div()
         .id(("more", ord as usize))
         .px_3()
@@ -244,9 +244,9 @@ fn more_lines(p: &Pass, ord: u32, owner: &str, hidden: usize) -> AnyElement {
         .text_color(rgb(MUTED))
         .cursor_pointer()
         .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
-        .child(format!(
-            "{hidden} more line{} · expand",
-            if hidden == 1 { "" } else { "s" }
+        .child(hidden.map_or_else(
+            || "Show less".to_owned(),
+            |n| format!("{n} more line{} · expand", if n == 1 { "" } else { "s" }),
         ))
         .on_navigate(toggler(p, owner))
         .into_any_element()
@@ -866,7 +866,7 @@ impl Conversation {
         }
     }
 
-    fn tool_of<'a>(&'a self, n: &SNode) -> Option<&'a SNode> {
+    pub(super) fn tool_of<'a>(&'a self, n: &SNode) -> Option<&'a SNode> {
         let mut cur = self.snap.parent_of(&n.id);
         while let Some(p) = cur {
             if p.kind == "tool" {
@@ -879,7 +879,7 @@ impl Conversation {
 
     /// The command a shell tool ran, as the tool prop carries it (the node has no text).
     fn command_block(&self, n: &SNode, p: &Pass) -> Option<AnyElement> {
-        let command = self.tool_of(n)?.str("command")?;
+        let command = self.command_text(n)?;
         Some(
             div()
                 .w_full()
@@ -895,13 +895,20 @@ impl Conversation {
                 .text_size(px(12.5))
                 .line_height(px(19.))
                 .child(div().flex_none().text_color(tint(TEAL)).child("$"))
-                .child(self.match_text(
-                    n,
-                    0,
-                    command.trim_end().to_owned(),
-                    div().min_w_0().flex_1().whitespace_normal(),
-                    p.deck,
-                ))
+                .child(
+                    self.select_shown(
+                        n,
+                        div().min_w_0().flex_1().whitespace_normal(),
+                        Shown {
+                            text: command.to_owned(),
+                            spans: Vec::new(),
+                            links: Vec::new(),
+                            hidden: 0,
+                        },
+                        p,
+                    )
+                    .0,
+                )
                 .into_any_element(),
         )
     }
@@ -973,7 +980,7 @@ impl Conversation {
             );
         }
         if n.kind == "table"
-            && let Some(table) = crate::omp_screen::table(n)
+            && let Some(table) = self.selectable_table(n, p)
         {
             parts.push(table.into_any_element());
         } else if !n.text().is_empty() || !n.arr("spans").is_empty() || !n.arr("lines").is_empty() {
@@ -1062,20 +1069,34 @@ impl Conversation {
             line
         };
         let owner = self.tool_of(n);
-        let (line, hidden) = if n.kind == "diff" {
-            let (line, hidden) = self.diff_lines(n, p, line);
-            let hidden = if owner.and_then(edit_diff_limit).is_some() {
-                0
-            } else {
-                hidden
+        if n.kind == "diff" {
+            return self.diff_card(n, owner, p, line, scroll);
+        }
+        let (line, hidden) = self.selectable(n, line, p);
+        let copy = p.uid.map(|uid| {
+            let deck = p.deck.downgrade();
+            let id = n.id.clone();
+            let generation = n.gen_;
+            let reset = self.snap.resets;
+            let title = match n.kind.as_str() {
+                "ansi" | "rows" => "Copy output",
+                "json" => "Copy JSON",
+                _ => "Copy code",
             };
-            if line.is_none() && hidden == 0 {
-                return div().absolute().into_any_element();
-            }
-            (line.unwrap_or_else(div), hidden)
-        } else {
-            self.selectable(n, line, p)
-        };
+            copy_block(("copy-block", n.ord), title, move |cx| {
+                let deck = deck.upgrade()?;
+                let d = deck.read(cx);
+                if d.desktop.active() != Some(uid) || d.live.snap.resets != reset {
+                    return None;
+                }
+                let node = d
+                    .live
+                    .snap
+                    .get(&id)
+                    .filter(|node| node.gen_ == generation)?;
+                Some(full_text(node).into_owned())
+            })
+        });
         let body = div().px_3().py(px(7.));
         let body = if scroll {
             body.child(
@@ -1094,88 +1115,14 @@ impl Conversation {
             .bg(rgb(0x09111d))
             .border_1()
             .border_color(wash(rgb(LINE), 0.8))
+            .when_some(copy, |c, copy| {
+                c.child(row().justify_end().px_2().pt_1().child(copy))
+            })
             .child(body)
             .when_some(owner.filter(|_| hidden != 0), |c, owner| {
-                c.child(more_lines(p, n.ord, &owner.id, hidden))
+                c.child(more_lines(p, n.ord, &owner.id, Some(hidden)))
             })
             .into_any_element()
-    }
-
-    fn diff_lines(&self, n: &SNode, p: &Pass, line: Div) -> (Option<Div>, usize) {
-        let (shown, rows) = self.shown_diff(n, true);
-        let hidden = shown.hidden;
-        if rows.is_empty() {
-            return (None, hidden);
-        }
-        let digits = rows
-            .iter()
-            .filter_map(|r| r.number)
-            .max()
-            .map_or(0, |n| n.checked_ilog10().unwrap_or(0) + 1);
-        let gutter = px(if digits == 0 {
-            8.
-        } else {
-            13. + digits as f32 * 8.
-        });
-        let (line, layout) = self.select_shown(n, line.pl(gutter), shown, p);
-        let art = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, cx| {
-                // Siblings complete prepaint before the canvas paints. Use the text's laid-out
-                // wraps, not character counts or one GPUI element per line, to align the gutter.
-                let clip = window.content_mask().bounds;
-                let mut y = layout.bounds().top();
-                let height = layout.line_height();
-                let face = gpui::font("JetBrains Mono");
-                for (row, wrap) in rows.into_iter().zip(layout.line_layouts()) {
-                    let h = wrap.size(height).height;
-                    let top = y;
-                    y += h;
-                    if top >= clip.bottom() {
-                        break;
-                    }
-                    if y <= clip.top() {
-                        continue;
-                    }
-                    let accent = row.accent().map(rgb);
-                    if let Some(color) = accent {
-                        let from = point(bounds.left(), top);
-                        window.paint_quad(fill(
-                            Bounds::new(from, size(bounds.size.width, h)),
-                            wash(color, 0.12),
-                        ));
-                        window.paint_quad(fill(
-                            Bounds::new(from, size(px(2.), h)),
-                            wash(color, 0.72),
-                        ));
-                    }
-                    if let Some(number) = row.number {
-                        let number = number.to_string();
-                        let run = TextRun {
-                            len: number.len(),
-                            font: face.clone(),
-                            color: accent.unwrap_or_else(|| rgb(MUTED)).into(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let shaped =
-                            window
-                                .text_system()
-                                .shape_line(number.into(), px(12.5), &[run], None);
-                        let x = bounds.left() + gutter - px(6.) - shaped.width();
-                        let _ =
-                            shaped.paint(point(x, top), height, TextAlign::Left, None, window, cx);
-                    }
-                }
-            },
-        )
-        .absolute()
-        .inset_0();
-        (
-            Some(div().relative().min_w_0().child(art).child(line)),
-            hidden,
-        )
     }
 
     fn panel(&self, n: &SNode, p: &Pass, f: Flow) -> Option<AnyElement> {
@@ -1565,12 +1512,15 @@ impl Conversation {
                 ));
             }
             col = col.children(self.grouped_children(n, p, flow));
-            if collapsed && let Some(limit) = edit_diff_limit(n) {
-                let hidden = self
-                    .edit_diff_rows(n, u32::MAX, usize::MAX)
-                    .saturating_sub(limit);
+            if can_fold && let Some(limit) = edit_diff_limit(n) {
+                let max = if collapsed {
+                    usize::MAX
+                } else {
+                    limit.saturating_add(1)
+                };
+                let hidden = self.edit_diff_rows(n, u32::MAX, max).saturating_sub(limit);
                 if hidden != 0 {
-                    col = col.child(more_lines(p, n.ord, &n.id, hidden));
+                    col = col.child(more_lines(p, n.ord, &n.id, collapsed.then_some(hidden)));
                 }
             }
             col

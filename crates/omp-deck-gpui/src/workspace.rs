@@ -247,13 +247,19 @@ impl Deck {
                 .and_then(|i| self.panes.others.remove(&self.tabs[i].uid))
                 .unwrap_or_default();
             self.awaiting_open = None;
-            if let Some(path) = active.and_then(|i| self.tabs[i].path.as_deref()) {
-                if let Some((owner, _)) = self.nav.lookup(path) {
+            if let Some(tab) = active.map(|i| &self.tabs[i]) {
+                if let Some((path, owner)) = tab
+                    .path
+                    .as_deref()
+                    .and_then(|path| self.nav.lookup(path).map(|(owner, _)| (path, owner)))
+                {
                     if self.desktop.in_scope(&self.nav.groups[owner].path) {
                         self.nav.follow(path, cx);
                     }
                 } else {
-                    self.awaiting_open = Some(path.to_owned());
+                    // Fresh sessions are absent from the index until their first prompt.
+                    self.nav.follow_folder(&tab.cwd, cx);
+                    self.awaiting_open.clone_from(&tab.path);
                 }
             }
             self.agent_folds.clear();
@@ -468,7 +474,12 @@ impl Deck {
         width: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut body = panel().flex_1().bg(rgb(0x0e1724));
+        let mut body = panel()
+            .flex_1()
+            .bg(rgb(0x0e1724))
+            .when(!self.desktop.preferences().separated_panels, |p| {
+                p.rounded_none()
+            });
         let Some(i) = self.active else {
             return self.welcome(cx);
         };
@@ -586,10 +597,9 @@ impl Deck {
         }
         body = body.child(self.omp_dock(cx).w_full().max_w(CHAT_WIDTH).self_center());
         let actions = self.session_actions(false, self.was_modal, cx);
-        let editor = self
-            .drafts
-            .entry(uid)
-            .or_insert_with(|| Self::new_editor(uid, cx));
+        let editor = self.drafts.entry(uid).or_insert_with(|| {
+            Self::new_editor(uid, self.desktop.prompt_history_path(), window, cx)
+        });
         let connected = self.desktop.connected();
         let bar = self.desktop.bar();
         let actions = editor.update(cx, |c, cx| {
@@ -608,8 +618,13 @@ impl Deck {
         self.chat_input(uid, width, actions, body, cx)
     }
 
-    fn new_editor(uid: u64, cx: &mut Context<Self>) -> Entity<Composer> {
-        let field = cx.new(Composer::new);
+    fn new_editor(
+        uid: u64,
+        history: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Composer> {
+        let field = cx.new(|cx| Composer::session(history, window, cx));
         cx.subscribe(&field, move |d, field, intent: &Intent, cx| match intent {
             Intent::Models => d.command(NativeAction::Models, cx),
             Intent::NativeKey { key, mods } => d.local_composer_key(uid, key, *mods, cx),
@@ -685,10 +700,9 @@ impl Deck {
         } else {
             let text =
                 deck_term::input::encode_dropped_paths(paths.paths().iter().map(|p| p.as_path()));
-            let editor = self
-                .drafts
-                .entry(uid)
-                .or_insert_with(|| Self::new_editor(uid, cx));
+            let editor = self.drafts.entry(uid).or_insert_with(|| {
+                Self::new_editor(uid, self.desktop.prompt_history_path(), window, cx)
+            });
             editor.update(cx, |e, cx| e.insert_paths(&text, window, cx));
         }
         self.request_focus = true;

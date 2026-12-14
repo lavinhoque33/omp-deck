@@ -141,7 +141,7 @@ impl ReviewPanel {
 }
 
 impl Deck {
-    fn close_changes(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_changes(&mut self, cx: &mut Context<Self>) {
         self.review.end_drag();
         self.review.diff.clear_selection();
         self.review.focus = None;
@@ -499,6 +499,9 @@ impl Deck {
             header = header.child(label(root.display().to_string()).w_full().truncate().pl_1());
         }
         let mut shell = panel()
+            .when(!self.desktop.preferences().separated_panels, |p| {
+                p.rounded_none()
+            })
             .track_focus(&focus)
             .size_full()
             .gap_2()

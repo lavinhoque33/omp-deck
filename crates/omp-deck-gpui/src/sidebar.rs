@@ -224,6 +224,7 @@ pub(super) struct Navigation {
     rail_indices: Vec<usize>,
     dock_drag: Option<(Pixels, Pixels)>,
     sidebar_drag: Option<SidebarDrag>,
+    hovered_project: Option<PathBuf>,
     hovered_session: Option<PathBuf>,
     search_scroll: UniformListScrollHandle,
     search_folded: HashSet<PathBuf>,
@@ -263,6 +264,7 @@ impl Navigation {
             rail_indices: Vec::new(),
             dock_drag: None,
             sidebar_drag: None,
+            hovered_project: None,
             hovered_session: None,
             search_scroll: UniformListScrollHandle::new(),
             search_folded: HashSet::new(),
@@ -322,6 +324,22 @@ impl Navigation {
     }
     pub fn dismiss(&mut self) {
         self.mode = Mode::Compact;
+        self.hovered_project = None;
+    }
+
+    pub(super) fn sidebar_menu_closed(&mut self, window: &Window) {
+        // The popup occludes the rail, so there may be no second leave event.
+        if self.mode == Mode::Hover
+            && !self
+                .rail
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .contains(&window.mouse_position())
+        {
+            self.dismiss();
+        }
     }
     fn browse(&mut self, p: usize, cx: &mut Context<Deck>) {
         self.dismiss();
@@ -335,6 +353,16 @@ impl Navigation {
     fn reveal_project(&self) {
         if let Ok(index) = self.rail_indices.binary_search(&self.scope) {
             self.rail.scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+    }
+    pub(super) fn follow_folder(&mut self, cwd: &Path, cx: &mut Context<Deck>) {
+        if let Some(&i) = self
+            .rail_indices
+            .iter()
+            .find(|&&i| self.groups[i].path == cwd)
+            && i != self.scope
+        {
+            self.browse(i, cx);
         }
     }
     pub fn follow(&mut self, path: &Path, cx: &mut Context<Deck>) {
@@ -771,7 +799,7 @@ impl Deck {
                     .bottom_0()
                     .right(-gutter)
                     .w(gutter + px(4.))
-                    .pl(px(4.))
+                    .pl(gutter.min(px(4.)))
                     .justify_center()
                     .cursor(CursorStyle::ResizeLeftRight)
                     .child(
@@ -830,7 +858,7 @@ impl Deck {
             }))
     }
 
-    fn project_shortcuts(&self, p: usize, cx: &Context<Self>) -> Div {
+    fn project_shortcuts(&self, p: usize, backups: bool, cx: &Context<Self>) -> Div {
         let path = &self.nav.groups[p].path;
         row().gap(px(2.)).children(
             [
@@ -839,9 +867,12 @@ impl Deck {
                 ("New session in worktree…", A::NewWorktree(path.clone())),
             ]
             .into_iter()
-            .chain(backup_actions(path))
+            .chain(backups.then(|| backup_actions(path)).into_iter().flatten())
             .enumerate()
-            .map(|(i, action)| self.sidebar_shortcut(("project-shortcut", i), action, None, cx)),
+            .map(|(i, action)| {
+                self.sidebar_shortcut(("project-shortcut", i), action, None, cx)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            }),
         )
     }
 
@@ -920,7 +951,12 @@ impl Deck {
 
     fn sidebar_panel(&mut self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
         let dock = self.running_dock(height, cx);
-        let mut shell = panel().w(width).flex_shrink_0();
+        let mut shell = panel()
+            .when(!self.desktop.preferences().separated_panels, |p| {
+                p.rounded_none()
+            })
+            .w(width)
+            .flex_shrink_0();
         let folder = self.desktop.folder();
         let n = &mut self.nav;
         if n.folder.as_deref() != folder {
@@ -1048,7 +1084,7 @@ impl Deck {
                                 .bottom_0()
                                 .invisible()
                                 .group_hover("scope-actions", |s| s.visible())
-                                .child(self.project_shortcuts(p, cx)),
+                                .child(self.project_shortcuts(p, true, cx)),
                         ),
                 )
                 .on_mouse_down(

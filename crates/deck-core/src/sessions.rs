@@ -28,6 +28,54 @@ pub struct SessionsRoot {
     pub path: PathBuf,
 }
 
+/// The same profile-wide prompt history omp uses for its composer. Read on a worker thread.
+pub fn recent_prompts(db: &Path, limit: u32) -> rusqlite::Result<Vec<String>> {
+    use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_millis(150))?;
+    let mut query = db.prepare(
+        "SELECT prompt FROM history \
+         WHERE typeof(prompt) = 'text' AND length(trim(prompt)) > 0 \
+         ORDER BY created_at DESC, id DESC LIMIT ?1",
+    )?;
+    let rows = query.query_map([limit], |row| row.get(0))?;
+    rows.collect()
+}
+
+#[cfg(test)]
+mod prompt_history_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn recall_reads_current_profile_history_in_submission_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("history.db");
+        assert!(recent_prompts(&path, 3).is_err());
+        assert!(!path.exists());
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+             CREATE TABLE history (id INTEGER PRIMARY KEY, prompt TEXT, created_at INTEGER);
+             INSERT INTO history VALUES
+                 (1, 'used again', 10),
+                 (2, 'first line' || char(10) || 'éclair', 20),
+                 (3, 'most recent', 20),
+                 (4, x'cafe', 30);",
+            )
+            .unwrap();
+        assert_eq!(
+            recent_prompts(&path, 2).unwrap(),
+            ["most recent", "first line\néclair"],
+        );
+        writer
+            .execute("UPDATE history SET created_at=40 WHERE id=1", [])
+            .unwrap();
+        assert_eq!(recent_prompts(&path, 1).unwrap(), ["used again"]);
+    }
+}
+
 impl SessionsRoot {
     /// `$PI_CODING_AGENT_DIR/sessions` if set and non-empty, else `$HOME/$PI_CONFIG_DIR/agent/sessions`
     /// (`PI_CONFIG_DIR` default `.omp`).

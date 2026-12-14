@@ -103,13 +103,7 @@ impl Deck {
             .filter(|v| v.is_for(&n.id, raw))
             .map_or((anchor.min(cursor), anchor.max(cursor)), ComposerSel::range);
         if start < end && focused && !masked {
-            spans.push((
-                byte(&text, start)..byte(&text, end),
-                HighlightStyle {
-                    background_color: Some(rgba(0x539cff80).into()),
-                    ..Default::default()
-                },
-            ));
+            spans.push((byte(&text, start)..byte(&text, end), selection_style()));
         }
         let placeholder = text.is_empty();
         if placeholder {

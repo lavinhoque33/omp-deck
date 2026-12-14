@@ -479,6 +479,11 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             ext=.exe
             cp conpty/{conpty.dll,OpenConsole.exe,THIRD-PARTY-ConPTY.txt} "dist/$name/"
+            cp packaging/install.ps1 "dist/$name/"
+          else
+            cp packaging/{install.sh,omp-deck.desktop} "dist/$name/"
+            mkdir -p "dist/$name/icons"
+            cp packaging/icons/omp-deck*.{png,svg} "dist/$name/icons/"
           fi
           for bin in omp-deck-gpui omp-deck-host omp-deck-gateway; do
             cp "crates/omp-deck-gpui/target/release/$bin$ext" "dist/$name/"
@@ -493,6 +498,28 @@ jobs:
             tar -czf "$archive" "$name"
           fi
           sha256sum "$archive" > "$archive.sha256"
+      - name: Verify GPUI Linux install and removal
+        if: runner.os == 'Linux'
+        run: |
+          prefix="$RUNNER_TEMP/preview"
+          dist/omp-deck-gpui-*-linux/install.sh --prefix "$prefix" --no-omp
+          test "$(readlink "$prefix/bin/omp-deck")" = omp-deck-gpui
+          "$prefix/bin/omp-deck" --help | grep -F -- --egui
+          packaging/install.sh --prefix "$prefix" --uninstall
+          test ! -e "$prefix/bin/omp-deck-gpui"
+          test ! -L "$prefix/bin/omp-deck"
+      - name: Verify GPUI Windows install and removal
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = (Get-Item 'dist/omp-deck-gpui-*-windows.zip').FullName
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\OmpDeck'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'OmpDeck.lnk'
+          ./packaging/install.ps1 -Gpui -ZipPath $zip -NoOmp
+          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
+          if ($target -ne (Join-Path $dir 'omp-deck-gpui.exe')) { throw "Unexpected shortcut target: $target" }
+          ./packaging/install.ps1 -Uninstall
+          if ((Test-Path $target) -or (Test-Path $shortcut)) { throw 'Preview uninstall left a launcher' }
       - uses: actions/upload-artifact@v4
         with:
           name: dist-gpui-${{ matrix.platform }}
@@ -545,9 +572,9 @@ jobs:
             dist/OmpDeck-*.apk.sha256
             dist/SHA256SUMS
           body: |
-            **Try the GPUI desktop preview:** download the `omp-deck-gpui` archive for Linux or Windows x64, extract it into its own folder and run `omp-deck-gpui`. Keep the included gateway and host beside it. It shares your sessions and settings with the stable desktop.
+            **Try the GPUI desktop preview:** use `--gpui` with the Linux installer or `-Gpui` with the Windows x64 installer. Or extract the `omp-deck-gpui` archive and run it beside its gateway and host. Use `--egui` for recovery. Both desktops share your sessions and settings.
 
-            The regular OmpDeck installers and automatic updates still use egui.
+            The installers default to egui. Automatic updates keep the installed desktop.
           generate_release_notes: true
 
       - name: Publish complete release

@@ -12,7 +12,9 @@ impl Deck {
 
     fn rail_hover(&mut self, inside: &bool, _: &mut Window, cx: &mut Context<Self>) {
         let n = &mut self.nav;
-        if n.mode == Mode::Picker {
+        if n.mode == Mode::Picker
+            || matches!(self.menu, Some(crate::context_menu::Menu::Sidebar(_)))
+        {
             return;
         }
         if !inside {
@@ -112,7 +114,7 @@ impl Deck {
                 .child(icon("\u{e077}").text_size(px(12.)).text_color(rgb(GOLD)))
                 .child(p.attention.to_string());
         }
-        let mut text = column().flex_1().min_w_0().gap_1().child(
+        let mut text = column().flex_1().min_w_0().gap_0().child(
             div()
                 .truncate()
                 .text_color(rgb(if n.scope == i { tint } else { INK }))
@@ -126,15 +128,34 @@ impl Deck {
                     .text_size(px(11.)),
             );
         }
+        let hovered = n.hovered_project.as_ref() == Some(&p.path);
+        // Reserve the same second line in both states so moving onto a shortcut
+        // never moves the row or triggers the enclosing press-to-browse target.
+        let detail = if hovered {
+            self.project_shortcuts(i, false, cx)
+        } else {
+            summary.overflow_hidden().whitespace_nowrap()
+        };
         target = target
-            .child(text.child(summary.overflow_hidden().whitespace_nowrap()))
+            .child(text.child(detail.h(rems(1.45)).min_h(px(23.))))
+            .when(hovered, |b| b.border_color(rgb(BLUE)).bg(rgb(SELECT)))
             .when(n.mode == Mode::Picker, |b| {
                 b.tab_index(0).focus_visible(lift)
             });
         let path = p.path.clone();
+        let tracked = n.groups.clone();
         div().child(
             row()
                 .id(("rail-project", i))
+                .on_hover(cx.listener(move |d, inside: &bool, _, cx| {
+                    let path = &tracked[i].path;
+                    if *inside {
+                        d.nav.hovered_project = Some(path.clone());
+                    } else if d.nav.hovered_project.as_ref() == Some(path) {
+                        d.nav.hovered_project = None;
+                    }
+                    cx.notify();
+                }))
                 .gap_0()
                 .flex_shrink_0()
                 .rounded_lg()
@@ -175,6 +196,9 @@ impl Deck {
             .on_hover(cx.listener(Self::rail_hover))
             .when(picker, |r| {
                 r.on_mouse_down_out(cx.listener(|d, _, _, cx| {
+                    if d.menu.is_some() {
+                        return;
+                    }
                     d.nav.dismiss();
                     cx.notify();
                 }))
@@ -272,7 +296,8 @@ impl Deck {
                                 let index = d.nav.rail_indices[i];
                                 column()
                                     .w_full()
-                                    .h(px(58.))
+                                    .h(rems(3.6))
+                                    .min_h(px(58.))
                                     .justify_center()
                                     .px(px(5.))
                                     .child(d.project_row(index, expanded, cx))

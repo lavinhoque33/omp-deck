@@ -18,6 +18,9 @@
   Install from this local release zip instead of downloading. It is verified against <zip>.sha256 next to it
   when that file exists (otherwise a warning says it is unverified). -Version is ignored.
 
+.PARAMETER Gpui
+  Install the x64 GPUI preview in place of the regular desktop. Run without this switch to switch back.
+
 .PARAMETER NoOmp
   Do not install omp when it is missing.
 
@@ -30,7 +33,8 @@ param(
     [string]$Version = '',
     [switch]$NoOmp,
     [switch]$Uninstall,
-    [string]$ZipPath = ''
+    [string]$ZipPath = '',
+    [switch]$Gpui
 )
 
 $ErrorActionPreference = 'Stop'
@@ -187,10 +191,11 @@ if ($localZip) {
     if ($Version) { Say "Note: -Version is ignored because -ZipPath was given." }
     if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) { throw "ZipPath not found: $ZipPath" }
     $ZipPath = (Resolve-Path -LiteralPath $ZipPath).ProviderPath
-    if ((Split-Path -Leaf $ZipPath) -match '^omp-deck-(.+?)-(x86_64|aarch64)-windows\.zip$') {
-        $Version = $Matches[1]
-        if ($Matches[2] -ne $assetArch) {
-            throw "$ZipPath is a $($Matches[2]) build but this machine needs $assetArch."
+    if ((Split-Path -Leaf $ZipPath) -match '^omp-deck-(gpui-)?(.+?)-(x86_64|aarch64)-windows\.zip$') {
+        if ($Matches[1]) { $Gpui = $true }
+        $Version = $Matches[2]
+        if ($Matches[3] -ne $assetArch) {
+            throw "$ZipPath is a $($Matches[3]) build but this machine needs $assetArch."
         }
     }
     else {
@@ -212,7 +217,10 @@ else {
     if (-not $Version) { throw "Could not determine the latest release (https://github.com/$Repo/releases)" }
 }
 
-$name = "omp-deck-$Version-$assetArch-windows"
+if ($Gpui -and $assetArch -ne 'x86_64') { throw 'The GPUI preview requires Windows x64.' }
+$gui = if ($Gpui) { 'omp-deck-gpui' } else { 'omp-deck' }
+$otherGui = if ($Gpui) { 'omp-deck.exe' } else { 'omp-deck-gpui.exe' }
+$name = "$gui-$Version-$assetArch-windows"
 $base = "https://github.com/$Repo/releases/download/v$Version"
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("omp-deck-install-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -255,14 +263,17 @@ try {
     $extract = Join-Path $tmp 'x'
     Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
     $payload = $extract
-    if (-not (Test-Path -LiteralPath (Join-Path $payload 'omp-deck.exe'))) {
-        $sub = Get-ChildItem -LiteralPath $extract -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'omp-deck.exe') } | Select-Object -First 1
-        if (-not $sub) { throw 'Unexpected archive layout: omp-deck.exe not found' }
+    if (-not (Test-Path -LiteralPath (Join-Path $payload "$gui.exe"))) {
+        $sub = Get-ChildItem -LiteralPath $extract -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "$gui.exe") } | Select-Object -First 1
+        if (-not $sub) { throw "Unexpected archive layout: $gui.exe not found" }
         $payload = $sub.FullName
     }
 
-    foreach ($required in 'omp-deck.exe', 'omp-deck-host.exe', 'omp-deck-gateway.exe') {
+    foreach ($required in "$gui.exe", 'omp-deck-host.exe', 'omp-deck-gateway.exe', 'conpty.dll', 'OpenConsole.exe') {
         if (-not (Test-Path -LiteralPath (Join-Path $payload $required))) { throw "Unexpected archive layout: $required not found" }
+    }
+    if ($Gpui -and -not (Test-Path -LiteralPath (Join-Path $payload 'install.ps1') -PathType Leaf)) {
+        throw 'This preview predates installer and update support. Extract it as a portable build instead.'
     }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     # Ask the running gateway to stop taking work and drain accepted jobs before any file is replaced.
@@ -278,6 +289,8 @@ try {
         Copy-Item -LiteralPath $item.FullName -Destination $dest -Force
         Say "  $($item.Name)"
     }
+    # Notification activation must not find the previous desktop before the new one.
+    Move-Aside (Join-Path $InstallDir $otherGui) $stamp
     Remove-Leftovers $InstallDir
     # The complete bundle is in place: clear the barrier (even when mobile access is Off) and repair an enabled
     # background registration for this install location.
@@ -285,7 +298,7 @@ try {
     try { Invoke-Gateway $gatewayExe @('resume') } catch { $resumeError = $_.Exception.Message }
 
     # --- Start Menu shortcut --------------------------------------------------------------------------------
-    $exe = Join-Path $InstallDir 'omp-deck.exe'
+    $exe = Join-Path $InstallDir "$gui.exe"
     try {
         $ws = New-Object -ComObject WScript.Shell
         $lnk = $ws.CreateShortcut($Shortcut)

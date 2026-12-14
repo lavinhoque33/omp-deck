@@ -267,6 +267,16 @@ impl App {
         self.pump_spawns();
     }
 
+    /// The marker stays queued through the last asynchronous restore reply.
+    pub(super) fn restoring_tabs(&self) -> bool {
+        self.pending_restore.is_some()
+            || self
+                .spawn
+                .queue
+                .iter()
+                .any(|job| matches!(job, Job::RestoreDone))
+    }
+
     /// A launch for this session file or backend name is queued, in flight, or reserved.
     pub(super) fn spawn_queued_for(
         &self,

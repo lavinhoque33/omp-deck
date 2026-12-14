@@ -25,7 +25,7 @@ pub(super) fn spans(spans: &[UiSpan]) -> StyledText {
                 code.push(range.clone());
                 HighlightStyle {
                     color: Some(rgb(TEAL).into()),
-                    background_color: Some(rgb(SELECT).into()),
+                    background_color: Some(code_wash().into()),
                     ..Default::default()
                 }
             }

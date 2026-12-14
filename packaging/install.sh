@@ -8,11 +8,13 @@
 # Options: --version <x.y.z>  install a specific release instead of the latest
 #          --prefix <dir>     install under <dir> instead of ~/.local
 #          --no-omp           do not install omp when it is missing
+#          --gpui             install the GPUI preview instead of the stable desktop
 #          --uninstall        remove the installed files
 set -eu
 
 REPO="lavinhoque33/omp-deck"
 APP="omp-deck"
+gui=$APP
 SIZES="16 24 32 48 64 128 256 512"
 OMP_INSTALL_URL="https://omp.sh/install"
 
@@ -28,10 +30,11 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --uninstall) uninstall=1 ;;
+        --gpui) gui="$APP-gpui" ;;
         --no-omp) with_omp=0 ;;
         --version) [ $# -ge 2 ] || die "--version needs a value"; version=${2#v}; shift ;;
         --prefix) [ $# -ge 2 ] || die "--prefix needs a value"; prefix=$2; shift ;;
-        -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
     shift
@@ -55,11 +58,18 @@ refresh_caches() {
     fi
 }
 
+# Only remove a preview binary when this installer owns its launcher link.
+preview_installed=0
+if [ -L "$bin_dir/$APP" ] && [ "$(readlink "$bin_dir/$APP")" = "$APP-gpui" ]; then
+    preview_installed=1
+fi
+
 if [ "$uninstall" -eq 1 ]; then
     if [ -x "$bin_dir/$APP-gateway" ]; then
         "$bin_dir/$APP-gateway" uninstall || die "gateway could not drain; no installed files were removed. Finish or stop the listed jobs and retry."
     fi
     rm -f "$bin_dir/$APP" "$bin_dir/$APP-host" "$bin_dir/$APP-gateway" "$apps_dir/$APP.desktop" "$icon_root/scalable/apps/$APP.svg"
+    if [ "$preview_installed" -eq 1 ]; then rm -f "$bin_dir/$APP-gpui"; fi
     for s in $SIZES; do
         rm -f "$icon_root/${s}x${s}/apps/$APP.png"
     done
@@ -113,7 +123,10 @@ case "$0" in
     # `sh install.sh` leaves $0 without a slash; the tarball payload is in the cwd then.
     *) if [ -f ./install.sh ]; then script_dir=$(pwd); fi ;;
 esac
-if [ -n "$script_dir" ] && [ -x "$script_dir/$APP" ] && [ -f "$script_dir/$APP.desktop" ] && [ -z "$version" ]; then
+if [ -n "$script_dir" ] && [ -x "$script_dir/$APP-gpui" ] && [ ! -e "$script_dir/$APP" ] && [ -z "$version" ]; then
+    gui="$APP-gpui"
+fi
+if [ -n "$script_dir" ] && [ -x "$script_dir/$gui" ] && [ -f "$script_dir/$APP.desktop" ] && [ -z "$version" ]; then
     src=$script_dir
 else
     command -v tar >/dev/null 2>&1 || die "tar is required"
@@ -132,42 +145,55 @@ else
             | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n1) || true
         [ -n "$version" ] || die "could not determine the latest release (see https://github.com/$REPO/releases)"
     fi
-    name="$APP-$version-x86_64-linux"
+    name="$gui-$version-x86_64-linux"
     url="https://github.com/$REPO/releases/download/v$version/$name.tar.gz"
     tmp=$(mktemp -d)
     say "Downloading $url"
     fetch_to "$url" "$tmp/$name.tar.gz" || die "download failed"
     if fetch_to "$url.sha256" "$tmp/$name.tar.gz.sha256" 2>/dev/null && command -v sha256sum >/dev/null 2>&1; then
         (cd "$tmp" && sha256sum -c "$name.tar.gz.sha256" >/dev/null) || die "checksum mismatch"
+    elif [ "$gui" != "$APP" ]; then
+        die "cannot verify the GPUI archive; its .sha256 and sha256sum are required"
     else
         warn "checksum not verified"
     fi
     tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
     src="$tmp/$name"
-    [ -x "$src/$APP" ] || die "unexpected archive layout"
+    [ -x "$src/$gui" ] || die "unexpected archive layout"
 fi
 
 # Stage the complete bundle before asking the old owner to drain. Atomic renames also work
 # while an older GUI/host executable is mapped; truncating a running executable does not.
-for executable in "$APP" "$APP-host" "$APP-gateway"; do
+for executable in "$gui" "$APP-host" "$APP-gateway"; do
     [ -x "$src/$executable" ] || die "$executable is missing from the release. For a pre-gateway release, use that release's bundled installer."
 done
+[ -f "$src/$APP.desktop" ] || die "release lacks the desktop entry; extract it as a portable build instead"
+if [ "$gui" != "$APP" ] && [ "$preview_installed" -eq 0 ] && [ -e "$bin_dir/$gui" ]; then
+    die "$bin_dir/$gui already exists outside this installation; move it or choose another --prefix"
+fi
 mkdir -p "$bin_dir" "$apps_dir"
 binary_stage=$(mktemp -d "$bin_dir/.omp-deck-install.XXXXXX")
-for executable in "$APP" "$APP-host" "$APP-gateway"; do
+for executable in "$gui" "$APP-host" "$APP-gateway"; do
     install -m 0755 "$src/$executable" "$binary_stage/$executable"
 done
 if [ -x "$bin_dir/$APP-gateway" ]; then
     "$bin_dir/$APP-gateway" drain --purpose update || die "gateway could not drain; no binaries were replaced. Finish or stop the listed jobs and retry."
     gateway_drained=1
 fi
-for executable in "$APP-host" "$APP-gateway" "$APP"; do
+for executable in "$APP-host" "$APP-gateway" "$gui"; do
     mv -f "$binary_stage/$executable" "$bin_dir/$executable"
 done
+if [ "$gui" != "$APP" ]; then
+    ln -s "$gui" "$binary_stage/$APP"
+    mv -f "$binary_stage/$APP" "$bin_dir/$APP"
+elif [ "$preview_installed" -eq 1 ]; then
+    rm -f "$bin_dir/$APP-gpui"
+fi
 bundle_committed=1
 
 # The desktop entry needs an absolute Exec so launchers work even when ~/.local/bin is not on PATH.
 sed -e "s|^Exec=.*|Exec=$bin_dir/$APP %f|" -e "s|^TryExec=.*|TryExec=$bin_dir/$APP|" \
+    -e "s|^StartupWMClass=.*|StartupWMClass=$gui|" \
     "$src/$APP.desktop" > "$apps_dir/$APP.desktop"
 chmod 0644 "$apps_dir/$APP.desktop"
 

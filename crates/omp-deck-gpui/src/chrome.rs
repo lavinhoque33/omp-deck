@@ -216,6 +216,71 @@ pub(super) fn section_header(id: impl Into<ElementId>) -> Stateful<Div> {
         ])
 }
 
+pub(crate) fn code_wash() -> Rgba {
+    rgb(SELECT).alpha(0.32)
+}
+
+/// Text selection is distinct from the theme's raised surfaces and syntax washes.
+/// Keep the normal text foreground legible in custom-painted editors too.
+pub(crate) fn selection_fill() -> Rgba {
+    if COLORS.get().bg.r > 128 {
+        gpui::rgb(0x97caff)
+    } else {
+        gpui::rgb(0x285fa4)
+    }
+}
+
+pub(crate) fn selection_style() -> HighlightStyle {
+    HighlightStyle {
+        background_color: Some(selection_fill().into()),
+        color: Some(rgb(INK).into()),
+        ..Default::default()
+    }
+}
+
+/// GPUI combines overlapping styles in hash-set order. Split at the selection
+/// boundaries first, then give selection the final say over syntax and search.
+pub(crate) fn selected_spans(
+    spans: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    range: std::ops::Range<usize>,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let selection = selection_style();
+    combine_highlights(spans, [(range.clone(), HighlightStyle::default())])
+        .map(|(part, mut style)| {
+            if range.contains(&part.start) {
+                style.background_color = selection.background_color;
+                style.color = selection.color;
+                style.fade_out = None;
+            }
+            (part, style)
+        })
+        .collect()
+}
+
+pub(crate) fn copy_block(
+    id: impl Into<ElementId>,
+    title: &'static str,
+    contents: impl Fn(&App) -> Option<String> + 'static,
+) -> Stateful<Div> {
+    button(id)
+        .flex_none()
+        .px_2()
+        .py(px(2.))
+        .gap_1()
+        .border_color(rgb(LINE))
+        .bg(rgb(PANEL))
+        .child(icon(desktop::chat_glyph("copy")).text_size(rems(0.86)))
+        .child(label("Copy"))
+        .tooltip(crate::inventory::tip(title))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            if let Some(text) = contents(cx).filter(|text| !text.is_empty()) {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        })
+}
+
 pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
     row()
         .id(id)
@@ -446,6 +511,9 @@ impl Deck {
             body = body.child(label("Select a session to inspect it."));
         }
         panel()
+            .when(!self.desktop.preferences().separated_panels, |p| {
+                p.rounded_none()
+            })
             .w(INSPECTOR_WIDTH)
             .flex_shrink_0()
             .child(
@@ -566,6 +634,7 @@ impl Render for Deck {
         if let Some(center) = &self.updates
             && self.desktop.confirmation().is_none()
             && !self.desktop.login_open()
+            && !center.focus.contains_focused(window, cx)
         {
             center.focus.focus(window, cx);
         }
@@ -632,25 +701,32 @@ impl Render for Deck {
                 self.nav.reveal = false;
             }
         }
+        let gutter = if self.desktop.preferences().separated_panels {
+            rem * 0.5
+        } else {
+            px(0.)
+        };
         let mut tab_width = window.viewport_size().width - rem;
         if docked && !drawer {
-            tab_width -= review_width + rem * 0.5;
+            tab_width -= review_width + gutter;
         }
         if left {
-            tab_width -= sidebar_width + rem * 0.5;
+            tab_width -= sidebar_width + gutter;
         }
         if right {
-            tab_width -= inspector_width + rem * 0.5;
+            tab_width -= inspector_width + gutter;
         }
-        let center = column().flex_1().gap_2().child(self.tab_strip(cx)).child(
-            if self.desktop.detail_open() {
+        let center = column()
+            .flex_1()
+            .gap(gutter)
+            .child(self.tab_strip(cx))
+            .child(if self.desktop.detail_open() {
                 self.agent_detail(window, cx)
             } else if self.desktop.dashboard().is_some() {
                 self.fleet_panel(window, cx).into_any_element()
             } else {
                 self.pane_area(window, tab_width, cx).into_any_element()
-            },
-        );
+            });
         if let Some(p) = &self.picker
             && self.commands.is_none()
             && self.desktop.confirmation().is_none()
@@ -744,12 +820,12 @@ impl Render for Deck {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .gap_2()
+                    .gap(gutter)
                     .when(left, |r| {
                         r.child(self.project_sidebar(
                             sidebar_width,
                             window.viewport_size().height,
-                            rem * 0.5,
+                            gutter,
                             cx,
                         ))
                     })
@@ -823,7 +899,8 @@ impl Render for Deck {
                 d.child(self.configuration_panel(window, cx))
             })
             .when_some(self.menu.as_ref(), |d, m| {
-                d.child(self.context_menu(m, window, cx))
+                // A zero-height in-flow wrapper still adds the column gap.
+                d.child(self.context_menu(m, window, cx).absolute())
             })
             .when(self.desktop.action_prompt().is_some(), |d| {
                 d.child(self.action_panel(window, cx))

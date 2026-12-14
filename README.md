@@ -523,7 +523,7 @@ irm https://raw.githubusercontent.com/lavinhoque33/omp-deck/main/packaging/insta
 <details><summary>Installer options, packages, checksums and building from source</summary>
 
 **Linux installer options** (pass after `sh -s --`): `--version <x.y.z>`, `--prefix <dir>`,
-`--no-omp` (skip installing omp), `--uninstall` (removes OmpDeck only; omp stays).
+`--gpui` (install the GPUI preview), `--no-omp` (skip installing omp), `--uninstall` (removes OmpDeck only; omp stays).
 
 **Release tarball**: download `omp-deck-<version>-x86_64-linux.tar.gz` from the
 [Releases page](https://github.com/lavinhoque33/omp-deck/releases), extract it, and run `./install.sh`
@@ -536,7 +536,7 @@ irm https://raw.githubusercontent.com/lavinhoque33/omp-deck/main/packaging/insta
 **Fedora / openSUSE**: `sudo dnf install ./omp-deck-<version>-1.x86_64.rpm`
 
 **Windows options**: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/lavinhoque33/omp-deck/main/packaging/install.ps1))) -Version x.y.z -NoOmp`
-(or `-Uninstall`). Alternatively download `omp-deck-<version>-x86_64-windows.zip`, extract it anywhere and run
+Add `-Gpui` for the x64 preview, or use `-Uninstall` to remove OmpDeck. Alternatively download `omp-deck-<version>-x86_64-windows.zip`, extract it anywhere and run
 `omp-deck.exe`; keep `omp-deck-host.exe`, `conpty.dll` and `OpenConsole.exe` next to it.
 
 Release assets come with `.sha256` files and a combined `SHA256SUMS`. Linux binaries are built on
@@ -910,10 +910,17 @@ Google Drive sign-in and other desktop-only steps are handed to the desktop ("Si
 The Rust workspace includes the native desktop, persistent session host, shared service, gateway and relay.
 The phone UI lives in `pwa/`; `android/` bundles it in the native Android shell.
 
-For the separate **GPUI desktop preview**, download the `omp-deck-gpui` archive for Linux or
-Windows x64 from [Releases](https://github.com/lavinhoque33/omp-deck/releases/latest).
-Extract it into its own folder, keep the gateway and host beside the desktop, and run
-`omp-deck-gpui` (`omp-deck-gpui.exe` on Windows). The regular installers still use egui.
+To install the **GPUI desktop preview** in place of the regular desktop, use `--gpui` with
+the Linux installer or `-Gpui` with the Windows x64 installer. Run the regular installer again
+without that option to switch back. The 0.37.1 preview is portable only; use a newer archive
+for installer and in-app update support. Updates keep the installed desktop. If a running gateway
+belongs to a different desktop build, switch builds with the installer instead of updating through it.
+
+For a portable copy, extract the `omp-deck-gpui` archive from
+[Releases](https://github.com/lavinhoque33/omp-deck/releases/latest) into its own folder and run
+`omp-deck-gpui` (`omp-deck-gpui.exe` on Windows) beside its gateway and host.
+If GPUI cannot create a window it tries the classic renderer once. For a blank or unusable
+window, close it and launch the same executable with `--egui`. This does not change the installed build.
 
 To build the preview from source, build all three binaries together, then run the desktop:
 ```sh
@@ -924,8 +931,12 @@ This is a live gateway client, not a read-only viewer. Opening a session can sta
 GPUI draws the chat, terminal, split panes, settings and management screens directly. The preview
 shares its gateway, sessions and settings with the stable desktop. Use **Tools** or Ctrl+Shift+K
 for commands and the gear for preferences and full settings. Tabs follow their projects; selecting
-a project lets you browse without switching tabs. Hover over the project rail for names, session totals,
-bookmarks and running counts. Star projects to keep them first in the preview. Click the project header
+a project lets you browse without switching tabs. The active tab names its project. An amber bell
+marks a finished turn and a coral alert means the session needs your input. Use **+** on the rail
+to start in another folder without changing the filter. Hover over the project rail for names, session totals,
+bookmarks and running counts. Hover a project for **New session**, the other session view, or
+**New session in worktree**. The **…** menu keeps the project list expanded while you choose.
+Star projects to keep them first in the preview. Click the project header
 to search or hide the rail. Filter sessions by title, folder, branch or ID across the current scope.
 Opening a tab outside that scope leaves the folder filter in place. Running shows detached sessions
 and their parking status. Closing a tab detaches it.
@@ -947,7 +958,12 @@ expand it for longer drafts. **Details** toggles the session inspector; on small
 closed to leave more room for chat. Running agents expand in Details and collapse when they finish.
 Hover the lightning bolt to the right of the composer for a vertical shortcut bar, or open **Details**
 for the same actions with labels. Right-click the conversation or composer for selection and editing
-commands. The Agents heading in Details folds the list. **Agents** on the session bar opens
+commands. Up on the first line recalls recent prompts from the current omp profile. Down on the last
+line moves forward to your draft. Drag past the conversation edge to select across screens.
+Use **Copy** on a code or output block to copy the whole block without the surrounding conversation. Use
+**Split** or **Unified** on an edit preview to compare changes side by side or in one column.
+
+The Agents heading in Details folds the list. **Agents** on the session bar opens
 the dashboard with the current session expanded first. Choose **Orchestration** to follow child
 sessions, dependencies and worktree risks. The agent reader opens in the tab area. Move between
 agents or follow a parent or child without losing your choice of Transcript, Output or Task.

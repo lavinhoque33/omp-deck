@@ -8,6 +8,7 @@ mod palette;
 
 use super::{
     Deck, NativeAction,
+    controls::command_overlay,
     search::{Changed, Search},
 };
 use desktop::PaletteRun;
@@ -113,20 +114,18 @@ impl Deck {
             return;
         };
         let k = &event.keystroke;
-        let m = k.modifiers;
-        if !event.prefer_character_input && m.control && m.shift && !m.alt && !m.platform {
-            let action = match k.key.as_str() {
-                "k" => Some(NativeAction::Palette),
-                "e" => Some(NativeAction::Switcher),
-                _ => None,
-            };
-            if let Some(action) = action {
-                self.open_commands(action, cx);
-                cx.stop_propagation();
-                return;
-            }
+        if matches!(&open.view, View::Palette(palette) if palette.search.read(cx).composing()) {
+            return;
         }
-        if k.key == "escape" {
+        if let Some(action) = command_overlay(event) {
+            if !event.is_held {
+                self.open_commands(action, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let plain = !k.modifiers.modified() && !event.prefer_character_input;
+        if plain && k.key == "escape" {
             self.close_commands(cx);
             cx.stop_propagation();
             return;
@@ -137,7 +136,7 @@ impl Deck {
         if !palette.search.read(cx).focused(window) {
             palette.search.update(cx, |s, cx| s.focus(window, cx));
         }
-        if m.control || m.alt || m.platform || m.shift || event.prefer_character_input {
+        if !plain {
             return;
         }
         let step = match k.key.as_str() {
@@ -146,13 +145,17 @@ impl Deck {
             "pagedown" => 8,
             "pageup" => -8,
             "enter" => {
-                let pos = palette.list.selected();
-                self.run_row(pos, cx);
+                if !event.is_held {
+                    let pos = palette.list.selected();
+                    self.run_row(pos, cx);
+                }
                 cx.stop_propagation();
                 return;
             }
             "f1" => {
-                self.toggle_palette_preview(cx);
+                if !event.is_held {
+                    self.toggle_palette_preview(cx);
+                }
                 cx.stop_propagation();
                 return;
             }

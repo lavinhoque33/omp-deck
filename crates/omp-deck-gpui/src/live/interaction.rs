@@ -3,114 +3,186 @@ use super::{
     *,
 };
 use desktop::chat_events::{self, Click};
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range, rc::Weak};
 
 // Ordinals change during streaming. Persist ids, and resolve document order against this pass.
+#[derive(PartialEq, Eq)]
 struct Mark {
     node: String,
+    piece: usize,
     index: usize,
 }
+
+type Ends = [(u32, usize, usize); 2];
+
 pub(super) struct Selection(Mark, Mark);
 impl Selection {
-    fn bounds(&self, snap: &Snap) -> Option<[(u32, usize); 2]> {
-        let mut ends = [
-            (snap.get(&self.0.node)?.ord, self.0.index),
-            (snap.get(&self.1.node)?.ord, self.1.index),
-        ];
+    fn bounds(&self, snap: &Snap) -> Option<Ends> {
+        let key = |mark: &Mark| Some((snap.get(&mark.node)?.ord, mark.piece, mark.index));
+        let mut ends = [key(&self.0)?, key(&self.1)?];
         ends.sort_unstable();
         Some(ends)
     }
-    fn range(&self, snap: &Snap, node: &SNode, text: &str) -> Option<Range<usize>> {
-        let [(a, x), (b, y)] = self.bounds(snap)?;
-        if !(a..=b).contains(&node.ord) {
-            return None;
-        }
-        let left = if a == node.ord {
-            text.floor_char_boundary(x)
-        } else {
-            0
-        };
-        let right = if b == node.ord {
-            text.floor_char_boundary(y)
-        } else {
-            text.len()
-        };
-        (left < right).then_some(left..right)
+}
+
+fn selected(
+    [(a, ap, x), (b, bp, y)]: Ends,
+    node: u32,
+    piece: usize,
+    offset: usize,
+    text: &str,
+) -> Option<Range<usize>> {
+    let at = (node, piece);
+    if !((a, ap)..=(b, bp)).contains(&at) {
+        return None;
     }
+    let start = if at == (a, ap) {
+        text.floor_char_boundary(x.saturating_sub(offset))
+    } else {
+        0
+    };
+    let end = if at == (b, bp) {
+        text.floor_char_boundary(y.saturating_sub(offset))
+    } else {
+        text.len()
+    };
+    (start < end).then_some(start..end)
+}
+
+pub(super) type Hits = Rc<RefCell<Vec<Hit>>>;
+
+/// Last painted, clipped text fragments. Their layout is the one already used
+/// to paint; no off-screen layouts or extra strings are kept for hit testing.
+pub(super) struct Hit {
+    node: SharedString,
+    layout: Weak<TextLayout>,
+    piece: usize,
+    offset: usize,
+    bounds: Bounds<Pixels>,
+}
+
+pub(super) fn click_range(text: &str, pos: usize, count: usize) -> Range<usize> {
+    let pos = text.floor_char_boundary(pos);
+    if count >= 3 {
+        let start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let end = text[pos..].find('\n').map_or(text.len(), |i| pos + i);
+        return start..end;
+    }
+    if count == 2 && !text.is_empty() {
+        let at = if pos == text.len() {
+            text[..pos].char_indices().next_back().map_or(0, |(i, _)| i)
+        } else {
+            pos
+        };
+        let class = |c: char| (c.is_alphanumeric() || c == '_', c.is_whitespace());
+        let kind = text[at..].chars().next().map(class);
+        let start = text[..at]
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| Some(class(c)) != kind)
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let end = text[at..]
+            .char_indices()
+            .find(|&(_, c)| Some(class(c)) != kind)
+            .map_or(text.len(), |(i, _)| at + i);
+        return start..end;
+    }
+    pos..pos
 }
 impl Conversation {
     pub(crate) fn drag_selection(&mut self, w: &Window) {
-        if !self.dragging {
+        let position = w.mouse_position();
+        self.track_selection(position);
+        if !self.dragging || self.drag_origin.is_some() {
             return;
         }
         let Some(state) = &self.state else { return };
         let bounds = state.viewport_bounds();
-        let y = w.mouse_position().y;
-        let down = y >= bounds.bottom();
-        if !down && y >= bounds.top() {
+        if bounds.size.height <= px(36.) {
             return;
         }
-        let old = state.logical_scroll_top();
-        // The bottom-aligned tail anchor can point *past* the last item.
-        // Scroll from the viewport offset, not that end-of-document marker.
-        let offset = state.scroll_px_offset_for_scrollbar();
-        state
-            .set_offset_from_scrollbar(point(px(0.), offset.y + px(if down { -24. } else { 24. })));
-        let top = state.logical_scroll_top();
-        if old != top {
+        let delta = (bounds.top() + px(18.) - position.y).max(px(0.))
+            - (position.y - (bounds.bottom() - px(18.))).max(px(0.));
+        if delta == px(0.) {
+            return;
+        }
+        let before = state.scroll_px_offset_for_scrollbar().y;
+        let next = (before + (delta * 0.45).max(px(-48.)).min(px(48.)))
+            .max(-state.max_offset_for_scrollbar().y)
+            .min(px(0.));
+        if next != before {
+            state.set_offset_from_scrollbar(point(px(0.), next));
+            state.pause_following_tail();
             w.request_animation_frame();
         }
-        let mut ix = top.item_ix.min(self.rows.len().saturating_sub(1));
-        if down {
-            while ix + 1 < self.rows.len()
-                && state
-                    .bounds_for_item(ix + 1)
-                    .is_some_and(|b| b.top() < bounds.bottom())
-            {
-                ix += 1;
+    }
+
+    pub(super) fn track_selection(&mut self, mut point: Point<Pixels>) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        if let Some(origin) = self.drag_origin {
+            if (point.x - origin.x).abs() < px(3.) && (point.y - origin.y).abs() < px(3.) {
+                return false;
+            }
+            self.drag_origin = None;
+            if let Some(state) = &self.state {
+                state.pause_following_tail();
             }
         }
-        let Some(n) = self.rows.get(ix).and_then(|(id, _)| self.snap.get(id)) else {
-            return;
+        let Some(sel) = &mut self.selection else {
+            return false;
         };
-        let mut stack = vec![n];
-        while let Some(node) = stack.pop() {
-            if !self.visible(node) {
-                continue;
-            }
-            let structured = matches!(node.kind.as_str(), "diff" | "json" | "item");
-            if structured || !node.text().is_empty() || !node.arr("spans").is_empty() {
-                let len = (structured || down).then(|| self.shown(node, None).text.len());
-                if len != Some(0) {
-                    let index = if down { len.unwrap_or(0) } else { 0 };
-                    if let Some(sel) = &mut self.selection {
-                        sel.1 = Mark {
-                            node: node.id.clone(),
-                            index,
-                        };
-                    }
-                    return;
-                }
-            }
-            let from = stack.len();
-            stack.extend(self.snap.kids(node));
-            if !down {
-                stack[from..].reverse();
+        let Some(state) = &self.state else {
+            return false;
+        };
+        let bounds = state.viewport_bounds();
+        point.y = point.y.max(bounds.top()).min(bounds.bottom());
+        let dist = |p: Pixels, from: Pixels, to: Pixels| (from - p).max(p - to).max(px(0.));
+        let hits = self.selection_hits.borrow();
+        let mut closest = None;
+        for hit in hits
+            .iter()
+            .filter(|hit| hit.layout.strong_count() != 0 && self.snap.get(&hit.node).is_some())
+        {
+            let dy = dist(point.y, hit.bounds.top(), hit.bounds.bottom());
+            let dx = dist(point.x, hit.bounds.left(), hit.bounds.right());
+            // When extending above/below a split row, prefer the pane the drag
+            // began in. Inside rows the pointer can cross the divider normally.
+            let lane = dy > px(0.) && sel.0.node == hit.node.as_ref() && sel.0.piece != hit.piece;
+            let key = (dy, lane, dx);
+            if closest.is_none_or(|(best, _)| key < best) {
+                closest = Some((key, hit));
             }
         }
+        let Some((_, hit)) = closest else {
+            return false;
+        };
+        let Some(layout) = hit.layout.upgrade() else {
+            return false;
+        };
+        let index = hit.offset + layout.index_for_position(point).unwrap_or_else(|i| i);
+        if sel.1.node == hit.node.as_ref() && sel.1.piece == hit.piece && sel.1.index == index {
+            return false;
+        }
+        sel.1.node.clear();
+        sel.1.node.push_str(hit.node.as_ref());
+        sel.1.piece = hit.piece;
+        sel.1.index = index;
+        true
     }
     pub(crate) fn clear_selection(&mut self) -> bool {
+        self.end_drag();
         self.selection.take().is_some()
     }
     pub(crate) fn end_drag(&mut self) {
         self.dragging = false;
+        self.drag_origin = None;
     }
     /// Whether the text of `n` is on screen: not hidden, not chrome the chat draws itself, and
     /// not inside a fold that is closed.
-    fn visible(&self, n: &SNode) -> bool {
-        let Some(main) = self.snap.region("main") else {
-            return false;
-        };
+    fn visible_row(&self, n: &SNode) -> Option<usize> {
+        let main = self.snap.region("main")?;
         let mut node = n;
         loop {
             if node.hidden()
@@ -120,26 +192,42 @@ impl Conversation {
                     "button"
                         | "spacer"
                         | "icon"
-                        | "shell"
+                        | "toast"
+                        | "spinner"
+                        | "meter"
+                        | "chart"
+                        | "checklist"
+                        | "rule"
+                        | "progress"
+                        | "kv"
                         | "badge"
                         | "elapsed"
                         | "editor"
+                        | "image"
                         | "input"
                 )
                 || node.role() == "omp.run.foot"
                 || node.role() == "omp.turn.usage"
                 || node.role_under("omp.user.tools")
+                || node.role_under("omp.welcome")
+                || (node.kind == "item" && node.click().is_some())
             {
-                return false;
+                return None;
             }
-            let Some(parent) = self.snap.parent_of(&node.id) else {
-                return false;
-            };
+            let parent = self.snap.parent_of(&node.id)?;
             if parent.id == main.id {
-                return true;
+                let row = self.place_of(node, 0)?.row;
+                return (!self.tool_runs.group(row).is_some_and(|(_, closed)| closed))
+                    .then_some(row);
             }
-            if self.hides(parent, node) {
-                return false;
+            if self.hides(parent, node)
+                || (find_source::is_tool(node)
+                    && (parent.kind == "tool" || parent.role() == "omp.assistant")
+                    && self
+                        .nested_run_start(node)
+                        .is_some_and(|id| self.nested_tools.contains(id)))
+            {
+                return None;
             }
             node = parent;
         }
@@ -198,44 +286,97 @@ impl Conversation {
             self.selection = Some(Selection(
                 Mark {
                     node: first.id.clone(),
+                    piece: 0,
                     index: 0,
                 },
                 Mark {
                     node: last.id.clone(),
+                    piece: usize::MAX,
                     index: usize::MAX,
                 },
             ));
         }
     }
 
-    pub(crate) fn copy(&self, cx: &mut App) -> bool {
-        let Some(sel) = &self.selection else {
-            return false;
-        };
-        let Some([(a, _), (b, _)]) = sel.bounds(&self.snap) else {
-            return false;
-        };
+    fn selection_text(&self) -> Option<String> {
+        let ends @ [(a, _, _), (b, _, _)] = self.selection.as_ref()?.bounds(&self.snap)?;
+        if ends[0] == ends[1] {
+            return None;
+        }
         let mut out = String::new();
+        let mut previous_row = None;
         for ord in a..=b {
             let Some(n) = self.snap.id_at(ord).and_then(|id| self.snap.get(id)) else {
                 continue;
             };
-            if !self.visible(n) {
+            let Some(row) = self.visible_row(n) else {
                 continue;
-            }
-            let text = self.shown(n, None).text;
-            if let Some(range) = sel.range(&self.snap, n, &text) {
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
+            };
+            let mut append = |text: &str| {
+                if text.is_empty() {
+                    return;
                 }
-                out.push_str(&text[range]);
+                if let Some(previous) = previous_row {
+                    let trailing = if out.ends_with("\n\n") {
+                        2
+                    } else {
+                        usize::from(out.ends_with('\n'))
+                    };
+                    let needed: usize = if previous == row { 1 } else { 2 };
+                    for _ in trailing..needed {
+                        out.push('\n');
+                    }
+                }
+                out.push_str(text);
+                previous_row = Some(row);
+            };
+            if n.kind == "diff" && self.split_diff(n) {
+                for (piece, column) in self.diff_columns(n).into_iter().enumerate() {
+                    if let Some(range) = selected(ends, ord, piece, 0, &column.shown.text) {
+                        column.copy(range, &mut append);
+                    }
+                }
+            } else {
+                let text = if n.kind == "shell" {
+                    self.command_text(n)
+                        .map_or(Cow::Borrowed(""), Cow::Borrowed)
+                } else if !text::line_kind(&n.kind) || self.clamp_of(n).is_none() {
+                    text::full_text(n)
+                } else {
+                    Cow::Owned(self.shown(n, None).text)
+                };
+                if let Some(range) = selected(ends, ord, 0, 0, &text) {
+                    append(&text[range]);
+                }
             }
         }
-        if out.is_empty() {
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub(crate) fn copy(&self, cx: &mut App) -> bool {
+        let Some(text) = self.selection_text() else {
             return false;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(out));
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
         true
+    }
+
+    pub(super) fn selection_highlight(
+        &self,
+        n: &SNode,
+        (piece, offset): (usize, usize),
+        text: &str,
+        spans: text::Highlights,
+    ) -> text::Highlights {
+        let Some(range) = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.bounds(&self.snap))
+            .and_then(|ends| selected(ends, n.ord, piece, offset, text))
+        else {
+            return spans;
+        };
+        selected_spans(spans, range)
     }
     /// The text of `n` as a line that selects, copies and opens its links, and the number of
     /// lines a folded preview left out.
@@ -257,24 +398,10 @@ impl Conversation {
             let clipped = self.clamp_of(n).is_some().then_some(text);
             spans = combine_highlights(spans, finder.highlights(at, text.len(), clipped)).collect();
         }
-        if let Some(r) = self
-            .selection
-            .as_ref()
-            .and_then(|s| s.range(&self.snap, n, text))
-        {
-            spans = combine_highlights(
-                spans,
-                [(
-                    r,
-                    HighlightStyle {
-                        background_color: Some(rgba(0x539cff70).into()),
-                        ..Default::default()
-                    },
-                )],
-            )
-            .collect();
-        }
-        (spans, part.and_then(|at| finder.pending(at)))
+        (
+            self.selection_highlight(n, (0, 0), text, spans),
+            part.and_then(|at| finder.pending(at)),
+        )
     }
 
     pub(super) fn semantic_markdown(&self, n: &SNode, line: Div, p: &cards::Pass) -> Div {
@@ -298,12 +425,15 @@ impl Conversation {
                     links,
                     hidden: 0,
                 },
-                range.start,
+                (0, range.start),
                 pending,
                 p,
             )
-            .0
         }))
+    }
+
+    pub(super) fn command_text<'a>(&'a self, n: &SNode) -> Option<&'a str> {
+        Some(self.tool_of(n)?.str("command")?.trim_end())
     }
 
     /// Keeps the same text layout for hit testing, selection and line decoration.
@@ -316,23 +446,24 @@ impl Conversation {
     ) -> (Div, TextLayout) {
         let (spans, pending) = self.decorate(n, &shown.text, shown.spans);
         shown.spans = spans;
-        self.select_fragment(n, line, shown, 0, pending, p)
+        self.select_fragment(n, line, shown, (0, 0), pending, p)
     }
 
-    fn select_fragment(
+    pub(super) fn select_fragment(
         &self,
         n: &SNode,
         line: Div,
         shown: Shown,
-        offset: usize,
+        (piece, offset): (usize, usize),
         pending: Option<(u64, explorer::Place)>,
         p: &cards::Pass,
     ) -> (Div, TextLayout) {
         let Shown {
             text, spans, links, ..
         } = shown;
+        let text: SharedString = text.into();
         let len = text.len();
-        let styled = StyledText::new(text).with_highlights(spans);
+        let styled = StyledText::new(text.clone()).with_highlights(spans);
         let layout = styled.layout().clone();
         // A single visible tool can contain a whole file. Bound the amount
         // of source text whose glyphs stay hot until the next visit or sweep.
@@ -345,62 +476,78 @@ impl Conversation {
             return (line.child(styled), layout);
         };
         let deck = p.deck;
-        let first_hit = layout.clone();
-        let hit = layout.clone();
+        let first_hit = Rc::new(layout.clone());
         let click = layout.clone();
         let first = deck.clone();
-        let last = deck.clone();
         let open = deck.clone();
-        let start = n.id.clone();
-        let end = n.id.clone();
+        let start: SharedString = n.id.clone().into();
+        let hits = self.selection_hits.clone();
+        let hit_layout = first_hit.clone();
+        let hit_node = start.clone();
+        let reset = self.snap.resets;
+        let hitbox = canvas(
+            |_, _, _| (),
+            move |_, (), w, _| {
+                let bounds = hit_layout.bounds().intersect(&w.content_mask().bounds);
+                if len != 0 && bounds.size.height > px(0.) && bounds.size.width > px(0.) {
+                    hits.borrow_mut().push(Hit {
+                        node: hit_node,
+                        layout: Rc::downgrade(&hit_layout),
+                        piece,
+                        offset,
+                        bounds,
+                    });
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
         let line = line
+            .relative()
             .cursor(CursorStyle::IBeam)
             .child(styled)
+            .child(hitbox)
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                 let pos = first_hit
                     .index_for_position(ev.position)
-                    .unwrap_or_else(|i| i)
-                    + offset;
+                    .unwrap_or_else(|i| i);
                 first.update(cx, |d, cx| {
-                    if d.desktop.active() != Some(uid) || d.was_modal || d.questions.open {
+                    if d.desktop.active() != Some(uid)
+                        || d.was_modal
+                        || d.questions.open
+                        || d.live.snap.resets != reset
+                        || d.live
+                            .snap
+                            .get(start.as_ref())
+                            .and_then(|n| d.live.visible_row(n))
+                            .is_none()
+                    {
                         return;
                     }
                     d.workspace_focus.focus(window, cx);
+                    d.request_focus = false;
                     window.prevent_default();
-                    d.live.dragging = true;
                     let mark = |index| Mark {
-                        node: start.clone(),
-                        index,
+                        node: start.to_string(),
+                        piece,
+                        index: index + offset,
                     };
                     if ev.modifiers.shift
                         && let Some(s) = &mut d.live.selection
                     {
                         s.1 = mark(pos);
-                    } else if ev.click_count >= 2 {
-                        d.live.selection = Some(Selection(mark(offset), mark(offset + len)));
+                        d.live.dragging = true;
+                        d.live.drag_origin = None;
+                        if let Some(state) = &d.live.state {
+                            state.pause_following_tail();
+                        }
                     } else {
-                        d.live.selection = Some(Selection(mark(pos), mark(pos)));
+                        let range = click_range(&text, pos, ev.click_count);
+                        d.live.selection = Some(Selection(mark(range.start), mark(range.end)));
+                        d.live.dragging = ev.click_count == 1;
+                        d.live.drag_origin = d.live.dragging.then_some(ev.position);
                     }
                     cx.notify();
-                });
-            })
-            .on_mouse_move(move |ev, _, cx| {
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    return;
-                }
-                let index = hit.index_for_position(ev.position).unwrap_or_else(|i| i) + offset;
-                last.update(cx, |d, cx| {
-                    if d.desktop.active() == Some(uid)
-                        && d.live.dragging
-                        && let Some(s) = &mut d.live.selection
-                        && (s.1.index != index || s.1.node != end)
-                    {
-                        s.1 = Mark {
-                            node: end.clone(),
-                            index,
-                        };
-                        cx.notify();
-                    }
                 });
             });
         let line = if links.is_empty() {
@@ -421,9 +568,14 @@ impl Conversation {
                 let d = open.read(cx);
                 let plain = d.desktop.active() == Some(uid)
                     && !d.was_modal
-                    && d.live.selection.as_ref().is_some_and(|s| {
-                        s.0.node == node && s.1.node == node && s.0.index == s.1.index
-                    });
+                    && d.live.drag_origin.is_some_and(|origin| {
+                        (origin.x - ev.position.x).abs() < px(3.)
+                            && (origin.y - ev.position.y).abs() < px(3.)
+                    })
+                    && d.live
+                        .selection
+                        .as_ref()
+                        .is_some_and(|s| s.0.node == node && s.0 == s.1);
                 if plain {
                     cx.open_url(url);
                 }
@@ -433,6 +585,108 @@ impl Conversation {
         (line, layout)
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::{Conversation, Mark, Selection, click_range};
+    use deck_tsp::{
+        mirror::Mirror,
+        stream::{Verb, encode_message},
+    };
+    use serde_json::json;
+    use std::time::Instant;
+
+    fn reader(ops: serde_json::Value) -> Conversation {
+        let now = Instant::now();
+        let mut mirror = Mirror::new();
+        mirror.feed(
+            &encode_message(
+                Verb::Open,
+                &[],
+                br#"{"id":"s","mode":"inline","role":"omp.session"}"#,
+            ),
+            now,
+        );
+        let mut frame =
+            json!({"sf":"s","s":1,"ops":[["add","main","s",null,{"id":"main","k":"col"}]]});
+        frame["ops"]
+            .as_array_mut()
+            .unwrap()
+            .extend(ops.as_array().unwrap().iter().cloned());
+        mirror.feed(
+            &encode_message(Verb::Frame, &[], &serde_json::to_vec(&frame).unwrap()),
+            now,
+        );
+        let mut reader = Conversation::default();
+        let doc = mirror.document();
+        reader.snap.sync(doc, doc.revision(), 0);
+        let main = reader.snap.region("main").unwrap();
+        reader
+            .rows
+            .extend(reader.snap.kids(main).map(|n| (n.id.clone(), n.sub)));
+        reader
+    }
+
+    fn mark(node: &str, index: usize) -> Mark {
+        Mark {
+            node: node.into(),
+            piece: 0,
+            index,
+        }
+    }
+
+    #[test]
+    fn backward_copy_crosses_unmounted_blocks_but_omits_closed_tools() {
+        let mut live = reader(json!([
+            ["add","first","main",null,{"id":"first","k":"md","p":{"text":"**αβ** start"}}],
+            ["add","closed","main",null,{"id":"closed","k":"tool","p":{"name":"bash","collapsible":true,"collapsed":true},"c":[
+                {"id":"invisible","k":"ansi","p":{"lines":["DO NOT COPY"]}}
+            ]}],
+            ["add","middle","main",null,{"id":"middle","k":"table","p":{"cols":[{"id":"a"},{"id":"b"}],"rows":[{"cells":{"a":"🧪","b":"value"}}]}}],
+            ["add","last","main",null,{"id":"last","k":"md","p":{"text":"[last](https://example.com) paragraph"}}]
+        ]));
+        live.selection = Some(Selection(mark("last", 4), mark("first", "α".len())));
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("β start\n\na\tb\n🧪\tvalue\n\nlast")
+        );
+    }
+
+    #[test]
+    fn edit_copy_uses_one_compact_budget_for_all_files_then_restores_full_diffs() {
+        let mut live = reader(json!([
+            ["add","edit","main",null,{"id":"edit","k":"tool","p":{
+                "name":"edit","collapsible":true,"collapsed":true,"preview":{"lines":3}
+            },"c":[
+                {"id":"one","k":"diff","p":{"text":"-old\n+new"}},
+                {"id":"two","k":"diff","p":{"hunks":[{"oldStart":12,"newStart":13,"lines":["-before","+after"]}]}}
+            ]}]
+        ]));
+        live.select_all();
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("-old\n+new\n-before")
+        );
+        live.fold("edit", false);
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("-old\n+new\n-before\n+after")
+        );
+        live.fold("edit", true);
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("-old\n+new\n-before")
+        );
+    }
+
+    #[test]
+    fn multiple_clicks_select_a_unicode_word_or_a_logical_line() {
+        let text = "prefix\nnaïve_tag 🧪 end\nsuffix";
+        let byte = text.find('ï').unwrap();
+        assert_eq!(&text[click_range(text, byte, 2)], "naïve_tag");
+        assert_eq!(&text[click_range(text, byte, 3)], "naïve_tag 🧪 end");
+    }
+}
+
 impl Deck {
     /// Folds or unfolds the node `id` and tells omp, like the egui chat does.
     pub(super) fn chat_toggle(&mut self, uid: Option<u64>, id: &str, cx: &mut Context<Self>) {

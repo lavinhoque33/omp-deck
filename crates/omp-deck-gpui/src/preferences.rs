@@ -349,7 +349,7 @@ impl Deck {
         let p = self.preferences.as_ref().unwrap();
         let destination = self.destination(p);
         let width = (w.viewport_size().width - px(28.)).min(px(1340.));
-        let compact = width < px(900.);
+        let compact = width / w.rem_size() < 64.3;
         let drawer = compact && p.drawer;
         let modified = p.modified;
         let focus = p.focus.clone();

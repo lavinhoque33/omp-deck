@@ -7,6 +7,7 @@
 
 use crate::chrome::ink as rgb;
 mod area;
+mod recall;
 mod text;
 
 use std::{
@@ -116,6 +117,7 @@ struct Revision {
     text: SharedString,
     anchor: usize,
     caret: usize,
+    downstream: bool,
 }
 
 type FieldSubmit = Box<dyn Fn(&mut Window, &mut App)>;
@@ -151,6 +153,7 @@ pub(super) struct Composer {
     model: Option<SharedString>,
     thinking: Option<SharedString>,
     inflight: Option<Inflight>,
+    recall: Option<recall::Recall>,
     history: Vec<Revision>,
     future: Vec<Revision>,
     last_edit: Option<EditKind>,
@@ -186,16 +189,29 @@ impl Composer {
             model: None,
             thinking: None,
             inflight: None,
+            recall: None,
             history: Vec::new(),
             future: Vec::new(),
             last_edit: None,
         }
     }
 
+    pub(super) fn session(history: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut composer = Self::new(cx);
+        composer.recall = Some(recall::Recall::new(history));
+        cx.on_blur(&composer.focus, window, |composer, _, _| {
+            composer.cancel_recall_load();
+        })
+        .detach();
+        composer
+    }
+
     pub(super) fn bind(cx: &mut App) {
         use Edit::*;
         let keys = [
             ("right", Right),
+            ("alt-left", WordLeft),
+            ("alt-right", WordRight),
             ("up", Up),
             ("down", Down),
             ("shift-left", SelectLeft),
@@ -222,6 +238,9 @@ impl Composer {
             ("ctrl-c", CopyText),
             ("ctrl-x", CutText),
             ("ctrl-v", PasteText),
+            ("copy", CopyText),
+            ("cut", CutText),
+            ("paste", PasteText),
             ("ctrl-z", Undo),
             ("ctrl-shift-z", Redo),
             ("ctrl-enter", FollowUp),
@@ -233,6 +252,22 @@ impl Composer {
             ("ctrl-y", Redo),
         ];
         cx.bind_keys(keys.map(|(key, edit)| KeyBinding::new(key, edit, Some(KEY_CONTEXT))));
+        cx.bind_keys(
+            [
+                ("ctrl-j", Newline),
+                ("ctrl-q", FollowUp),
+                ("ctrl--", Undo),
+                ("ctrl-_", Undo),
+                ("ctrl-shift--", Undo),
+                ("ctrl-shift-_", Undo),
+                ("ctrl-^", Redo),
+                ("ctrl-shift-^", Redo),
+                ("ctrl-shift-6", Redo),
+                ("ctrl-shift-c", CopyText),
+                ("ctrl-shift-v", PasteText),
+            ]
+            .map(|(key, edit)| KeyBinding::new(key, edit, Some("SessionComposer"))),
+        );
     }
 
     /// Mirrors the tab's session state; called on every render, notifies only on a change.
@@ -302,6 +337,7 @@ impl Composer {
                     self.goal_x = None;
                     self.scroll = px(0.);
                     self.attachments.clear();
+                    self.end_recall();
                     self.history.clear();
                     self.future.clear();
                     self.last_edit = None;
@@ -376,6 +412,7 @@ impl Composer {
     }
 
     fn deliver(&mut self, command: Command, cx: &mut Context<Self>) {
+        self.cancel_recall_load();
         self.inflight = Some(Inflight::Delivery(Snapshot {
             text: self.text.clone(),
             attachments: self.attachments.clone(),
@@ -441,6 +478,9 @@ impl Composer {
                 added = true;
             }
         }
+        if added {
+            self.end_recall();
+        }
         if skipped > 0 {
             self.error = Some(
                 format!("Skipped {skipped} item(s): only existing files can be attached").into(),
@@ -455,6 +495,7 @@ impl Composer {
 
     fn detach(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.attachments.len() {
+            self.end_recall();
             self.attachments.remove(ix);
             cx.notify();
         }
@@ -548,6 +589,7 @@ impl Composer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_recall_load();
         self.last_edit = None;
         if (self.anchor, self.caret, self.downstream) != (anchor, caret, downstream) {
             self.anchor = anchor;
@@ -570,10 +612,12 @@ impl Composer {
             text: self.text.clone(),
             anchor: self.anchor,
             caret: self.caret,
+            downstream: self.downstream,
         }
     }
 
     fn record(&mut self, kind: EditKind) {
+        self.end_recall();
         let coalesce = self.last_edit.is_some_and(|last| {
             last == EditKind::Compose || (last == kind && kind != EditKind::Other)
         });
@@ -592,7 +636,7 @@ impl Composer {
         self.text = revision.text;
         self.anchor = revision.anchor;
         self.caret = revision.caret;
-        self.downstream = false;
+        self.downstream = revision.downstream;
         self.marked = None;
         self.goal_x = None;
         self.last_edit = None;
@@ -603,6 +647,7 @@ impl Composer {
     }
 
     fn undo(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cancel_recall_load();
         if let Some(previous) = self.history.pop() {
             let current = self.snapshot();
             self.future.push(current);
@@ -611,6 +656,7 @@ impl Composer {
     }
 
     fn redo(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cancel_recall_load();
         if let Some(next) = self.future.pop() {
             let current = self.snapshot();
             self.history.push(current);
@@ -626,6 +672,7 @@ impl Composer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_recall_load();
         let mut text = normalize(text);
         if self.on_field_submit.is_some() && text.contains('\n') {
             text = text.replace('\n', " ").into();
@@ -751,7 +798,9 @@ impl Composer {
 
     fn command(&mut self, command: &Edit, window: &mut Window, cx: &mut Context<Self>) {
         use Edit::*;
-        if !self.focused(window) {
+        if !self.focused(window)
+            || (self.marked.is_some() && matches!(*command, Up | Down | SelectUp | SelectDown))
+        {
             cx.propagate();
             return;
         }
@@ -785,7 +834,9 @@ impl Composer {
                 } else {
                     1
                 };
-                self.vertical(delta, matches!(*command, SelectUp | SelectDown), window, cx);
+                if !matches!(*command, Up | Down) || !self.recall_arrow(delta < 0, window, cx) {
+                    self.vertical(delta, matches!(*command, SelectUp | SelectDown), window, cx);
+                }
                 return;
             }
             Home | End | SelectHome | SelectEnd => {
@@ -987,8 +1038,11 @@ impl Composer {
     // Route ordinary key text to the focused editor synchronously. The platform
     // handler may still belong to the preceding field. IME commits stay native.
     fn before_input(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.focused(w) {
+            return;
+        }
         let k = &event.keystroke;
-        if self.focused(w) && keyboard_open(k) {
+        if keyboard_open(k) {
             let position = self.layout().map_or_else(
                 || w.mouse_position(),
                 |layout| {
@@ -1004,15 +1058,11 @@ impl Composer {
             return;
         }
         let m = k.modifiers;
-        if self.focused(w) && !m.platform && !m.shift {
-            let key = match (m.control, m.alt, k.key.as_str()) {
-                (false, false, "left") => {
-                    if !self.field
-                        && self.enabled
-                        && self.text.is_empty()
-                        && self.attachments.is_empty()
-                        && self.marked.is_none()
-                    {
+        if !event.prefer_character_input && !m.platform && !m.function && self.marked.is_none() {
+            let session_key = !self.field && self.enabled && self.menu.is_none();
+            let key = match (m.control, m.alt, m.shift, k.key.as_str()) {
+                (false, false, false, "left") => {
+                    if session_key && self.text.is_empty() && self.attachments.is_empty() {
                         Some("left")
                     } else {
                         self.command(&Edit::Left, w, cx);
@@ -1020,25 +1070,33 @@ impl Composer {
                         return;
                     }
                 }
-                (false, false, "escape") => Some("escape"),
-                (false, true, "a") => Some("a"),
-                (false, true, "m") => Some("m"),
-                (true, false, "s") => Some("s"),
+                (false, false, false, "tab") if !self.field => {
+                    self.complete_or_focus_actions(cx, w);
+                    return;
+                }
+                (false, false, true, "tab") => Some("tab"), // cycle thinking, not completion
+                (false, false, false, "escape") => Some("escape"),
+                (false, false, false, "f5") => Some("f5"),
+                (false, true, false, "a") => Some("a"),
+                (false, true, false, "m") => Some("m"),
+                (false, true, false, "r") => Some("r"),
+                (true, false, false, "r") => Some("r"), // omp's prompt-history search
+                (true, false, false, "s") => Some("s"),
+                (true, false, _, "p") => Some("p"),
+                (true, false, _, "o") => Some("o"),
                 _ => None,
             };
             if let Some(key) = key
-                && !self.field
-                && self.enabled
-                && self.marked.is_none()
-                && self.menu.is_none()
+                && session_key
             {
+                self.cancel_recall_load();
                 if !event.is_held {
                     cx.emit(Intent::NativeKey {
                         key,
                         mods: deck_term::input::Mods {
                             ctrl: m.control,
                             alt: m.alt,
-                            shift: false,
+                            shift: m.shift,
                         },
                     });
                 }
@@ -1048,7 +1106,6 @@ impl Composer {
         }
         if !event.prefer_character_input
             && self.marked.is_none()
-            && self.focused(w)
             && !k.modifiers.control
             && !k.modifiers.platform
             && !k.modifiers.alt
@@ -1061,6 +1118,19 @@ impl Composer {
             cx.stop_propagation();
         }
     }
+    fn complete_or_focus_actions(&mut self, cx: &mut Context<Self>, window: &mut Window) {
+        if self.text.starts_with('/') && self.attachments.is_empty() {
+            if self.can_insert() {
+                cx.emit(Intent::Complete(self.text.clone()));
+                self.insert(cx);
+            }
+            cx.stop_propagation();
+        } else if self.actions_available {
+            self.actions_focus.focus(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus(window, cx);
         window.request_virtual_keyboard();
@@ -1469,23 +1539,8 @@ impl Render for Composer {
         let editor =
             div()
                 .id("composer")
-                .key_context(KEY_CONTEXT)
+                .key_context("Composer SessionComposer")
                 .on_key_down(cx.listener(Self::before_input))
-                .on_key_down(cx.listener(|c, e: &KeyDownEvent, window, cx| {
-                    if e.keystroke.key != "tab" || !c.focused(window) {
-                        return;
-                    }
-                    if c.text.starts_with('/') && c.attachments.is_empty() {
-                        if c.can_insert() && c.marked.is_none() {
-                            cx.emit(Intent::Complete(c.text.clone()));
-                        }
-                        c.insert(cx);
-                        cx.stop_propagation();
-                    } else if c.actions_available && c.marked.is_none() {
-                        c.actions_focus.focus(window, cx);
-                        cx.stop_propagation();
-                    }
-                }))
                 .track_focus(&self.focus)
                 .w_full()
                 .flex()

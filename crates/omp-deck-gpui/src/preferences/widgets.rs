@@ -177,10 +177,18 @@ pub(super) fn badge(text: impl Into<SharedString>) -> Div {
 /// One key/value line of an information block.
 pub(super) fn fact(key: &'static str, value: String) -> Div {
     row()
+        .flex_wrap()
         .items_start()
-        .gap_3()
-        .child(label(key).w(px(170.)).flex_shrink_0().pt_0p5())
-        .child(badge(value).min_w_0())
+        .gap_x_3()
+        .gap_y_1()
+        .child(
+            label(key)
+                .w(rems(12.))
+                .max_w_full()
+                .flex_shrink_0()
+                .pt_0p5(),
+        )
+        .child(badge(value).min_w_0().max_w_full().whitespace_normal())
 }
 
 /// A row of one setting: its title (with an optional tag), explanation and extra lines on the

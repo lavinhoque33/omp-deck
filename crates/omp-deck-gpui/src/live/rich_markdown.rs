@@ -41,7 +41,7 @@ impl Markdown {
     pub fn render(
         self,
         node: u32,
-        mut text_view: impl FnMut(Div, String, Highlights, Links, Range<usize>) -> Div,
+        mut text_view: impl FnMut(Div, String, Highlights, Links, Range<usize>) -> (Div, TextLayout),
     ) -> Div {
         let Self {
             text,
@@ -57,7 +57,8 @@ impl Markdown {
                 spans,
                 links,
                 0..len,
-            );
+            )
+            .0;
         }
         let mut fragment = |view: Div, range: Range<usize>| {
             let clip = |span: &Range<usize>| {
@@ -91,12 +92,12 @@ impl Markdown {
             };
             let before = prose(next..range.start.min(text.len()));
             if !before.is_empty() {
-                body = body.child(fragment(div().min_w_0().whitespace_normal(), before));
+                body = body.child(fragment(div().min_w_0().whitespace_normal(), before).0);
             }
             next = range.end.min(text.len());
             match block {
                 Block::Code { range, language } => {
-                    let line = fragment(
+                    let (line, layout) = fragment(
                         div()
                             .font_family("JetBrains Mono")
                             .whitespace_nowrap()
@@ -111,17 +112,26 @@ impl Markdown {
                             .min_w_0()
                             .child(
                                 row()
-                                    .bg(rgb(SELECT))
+                                    .bg(code_wash())
                                     .px_2()
                                     .py_1()
                                     .border_b_1()
                                     .border_color(rgb(LINE))
                                     .child(icon("\u{e181}").text_color(rgb(BLUE)))
-                                    .child(label(if language.is_empty() {
-                                        "Code".into()
-                                    } else {
-                                        language
-                                    })),
+                                    .child(
+                                        label(if language.is_empty() {
+                                            "Code".into()
+                                        } else {
+                                            language
+                                        })
+                                        .truncate()
+                                        .flex_1(),
+                                    )
+                                    .child(copy_block(
+                                        format!("copy-code-{node}-{i}"),
+                                        "Copy code",
+                                        move |_| Some(layout.text()),
+                                    )),
                             )
                             .child(
                                 div()
@@ -164,7 +174,7 @@ impl Markdown {
                                         .min_w_0()
                                         .p_2()
                                         .when(c != 0, |d| d.border_l_1().border_color(rgb(LINE)))
-                                        .child(fragment(cell, range))
+                                        .child(fragment(cell, range).0)
                                 }))
                         }),
                     );
@@ -183,7 +193,7 @@ impl Markdown {
         if after.is_empty() {
             body
         } else {
-            body.child(fragment(div().min_w_0().whitespace_normal(), after))
+            body.child(fragment(div().min_w_0().whitespace_normal(), after).0)
         }
     }
 }
@@ -195,20 +205,22 @@ pub(super) fn web_link(url: &str) -> bool {
 pub(crate) fn hosted(source: &str, ord: u32) -> Div {
     Markdown::new(source).render(ord, |line, text, spans, links, _| {
         let styled = StyledText::new(text).with_highlights(spans);
-        if links.is_empty() {
-            return line.child(styled);
-        }
         let layout = styled.layout().clone();
+        if links.is_empty() {
+            return (line.child(styled), layout);
+        }
         let down_layout = layout.clone();
+        let up_layout = layout.clone();
         let down = Rc::new(Cell::new(None));
         let up = down.clone();
-        line.child(styled)
+        let line = line
+            .child(styled)
             .on_mouse_down(MouseButton::Left, move |event, _, _| {
                 down.set(down_layout.index_for_position(event.position).ok());
             })
             .on_mouse_up(MouseButton::Left, move |event, _, cx| {
                 if let Some(start) = up.take()
-                    && let Ok(end) = layout.index_for_position(event.position)
+                    && let Ok(end) = up_layout.index_for_position(event.position)
                     && let Some((_, url)) = links
                         .iter()
                         .find(|(range, _)| range.contains(&start) && range.contains(&end))
@@ -216,7 +228,8 @@ pub(crate) fn hosted(source: &str, ord: u32) -> Div {
                 {
                     cx.open_url(url);
                 }
-            })
+            });
+        (line, layout)
     })
 }
 

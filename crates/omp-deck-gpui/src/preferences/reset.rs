@@ -82,7 +82,7 @@ pub(super) fn change(id: Id, env: &Env<'_>) -> Option<Change> {
                 Change::AgentTools(tools)
             })
         }
-        Id::FollowWorktree => changed!(
+        Id::GuessWorktree => changed!(
             c.follow_agent_worktree,
             d.follow_agent_worktree,
             Change::FollowAgentWorktree

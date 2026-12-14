@@ -75,8 +75,15 @@ impl Desktop {
     pub fn settings_tab(&mut self, id: &str) {
         self.app.settings.show_omp_page(id);
     }
-    pub fn health_review(&mut self, index: usize) {
-        self.app.review_session_health(index);
+    /// A validated session leaves Health for the shared restart confirmation. A stale result
+    /// leaves Health open so the user can refresh the report and try again.
+    pub fn health_review(&mut self, index: usize) -> bool {
+        self.app.settings_action(A::ReviewSession(index));
+        !self.app.settings_open
+    }
+
+    pub fn install_omp_from_settings(&mut self) {
+        self.app.settings_action(A::InstallOmp);
     }
     pub fn refresh_health(&mut self) {
         self.app.settings_action(A::RefreshHealth);
@@ -88,9 +95,9 @@ impl Desktop {
         let Some(gw) = a.gw.gateway().filter(|_| a.gw.is_up()) else {
             a.settings.health = Default::default();
             out.runtime.push(Diagnostic::new(
-                "Gateway",
+                "Gateway disconnected",
                 format!(
-                    "Desktop {CURRENT} · verified with omp {}. Waiting for reconnection.",
+                    "Version and session checks require the local gateway. Desktop {CURRENT} · verified with omp {}.",
                     health::VERIFIED
                 ),
                 ("Offline", Hue::Rose),
@@ -189,12 +196,26 @@ impl Desktop {
                 } else if differs {
                     ("Different build", Hue::Amber)
                 } else {
-                    ("Scanned", Hue::Blue)
+                    ("Scanned", Hue::Green)
                 },
             ));
             for (i, s) in r.sessions.iter().enumerate() {
                 let (status, hue, detail, drift) =
                     health::session_detail(s, expected, r.host_protocol);
+                // A current control extension does not make a mismatched session host healthy.
+                let (status, hue) = if drift && hue == Hue::Green {
+                    let (_, host_hue) = health::host_status(s.host.as_ref(), r.host_protocol);
+                    (
+                        "Check session host",
+                        if host_hue == Hue::Rose {
+                            Hue::Rose
+                        } else {
+                            Hue::Amber
+                        },
+                    )
+                } else {
+                    (status, hue)
+                };
                 let mut row = Diagnostic::new(&s.label, detail, (status, hue));
                 if drift
                     && !h.pending
@@ -245,17 +266,17 @@ impl Desktop {
                 version.unwrap_or("Unknown"),
                 checked_text(probe.and_then(|p| p.checked_unix_ms), now)
             );
-            if let Some(error) = probe.and_then(|p| p.error.as_deref()) {
-                detail.push_str(
-                    "\nVersion check failed. Any version shown is from an earlier check. ",
-                );
+            let status = if matches!(card.state, app_update::CheckState::Checking) {
+                ("Checking", Hue::Blue)
+            } else if let Some(error) = probe.and_then(|p| p.error.as_deref()) {
+                detail.push_str("\nAny version shown is from an earlier check. ");
                 detail.push_str(error);
-            }
-            out.mobile.push(Diagnostic::new(
-                "Relay version",
-                detail,
-                health::comparison(version, CURRENT),
-            ));
+                ("Check failed", Hue::Rose)
+            } else {
+                health::comparison(version, CURRENT)
+            };
+            out.mobile
+                .push(Diagnostic::new("Relay version", detail, status));
         } else {
             out.mobile.push(Diagnostic::new(
                 "Relay",

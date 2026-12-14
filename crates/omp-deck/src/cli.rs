@@ -15,6 +15,7 @@ ARGS:
 
 OPTIONS:
     --folder <dir>          Same as the FOLDER argument
+    --egui                  Use the classic desktop renderer (GPUI recovery mode)
     --sessions-root <dir>   Read omp sessions from <dir> instead of the default store
     --activate <file>       Used by the OmpDeck gateway: open the session of a clicked
                             notification (the file is a private one-use ticket)
@@ -33,6 +34,7 @@ ENVIRONMENT:
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cli {
+    pub egui: bool,
     pub sessions_root: Option<PathBuf>,
     /// Per-folder mode requested on the command line.
     pub folder: Option<PathBuf>,
@@ -76,6 +78,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         };
         match flag.as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
+            "--egui" if inline.is_none() => cli.egui = true,
             "--sessions-root" => cli.sessions_root = Some(PathBuf::from(value("--sessions-root")?)),
             "--folder" => cli.folder = Some(PathBuf::from(value("--folder")?)),
             "--screenshot" => cli.screenshot = Some(PathBuf::from(value("--screenshot")?)),

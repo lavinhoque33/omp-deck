@@ -219,7 +219,7 @@ fn log_file() -> Option<std::fs::File> {
 
 /// A failure before or while opening the window: stderr, the log, and (Windows release, no
 /// console) a message box.
-fn report_fatal(err: &anyhow::Error) {
+pub fn report_fatal(err: &anyhow::Error) {
     eprintln!("omp-deck: {err:#}");
     log::error!("fatal: {err:#}");
     #[cfg(all(windows, not(debug_assertions)))]
@@ -246,7 +246,7 @@ pub fn run_desktop() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Prepare the same CLI, gateway profile, device preferences and fonts for either window host.
+/// Prepare the same CLI, gateway profile and device preferences for either window host.
 pub fn startup() -> anyhow::Result<Option<AppInit>> {
     init_logging();
     #[cfg(windows)]
@@ -292,7 +292,6 @@ pub fn startup() -> anyhow::Result<Option<AppInit>> {
         cli,
         cfg,
         profile,
-        ui_fonts: ui_fonts::UiFonts::load(),
         folder,
         start_dir,
     }))
@@ -302,6 +301,11 @@ fn run() -> anyhow::Result<()> {
     let Some(init) = startup()? else {
         return Ok(());
     };
+    run_egui(init)
+}
+
+/// Classic window, including recovery from an unavailable GPUI renderer.
+pub fn run_egui(init: AppInit) -> anyhow::Result<()> {
     let cfg_for_window = init.cfg.clone();
     let options = move |renderer| eframe::NativeOptions {
         viewport: viewport(&cfg_for_window),
@@ -311,8 +315,7 @@ fn run() -> anyhow::Result<()> {
         renderer,
         ..Default::default()
     };
-    let init = std::sync::Arc::new(std::sync::Mutex::new(Some(init)));
-    let result = run_window(options, init);
+    let result = run_window(options, init, ui_fonts::UiFonts::load());
     finish();
     result
 }
@@ -330,20 +333,22 @@ pub fn finish() {
 /// app-creation step, so a renderer that fails earlier leaves it for the next one.
 fn run_window(
     options: impl Fn(eframe::Renderer) -> eframe::NativeOptions,
-    init: std::sync::Arc<std::sync::Mutex<Option<AppInit>>>,
+    init: AppInit,
+    fonts: ui_fonts::UiFonts,
 ) -> anyhow::Result<()> {
+    let init = std::sync::Arc::new(std::sync::Mutex::new(Some((init, fonts))));
     let attempt = |renderer: eframe::Renderer| {
         let init = init.clone();
         eframe::run_native(
             "OmpDeck",
             options(renderer),
             Box::new(move |cc| {
-                let init = init
+                let (init, fonts) = init
                     .lock()
                     .ok()
                     .and_then(|mut slot| slot.take())
                     .ok_or("the app was already created")?;
-                Ok(Box::new(App::new(cc, init)))
+                Ok(Box::new(App::create(&cc.egui_ctx, init, Some(fonts))))
             }),
         )
     };

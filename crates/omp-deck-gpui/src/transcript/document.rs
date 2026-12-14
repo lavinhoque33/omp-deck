@@ -43,7 +43,7 @@ impl Format {
             });
         }
         if self.has(Self::CODE) {
-            style.background_color = Some(rgb(SELECT).into());
+            style.background_color = Some(code_wash().into());
             style.color = Some(rgb(TEAL).into());
         }
         if self.has(Self::LINK) {
@@ -571,15 +571,26 @@ impl Block {
                     .border_color(rgb(LINE))
                     .bg(rgb(0x0b1523))
                     .overflow_hidden()
-                    .when(first && !language.is_empty(), |d| {
+                    .when(first, |d| {
+                        let source = text.clone();
+                        let title = if language.is_empty() {
+                            "Code".into()
+                        } else {
+                            language.clone()
+                        };
                         d.child(
-                            label(language.clone())
-                                .font_family(MONO)
-                                .bg(rgb(SELECT))
+                            row()
+                                .bg(code_wash())
                                 .px_3()
                                 .py_1()
                                 .border_b_1()
-                                .border_color(rgb(LINE)),
+                                .border_color(rgb(LINE))
+                                .child(label(title).font_family(MONO).truncate().flex_1())
+                                .child(copy_block(
+                                    format!("copy-code-{}-{}", at.row, at.block),
+                                    "Copy code",
+                                    move |_| Some(source.to_string()),
+                                )),
                         )
                     })
                     .child(draw.text(body, visible, at, spans, &[], std::iter::empty()))
@@ -730,17 +741,7 @@ impl Draw<'_> {
             .and_then(|s| s.range(at, &text))
             .filter(|r| !r.is_empty())
         {
-            combine_highlights(
-                spans,
-                [(
-                    r,
-                    HighlightStyle {
-                        background_color: Some(rgb(BLUE).alpha(0.32).into()),
-                        ..Default::default()
-                    },
-                )],
-            )
-            .collect()
+            selected_spans(spans, r)
         } else {
             spans
         };
@@ -925,6 +926,22 @@ mod tests {
         table.copy(&mut copy, 45, 1, usize::MAX);
         prose.copy(&mut copy, 90, 0, 0);
         assert_eq!(copy.finish().as_deref(), Some("one\ttwo\n\nlast"));
+    }
+
+    #[test]
+    fn copy_does_not_insert_a_separator_for_an_empty_boundary_fragment() {
+        let doc = Document::markdown("| Left | Right |\n| ---- | ----- |\n| 🧪 | keep |");
+        let mut copy = CopyText::new(Selection(
+            Mark {
+                row: 0,
+                block: 0,
+                piece: 2,
+                byte: "🧪".len(),
+            },
+            Mark::edge(0, true),
+        ));
+        doc.copy(&mut copy, 0, 0, usize::MAX);
+        assert_eq!(copy.finish().as_deref(), Some("keep"));
     }
 
     #[test]

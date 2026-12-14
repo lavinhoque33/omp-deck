@@ -127,6 +127,22 @@ fn wrap(
     }
 }
 
+/// Up recalls a tall prompt at its top so the next Up can keep browsing. The last
+/// measured width also detects a single logical line that wraps visually.
+pub(super) fn is_multiline(composer: &Composer, text: &SharedString, window: &Window) -> bool {
+    text.contains('\n')
+        || composer.layout.as_ref().is_some_and(|layout| {
+            rows_in(&wrap(
+                text,
+                None,
+                false,
+                Metrics::for_composer(composer, window).font_size,
+                Some(layout.bounds.size.width.max(px(1.))),
+                window,
+            )) > 1
+        })
+}
+
 fn rows_in(lines: &[WrappedLine]) -> usize {
     lines
         .iter()
@@ -427,7 +443,7 @@ impl Element for Area {
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let accent = rgb(BLUE);
-            let selection_fill = Rgba { a: 0.33, ..accent };
+            let selection_fill = crate::chrome::selection_fill();
             for rect in layout.selection_rects(selection.clone()) {
                 window.paint_quad(fill(layout.absolute(rect), selection_fill));
             }

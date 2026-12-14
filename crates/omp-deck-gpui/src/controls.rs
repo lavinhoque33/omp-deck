@@ -10,7 +10,10 @@ use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 mod models;
+mod shortcuts;
 mod tips;
+use shortcuts::Shortcut;
+pub(super) use shortcuts::command_overlay;
 pub(super) use tips::Insights;
 use tips::{StatusTip, dock_tip};
 
@@ -453,7 +456,7 @@ impl ActionsMenu {
         self.pinned = true;
         self.timer = None;
         self.previous = previous;
-        window.focus(&self.focus, cx);
+        crate::context_menu::focus_popup(&self.focus, window, cx);
         cx.notify();
     }
 
@@ -589,7 +592,7 @@ impl DockActions {
                     state.update(cx, |popup, cx| {
                         popup.previous = window.focused(cx);
                         popup.menu = Some((menu, *event + point(px(0.), px(16.))));
-                        window.focus(&popup.focus, cx);
+                        crate::context_menu::focus_popup(&popup.focus, window, cx);
                         cx.notify();
                     });
                 } else {
@@ -1096,12 +1099,7 @@ impl Deck {
             return;
         }
         if self.updates.is_some() {
-            if k.key == "escape" {
-                self.updates = None;
-                self.request_focus = true;
-                cx.notify();
-            }
-            cx.stop_propagation();
+            self.updates_key(ev, window, cx);
             return;
         }
         if self.desktop.backups_open() {
@@ -1145,30 +1143,22 @@ impl Deck {
         }
         // Non-modal workspace panels can open the palette or switcher without
         // first discarding their state. The host rejects these during a wizard.
-        let m = k.modifiers;
-        if !ev.prefer_character_input
-            && m.control
-            && m.shift
-            && !m.alt
-            && !m.platform
-            && matches!(k.key.as_str(), "k" | "e")
+        if let Some(action) = command_overlay(ev)
             && self.picker.is_none()
             && self.live.zoom.is_none()
         {
-            self.command(
-                if k.key == "k" {
-                    NativeAction::Palette
-                } else {
-                    NativeAction::Switcher
-                },
-                cx,
-            );
+            if !ev.is_held {
+                self.command(action, cx);
+            }
             cx.stop_propagation();
             return;
         }
+        let chord = shortcuts::workspace(ev);
         if self.desktop.usage_open() {
-            if k.key == "escape" || (k.modifiers.control && k.modifiers.shift && k.key == "u") {
-                self.close_usage(cx);
+            if k.key == "escape" || matches!(chord, Some(Shortcut::Open(NativeAction::Usage))) {
+                if !ev.is_held {
+                    self.close_usage(cx);
+                }
                 cx.stop_propagation();
             }
             return;
@@ -1181,20 +1171,27 @@ impl Deck {
             self.inventory_key(ev, window, cx);
             return;
         }
-        if self.desktop.changes().is_some()
-            && self.picker.is_none()
-            && !self.desktop.detail_open()
-            && (self.review.owns_keys(window, cx)
-                || k.modifiers.control && k.modifiers.shift && k.key == "g")
+        if self.desktop.changes().is_some() && self.picker.is_none() && !self.desktop.detail_open()
         {
-            self.review_key(k, window, cx);
-            return;
+            if matches!(chord, Some(Shortcut::Open(NativeAction::Changes))) {
+                if !ev.is_held {
+                    self.close_changes(cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if self.review.expanded || (chord.is_none() && self.review.owns_keys(window, cx)) {
+                self.review_key(k, window, cx);
+                return;
+            }
         }
         if self.explorer_key(k, window, cx) {
             cx.stop_propagation();
             return;
         }
-        if self.explorer_field_focused(window, cx) {
+        if self.explorer_field_focused(window, cx)
+            && matches!(chord, None | Some(Shortcut::Open(NativeAction::Models)))
+        {
             return;
         }
         if self.desktop.detail_open() {
@@ -1212,12 +1209,12 @@ impl Deck {
             return;
         }
         if self.picker.is_some() {
-            self.model_key(k, window, cx);
+            self.model_key(ev, window, cx);
             return;
         }
         if self.desktop.dashboard().is_some() {
-            if k.key == "escape" || (k.modifiers.control && k.modifiers.shift && k.key == "a") {
-                if k.key != "escape" || !self.cancel_fleet_edit(cx) {
+            if k.key == "escape" || matches!(chord, Some(Shortcut::Open(NativeAction::Agents))) {
+                if !ev.is_held && (k.key != "escape" || !self.cancel_fleet_edit(cx)) {
                     self.close_fleet(cx);
                 }
                 cx.stop_propagation();
@@ -1227,7 +1224,11 @@ impl Deck {
         if self.transcript_menu_key(k, window, cx) {
             return;
         }
-        if k.modifiers.control
+        if !ev.prefer_character_input
+            && k.modifiers.control
+            && !k.modifiers.alt
+            && !k.modifiers.platform
+            && !k.modifiers.function
             && k.key == "c"
             && !self.raw_fallback
             && self
@@ -1247,35 +1248,13 @@ impl Deck {
             cx.stop_propagation();
             return;
         }
-        if ev.prefer_character_input || k.modifiers.platform {
-            return;
-        }
-        if k.modifiers.control && k.modifiers.alt && self.desktop.split().is_some() {
-            let dir = match k.key.as_str() {
-                "left" => desktop::Dir::Left,
-                "right" => desktop::Dir::Right,
-                "up" => desktop::Dir::Up,
-                "down" => desktop::Dir::Down,
-                _ => return,
-            };
-            self.desktop.move_focus(dir);
-            self.request_focus = true;
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
         use NativeAction::*;
-        match (
-            k.modifiers.control,
-            k.modifiers.shift,
-            k.modifiers.alt,
-            k.key.as_str(),
-        ) {
-            (true, false, false, "pageup" | "pagedown") if !self.tabs.is_empty() => {
+        match chord {
+            Some(Shortcut::CycleTab(step)) if !self.tabs.is_empty() => {
                 let len = self.tabs.len();
                 let i = self.active.unwrap_or_default();
                 self.select(
-                    Some(if k.key == "pageup" {
+                    Some(if step < 0 {
                         (i + len - 1) % len
                     } else {
                         (i + 1) % len
@@ -1283,22 +1262,27 @@ impl Deck {
                     cx,
                 );
             }
-            // XKB folds Shift into printable symbols, unlike the Windows backend.
-            (true, _, false, "+") | (true, true, false, "=") => self.desktop.resize_font(1),
-            (true, _, false, "_") | (true, true, false, "-") => self.desktop.resize_font(-1),
-            (true, _, false, ")") | (true, true, false, "0") => self.desktop.resize_font(0),
-            (true, false, false, ",") => self.command(Settings, cx),
-            (true, true, false, "t") => self.desktop.reopen(),
-            (true, true, false, "u") => self.command(Usage, cx),
-            (true, true, false, "i") => self.command(NeedsYou, cx),
-            (true, true, false, "g") => self.command(Changes, cx),
-            (true, true, false, "b") => self.command(Tree, cx),
-            (true, true, false, "a") => self.command(Agents, cx),
-            (true, true, false, "s") => self.command(Sessions, cx),
-            (false, false, true, "p")
-                if !self.raw_fallback && !self.active.is_some_and(|i| self.tabs[i].terminal) =>
+            Some(Shortcut::MovePane(dir)) if self.desktop.split().is_some() => {
+                self.desktop.move_focus(dir);
+                self.request_focus = true;
+            }
+            Some(Shortcut::ResizeFont(step)) => self.desktop.resize_font(step),
+            Some(Shortcut::Reopen) => {
+                if !ev.is_held {
+                    self.desktop.reopen();
+                }
+            }
+            Some(Shortcut::Open(Tree | Changes)) if self.active.is_none() => return,
+            Some(Shortcut::Open(Models))
+                if self.raw_fallback || self.active.is_none_or(|i| self.tabs[i].terminal) =>
             {
-                self.command(Models, cx)
+                return;
+            }
+            Some(Shortcut::Open(Palette | Switcher)) => return,
+            Some(Shortcut::Open(action)) => {
+                if !ev.is_held {
+                    self.command(action, cx);
+                }
             }
             _ => return,
         }
@@ -1569,7 +1553,9 @@ impl Deck {
             .w_full()
             .flex_shrink_0()
             .border_1()
-            .rounded_xl()
+            .when(self.desktop.preferences().separated_panels, |p| {
+                p.rounded_xl()
+            })
             .border_color(rgb(0x405f80))
             .bg(rgb(PANEL))
             .child(

@@ -157,7 +157,7 @@ impl Deck {
             );
             return column()
                 .flex_1()
-                .gap_2()
+                .when(self.desktop.preferences().separated_panels, |p| p.gap_2())
                 .child(self.single_drop_zones(surface, width, cx))
                 .child(self.status_strip(width, cx));
         };
@@ -283,7 +283,7 @@ impl Deck {
         }
         column()
             .flex_1()
-            .gap_2()
+            .when(self.desktop.preferences().separated_panels, |p| p.gap_2())
             .child(body)
             .child(self.status_strip(width, cx))
     }

@@ -97,6 +97,10 @@ impl Search {
         self.focus.is_focused(window)
     }
 
+    pub(super) fn composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
     pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
     }
@@ -483,7 +487,10 @@ impl Render for Search {
                 );
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     if !selection.is_empty() {
-                        window.paint_quad(fill(line.bounds(selection.clone()), rgb(SELECT)));
+                        window.paint_quad(fill(
+                            line.bounds(selection.clone()),
+                            crate::chrome::selection_fill(),
+                        ));
                     }
                     if let Err(error) = line.text.paint(
                         line.origin(),
@@ -533,7 +540,7 @@ impl Render for Search {
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::command))
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
-                if e.keystroke.key == "escape" && !s.value.is_empty() {
+                if e.keystroke.key == "escape" && s.marked.is_none() && !s.value.is_empty() {
                     s.clear(cx);
                     w.notify_text_input_changed(&s.focus);
                     cx.stop_propagation();

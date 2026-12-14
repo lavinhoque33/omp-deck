@@ -267,6 +267,11 @@ fn effect(id: &str) -> Option<&'static str> {
 }
 
 impl Desktop {
+    /// The profile's omp prompt store, not the desktop's edit history.
+    pub fn prompt_history_path(&self) -> PathBuf {
+        self.app.root.agent_dir().join("history.db")
+    }
+
     pub fn preview_source(
         &self,
         list: &NativePalette,

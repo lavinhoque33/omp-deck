@@ -433,9 +433,8 @@ impl Deck {
                         .border_color(rgb(LINE))
                         .child("Install omp")
                         .on_click(cx.listener(|d, _, _, cx| {
-                            d.leave_advanced(cx);
-                            d.desktop.run_command_id("omp.install");
-                            cx.notify();
+                            d.desktop.install_omp_from_settings();
+                            d.close_preferences(cx);
                         })),
                 );
             return ("omp is not installed".into(), body.into_any_element());

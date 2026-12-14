@@ -2237,7 +2237,7 @@ pub struct MobileCard<'a> {
     pub now_ms: u64,
 }
 
-fn requested_text(mode: GatewayMode) -> &'static str {
+pub(crate) fn requested_text(mode: GatewayMode) -> &'static str {
     match mode {
         GatewayMode::Off => "Off",
         GatewayMode::WhileOpen => "While open",
@@ -2248,7 +2248,7 @@ fn requested_text(mode: GatewayMode) -> &'static str {
 /// `(headline, detail)`: the headline fits a row, the detail wraps under it.
 type StatusText = (String, Option<String>);
 
-fn effective_text(e: &Effective) -> StatusText {
+pub(crate) fn effective_text(e: &Effective) -> StatusText {
     match e {
         Effective::OnDemand => ("Runs while needed".to_owned(), None),
         Effective::Background => ("Running in the background".to_owned(), None),
@@ -2270,7 +2270,7 @@ fn plain_message(e: &str) -> &str {
         .unwrap_or(e)
 }
 
-fn supervision_text(s: &Supervision) -> StatusText {
+pub(crate) fn supervision_text(s: &Supervision) -> StatusText {
     match s {
         Supervision::None => ("Not requested".to_owned(), None),
         Supervision::Active { registration } => ("Active".to_owned(), Some(registration.clone())),

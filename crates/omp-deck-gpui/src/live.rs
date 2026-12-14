@@ -13,12 +13,14 @@ use std::{
 
 mod cards;
 pub(crate) use cards::{spinner, tint};
+mod diff;
 pub(crate) mod explorer;
 mod find_source;
 mod interaction;
 mod menu;
 pub(crate) mod rich_markdown;
 mod side;
+mod table;
 pub(crate) use menu::{ChatMenu, action_glyph, action_label, offered_actions};
 mod text;
 use interaction::Selection;
@@ -58,30 +60,7 @@ pub(crate) fn tool_style(name: &str) -> (&'static str, u32) {
 pub(super) fn structured_text(n: &SNode) -> Option<String> {
     match n.kind.as_str() {
         "json" => serde_json::to_string_pretty(n.get("value")?).ok(),
-        "table" if !n.arr("cols").is_empty() => {
-            let mut out = String::new();
-            for row in std::iter::once(None).chain(n.arr("rows").iter().map(Some)) {
-                if row.is_some() {
-                    out.push('\n');
-                }
-                for (i, column) in n.arr("cols").iter().enumerate() {
-                    if i != 0 {
-                        out.push('\t');
-                    }
-                    let value = match row {
-                        None => column.get("head"),
-                        Some(r) => column
-                            .get("id")
-                            .and_then(|id| id.as_str())
-                            .and_then(|id| r.get("cells")?.get(id)),
-                    };
-                    if let Some(v) = value {
-                        out.push_str(&desktop::prop_value(v));
-                    }
-                }
-            }
-            Some(out)
-        }
+        "table" => table::plain(n),
         "item" => {
             let mut out = String::new();
             for part in ["label", "value", "detail"] {
@@ -182,6 +161,9 @@ pub(super) struct Conversation {
     syntax: desktop::SyntaxCache,
     pub(super) zoom: Option<Arc<Image>>,
     selection: Option<Selection>,
+    drag_origin: Option<Point<Pixels>>,
+    selection_hits: interaction::Hits,
+    diff_modes: HashMap<String, bool>,
     hovered_cards: HashSet<String>,
     finder: RefCell<explorer::Finder>,
     tool_runs: explorer::ToolRuns,
@@ -222,6 +204,7 @@ mod idle {
 impl Conversation {
     pub(super) fn deactivate(&mut self) {
         self.end_drag();
+        self.selection_hits.borrow_mut().clear();
         self.finder.get_mut().deactivate();
         self.hovered_cards.clear();
         self.zoom = None;
@@ -272,6 +255,7 @@ impl Conversation {
             phases: std::mem::take(&mut self.phases),
             nested_tools: std::mem::take(&mut self.nested_tools),
             selection: self.selection.take(),
+            diff_modes: std::mem::take(&mut self.diff_modes),
             ..Default::default()
         };
         None
@@ -484,6 +468,7 @@ impl Conversation {
                 self.phases.clear();
                 self.nested_tools.clear();
                 self.selection = None;
+                self.diff_modes.clear();
             }
             self.bylines.get_mut().clear();
             self.zoom = None;
@@ -558,6 +543,7 @@ impl Conversation {
             true
         });
         self.phases.retain(|(id, _)| snap.get(id).is_some());
+        self.diff_modes.retain(|id, _| snap.get(id).is_some());
         self.nested_tools.retain(|id| snap.get(id).is_some());
     }
     pub(super) fn view(&self, other: Option<u64>, cx: &Context<Deck>) -> Div {
@@ -583,6 +569,7 @@ impl Conversation {
     fn view_inner(&self, other: Option<u64>, active: Option<u64>, cx: &Context<Deck>) -> Div {
         self.layouts.borrow_mut().clear();
         self.layout_bytes.set(0);
+        self.selection_hits.borrow_mut().clear();
         let Some(state) = &self.state else {
             return column().flex_1();
         };
@@ -658,6 +645,22 @@ impl Conversation {
                     .map(|uid| self.explorer_view(uid, cx)),
             )
             .child(items)
+            .when_some(uid, |d, uid| {
+                let finish = move |d: &mut Deck,
+                                   e: &MouseUpEvent,
+                                   _: &mut Window,
+                                   cx: &mut Context<Deck>| {
+                    if d.desktop.active() == Some(uid) {
+                        let changed = d.live.track_selection(e.position);
+                        d.live.end_drag();
+                        if changed {
+                            cx.notify();
+                        }
+                    }
+                };
+                d.on_mouse_up(MouseButton::Left, cx.listener(finish))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(finish))
+            })
             .when_some(uid, |d, uid| {
                 let state = state.clone();
                 d.on_mouse_down(

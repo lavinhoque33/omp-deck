@@ -28,9 +28,37 @@ pub(super) struct Project {
     pub(super) attention: usize,
 }
 
+/// Keep each sorted row tied to its immutable gateway snapshot. Projecting a
+/// running-state change must not copy every prompt, title and path in the store.
+pub(super) struct SessionRef {
+    source: Arc<Vec<ProjectGroup>>,
+    group: usize,
+    index: usize,
+}
+
+impl std::ops::Deref for SessionRef {
+    type Target = SessionEntry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.source[self.group].sessions[self.index]
+    }
+}
+
+impl std::fmt::Debug for SessionRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl PartialEq for SessionRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(&**self, &**other) || **self == **other
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct Entry {
-    pub(super) session: SessionEntry,
+    pub(super) session: SessionRef,
     pub(super) bookmarked: bool,
     pub(super) running: bool,
     pub(super) activity: Activity,
@@ -285,7 +313,9 @@ fn index(root: SessionsRoot, shared: &Shared, wake: &dyn Fn()) {
                 live.insert(path.clone(), Activity::Unknown);
             }
         }
-        let projects = if indexed.ptr_eq(&Arc::downgrade(&groups))
+        // Even equal projected rows can hold an obsolete, full store snapshot.
+        let same_source = indexed.ptr_eq(&Arc::downgrade(&groups));
+        let projects = if same_source
             && live == previous_live
             && previous_projection.ptr_eq(&Arc::downgrade(&projection))
             && favorites == previous_favorites
@@ -305,7 +335,7 @@ fn index(root: SessionsRoot, shared: &Shared, wake: &dyn Fn()) {
                 &previous_pins,
                 &previous_live,
             ))
-            .filter(|projects| previous.as_deref() != Some(projects))
+            .filter(|projects| !same_source || previous.as_deref() != Some(projects))
         };
         let error = read_error.or_else(|| save_error.clone()).or(root_error);
         let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -457,7 +487,7 @@ fn extend_live(
 }
 
 fn build_projects(
-    groups: &[ProjectGroup],
+    groups: &Arc<Vec<ProjectGroup>>,
     projection: &Projection,
     favorites: &BTreeSet<PathBuf>,
     bookmarks: &HashSet<String>,
@@ -520,7 +550,11 @@ fn build_projects(
             project.running += usize::from(running);
             project.attention += usize::from(activity == Activity::Attention);
             project.sessions.push(Entry {
-                session: session.clone(),
+                session: SessionRef {
+                    source: Arc::clone(groups),
+                    group: r.group,
+                    index: r.session,
+                },
                 bookmarked,
                 running,
                 activity,
@@ -572,7 +606,7 @@ mod tests {
             };
             fs::write(bucket.join(format!("{id}.jsonl")), body).unwrap();
         }
-        let groups = Scanner::new(root).scan();
+        let groups = Arc::new(Scanner::new(root).scan());
         let scoped = build_projects(
             &groups,
             &Projection {
@@ -666,12 +700,12 @@ mod tests {
         })
         .collect();
         let projects = build_projects(
-            &[ProjectGroup {
+            &Arc::new(vec![ProjectGroup {
                 cwd,
                 display: String::new(),
                 sessions,
                 worktree: None,
-            }],
+            }]),
             &Projection::default(),
             &BTreeSet::new(),
             &["bookmarked".into(), "all".into()].into(),

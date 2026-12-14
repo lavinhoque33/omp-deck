@@ -50,7 +50,11 @@ impl Selection {
         } else {
             text.len()
         };
-        Some(text.floor_char_boundary(start)..text.floor_char_boundary(end))
+        let start = text.floor_char_boundary(start);
+        let end = text.floor_char_boundary(end);
+        // An empty boundary contributes nothing. Empty interior table cells still
+        // carry their separator, preserving the table's column alignment in TSV.
+        (start < end || (piece != first.piece() && piece != last.piece())).then_some(start..end)
     }
 }
 

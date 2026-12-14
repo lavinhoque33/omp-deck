@@ -111,7 +111,7 @@ pub(super) enum Id {
     NotifyTest,
     /// Index into [`TOOLS`].
     Tool(usize),
-    FollowWorktree,
+    GuessWorktree,
     Checkpoints,
     MemoryProfile,
     MemoryInheritParking,
@@ -124,6 +124,7 @@ pub(super) enum Id {
     MemoryFacts,
     GatewayAllow,
     GatewayLifetime,
+    GatewayStatus,
     CheckApp,
     AppVersion,
     CheckOmp,
@@ -144,7 +145,10 @@ pub(super) struct Item {
 impl Id {
     /// The control needs the whole row width, under the text.
     pub(super) fn stacked(self) -> bool {
-        matches!(self, Id::Theme | Id::UiFont | Id::MemoryFacts)
+        matches!(
+            self,
+            Id::Theme | Id::UiFont | Id::MemoryFacts | Id::GatewayStatus
+        )
     }
 }
 
@@ -181,10 +185,8 @@ pub(super) static TOOLS: &[Tool] = &[
     tool!("child_changes", child_changes),
     tool!("watch_session", watch_session),
     tool!("message_session", message_session),
+    tool!("follow_worktree", follow_worktree),
 ];
-
-/// The tool the guessed-worktree row hangs off.
-pub(super) const FOLLOW_TOOL: &str = "ompdeck_follow_worktree";
 
 macro_rules! item {
     ($id:expr, $section:ident, $group:literal, $title:literal, $detail:literal) => {
@@ -272,7 +274,7 @@ pub(super) static ITEMS: &[Item] = &[
         Appearance,
         "Layout",
         "Separated panels",
-        "Sidebar and main area as separate rounded, bordered panels. Graphite Islands and Two-Tone Frame keep their own layout.",
+        "Show the sidebar and main area as separate rounded, bordered panels.",
         "islands rounded"
     ),
     item!(
@@ -460,12 +462,20 @@ pub(super) static ITEMS: &[Item] = &[
         "ompdeck_message_session irc peer"
     ),
     item!(
-        Id::FollowWorktree,
+        Id::Tool(14),
         AgentTools,
-        "Worktree",
+        "Tools",
         "Let agents choose which worktree the git chip shows",
-        "The agent names the worktree it works in; the git chip and Changes panel show it. Display only: the session stays in its folder. Also guesses it from the agent's \"cd <dir> && …\" commands.",
+        "The agent names the worktree it works in; the git chip and Changes panel show it. Display only: the session stays in its folder.",
         "ompdeck_follow_worktree git chip"
+    ),
+    item!(
+        Id::GuessWorktree,
+        AgentTools,
+        "Tools",
+        "Guess it from the agent’s commands",
+        "Use the worktree in the agent’s latest “cd <dir> && …” commands until the agent names one. Applies immediately and works even with the tool off.",
+        "fallback git chip follow worktree"
     ),
     item!(
         Id::Checkpoints,
@@ -562,6 +572,14 @@ pub(super) static ITEMS: &[Item] = &[
         "Gateway lifetime",
         "Always on survives logins and crashes; While open stops with the last window.",
         "background daemon always on supervised"
+    ),
+    item!(
+        Id::GatewayStatus,
+        Mobile,
+        "Gateway",
+        "Gateway status",
+        "What the running gateway reports about its lifetime and jobs.",
+        "requested effective supervision registration background daemon"
     ),
     item!(
         Id::Link(Link::Pairing),

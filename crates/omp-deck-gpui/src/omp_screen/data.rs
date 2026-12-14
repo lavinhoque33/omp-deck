@@ -68,7 +68,7 @@ fn header(name: impl Into<SharedString>, glyph: &str) -> Div {
     row()
         .px_2()
         .py_1()
-        .bg(rgb(SELECT))
+        .bg(code_wash())
         .border_b_1()
         .border_color(rgb(LINE))
         .child(
@@ -259,11 +259,16 @@ pub(super) fn code(n: &SNode) -> Option<Div> {
     let head = header(title, glyph).when_some(n.str("lang"), |d, lang| {
         d.child(badge(lang.to_owned(), MUTED))
     });
-    let styled = StyledText::new(text).with_highlights(highlights);
+    let text: SharedString = text.into();
+    let styled = StyledText::new(text.clone()).with_highlights(highlights);
     Some(
         panel()
             .w_full()
-            .child(head)
+            .child(
+                head.child(copy_block(("copy-block", n.ord), "Copy block", move |_| {
+                    Some(text.to_string())
+                })),
+            )
             .child(code_body(n, [styled.into_any_element()])),
     )
 }
@@ -328,9 +333,13 @@ pub(super) fn diff(n: &SNode) -> Option<Div> {
         .border_r_1()
         .border_color(rgb(LINE))
         .child(gutter);
+    let text: SharedString = text.into();
     let lines = div()
         .flex_none()
-        .child(StyledText::new(text).with_highlights(styles));
+        .child(StyledText::new(text.clone()).with_highlights(styles));
+    let head = head.child(copy_block(("copy-diff", n.ord), "Copy diff", move |_| {
+        Some(text.to_string())
+    }));
     Some(panel().w_full().child(head).child(code_body(
         n,
         [gutter.into_any_element(), lines.into_any_element()],

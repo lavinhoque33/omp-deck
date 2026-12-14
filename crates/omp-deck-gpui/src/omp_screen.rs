@@ -24,7 +24,7 @@ struct Surface<'a> {
     live: &'a crate::live::Conversation,
     uid: u64,
 }
-pub(crate) use data::{copy_text, table};
+pub(crate) use data::copy_text;
 
 impl Deck {
     pub(super) fn needs_omp_controls(&self) -> bool {

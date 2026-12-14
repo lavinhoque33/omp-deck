@@ -85,9 +85,10 @@ impl Deck {
     ) -> Popup {
         let previous = window.focused(cx);
         window.prevent_default();
-        Popup::open(position, previous, window, cx, |d, _, _, cx| {
+        Popup::open(position, previous, window, cx, |d, _, w, cx| {
             if matches!(d.menu, Some(Menu::Sidebar(_))) {
                 d.menu = None;
+                d.nav.sidebar_menu_closed(w);
                 cx.notify();
             }
         })
@@ -299,7 +300,7 @@ impl Deck {
         cx.notify();
     }
     fn session_menu(&self, e: &Entry, popup: Popup, index: Option<usize>) -> Menu {
-        let s = &e.session;
+        let s = &*e.session;
         let tab = index.map(|i| &self.tabs[i]);
         let mut items = vec![
             (
@@ -458,6 +459,7 @@ impl Deck {
             return;
         };
         menu.popup.restore_focus(window, cx);
+        self.nav.sidebar_menu_closed(window);
         cx.notify();
         let Some((_, mut action)) = pick.and_then(|i| menu.items.into_iter().nth(i)) else {
             return;
@@ -490,6 +492,11 @@ pub(super) fn popup_focused(window: &Window, cx: &App) -> bool {
     cx.try_global::<PopupFocus>()
         .and_then(|state| state.0.upgrade())
         .is_some_and(|focus| focus.is_focused(window))
+}
+
+pub(super) fn focus_popup(focus: &FocusHandle, window: &mut Window, cx: &mut App) {
+    cx.set_global(PopupFocus(focus.downgrade()));
+    focus.focus(window, cx);
 }
 
 pub(super) fn keyboard_open(key: &Keystroke) -> bool {
@@ -573,8 +580,7 @@ impl Popup {
     ) -> Self {
         let focus = cx.focus_handle();
         let subscription = cx.on_focus_out(&focus, window, blur);
-        cx.set_global(PopupFocus(focus.downgrade()));
-        focus.focus(window, cx);
+        focus_popup(&focus, window, cx);
         Self {
             position,
             focus,

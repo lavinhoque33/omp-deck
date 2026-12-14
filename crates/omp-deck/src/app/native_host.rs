@@ -102,7 +102,7 @@ impl Desktop {
         let ctx = egui::Context::default();
         ctx.set_request_repaint_callback(move |request| wake(request.delay));
         Desktop {
-            app: App::create(&ctx, init, true),
+            app: App::create(&ctx, init, None),
             dock: Default::default(),
         }
     }

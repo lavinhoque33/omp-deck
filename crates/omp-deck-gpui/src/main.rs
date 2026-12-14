@@ -408,7 +408,14 @@ impl Deck {
     }
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() {
+    if let Err(error) = run() {
+        desktop::report_fatal(&error);
+        std::process::exit(1);
+    }
+}
+
+fn run() -> anyhow::Result<()> {
     deck_host::configure_allocator();
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some(deck_service::gateway::GATEWAY_FLAG) {
@@ -417,10 +424,18 @@ fn main() -> anyhow::Result<()> {
     let Some(init) = desktop::startup()? else {
         return Ok(());
     };
+    if init.cli.egui {
+        return desktop::run_egui(init);
+    }
     #[cfg(target_os = "linux")]
     let platform = gpui_platform_linux::current_platform(false);
     #[cfg(windows)]
-    let platform = std::rc::Rc::new(gpui_platform_windows::WindowsPlatform::new(false)?);
+    let platform = match gpui_platform_windows::WindowsPlatform::new(false) {
+        Ok(platform) => std::rc::Rc::new(platform),
+        Err(error) => return recover_renderer(error),
+    };
+    let failure = std::rc::Rc::new(std::cell::Cell::new(None));
+    let window_error = failure.clone();
     Application::with_platform(platform).run(move |cx| {
         search::Search::bind(cx);
         Composer::bind(cx);
@@ -453,7 +468,7 @@ fn main() -> anyhow::Result<()> {
         } else {
             WindowBounds::Windowed(bounds)
         };
-        cx.open_window(
+        let open = cx.open_window(
             WindowOptions {
                 window_bounds: Some(bounds),
                 titlebar: Some(TitlebarOptions {
@@ -473,10 +488,41 @@ fn main() -> anyhow::Result<()> {
                 window.set_window_title("OmpDeck");
                 cx.new(|cx| Deck::new(init, window, cx))
             },
-        )
-        .detach_and_log_err(cx);
+        );
+        cx.spawn(async move |cx| {
+            if let Err(error) = open.await {
+                // Window creation failed before Deck::new could start a gateway client.
+                window_error.set(Some(error));
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.activate(true);
     });
+    if let Some(error) = failure.take() {
+        return recover_renderer(error);
+    }
     desktop::finish();
     Ok(())
+}
+
+/// A fresh process avoids reusing a failed graphics device or platform event loop.
+/// The explicit flag bypasses GPUI entirely, so there is at most one attempt.
+fn recover_renderer(error: impl std::fmt::Display) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    eprintln!("GPUI could not open a window: {error:#}. Trying the classic renderer.");
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg("--egui").args(std::env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec()).context("could not start the classic renderer")
+    }
+    #[cfg(windows)]
+    {
+        command
+            .spawn()
+            .context("could not start the classic renderer")?;
+        Ok(())
+    }
 }

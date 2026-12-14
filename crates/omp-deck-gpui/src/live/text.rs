@@ -108,7 +108,7 @@ fn span_style(tokens: &str) -> Option<HighlightStyle> {
             "warning" | "statusLineCost" | "statusLineSpend" => Some(GOLD),
             "error" | "del" | "toolDiffRemoved" | "statusLineGitDirty" => Some(0xff8f8f),
             "code" | "mdCode" => {
-                st.background_color = Some(rgb(SELECT).into());
+                st.background_color = Some(code_wash().into());
                 Some(TEAL)
             }
             "mark" => {
@@ -372,6 +372,17 @@ pub(super) fn color(tok: Tok) -> u32 {
 pub(crate) struct DiffRow {
     pub kind: DiffKind,
     pub number: Option<u32>,
+    pub(super) old_number: Option<u32>,
+}
+
+impl DiffRow {
+    fn unnumbered(kind: DiffKind) -> Self {
+        Self {
+            kind,
+            number: None,
+            old_number: None,
+        }
+    }
 }
 
 impl DiffRow {
@@ -386,7 +397,7 @@ impl DiffRow {
 }
 
 #[derive(Clone, Copy)]
-enum DiffInput<'a> {
+pub(super) enum DiffInput<'a> {
     Unified(&'a str),
     Hunks(&'a [Value]),
 }
@@ -396,7 +407,7 @@ pub(crate) fn diff_rows(n: &SNode, emit: impl FnMut(DiffRow, &str)) {
 }
 
 impl<'a> DiffInput<'a> {
-    fn of(n: &'a SNode) -> Self {
+    pub(super) fn of(n: &'a SNode) -> Self {
         let hunks = n.arr("hunks");
         if hunks.is_empty() {
             Self::Unified(n.text())
@@ -414,21 +425,29 @@ impl<'a> DiffInput<'a> {
     }
 
     fn len(self) -> usize {
+        self.count_up_to(usize::MAX)
+    }
+
+    fn count_up_to(self, limit: usize) -> usize {
         match self {
-            Self::Unified(text) => text.lines().count(),
+            Self::Unified(text) => text.lines().take(limit).count(),
             Self::Hunks(hunks) => {
-                hunks
-                    .iter()
-                    .map(|h| Self::hunk_lines(h).count())
-                    .sum::<usize>()
-                    + hunks.len().saturating_sub(1)
+                let mut count = 0;
+                for (i, hunk) in hunks.iter().enumerate() {
+                    count += usize::from(i != 0).min(limit - count);
+                    count += Self::hunk_lines(hunk).take(limit - count).count();
+                    if count == limit {
+                        break;
+                    }
+                }
+                count
             }
         }
     }
 
     /// Visit only the chosen rows. Copy and the renderer use the same prefixes and byte offsets;
     /// line numbers and backgrounds are separate, non-selectable decoration.
-    fn visit(self, rows: Range<usize>, mut emit: impl FnMut(DiffRow, &str)) {
+    pub(super) fn visit(self, rows: Range<usize>, mut emit: impl FnMut(DiffRow, &str)) {
         if rows.is_empty() {
             return;
         }
@@ -439,7 +458,7 @@ impl<'a> DiffInput<'a> {
                 let mut numbered = false;
                 for (idx, line) in text.lines().take(rows.end).enumerate() {
                     let kind = classify_diff(line, old_left != 0 || new_left != 0);
-                    let number = match kind {
+                    let row = match kind {
                         DiffKind::Hunk => {
                             if let Some(h) = parse_diff_hunk(line) {
                                 (old, old_left, new, new_left) = h;
@@ -447,7 +466,7 @@ impl<'a> DiffInput<'a> {
                             } else {
                                 (old_left, new_left) = (u32::MAX, u32::MAX);
                             }
-                            None
+                            DiffRow::unnumbered(kind)
                         }
                         _ => {
                             if matches!(kind, DiffKind::Del | DiffKind::Ctx) {
@@ -456,11 +475,15 @@ impl<'a> DiffInput<'a> {
                             if matches!(kind, DiffKind::Add | DiffKind::Ctx) {
                                 new_left = new_left.saturating_sub(1);
                             }
-                            diff_number(kind, &mut old, &mut new).filter(|_| numbered)
+                            if numbered {
+                                diff_number(kind, &mut old, &mut new)
+                            } else {
+                                DiffRow::unnumbered(kind)
+                            }
                         }
                     };
                     if idx >= rows.start {
-                        emit(DiffRow { kind, number }, line);
+                        emit(row, line);
                     }
                 }
             }
@@ -472,13 +495,7 @@ impl<'a> DiffInput<'a> {
                     if hi > 0 {
                         if idx >= rows.start {
                             let header = format!("@@ -{old} +{new} @@");
-                            emit(
-                                DiffRow {
-                                    kind: DiffKind::Hunk,
-                                    number: None,
-                                },
-                                &header,
-                            );
+                            emit(DiffRow::unnumbered(DiffKind::Hunk), &header);
                         }
                         idx += 1;
                     }
@@ -492,9 +509,9 @@ impl<'a> DiffInput<'a> {
                             Some(b'\\') => DiffKind::NoEol,
                             _ => DiffKind::Ctx,
                         };
-                        let number = diff_number(kind, &mut old, &mut new);
+                        let row = diff_number(kind, &mut old, &mut new);
                         if idx >= rows.start {
-                            emit(DiffRow { kind, number }, line);
+                            emit(row, line);
                         }
                         idx += 1;
                     }
@@ -529,8 +546,9 @@ impl<'a> DiffInput<'a> {
             hidden,
         };
         let mut decoration = Vec::new();
+        let mut first = true;
         self.visit(window, |row, raw| {
-            if !shown.text.is_empty() {
+            if !std::mem::take(&mut first) {
                 shown.text.push('\n');
             }
             let from = shown.text.len();
@@ -559,7 +577,7 @@ impl<'a> DiffInput<'a> {
     }
 }
 
-fn diff_number(kind: DiffKind, old: &mut u32, new: &mut u32) -> Option<u32> {
+fn diff_number(kind: DiffKind, old: &mut u32, new: &mut u32) -> DiffRow {
     let (before, after) = (*old, *new);
     match kind {
         DiffKind::Add => *new = new.saturating_add(1),
@@ -568,9 +586,13 @@ fn diff_number(kind: DiffKind, old: &mut u32, new: &mut u32) -> Option<u32> {
             *old = old.saturating_add(1);
             *new = new.saturating_add(1);
         }
-        _ => return None,
+        _ => return DiffRow::unnumbered(kind),
     }
-    Some(if kind == DiffKind::Del { before } else { after })
+    DiffRow {
+        kind,
+        number: Some(if kind == DiffKind::Del { before } else { after }),
+        old_number: (kind != DiffKind::Add).then_some(before),
+    }
 }
 
 pub(super) fn diff_line_count(n: &SNode) -> usize {
@@ -619,7 +641,7 @@ impl Conversation {
                 continue;
             }
             rows += if c.kind == "diff" {
-                diff_line_count(c)
+                DiffInput::of(c).count_up_to(max - rows)
             } else {
                 self.edit_diff_rows(c, before, max - rows)
             };
@@ -977,7 +999,7 @@ pub(super) fn parse_markdown(
             }
             if code_block || inline_code {
                 st.color = Some(rgb(TEAL).into());
-                st.background_color = Some(rgb(SELECT).into());
+                st.background_color = Some(code_wash().into());
             }
             if link.is_some() {
                 st.color = Some(rgb(BLUE).into());
