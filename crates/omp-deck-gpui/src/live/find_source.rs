@@ -53,7 +53,10 @@ pub(super) fn tool_title(n: &SNode) -> String {
 
 pub(super) fn tool_intent(n: &SNode) -> Option<Cow<'_, str>> {
     let intent = n.str("intent")?.trim();
-    (!intent.is_empty() && n.get("target").map(desktop::prop_value).as_deref() != Some(intent))
+    (!intent.is_empty()
+        && n.str("title") != Some(intent)
+        && !matches!(n.arr("title"), [span] if span.get("t").and_then(serde_json::Value::as_str) == Some(intent))
+        && n.get("target").map(desktop::prop_value).as_deref() != Some(intent))
         .then(|| text::clean(intent))
 }
 

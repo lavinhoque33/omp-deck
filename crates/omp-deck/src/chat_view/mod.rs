@@ -60,7 +60,7 @@ mod tan;
 mod text;
 mod tools;
 #[cfg(feature = "gpui-host")]
-pub use tools::{irc_tool, thinking_level};
+pub use tools::{counts_left_out, irc_tool, thinking_level};
 #[cfg(feature = "gpui-host")]
 pub(crate) use tools::{named_agent, tile_agent};
 mod transcript;

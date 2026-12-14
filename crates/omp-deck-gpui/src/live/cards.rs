@@ -233,8 +233,7 @@ pub(super) fn more_lines(p: &Pass, ord: u32, owner: &str, hidden: Option<usize>)
         .into_any_element()
 }
 
-fn line_control(ord: u32, hidden: Option<usize>, tail: bool) -> Stateful<Div> {
-    let direction = if tail { "earlier" } else { "more" };
+fn block_control(ord: u32) -> Stateful<Div> {
     div()
         .id(("more", ord as usize))
         .px_3()
@@ -247,15 +246,19 @@ fn line_control(ord: u32, hidden: Option<usize>, tail: bool) -> Stateful<Div> {
         .text_color(rgb(MUTED))
         .cursor_pointer()
         .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
-        .child(hidden.map_or_else(
-            || "Show less".to_owned(),
-            |n| {
-                format!(
-                    "{n} {direction} line{} · expand",
-                    if n == 1 { "" } else { "s" }
-                )
-            },
-        ))
+}
+
+fn line_control(ord: u32, hidden: Option<usize>, tail: bool) -> Stateful<Div> {
+    let direction = if tail { "earlier" } else { "more" };
+    block_control(ord).child(hidden.map_or_else(
+        || "Show less".to_owned(),
+        |n| {
+            format!(
+                "{n} {direction} line{} · expand",
+                if n == 1 { "" } else { "s" }
+            )
+        },
+    ))
 }
 
 fn phase_items(phase: &Value) -> &[Value] {
@@ -1108,39 +1111,49 @@ impl Conversation {
         if n.kind == "diff" {
             return self.diff_card(n, owner, p, line, scroll);
         }
-        let (line, hidden) = self.selectable(n, line, p);
         let expanded = self.expanded_blocks.contains(&n.id);
+        let json = self.compact_json(n);
+        let (line, hidden) = if json && !expanded {
+            (line, 0)
+        } else {
+            self.selectable(n, line, p)
+        };
         let mut tail = false;
-        let control = (hidden != 0 || expanded)
-            .then(|| self.folded_clamp(n))
-            .flatten()
-            .map(|limit| {
-                tail = matches!(limit, Clamp::Tail(_));
-                let button = line_control(n.ord, (!expanded).then_some(hidden), tail);
-                if let Some(tool) =
-                    owner.filter(|t| preview_of(t.get("preview")) != Preview::Children)
-                {
-                    return button.on_navigate(toggler(p, &tool.id));
-                }
-                let deck = p.deck.downgrade();
-                let (uid, reset, id) = (p.uid, self.snap.resets, n.id.clone());
-                button.on_navigate(move |_, _, cx| {
-                    let _ = deck.update(cx, |d, cx| {
-                        if uid.is_some()
-                            && d.desktop.active() == uid
-                            && d.live.snap.resets == reset
-                            && d.live.snap.get(&id).is_some()
-                        {
-                            if !d.live.expanded_blocks.remove(&id) {
-                                d.live.expanded_blocks.insert(id.clone());
-                            }
-                            d.live.clear_selection();
-                            d.live.remeasure(&id);
-                            cx.notify();
-                        }
-                    });
+        let control = if json {
+            Some(block_control(n.ord).child(if expanded { "Hide JSON" } else { "Show JSON" }))
+        } else {
+            (hidden != 0 || expanded)
+                .then(|| self.folded_clamp(n))
+                .flatten()
+                .map(|limit| {
+                    tail = matches!(limit, Clamp::Tail(_));
+                    line_control(n.ord, (!expanded).then_some(hidden), tail)
                 })
-            });
+        }
+        .map(|button| {
+            if let Some(tool) = owner.filter(|t| preview_of(t.get("preview")) != Preview::Children)
+            {
+                return button.on_navigate(toggler(p, &tool.id));
+            }
+            let deck = p.deck.downgrade();
+            let (uid, reset, id) = (p.uid, self.snap.resets, n.id.clone());
+            button.on_navigate(move |_, _, cx| {
+                let _ = deck.update(cx, |d, cx| {
+                    if uid.is_some()
+                        && d.desktop.active() == uid
+                        && d.live.snap.resets == reset
+                        && d.live.snap.get(&id).is_some()
+                    {
+                        if !d.live.expanded_blocks.remove(&id) {
+                            d.live.expanded_blocks.insert(id.clone());
+                        }
+                        d.live.clear_selection();
+                        d.live.remeasure(&id);
+                        cx.notify();
+                    }
+                });
+            })
+        });
         let copy = p.uid.map(|uid| {
             let deck = p.deck.downgrade();
             let id = n.id.clone();
@@ -1165,7 +1178,21 @@ impl Conversation {
                 Some(full_text(node).into_owned())
             })
         });
-        let body = div().px_3().py(px(7.));
+        if json {
+            let actions = row().justify_between().children(control).children(copy);
+            return if expanded {
+                column()
+                    .w_full()
+                    .gap_1()
+                    .child(actions)
+                    .child(line)
+                    .into_any_element()
+            } else {
+                actions.into_any_element()
+            };
+        }
+        let eval = owner.is_some_and(eval_tool);
+        let body = div().px_3().py(px(if eval { 3. } else { 7. }));
         let body = if scroll {
             body.child(
                 div()
@@ -1176,13 +1203,36 @@ impl Conversation {
         } else {
             body.child(line)
         };
-        column()
+        let frame = column()
             .w_full()
             .rounded_md()
             .overflow_hidden()
             .bg(rgb(0x09111d))
             .border_1()
-            .border_color(wash(rgb(LINE), 0.8))
+            .border_color(wash(rgb(LINE), 0.8));
+        if eval {
+            // A run can alternate many short prints and JSON views. Don't spend
+            // a whole extra line on Copy for every fragment.
+            let actions = row().gap_1().pr_1();
+            return match control {
+                Some(button) => {
+                    let actions = actions.child(button.flex_1()).children(copy);
+                    if tail {
+                        frame.child(actions).child(body)
+                    } else {
+                        frame.child(body).child(actions)
+                    }
+                }
+                None => frame.child(
+                    actions
+                        .items_start()
+                        .child(body.flex_1().min_w_0())
+                        .children(copy),
+                ),
+            }
+            .into_any_element();
+        }
+        frame
             .when_some(copy, |c, copy| {
                 c.child(row().justify_end().px_2().pt_1().child(copy))
             })
@@ -1361,10 +1411,23 @@ impl Conversation {
 
     /// Whether folding `n` would hide anything more than its preview already does.
     pub(super) fn hides_more(&self, n: &SNode, pv: Preview) -> bool {
-        fn walk(this: &Conversation, n: &SNode, pv: Preview, shared_diff: bool) -> bool {
+        fn walk(
+            this: &Conversation,
+            n: &SNode,
+            pv: Preview,
+            shared_diff: bool,
+            eval: bool,
+        ) -> bool {
             for c in this.snap.kids(n) {
                 if blank(&this.snap, c) {
                     continue;
+                }
+                if eval
+                    && (c.flag("collapsible")
+                        || (c.kind == "json" && c.get("preview").is_none())
+                        || (c.kind == "text" && desktop::counts_left_out(&desktop::node_plain(c))))
+                {
+                    return true;
                 }
                 match c.kind.as_str() {
                     "tool" | "agent" => {}
@@ -1385,7 +1448,7 @@ impl Conversation {
                         }
                     }
                     _ => {
-                        if walk(this, c, pv, shared_diff) {
+                        if walk(this, c, pv, shared_diff, eval) {
                             return true;
                         }
                     }
@@ -1396,7 +1459,7 @@ impl Conversation {
         let shared = edit_diff_limit(n);
         pv == Preview::None
             || shared.is_some_and(|k| self.edit_diff_rows(n, u32::MAX, k.saturating_add(1)) > k)
-            || walk(self, n, pv, shared.is_some())
+            || walk(self, n, pv, shared.is_some(), eval_tool(n))
     }
 
     pub(super) fn has_shell(&self, n: &SNode) -> bool {
@@ -1433,7 +1496,9 @@ impl Conversation {
         let collapsed = foldable && self.collapsed(n);
         let has_body = self.snap.kids(n).any(|c| !blank(&self.snap, c));
         let show_body = has_body && !self.tool_body_hidden(n);
-        let can_fold = foldable && has_body;
+        let can_fold = foldable
+            && has_body
+            && (!eval_tool(n) || !collapsed || self.hides_more(n, preview_of(n.get("preview"))));
         let has_shell = self.has_shell(n);
 
         let ms = if running {

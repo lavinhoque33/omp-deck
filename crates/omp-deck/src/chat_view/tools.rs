@@ -1790,7 +1790,7 @@ fn measure_body(cx: &Cx, ui: &mut Ui, n: &SNode, w: f32, tx: &Tx, folded: bool) 
 
 /// Whether `s` counts what a renderer left out: "3 more files", "+2 more", "4 earlier". omp's
 /// folded tool bodies end with such a line where unfolding shows the rest.
-fn counts_left_out(s: &str) -> bool {
+pub fn counts_left_out(s: &str) -> bool {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {

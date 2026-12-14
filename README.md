@@ -959,7 +959,8 @@ for the same actions with labels. Right-click the conversation or composer for s
 commands. Up on the first line recalls recent prompts from the current omp profile. Down on the last
 line moves forward to your draft. Drag past the conversation edge to select across screens.
 Compact eval cards show the first lines of code and the last lines of output. Click **more lines**
-or **earlier lines** to expand just that block. **Copy** takes the whole block, including hidden lines. Use
+or **earlier lines** to expand just that block. **Show JSON** reveals one structured result without
+opening the other outputs. **Copy** takes the whole block, including hidden lines. Use
 **Split** or **Unified** on an edit preview to compare changes side by side or in one column.
 Click an agent's job tile to open its chat; press Esc to return. **Details → Agents** lists
 running agents first, keeping their existing order.

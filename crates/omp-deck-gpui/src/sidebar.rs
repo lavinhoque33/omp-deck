@@ -856,7 +856,7 @@ impl Deck {
 
     fn project_shortcuts(&self, p: usize, backups: bool, cx: &Context<Self>) -> Div {
         let path = &self.nav.groups[p].path;
-        row().gap(px(2.)).children(
+        row().w_full().justify_end().gap(px(2.)).children(
             [
                 ("New session", A::New(path.clone())),
                 self.alternate_project_view(path),
@@ -1059,7 +1059,12 @@ impl Deck {
                         .child(n.badge(p))
                         .child(heading(group.name.clone()).text_size(rems(1.)).flex_1())
                         .child(self.project_menu_button(p, cx))
-                        .child(icon("\u{e211}").flex_none()),
+                        .child(
+                            icon("\u{e211}")
+                                .id("scope-picker")
+                                .flex_none()
+                                .tooltip(tip("Choose project or folder")),
+                        ),
                 )
                 .child(
                     div()
@@ -1104,7 +1109,6 @@ impl Deck {
                 header
                     .tab_index(0)
                     .focus_visible(lift)
-                    .tooltip(tip("Choose project or folder"))
                     .on_click(cx.listener(|d, _, window, cx| d.show_picker(window, cx))),
             )
             .children(self.active_project_crumb(cx))

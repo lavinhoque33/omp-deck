@@ -310,6 +310,7 @@ impl Conversation {
             None => {
                 n.flag("collapsed")
                     && (n.kind != "tool"
+                        || text::eval_tool(n)
                         || (!self.snap.kids(n).any(|c| c.kind == "checklist")
                             && self.hides_more(n, text::preview_of(n.get("preview")))))
             }

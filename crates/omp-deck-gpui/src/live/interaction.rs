@@ -182,6 +182,9 @@ impl Conversation {
     /// Whether the text of `n` is on screen: not hidden, not chrome the chat draws itself, and
     /// not inside a fold that is closed.
     fn visible_row(&self, n: &SNode) -> Option<usize> {
+        if self.compact_json(n) && !self.expanded_blocks.contains(&n.id) {
+            return None;
+        }
         let main = self.snap.region("main")?;
         let mut node = n;
         loop {
@@ -237,6 +240,9 @@ impl Conversation {
             return false;
         }
         let preview = preview_of(n.get("preview"));
+        if text::eval_tool(n) && preview == Preview::Children {
+            return false;
+        }
         if self.folds.get(&n.id).is_some_and(|v| v.0) {
             // A tool with clamped children or a shared edit budget returns to its preview.
             return !((preview == Preview::Children || edit_tool(n))
@@ -711,6 +717,44 @@ mod tests {
             live.selection_text().as_deref(),
             Some("first\nsecond\nthree\nfour")
         );
+    }
+
+    #[test]
+    fn eval_json_between_prints_expands_without_unfolding_the_terminal() {
+        let mut live = reader(json!([
+            ["add","eval","main",null,{"id":"eval","k":"tool","p":{
+                "name":"eval","collapsible":true,"collapsed":true,"preview":"children"
+            },"c":[{"id":"run","k":"col","p":{"role":"omp.run"},"c":[
+                {"id":"input","k":"code","p":{"preview":{"lines":6},"text":"print(data)"}},
+                {"id":"data","k":"json","p":{"value":["hidden value"]}},
+                {"id":"out","k":"ansi","p":{"follow":true,"preview":{"lines":1},"text":"early\nlate"}}
+            ]}]}]
+        ]));
+        live.select_all();
+        assert_eq!(live.selection_text().as_deref(), Some("print(data)\nlate"));
+        live.expanded_blocks.insert("data".into());
+        let selected = live.selection_text().unwrap();
+        assert!(selected.contains("hidden value") && !selected.contains("early"));
+        live.expanded_blocks.clear();
+        live.fold("eval", false);
+        let selected = live.selection_text().unwrap();
+        assert!(selected.contains("hidden value") && selected.contains("early\nlate"));
+        live.fold("eval", true);
+        assert_eq!(live.selection_text().as_deref(), Some("print(data)\nlate"));
+    }
+
+    #[test]
+    fn short_eval_keeps_its_output_and_has_no_empty_disclosure() {
+        let mut live = reader(json!([
+            ["add","eval","main",null,{"id":"eval","k":"tool","p":{
+                "name":"eval","collapsible":true,"collapsed":true,"preview":"children"
+            },"c":[{"id":"result","k":"ansi","p":{"preview":{"lines":2},"text":"one\ntwo"}}]}]
+        ]));
+        let tool = live.snap.get("eval").unwrap();
+        assert!(!live.hides_more(tool, super::Preview::Children));
+        live.fold("eval", true);
+        live.select_all();
+        assert_eq!(live.selection_text().as_deref(), Some("one\ntwo"));
     }
 
     #[test]

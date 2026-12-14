@@ -601,6 +601,10 @@ pub(super) fn diff_line_count(n: &SNode) -> usize {
     DiffInput::of(n).len()
 }
 
+pub(super) fn eval_tool(n: &SNode) -> bool {
+    n.str("name") == Some("eval") || matches!(n.role(), "omp.eval" | "omp.tool.eval")
+}
+
 pub(super) fn edit_tool(n: &SNode) -> bool {
     matches!(n.str("name"), Some("edit" | "ast_edit" | "apply_patch"))
 }
@@ -649,6 +653,19 @@ impl Conversation {
             };
         }
         rows
+    }
+
+    /// omp emits JSON views without the preview carried by terminal output.
+    /// Keep the payload off the folded card without serializing it just to count lines.
+    pub(super) fn compact_json(&self, n: &SNode) -> bool {
+        n.kind == "json"
+            && n.get("preview").is_none()
+            && self.tool_of(n).is_some_and(|tool| {
+                eval_tool(tool)
+                    && tool.flag("collapsible")
+                    && self.collapsed(tool)
+                    && preview_of(tool.get("preview")) == Preview::Children
+            })
     }
 
     /// The folded tool body's line window for `n`, `None` when `n` shows whole.
