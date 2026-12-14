@@ -194,9 +194,9 @@ pub struct ActivityState {
     pub query: String,
     watcher: Option<ActivityWatcher>,
     watched: Vec<(String, PathBuf)>,
-    rows: Arc<Vec<ActivityRow>>,
+    pub(crate) rows: Arc<Vec<ActivityRow>>,
     rev: Option<u64>,
-    listing: Listing,
+    pub(crate) listing: Listing,
     listing_key: Option<u64>,
     /// Scroll to the newest event on the next frame.
     to_top: bool,
@@ -227,6 +227,40 @@ impl Default for ActivityState {
 }
 
 impl ActivityState {
+    #[cfg(feature = "gpui-host")]
+    pub fn reset_reader(&mut self) {
+        self.held = None;
+        self.to_top = true;
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn reader_offset(&mut self, current: f32, stride: f32) -> f32 {
+        if self.follow || self.to_top {
+            self.to_top = false;
+            self.held = None;
+            return 0.;
+        }
+        let shift = self
+            .held
+            .as_ref()
+            .and_then(|h| drift(&self.rows, &self.listing, h))
+            .unwrap_or(0);
+        let offset = (current + shift as f32 * stride).max(0.);
+        let pos = (offset / stride) as usize;
+        if let Some(row) = self.listing.rows.get(pos).and_then(|&i| self.rows.get(i))
+            && self
+                .held
+                .as_ref()
+                .is_none_or(|h| h.pos != pos || h.id != row.id)
+        {
+            self.held = Some(Held {
+                id: row.id.clone(),
+                pos,
+            });
+        }
+        offset
+    }
+
     /// Stops reading the transcripts (the tab is not shown) and drops what was read.
     pub fn stop(&mut self) {
         self.watcher = None;
@@ -285,7 +319,7 @@ impl ActivityState {
 // ------------------------------------------------------------------ view
 
 /// The sessions with subagents the dashboard knows: `(path, title)` in card order.
-fn sessions_with_agents(st: &DashState) -> Vec<(PathBuf, String)> {
+pub(crate) fn sessions_with_agents(st: &DashState) -> Vec<(PathBuf, String)> {
     st.cards
         .iter()
         .filter_map(|c| {
@@ -296,10 +330,11 @@ fn sessions_with_agents(st: &DashState) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Draws the tab into the current ui.
-pub fn show(ui: &mut Ui, st: &mut DashState, input: &DashInput<'_>, out: &mut Vec<DashAction>) {
-    let pal = Palette::of_ui(ui);
-    let sessions = sessions_with_agents(st);
+pub(crate) fn prepare(
+    ctx: &egui::Context,
+    st: &mut DashState,
+    sessions: &[(PathBuf, String)],
+) -> Option<PathBuf> {
     let focused = st
         .cards
         .iter()
@@ -317,24 +352,14 @@ pub fn show(ui: &mut Ui, st: &mut DashState, input: &DashInput<'_>, out: &mut Ve
         });
     let Some(session) = chosen else {
         st.activity.stop();
-        empty_state(
-            ui,
-            ICON_NETWORK,
-            pal.weak,
-            "No subagent activity",
-            "Sessions that ran subagents appear here once their cards have been read.",
-        );
-        return;
+        return None;
     };
     if st.activity.session.as_ref() != Some(&session) {
         st.activity.session = Some(session.clone());
         st.activity.scope = Scope::All;
         st.activity.to_top = true;
     }
-    let Some(sa) = st.sessions.get(&session) else {
-        return;
-    };
-    let agents = sa.view.agents();
+    let agents = st.sessions.get(&session)?.view.agents();
     let watch: Vec<(String, PathBuf)> = agents
         .iter()
         .map(|a| (a.id.clone(), a.path.clone()))
@@ -345,9 +370,25 @@ pub fn show(ui: &mut Ui, st: &mut DashState, input: &DashInput<'_>, out: &mut Ve
     {
         st.activity.scope = Scope::All;
     }
-    let ctx = ui.ctx().clone();
-    st.activity.watch(&ctx, watch);
+    st.activity.watch(ctx, watch);
     st.activity.relist(agents);
+    Some(session)
+}
+
+pub fn show(ui: &mut Ui, st: &mut DashState, input: &DashInput<'_>, out: &mut Vec<DashAction>) {
+    let pal = Palette::of_ui(ui);
+    let sessions = sessions_with_agents(st);
+    let Some(session) = prepare(ui.ctx(), st, &sessions) else {
+        empty_state(
+            ui,
+            ICON_NETWORK,
+            pal.weak,
+            "No subagent activity",
+            "Sessions that ran subagents appear here once their cards have been read.",
+        );
+        return;
+    };
+    let agents = st.sessions[&session].view.agents();
 
     toolbar(ui, &mut st.activity, &sessions, agents);
     ui.add_space(10.0);
@@ -864,6 +905,33 @@ mod tests {
         assert!(s.watcher.is_none());
         assert!(s.watched.is_empty());
         assert_eq!(s.listing_key, None);
+    }
+
+    #[cfg(feature = "gpui-host")]
+    #[test]
+    fn paused_native_reader_keeps_partial_row_when_events_arrive() {
+        let mut reader = ActivityState {
+            follow: false,
+            to_top: false,
+            ..ActivityState::default()
+        };
+        let events = |names: &[&str]| {
+            Arc::new(
+                names
+                    .iter()
+                    .map(|id| row(id, "A", ActivityKind::Tool, ActivityStatus::Success))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        reader.rows = events(&["a", "b", "c"]);
+        reader.listing = list(&reader.rows, Kind::All, None, "");
+        assert_eq!(reader.reader_offset(68., 60.), 68.);
+        reader.rows = events(&["x", "a", "b", "c"]);
+        reader.listing = list(&reader.rows, Kind::All, None, "");
+        assert_eq!(reader.reader_offset(68., 60.), 128.);
+        assert_eq!(reader.reader_offset(128., 60.), 128.);
+        reader.follow = true;
+        assert_eq!(reader.reader_offset(128., 60.), 0.);
     }
 
     #[test]

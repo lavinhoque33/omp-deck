@@ -9,6 +9,7 @@ use deck_core::config::{
 };
 use deck_core::omp::UpdateKind;
 use deck_core::sessions::abbreviate_home;
+use deck_core::theme::NativeTheme;
 use egui::{Key, Modifiers};
 
 use super::bar::ActionDialog;
@@ -101,16 +102,11 @@ impl App {
         }
     }
 
-    fn run_target(&mut self, target: Target) {
+    pub(super) fn run_target(&mut self, target: Target) {
         match target {
             Target::Command(id) => {
                 self.remember_command(&id);
-                // The overlay was built a moment ago; the state may have moved on.
-                if let Some(why) = self.command_blocked(&id) {
-                    self.toasts.info(&self.ctx, why);
-                    return;
-                }
-                self.run_command(&id);
+                self.run_gated(&id);
             }
             Target::Tab(uid) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.uid == uid) {
@@ -125,7 +121,17 @@ impl App {
         }
     }
 
-    fn remember_command(&mut self, id: &str) {
+    /// Runs palette command `id` as its row would: a disabled row says why instead. The state
+    /// may have moved on since the overlay (or the caller's button) was built.
+    pub(super) fn run_gated(&mut self, id: &str) {
+        if let Some(why) = self.command_blocked(id) {
+            self.toasts.info(&self.ctx, why);
+            return;
+        }
+        self.run_command(id);
+    }
+
+    pub(super) fn remember_command(&mut self, id: &str) {
         let recent = &mut self.cfg.palette_recent;
         recent.retain(|r| r != id);
         recent.insert(0, id.to_owned());
@@ -133,7 +139,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn command_blocked(&self, id: &str) -> Why {
+    pub(super) fn command_blocked(&self, id: &str) -> Why {
         self.palette_commands()
             .into_iter()
             .find(|i| matches!(&i.target, Target::Command(c) if c == id))
@@ -142,7 +148,7 @@ impl App {
 
     // ------------------------------------------------------------ switcher
 
-    fn switcher_items(&self) -> Vec<Item> {
+    pub(super) fn switcher_items(&self) -> Vec<Item> {
         let running = self.gw.running();
         let mut items = Vec::new();
         for t in &self.tabs {
@@ -235,7 +241,7 @@ impl App {
 
     // ------------------------------------------------------------ commands
 
-    fn palette_commands(&self) -> Vec<Item> {
+    pub(super) fn palette_commands(&self) -> Vec<Item> {
         let term = self.tabs.get(self.active);
         let session_tab = term.filter(|t| t.role == TabRole::Session);
         let actx: Option<ActionCtx> = session_tab.map(|t| self.action_ctx(t));
@@ -848,7 +854,7 @@ impl App {
         add(
             "app.settings",
             "Settings: Open settings",
-            None,
+            self.hosted.then_some("Ctrl+,"),
             ICON_SETTINGS,
             None,
         );
@@ -916,33 +922,46 @@ impl App {
             ICON_A_LARGE_SMALL,
             need((cfg.ui_scale - 1.0).abs() > 0.001, "Already at 100 %"),
         );
-        add(
-            "theme.dark",
-            "Theme: Dark",
-            None,
-            ICON_MOON,
-            need(!cfg.dark(), "Already active"),
-        );
-        add(
-            "theme.light",
-            "Theme: Light",
-            None,
-            ICON_SUN,
-            crate::theme::dark_only_reason(cfg.style)
-                .or_else(|| need(cfg.theme != Theme::Light, "Already active")),
-        );
-        for style in UiStyle::ALL {
+        if self.hosted {
+            let current = NativeTheme::resolve(cfg.style, cfg.theme);
+            for choice in NativeTheme::ALL {
+                add(
+                    &format!("palette.{}", choice.label()),
+                    &format!("Theme: {} · {}", choice.label(), choice.kind()),
+                    None,
+                    ICON_SPARKLES,
+                    need(choice != current, "Already active"),
+                );
+            }
+        } else {
             add(
-                &format!("style.{}", style.key()),
-                &format!("Style: {}", style.label()),
+                "theme.dark",
+                "Theme: Dark",
                 None,
-                if style == UiStyle::Neutral {
-                    ICON_SQUARE
-                } else {
-                    ICON_SPARKLES
-                },
-                need(cfg.style != style, "Already active"),
+                ICON_MOON,
+                need(!cfg.dark(), "Already active"),
             );
+            add(
+                "theme.light",
+                "Theme: Light",
+                None,
+                ICON_SUN,
+                crate::theme::dark_only_reason(cfg.style)
+                    .or_else(|| need(cfg.theme != Theme::Light, "Already active")),
+            );
+            for style in UiStyle::ALL {
+                add(
+                    &format!("style.{}", style.key()),
+                    &format!("Style: {}", style.label()),
+                    None,
+                    if style == UiStyle::Neutral {
+                        ICON_SQUARE
+                    } else {
+                        ICON_SPARKLES
+                    },
+                    need(cfg.style != style, "Already active"),
+                );
+            }
         }
         add(
             "density.compact",
@@ -1523,6 +1542,14 @@ impl App {
             "appscale.larger" => self.set_ui_scale(self.cfg.ui_scale + 0.1),
             "appscale.smaller" => self.set_ui_scale(self.cfg.ui_scale - 0.1),
             "appscale.reset" => self.set_ui_scale(1.0),
+            other if self.hosted && other.starts_with("palette.") => {
+                if let Some(choice) = NativeTheme::ALL
+                    .into_iter()
+                    .find(|t| other.strip_prefix("palette.") == Some(t.label()))
+                {
+                    self.set_native_theme(choice);
+                }
+            }
             "theme.dark" => self.set_theme(Theme::Dark),
             "theme.light" => self.set_theme(Theme::Light),
             other if other.starts_with("style.") => {

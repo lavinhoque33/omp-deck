@@ -13,6 +13,8 @@ mod frontend;
 mod graphics;
 pub mod input;
 mod links;
+#[cfg(feature = "native")]
+pub mod native;
 mod out;
 #[cfg(unix)]
 mod pty;

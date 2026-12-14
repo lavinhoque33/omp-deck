@@ -469,6 +469,10 @@ impl<T> ReopenStack<T> {
         self.items.pop()
     }
 
+    pub(crate) fn latest(&self, mut matches: impl FnMut(&T) -> bool) -> Option<&T> {
+        self.items.iter().rev().find(|item| matches(item))
+    }
+
     /// Drop every entry `keep` rejects.
     pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
         self.items.retain(keep);

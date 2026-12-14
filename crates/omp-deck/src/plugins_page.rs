@@ -32,6 +32,9 @@ use crate::widgets::{
     DraftButton, Spin, card_frame, empty_state, icon_button, icon_text, segmented, toggle,
 };
 
+#[cfg(feature = "gpui-host")]
+pub(crate) mod native;
+
 /// A value on its way to omp that must never reach a log line: `Debug` hides it.
 #[derive(PartialEq)]
 pub struct Sent(pub Option<Value>);

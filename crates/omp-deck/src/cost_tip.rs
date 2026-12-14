@@ -50,6 +50,21 @@ struct RowTip {
 }
 
 impl CostTip {
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn native_text(&self) -> String {
+        use std::fmt::Write;
+        let mut text = self.total.clone();
+        for s in &self.sources {
+            let _ = write!(text, "\n{} · {} · {}", s.title, s.count, s.total);
+            for r in s.rows.iter().filter(|r| !r.zero) {
+                let _ = write!(text, "\n{}  {}  {}", r.label, r.tokens, r.usd);
+            }
+            for note in &s.notes {
+                let _ = write!(text, "\n{note}");
+            }
+        }
+        text
+    }
     pub fn build(total: f64, d: &CostDetail) -> CostTip {
         let sources = [
             (

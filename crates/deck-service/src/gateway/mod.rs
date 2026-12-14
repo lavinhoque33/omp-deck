@@ -293,7 +293,7 @@ fn bundle_gateway(me: PathBuf) -> Option<Program> {
             args: Vec::new(),
         });
     }
-    let app = if stem == APP_BIN {
+    let app = if stem == APP_BIN || stem == "omp-deck-gpui" {
         me
     } else {
         sibling(&me, APP_BIN)?
@@ -315,7 +315,7 @@ pub fn gui_program() -> Option<Program> {
     }
     let me = std::env::current_exe().ok()?;
     Some(Program {
-        program: sibling(&me, APP_BIN)?,
+        program: sibling(&me, APP_BIN).or_else(|| sibling(&me, "omp-deck-gpui"))?,
         args: Vec::new(),
     })
 }
@@ -463,24 +463,23 @@ pub fn terminal_theme(
 ) -> deck_term::TermTheme {
     use deck_core::config::{Theme, UiStyle};
     use deck_term::TermTheme;
-    match (style, theme) {
-        (UiStyle::Neutral, Theme::Dark) => TermTheme::NeutralDark,
-        (UiStyle::Neutral, Theme::Light) => TermTheme::NeutralLight,
-        (UiStyle::Neon, Theme::Dark) => TermTheme::Dark,
-        (UiStyle::Neon, Theme::Light) => TermTheme::Light,
-        // Gallery styles are dark-only; the terminal follows the style's canvas colours.
-        (style, _) => {
-            let p = deck_core::theme::palette(style, true);
-            let rgb = |c: deck_core::theme::Rgba| [c.r, c.g, c.b];
-            let sel = deck_core::theme::mix(p.bg, p.accent, 0.35);
-            TermTheme::Custom(deck_term::TermColors {
-                foreground: rgb(p.text),
-                background: rgb(p.bg),
-                cursor: rgb(p.text_strong),
-                selection_bg: rgb(sel),
-            })
+    let p = if deck_core::theme::NATIVE_THEMES {
+        deck_core::theme::NativeTheme::resolve(style, theme).palette()
+    } else {
+        match (style, theme) {
+            (UiStyle::Neutral, Theme::Dark) => return TermTheme::NeutralDark,
+            (UiStyle::Neutral, Theme::Light) => return TermTheme::NeutralLight,
+            (UiStyle::Neon, Theme::Dark) => return TermTheme::Dark,
+            (UiStyle::Neon, Theme::Light) => return TermTheme::Light,
+            (style, _) => deck_core::theme::palette(style, true),
         }
-    }
+    };
+    TermTheme::Custom(deck_term::TermColors {
+        foreground: p.text.to_rgb(),
+        background: p.bg.to_rgb(),
+        cursor: p.text_strong.to_rgb(),
+        selection_bg: deck_core::theme::mix(p.bg, p.accent, 0.35).to_rgb(),
+    })
 }
 
 /// The bundle-wide maintenance marker: `<app root>/gateway/maintenance`. Persistent (not runtime

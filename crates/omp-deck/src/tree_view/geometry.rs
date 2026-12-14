@@ -20,11 +20,11 @@ pub fn row_slot(class: RowClass) -> f32 {
 
 /// Gap between cards.
 pub const CARD_GAP: f32 = 5.0;
-const LANE_W: f32 = 18.0;
+pub const LANE_W: f32 = 18.0;
 const FULL_LANES: usize = 7;
 /// Left padding of the gutter, and the gap between the gutter and the cards.
 pub const PAD_L: f32 = 14.0;
-const CARD_PAD: f32 = 10.0;
+pub const CARD_PAD: f32 = 10.0;
 /// Tool rows sit this much further right than message rows.
 pub const TOOL_INDENT: f32 = 21.0;
 

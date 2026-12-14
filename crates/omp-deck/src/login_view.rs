@@ -195,7 +195,7 @@ impl LoginUi {
     }
 
     /// Notes whether the gateway's view shows this window's job.
-    fn observe(&mut self, view: Option<&OmpAccountsView>) {
+    pub(crate) fn observe(&mut self, view: Option<&OmpAccountsView>) {
         if let Some(job) = self.job
             && view
                 .and_then(|v| v.login.as_ref())
@@ -245,7 +245,7 @@ impl LoginUi {
 
     /// Whether the field for `seq` (answered at `at`) is still closed: the gateway has not
     /// taken the answer yet and the answer is not given up as lost.
-    fn waiting(sent: Option<(u64, Instant)>, seq: u64, now: Instant) -> bool {
+    pub fn waiting(sent: Option<(u64, Instant)>, seq: u64, now: Instant) -> bool {
         sent.is_some_and(|(s, at)| s == seq && now.saturating_duration_since(at) < RESEND)
     }
 

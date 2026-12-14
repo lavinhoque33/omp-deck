@@ -49,17 +49,22 @@ pub fn move_target(
 /// The per-row match flags of an active query that matches something (`None` otherwise: no
 /// query, or nothing matches and the list is left as it is).
 pub fn search_rows(st: &TreeState) -> Option<&[bool]> {
-    st.hits
-        .as_ref()
-        .map(|h| &h.rows[..])
-        .filter(|rows| rows.contains(&true))
+    st.hits.as_ref().and_then(|h| matching(&h.rows))
 }
 
 /// Whether a query is active and row `r` is not among its matches.
 pub fn excluded_by_search(st: &TreeState, r: usize) -> bool {
-    st.hits
-        .as_ref()
-        .is_some_and(|h| !h.rows.is_empty() && !h.rows.get(r).copied().unwrap_or(false))
+    st.hits.as_ref().is_some_and(|h| excluded(&h.rows, r))
+}
+
+/// `rows` (the per-row flags of a query) when something matches.
+pub fn matching(rows: &[bool]) -> Option<&[bool]> {
+    rows.contains(&true).then_some(rows)
+}
+
+/// Whether the query flags `rows` (empty = no query) leave row `r` out.
+pub fn excluded(rows: &[bool], r: usize) -> bool {
+    !rows.is_empty() && !rows.get(r).copied().unwrap_or(false)
 }
 
 /// The match to rest on from row `from`: itself, else the first one after it, else the first.

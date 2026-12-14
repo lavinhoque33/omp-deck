@@ -239,6 +239,85 @@ impl WorktreeDialog {
         }
     }
 
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn native(&self) -> crate::app::native_host::Destination<'_> {
+        use crate::app::native_host::Destination;
+        fn status<T>(check: &Check<T>) -> Option<Result<(), &str>> {
+            match check {
+                Check::Idle | Check::Pending => None,
+                Check::Ok(_) => Some(Ok(())),
+                Check::Bad(e) => Some(Err(e)),
+            }
+        }
+        let (current, message) = match &self.repo {
+            Repo::Loading => (None, "Reading repository…"),
+            Repo::Failed(err) => (None, err.as_str()),
+            Repo::Ready(repo) if !repo.has_commits => (
+                None,
+                "Make a first commit before creating a worktree. Git needs a commit to branch from.",
+            ),
+            Repo::Ready(repo) => (repo.current_branch.as_deref(), ""),
+        };
+        Destination {
+            title: match &self.kind {
+                Kind::Move { title, .. } => title.clone(),
+                Kind::New { dir } => dir.display().to_string(),
+            },
+            branch: Some(&self.branch),
+            location: (!self.is_move()).then_some(&self.location),
+            base: &self.base_ref,
+            current,
+            automatic: self.loc_auto,
+            loading: matches!(self.repo, Repo::Loading),
+            branch_check: status(&self.branch_v),
+            folder_check: status(&self.loc_v),
+            message,
+            ready: self.confirmable(),
+            browsing: self.browsing,
+        }
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn edit_native(
+        &mut self,
+        key: crate::app::native_host::DestinationField,
+        text: String,
+    ) {
+        use crate::app::native_host::DestinationField::*;
+        match key {
+            Branch => self.branch = text,
+            Location => {
+                self.loc_auto = false;
+                self.location = text;
+            }
+            Automatic => {
+                self.loc_auto = true;
+                self.location.clear();
+            }
+        }
+        self.edited();
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn bases(&self) -> impl Iterator<Item = &str> {
+        let (head, names) = match &self.repo {
+            Repo::Ready(repo) => (
+                repo.current_branch.is_none().then_some("HEAD"),
+                repo.branches.as_slice(),
+            ),
+            _ => (None, &[][..]),
+        };
+        head.into_iter().chain(names.iter().map(String::as_str))
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn select_base(&mut self, index: usize) {
+        let selected = self.bases().nth(index).map(str::to_owned);
+        if let Some(name) = selected {
+            self.base_ref = name;
+        }
+    }
+
     fn is_move(&self) -> bool {
         matches!(self.kind, Kind::Move { .. })
     }
@@ -367,7 +446,7 @@ impl WorktreeDialog {
             && (self.is_move() || matches!(self.loc_v, Check::Ok(_)))
     }
 
-    fn plan(&self) -> Option<Plan> {
+    pub(crate) fn plan(&self) -> Option<Plan> {
         if !self.confirmable() {
             return None;
         }
@@ -735,6 +814,27 @@ mod tests {
             },
         );
         assert!(empty.plan().is_none());
+    }
+
+    #[cfg(feature = "gpui-host")]
+    #[test]
+    fn detached_base_can_be_reselected_and_automatic_location_rechecks() {
+        use crate::app::native_host::DestinationField;
+        let mut d = new_dialog();
+        let mut repo = info(true);
+        repo.current_branch = None;
+        d.on_repo(Ok(repo));
+        d.select_base(2);
+        assert_eq!(d.native().base, "dev");
+        d.select_base(0);
+        assert_eq!(d.native().base, "HEAD");
+        d.edit_native(DestinationField::Location, "/tmp/custom".into());
+        let typed = d.generation;
+        d.edit_native(DestinationField::Automatic, String::new());
+        d.apply_location(typed, LocationRes::rejected("old folder".into()));
+        assert_eq!(d.native().folder_check, None);
+        d.edited_at -= DEBOUNCE;
+        assert!(matches!(d.take_check(None).expect("due").loc, Loc::Auto));
     }
 
     #[test]

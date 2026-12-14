@@ -2,7 +2,7 @@
 //! with a nav rail on the left (OmpDeck's own preferences, then omp's settings tabs) and the
 //! selected section on the right, with a search field that filters across every omp tab.
 
-mod health;
+pub(crate) mod health;
 
 use std::path::Path;
 
@@ -156,6 +156,8 @@ enum Modal {
 /// State of the omp half of the page.
 #[derive(Default)]
 struct OmpPane {
+    #[cfg(feature = "gpui-host")]
+    catalog_revision: u64,
     model: Option<Model>,
     loading: bool,
     load_error: Option<String>,
@@ -191,6 +193,71 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn native_page(&self) -> Option<crate::PreferencePage> {
+        use crate::PreferencePage as P;
+        Some(match self.selected {
+            Entry::Agents => P::Agents,
+            Entry::Plugins => P::Plugins,
+            Entry::Advisor => P::Advisor,
+            Entry::Sync => P::Sync,
+            Entry::OmpDeck(OmpDeckPage::Backup) => P::Backup,
+            Entry::OmpDeck(OmpDeckPage::General) => P::General,
+            Entry::OmpDeck(OmpDeckPage::Appearance) => P::Appearance,
+            Entry::OmpDeck(OmpDeckPage::Notifications) => P::Notifications,
+            Entry::OmpDeck(OmpDeckPage::Updates) => P::Updates,
+            Entry::OmpDeck(OmpDeckPage::AgentTools) => P::AgentTools,
+            _ => return None,
+        })
+    }
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn advanced_page(&self) -> Option<usize> {
+        match self.selected {
+            Entry::Omp(i) => Some(i),
+            Entry::OmpDeck(OmpDeckPage::Health) => Some(usize::MAX),
+            _ => None,
+        }
+    }
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn catalog_state(&self) -> (u64, bool) {
+        (self.omp.catalog_revision, self.omp.loading)
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn native_catalog(&self) -> (Option<&Model>, &str, Option<&str>) {
+        (
+            self.omp.model.as_ref(),
+            &self.omp.query,
+            self.omp.load_error.as_deref(),
+        )
+    }
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn request_catalog(&mut self, reload: bool) -> bool {
+        if self.omp.loading
+            || (!reload && (self.omp.model.is_some() || self.omp.load_error.is_some()))
+        {
+            return false;
+        }
+        self.omp.loading = true;
+        true
+    }
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn change(&mut self, key: &str, value: Option<Value>) -> Option<SettingsAction> {
+        let row = self.omp.model.as_mut()?.find_mut(key)?;
+        if row.pending || row.hidden() {
+            return None;
+        }
+        row.begin(value.clone());
+        Some(match value {
+            Some(value) => SettingsAction::WriteSetting {
+                setting: Box::new(row.setting.clone()),
+                value,
+            },
+            None => SettingsAction::ResetSetting {
+                key: key.to_owned(),
+            },
+        })
+    }
     /// The window opens: it takes the keyboard, and the agents page rereads the files.
     pub fn opened(&mut self) {
         // The project's file may have changed since: read it again.
@@ -216,6 +283,10 @@ impl SettingsState {
                 let mut model = Model::from_catalog(catalog, config_dir);
                 model.set_project_layer(pane.layer.as_ref());
                 pane.model = Some(model);
+                #[cfg(feature = "gpui-host")]
+                {
+                    pane.catalog_revision += 1;
+                }
                 pane.load_error = None;
                 // A page omp has but OmpDeck's catalog lacks leaves the first one shown.
                 if let Some(id) = pane.pending_page.take() {
@@ -334,6 +405,10 @@ impl SettingsState {
         pane.hits = None;
         if let Some(model) = &mut pane.model {
             model.set_project_layer(pane.layer.as_ref());
+            #[cfg(feature = "gpui-host")]
+            {
+                pane.catalog_revision += 1;
+            }
         }
     }
 
@@ -1030,11 +1105,10 @@ fn omp_view(ui: &mut Ui, pane: &mut OmpPane, view: View, actions: &mut Vec<Setti
         model,
         loading,
         load_error,
-        pending_page: _,
         query,
         hits,
         modal,
-        layer: _,
+        ..
     } = pane;
     let Some(model) = model.as_mut() else {
         match (load_error.as_deref(), *loading) {

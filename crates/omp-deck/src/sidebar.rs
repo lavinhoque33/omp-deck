@@ -36,7 +36,7 @@ use crate::transfer::{self, TransferKind};
 use crate::widgets::{empty_state, icon_text, menu_item, paint_icon};
 use crate::worktree_ui::{self, Family, ParkView, Row, RowWorktree};
 use crate::{card, tips};
-mod running;
+pub(crate) mod running;
 use deck_service::gateway::running::RunningSnapshot;
 use deck_service::status::TabStatus;
 

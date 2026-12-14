@@ -89,7 +89,7 @@ pub enum Subject {
 }
 
 impl Subject {
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Subject::One(e) => format!("“{}”", e.label()),
             Subject::Many { paths, .. } => format!("the {} selected sessions", paths.len()),
@@ -246,6 +246,18 @@ pub enum FolderOutcome {
 }
 
 impl FolderDialog {
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn native(&self) -> (&str, Result<&Path, &str>) {
+        (
+            &self.text,
+            match &self.checked {
+                Checked::Invalid(reason) => Err(reason),
+                Checked::Pending => Err("Checking destination…"),
+                Checked::Valid(dest) => Ok(dest),
+            },
+        )
+    }
+
     pub fn new(kind: TransferKind, src: SessionEntry) -> FolderDialog {
         Self::with_subject(kind, Subject::One(src))
     }

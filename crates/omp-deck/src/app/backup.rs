@@ -17,6 +17,8 @@ use deck_service::gateway::protocol::{
     Answer, BackupView, Done, GatewayError, Mutation, Query, RestorePlanView, ServerConnectOutcome,
 };
 
+#[cfg(feature = "gpui-host")]
+use super::native_host::backups::{BackupManagerView, PickerView};
 use super::{App, PendingConfirm, human_size};
 use crate::backup_chip::ChipView;
 use crate::backup_view::{
@@ -321,6 +323,53 @@ impl App {
         }
     }
 
+    /// The saved server's settings go into the form for editing (a running job blocks it).
+    #[cfg(feature = "gpui-host")]
+    pub(super) fn edit_server_form(&mut self) {
+        if !self.backup.idle() {
+            return;
+        }
+        if let Some(server) = self.backup_view().and_then(|v| v.server.clone()) {
+            self.settings.server_form = ServerForm::edit(&server);
+        }
+    }
+
+    /// Empties the server form (cancels an edit).
+    #[cfg(feature = "gpui-host")]
+    pub(super) fn reset_server_form(&mut self) {
+        self.settings.server_form = ServerForm::default();
+    }
+
+    /// The restore picker, while open.
+    #[cfg(feature = "gpui-host")]
+    pub(super) fn backup_picker_view(&self) -> Option<PickerView<'_>> {
+        let p = self.backup.picker.as_ref()?;
+        Some(PickerView {
+            list: match &p.files {
+                None => RestoreList::Loading,
+                Some(Err(e)) => RestoreList::Failed(e),
+                Some(Ok(_)) => RestoreList::Rows(&p.rows),
+            },
+            selected: p.selected,
+            preparing: matches!(self.backup.phase, Phase::Busy(Busy::Preparing)),
+            busy: !self.backup.idle() || self.backup_view().is_some_and(|v| v.busy.is_some()),
+            place: self.backup_place(),
+            delete: p.pending_delete.as_ref().map(|(_, q)| q),
+        })
+    }
+
+    /// The backup manager, while open.
+    #[cfg(feature = "gpui-host")]
+    pub(super) fn backup_manager_view(&self) -> Option<BackupManagerView<'_>> {
+        let m = self.backup.manager.as_ref()?;
+        Some(BackupManagerView {
+            dialog: &m.dlg,
+            progress: self.backup.deletion.as_ref().map(|d| (d.done, d.total)),
+            busy: !self.backup.idle() || self.backup_view().is_some_and(|v| v.busy.is_some()),
+            place: self.backup_place(),
+        })
+    }
+
     /// Marks a local backup job as running; false when another one is.
     fn backup_begin(&mut self, busy: Busy) -> bool {
         if !self.backup.idle() || !self.gw.is_up() {
@@ -575,10 +624,18 @@ impl App {
         let progress = self.backup.deletion.as_ref().map(|d| (d.done, d.total));
         let busy = !self.backup.idle() || self.backup_view().is_some_and(|v| v.busy.is_some());
         let place = self.backup_place();
-        let Some(m) = &mut self.backup.manager else {
+        let Some(m) = &self.backup.manager else {
             return;
         };
         let Some(action) = backup_view::manager_dialog(ctx, &m.dlg, progress, busy, &place) else {
+            return;
+        };
+        self.apply_backup_manager_action(action);
+    }
+
+    /// What one control of the backup manager asks; both the legacy and the native dialog end here.
+    pub(super) fn apply_backup_manager_action(&mut self, action: ManagerAction) {
+        let Some(m) = &mut self.backup.manager else {
             return;
         };
         match action {
@@ -754,50 +811,80 @@ impl App {
         };
         let pick =
             backup_view::restore_dialog(ctx, &list, &mut p.selected, preparing, busy, &place);
-        if let Some((i, question)) = &p.pending_delete {
-            let i = *i;
-            match confirm::show(ctx, "backup-delete-backup", question) {
-                None => {}
-                Some(false) => p.pending_delete = None,
-                Some(true) => {
-                    p.pending_delete = None;
-                    let file = p
-                        .files
-                        .as_ref()
-                        .and_then(|f| f.as_ref().ok()?.get(i).cloned());
-                    if let Some(file) = file {
-                        if self.start_backup_delete(vec![file]) {
-                            if let Some(p) = &mut self.backup.picker {
-                                p.files = None;
-                                p.selected = None;
-                            }
-                        } else {
-                            self.toasts.info(&self.ctx, JOB_BUSY);
-                        }
-                    }
-                    return;
-                }
+        if let Some((_, question)) = &p.pending_delete
+            && let Some(yes) = confirm::show(ctx, "backup-delete-backup", question)
+        {
+            self.answer_backup_delete(yes);
+            if yes {
+                return;
             }
         }
+        if let Some(pick) = pick {
+            self.apply_restore_pick(pick);
+        }
+    }
+
+    /// The answer to the restore picker's "delete this backup" question.
+    pub(super) fn answer_backup_delete(&mut self, yes: bool) {
+        let Some(p) = &mut self.backup.picker else {
+            return;
+        };
+        let Some((i, _)) = p.pending_delete.take() else {
+            return;
+        };
+        if !yes {
+            return;
+        }
+        let file = p
+            .files
+            .as_ref()
+            .and_then(|f| f.as_ref().ok()?.get(i).cloned());
+        if let Some(file) = file {
+            if self.start_backup_delete(vec![file]) {
+                if let Some(p) = &mut self.backup.picker {
+                    p.files = None;
+                    p.selected = None;
+                }
+            } else {
+                self.toasts.info(&self.ctx, JOB_BUSY);
+            }
+        }
+    }
+
+    /// Picks `i` in the restore picker (a backup being downloaded keeps its choice).
+    #[cfg(feature = "gpui-host")]
+    pub(super) fn select_backup(&mut self, i: usize) {
+        let preparing = matches!(self.backup.phase, Phase::Busy(Busy::Preparing));
+        if let Some(p) = &mut self.backup.picker
+            && !preparing
+            && matches!(&p.files, Some(Ok(files)) if i < files.len())
+        {
+            p.selected = Some(i);
+        }
+    }
+
+    /// What the restore picker asks; both the legacy and the native dialog end here.
+    pub(super) fn apply_restore_pick(&mut self, pick: RestorePick) {
+        let preparing = matches!(self.backup.phase, Phase::Busy(Busy::Preparing));
+        let place = self.backup_place();
         let Some(p) = &mut self.backup.picker else {
             return;
         };
         match pick {
-            None => {}
-            Some(RestorePick::Delete(i)) => {
+            RestorePick::Delete(i) => {
                 let file = p.files.as_ref().and_then(|f| f.as_ref().ok()?.get(i));
                 if let Some(file) = file {
                     p.pending_delete = Some((i, delete_question(file, &place)));
                 }
             }
-            Some(RestorePick::Cancel) => {
+            RestorePick::Cancel => {
                 // Closing while a download runs just drops its result.
                 if !preparing {
                     self.backup.picker = None;
                 }
             }
-            Some(RestorePick::Retry) => self.start_listing(),
-            Some(RestorePick::Choose(i)) => {
+            RestorePick::Retry => self.start_listing(),
+            RestorePick::Choose(i) => {
                 let Some(file) = p
                     .files
                     .as_ref()

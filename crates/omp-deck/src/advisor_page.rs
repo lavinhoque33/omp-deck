@@ -29,6 +29,9 @@ use crate::widgets::{
     DraftButton, DraftKind, Spin, card_frame, empty_state, icon_button, icon_text, segmented,
 };
 
+#[cfg(feature = "gpui-host")]
+pub(crate) mod native;
+
 /// omp's built-in tool names (`BUILTIN_TOOL_NAMES`): what an advisor's `tools` may list.
 pub const TOOLS: [&str; 30] = [
     "read",

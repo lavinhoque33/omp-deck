@@ -3,17 +3,18 @@
 //! Rows are virtualized with per-class heights; the layout is rebuilt only when the tree revision,
 //! the leaf or the filter changes.
 
-mod geometry;
-mod keys;
+pub(crate) mod geometry;
+pub(crate) mod keys;
 mod paint;
 mod preview;
+pub(crate) mod shared;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use deck_core::config::UiFont;
 use deck_core::ctl::BranchSummary;
-use deck_core::tree::{NodeKind, RecordedCost, SessionTree};
+use deck_core::tree::{NodeKind, SessionTree};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Align, Align2, Color32, CursorIcon, FontId, Frame, Id, Margin, Modifiers, Order, Pos2, Rect,
@@ -36,6 +37,10 @@ use geometry::Geometry;
 pub(crate) use geometry::{gutter, row_height, visible_range};
 use keys::{label_ok, match_target, move_target, search_rows};
 use paint::{class_color, class_icon, ink_of, paint_graph, paint_node};
+use shared::{
+    GoPlan, LabelEnd, SummaryChoice, branch_summary, clip, fmt_count, fork_blocked, go_blocked,
+    go_plan, label_end, reanswer_blocked,
+};
 
 /// Rows per page before the list has been measured.
 const DEFAULT_PAGE: usize = 12;
@@ -599,91 +604,6 @@ fn select_row(st: &mut TreeState, tree: &SessionTree, r: usize) {
     st.pinned = row.is_leaf;
 }
 
-/// Why Go here is unavailable for row `r`, if it is.
-fn go_blocked<'a>(layout: &Layout, input: &TreeInput<'a>, r: usize) -> Option<&'a str> {
-    if let Err(why) = input.navigate {
-        return Some(why);
-    }
-    let row = &layout.rows[r];
-    (layout.leaf_node == Some(row.node)).then_some("Already at this point")
-}
-
-/// Why Fork is unavailable for row `r`, if it is.
-fn fork_blocked<'a>(
-    tree: &SessionTree,
-    layout: &Layout,
-    input: &TreeInput<'a>,
-    r: usize,
-) -> Option<&'a str> {
-    let node = layout.rows[r].node;
-    if !tree.is_forkable(node) {
-        return Some(if matches!(tree.nodes[node].kind, NodeKind::User) {
-            "Nothing comes before the first prompt, so there is nothing to fork"
-        } else {
-            "Only messages can be forked"
-        });
-    }
-    input.fork.err()
-}
-
-/// What "Go here" does about a branch summary.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum GoPlan {
-    /// Ask "No summary / Summarize / Summarize with custom prompt".
-    Ask,
-    Now(BranchSummary),
-}
-
-/// omp: Shift+Enter pre-answers "Summarize" and skips the question; otherwise the question is
-/// asked only while `branchSummary.enabled`.
-fn go_plan(prompt_enabled: bool, shift: bool) -> GoPlan {
-    if shift {
-        GoPlan::Now(BranchSummary::Summarize)
-    } else if prompt_enabled {
-        GoPlan::Ask
-    } else {
-        GoPlan::Now(BranchSummary::None)
-    }
-}
-
-/// The three answers of omp's "Summarize branch?" selector.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SummaryChoice {
-    None,
-    Summarize,
-    Custom,
-}
-
-impl SummaryChoice {
-    const ALL: [SummaryChoice; 3] = [
-        SummaryChoice::None,
-        SummaryChoice::Summarize,
-        SummaryChoice::Custom,
-    ];
-
-    fn title(self) -> &'static str {
-        match self {
-            SummaryChoice::None => "No summary",
-            SummaryChoice::Summarize => "Summarize",
-            SummaryChoice::Custom => "Summarize with custom prompt…",
-        }
-    }
-
-    fn hint(self) -> &'static str {
-        match self {
-            SummaryChoice::None => "Leave the branch behind as it is.",
-            SummaryChoice::Summarize => "omp writes a summary of the branch and carries it over.",
-            SummaryChoice::Custom => "Say what the summary should focus on.",
-        }
-    }
-
-    /// `delta` steps through the list, stopping at both ends.
-    fn step(self, delta: isize) -> SummaryChoice {
-        let at = Self::ALL.iter().position(|c| *c == self).unwrap_or(0);
-        Self::ALL[at.saturating_add_signed(delta).min(Self::ALL.len() - 1)]
-    }
-}
-
 /// A Go here waiting for its answer to "Summarize branch?".
 struct SummaryDialog {
     entry: String,
@@ -718,14 +638,7 @@ impl SummaryDialog {
 
     /// What to send. Blank instructions are omp's default summary prompt.
     fn summary(&self) -> BranchSummary {
-        match self.choice {
-            SummaryChoice::None => BranchSummary::None,
-            SummaryChoice::Summarize => BranchSummary::Summarize,
-            SummaryChoice::Custom => match self.instructions.trim() {
-                "" => BranchSummary::Summarize,
-                text => BranchSummary::Custom(text.to_owned()),
-            },
-        }
+        branch_summary(self.choice, &self.instructions)
     }
 }
 
@@ -737,14 +650,6 @@ struct LabelEdit {
     text: String,
     /// The field takes the caret the next time it is drawn.
     focus: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum LabelEnd {
-    /// Nothing to send: the text is what the entry already has.
-    Unchanged,
-    /// The new label; `None` removes it.
-    Set(Option<String>),
 }
 
 impl LabelEdit {
@@ -760,11 +665,7 @@ impl LabelEdit {
 
     /// Enter: a blank field removes the label, like omp.
     fn finish(&self) -> LabelEnd {
-        let new = self.text.trim();
-        if new == self.original.trim() {
-            return LabelEnd::Unchanged;
-        }
-        LabelEnd::Set((!new.is_empty()).then(|| new.to_owned()))
+        label_end(&self.original, &self.text)
     }
 }
 
@@ -806,19 +707,6 @@ fn label_here(
     let id = tree.nodes[row.node].id.clone();
     let current = tree.labels.get(&id).map(String::as_str);
     st.label = Some(LabelEdit::new(id.clone(), current));
-}
-
-/// Why "Re-answer…" is unavailable for row `r`, if it is.
-fn reanswer_blocked<'a>(
-    tree: &SessionTree,
-    layout: &Layout,
-    input: &TreeInput<'a>,
-    r: usize,
-) -> Option<&'a str> {
-    if !tree_layout::is_ask_result(&tree.nodes[layout.rows[r].node]) {
-        return Some("Only the answer to an ask can be re-answered");
-    }
-    input.reanswer.err()
 }
 
 fn reanswer_here(
@@ -1276,18 +1164,6 @@ fn search_field(ui: &mut Ui, search: &mut String, id: Id, focus: bool, input: &T
     if focus {
         r.request_focus();
     }
-}
-
-fn fmt_count(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn icon(i: Icon, size: f32, color: Color32) -> RichText {
@@ -2190,24 +2066,6 @@ fn paint_content(
         p.galley(pos2(right - g.size().x, cy - g.size().y / 2.0), g, pal.weak);
     }
     None
-}
-
-/// `$1.23`, or `≥$1.23` when some earlier usage could not be priced.
-fn cost_amount(cost: RecordedCost) -> String {
-    format!(
-        "{}{}",
-        if cost.incomplete { "≥" } else { "" },
-        deck_service::statusfmt::fmt_cost(cost.total),
-    )
-}
-
-fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_owned();
-    }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 fn text_job(

@@ -12,11 +12,15 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
-/// winit's display and surface pointers (as integers, so they can cross to the notifier thread);
-/// `None` on X11 or when the handles are unavailable.
-pub fn window_pointers(frame: &eframe::Frame) -> Option<(usize, usize)> {
-    let window = frame.window_handle().ok()?.as_raw();
-    let display = frame.display_handle().ok()?.as_raw();
+/// The window's display and surface pointers (as integers, so they can cross to the notifier
+/// thread); `None` on X11 or when the handles are unavailable. Any real window works: eframe's
+/// frame, or the window an embedding toolkit hosts the app in.
+pub fn window_pointers<W>(window: &W) -> Option<(usize, usize)>
+where
+    W: HasWindowHandle + HasDisplayHandle + ?Sized,
+{
+    let display = window.display_handle().ok()?.as_raw();
+    let window = window.window_handle().ok()?.as_raw();
     match (window, display) {
         (RawWindowHandle::Wayland(w), RawDisplayHandle::Wayland(d)) => {
             Some((d.display.as_ptr() as usize, w.surface.as_ptr() as usize))

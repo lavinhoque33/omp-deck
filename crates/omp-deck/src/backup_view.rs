@@ -195,6 +195,30 @@ impl ServerForm {
         self.protocol = protocol;
     }
 
+    /// Builds the settings and asks to connect (`pinned` set once the user trusted the server),
+    /// or records why they cannot work in `error`.
+    pub fn connect(&mut self, pinned: Option<String>) -> Option<BackupAction> {
+        match self.config(pinned) {
+            Ok(config) => {
+                self.error = None;
+                Some(BackupAction::Connect {
+                    config: Box::new(config),
+                    keep_secret: self.keep_secret,
+                })
+            }
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        }
+    }
+
+    /// The answer to "Trust this server?": Trust connects again with the fingerprint pinned.
+    pub fn answer_trust(&mut self, trust: bool) -> Option<BackupAction> {
+        let fingerprint = self.trust.take()?;
+        trust.then(|| self.connect(Some(fingerprint))).flatten()
+    }
+
     /// The settings to connect with; `Err` = a field that cannot work.
     pub fn config(&self, pinned: Option<String>) -> Result<ServerConfig, String> {
         let port = match self.port.trim() {
@@ -254,9 +278,9 @@ fn button(
 
 /// Width of the server form's text fields (leaves the row descriptions room on one line).
 const FIELD_W: f32 = 250.0;
-const MANAGE_SUB: &str = "Delete old versions or another PC's backups (the newest 30 are kept)";
+pub const MANAGE_SUB: &str = "Delete old versions or another PC's backups (the newest 30 are kept)";
 /// The plain-FTP warning (form and summary).
-const FTP_WARNING: &str = "Plain FTP sends your login and your backups unencrypted; anyone on the \
+pub const FTP_WARNING: &str = "Plain FTP sends your login and your backups unencrypted; anyone on the \
      network path can read them. Use SFTP or FTPS if the server offers it.";
 
 /// A wrapped explanation under a row.
@@ -278,7 +302,7 @@ fn warning(ui: &mut Ui, text: &str, color: egui::Color32) {
     });
 }
 
-fn destination_label(d: Destination) -> &'static str {
+pub fn destination_label(d: Destination) -> &'static str {
     match d {
         Destination::Drive => "Google Drive",
         Destination::Server => "FTP · SFTP server",
@@ -430,7 +454,7 @@ fn drive_rows(ui: &mut Ui, state: &BackupCard, actions: &mut Vec<BackupAction>) 
 }
 
 /// `user (password) · folder backups` of a saved server.
-fn server_detail(server: &ServerView) -> String {
+pub fn server_detail(server: &ServerView) -> String {
     let who = match (&server.user, &server.key_path) {
         (None, _) => "anonymous".to_owned(),
         (Some(u), Some(_)) => format!("{u} (key file)"),
@@ -634,16 +658,7 @@ fn server_form(
 
 /// Builds the settings and asks to connect, or shows why they cannot work.
 fn connect(form: &mut ServerForm, pinned: Option<String>, actions: &mut Vec<BackupAction>) {
-    match form.config(pinned) {
-        Ok(config) => {
-            form.error = None;
-            actions.push(BackupAction::Connect {
-                config: Box::new(config),
-                keep_secret: form.keep_secret,
-            });
-        }
-        Err(e) => form.error = Some(e),
-    }
+    actions.extend(form.connect(pinned));
 }
 
 /// "Trust this server?" with the presented fingerprint; Trust connects again with it pinned.
@@ -708,13 +723,8 @@ fn trust_prompt(
             );
         },
     );
-    match answer {
-        Some(true) => {
-            form.trust = None;
-            connect(form, Some(fingerprint), actions);
-        }
-        Some(false) => form.trust = None,
-        None => {}
+    if let Some(trust) = answer {
+        actions.extend(form.answer_trust(trust));
     }
 }
 
@@ -1044,6 +1054,22 @@ impl BackupManager {
     /// (checked backups, their total size).
     pub fn totals(&self) -> (usize, u64) {
         self.totals
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn list(&self) -> &ManagerList {
+        &self.list
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn is_checked(&self, index: usize) -> bool {
+        self.checked.contains(&index)
+    }
+
+    /// "3 selected · 1.2 MB".
+    #[cfg(feature = "gpui-host")]
+    pub fn totals_label(&self) -> &str {
+        &self.totals_label
     }
 
     /// The checked indices into the app's backup list, ascending (= newest first).

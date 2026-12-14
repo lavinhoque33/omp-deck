@@ -767,8 +767,14 @@ impl App {
                 }
             },
         );
+        self.relay_reply(answer);
+    }
+    fn relay_reply(&mut self, answer: Option<bool>) {
+        let Some(f) = &mut self.mobile.relay else {
+            return;
+        };
         match answer {
-            Some(true) if ok => {
+            Some(true) if !f.busy && !f.url.trim().is_empty() && !f.key.trim().is_empty() => {
                 f.busy = true;
                 f.error = None;
                 let url = f.url.trim().to_owned();
@@ -835,8 +841,15 @@ impl App {
                 }
             },
         );
+        self.rename_reply(answer);
+    }
+    fn rename_reply(&mut self, answer: Option<bool>) {
+        let Some(f) = &mut self.mobile.rename else {
+            return;
+        };
+        let name = f.name.trim().to_owned();
         match answer {
-            Some(true) if ok => {
+            Some(true) if !f.busy && !name.is_empty() && name != f.original => {
                 f.busy = true;
                 let id = f.id.clone();
                 self.gw.device_rename(id, name, |app, r| match r {
@@ -900,8 +913,14 @@ impl App {
                 }
             },
         );
+        self.perm_reply(answer);
+    }
+    fn perm_reply(&mut self, answer: Option<bool>) {
+        let Some(f) = &mut self.mobile.perms else {
+            return;
+        };
         match answer {
-            Some(true) if ok => {
+            Some(true) if !f.busy && f.perms != f.original => {
                 f.busy = true;
                 let (id, perms) = (f.id.clone(), f.perms);
                 self.gw.device_set_permissions(id, perms, |app, r| match r {
@@ -923,10 +942,16 @@ impl App {
     }
 
     fn show_revoke(&mut self, ctx: &Context) {
-        let Some((id, ask)) = &self.mobile.revoke else {
+        let Some((_, ask)) = &self.mobile.revoke else {
             return;
         };
-        match confirm::show(ctx, "mobile-revoke", ask) {
+        self.revoke_reply(confirm::show(ctx, "mobile-revoke", ask));
+    }
+    fn revoke_reply(&mut self, answer: Option<bool>) {
+        let Some((id, _)) = &self.mobile.revoke else {
+            return;
+        };
+        match answer {
             Some(true) => {
                 let id = id.clone();
                 self.mobile.revoke = None;
@@ -946,7 +971,10 @@ impl App {
         let Some(ask) = &self.mobile.clear else {
             return;
         };
-        match confirm::show(ctx, "mobile-relay-clear", ask) {
+        self.clear_reply(confirm::show(ctx, "mobile-relay-clear", ask));
+    }
+    fn clear_reply(&mut self, answer: Option<bool>) {
+        match answer {
             Some(true) => {
                 self.mobile.clear = None;
                 self.gw.relay_clear(|app, r| match r {
@@ -961,6 +989,9 @@ impl App {
         }
     }
 }
+
+#[cfg(feature = "gpui-host")]
+pub mod native;
 
 #[cfg(test)]
 mod tests {

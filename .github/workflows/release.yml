@@ -310,7 +310,9 @@ jobs:
             '================================================================================',
             'Lucide icons font (lucide.ttf)',
             '',
-            (Get-Content -Raw "$fonts/lucide-LICENSE.txt")
+            (Get-Content -Raw "$fonts/lucide-LICENSE.txt"),
+            '================================================================================',
+            (Get-Content -Raw "$fonts/NerdFonts-LICENSE.txt")
           )
           [System.IO.File]::WriteAllText((Join-Path $stage 'THIRD-PARTY-NOTICES.txt'), ($parts -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
           $zip = Join-Path 'dist' "$name.zip"

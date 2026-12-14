@@ -190,7 +190,7 @@ impl App {
     }
 
     /// The focused pane changed (shortcut, palette, closed pane): its tab becomes the active one.
-    fn follow_pane_focus(&mut self) {
+    pub(super) fn follow_pane_focus(&mut self) {
         if let Some(i) = self.split.focused_uid().and_then(|u| self.tab_index(u)) {
             self.activate(i);
         }
@@ -199,13 +199,13 @@ impl App {
     }
 
     /// A click landed in pane `slot`.
-    fn focus_pane(&mut self, slot: usize) {
+    pub(super) fn focus_pane(&mut self, slot: usize) {
         if self.split.focus_slot(slot) {
             self.follow_pane_focus();
         }
     }
 
-    fn close_pane(&mut self, slot: usize) {
+    pub(super) fn close_pane(&mut self, slot: usize) {
         self.split.close_slot(slot);
         self.follow_pane_focus();
     }

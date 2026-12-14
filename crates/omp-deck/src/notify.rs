@@ -57,14 +57,15 @@ impl WindowRaiser {
         WindowRaiser { tx, rx }
     }
 
-    /// Hand the Wayland window over so a click can raise it (no-op on other windowing systems).
-    pub fn attach_window(&self, frame: &eframe::Frame) {
-        #[cfg(target_os = "linux")]
-        if let Some((display, surface)) = wayland::window_pointers(frame) {
+    /// Hand the Wayland window over so a click can raise it (a no-op on X11).
+    #[cfg(target_os = "linux")]
+    pub fn attach_window<W>(&self, window: &W)
+    where
+        W: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle + ?Sized,
+    {
+        if let Some((display, surface)) = wayland::window_pointers(window) {
             let _ = self.tx.send(Cmd::Window { display, surface });
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = frame;
     }
 
     /// Ask the platform to raise the window with the activation `token`. Reports

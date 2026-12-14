@@ -19,7 +19,8 @@ use crate::theme::{self, Palette};
 use crate::widgets::{DraftButton, DraftKind, Spin, card, icon_text, setting_row, toggle};
 use deck_core::backup::Destination;
 
-const PLAN_LIST_MAX: usize = 8;
+/// The confirmation lists at most this many skipped files.
+pub const PLAN_LIST_MAX: usize = 8;
 
 /// Where project backups are stored and what to mind (the page and the backup dialog).
 pub fn note(destination: Destination) -> &'static str {
@@ -105,7 +106,7 @@ impl Cells {
         matches!(self.memory, MemoryCell::Present { .. })
     }
 
-    fn omp_text(&self) -> (String, Option<&'static str>) {
+    pub fn omp_text(&self) -> (String, Option<&'static str>) {
         match &self.omp {
             OmpCell::Loading => ("measuring…".into(), None),
             OmpCell::Missing => (
@@ -132,7 +133,7 @@ impl Cells {
         }
     }
 
-    fn sessions_text(&self) -> (String, Option<&'static str>) {
+    pub fn sessions_text(&self) -> (String, Option<&'static str>) {
         match &self.sessions {
             SessionsCell::Loading => ("measuring…".into(), None),
             SessionsCell::Ready { count: 0, .. } => (
@@ -153,7 +154,7 @@ impl Cells {
         }
     }
 
-    fn memory_text(&self) -> (String, Option<&str>) {
+    pub fn memory_text(&self) -> (String, Option<&str>) {
         match &self.memory {
             MemoryCell::Loading => ("measuring…".into(), None),
             MemoryCell::Missing => (
@@ -1122,18 +1123,30 @@ impl PlanView {
             .filter(|c| !self.excluded.contains(&c.id))
     }
 
-    fn sessions_overwritten(&self) -> usize {
+    pub fn sessions_overwritten(&self) -> usize {
         self.included_conflicts()
             .filter(|c| c.choice == ConflictChoice::Overwrite)
             .count()
     }
 
-    fn omp_danger(&self) -> bool {
+    pub fn omp_danger(&self) -> bool {
         self.omp_exists && self.omp_overwritten_total > 0
     }
 
-    fn memory_danger(&self) -> bool {
+    pub fn memory_danger(&self) -> bool {
         self.memory_exists && !self.memory_overwritten.is_empty()
+    }
+
+    /// Sets the choice of the conflict of session `id` (`None` = every conflict of a session that
+    /// is restored, the "All" pills).
+    #[cfg(feature = "gpui-host")]
+    pub fn set_choice(&mut self, id: Option<&str>, choice: ConflictChoice) {
+        let excluded = &self.excluded;
+        for row in &mut self.conflicts {
+            if id.is_none_or(|id| row.id == id) && !excluded.contains(&row.id) {
+                row.choice = choice;
+            }
+        }
     }
 }
 
@@ -1392,7 +1405,7 @@ pub fn restore_dialog(
     }
 }
 
-fn report_has_problems(r: &ReportView) -> bool {
+pub fn report_has_problems(r: &ReportView) -> bool {
     !r.failures.is_empty()
         || !r.notes.is_empty()
         || !r.memory_notes.is_empty()
@@ -1760,7 +1773,7 @@ fn confirm_body(ui: &mut Ui, plan: &mut PlanView, act: &mut Option<RestoreAction
     warn_list(ui, "Sessions that cannot be restored:", &problems);
 }
 
-const CONFLICT_CHOICES: [(ConflictChoice, &str, &str); 3] = [
+pub const CONFLICT_CHOICES: [(ConflictChoice, &str, &str); 3] = [
     (
         ConflictChoice::KeepLocal,
         "Keep current",
@@ -2003,7 +2016,7 @@ pub enum SessionsTarget {
 
 impl SessionsTarget {
     /// (title, subtitle, folder label, closing note).
-    fn wording(self) -> (&'static str, &'static str, &'static str, &'static str) {
+    pub fn wording(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
             SessionsTarget::Row | SessionsTarget::Backup => (
                 "Sessions to back up",
@@ -2068,6 +2081,27 @@ impl SessionsDialog {
             .iter()
             .filter(|s| s.on)
             .fold((0, 0), |(n, b), s| (n + 1, b + s.bytes))
+    }
+
+    /// The text the list is filtered by (case-insensitive, trimmed).
+    #[cfg(feature = "gpui-host")]
+    pub fn set_filter(&mut self, text: &str) {
+        self.filter = text.to_owned();
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    /// The sessions the filter shows, with their index in `items`.
+    #[cfg(feature = "gpui-host")]
+    pub fn visible(&self) -> impl Iterator<Item = (usize, &SessionItem)> {
+        let needle = self.filter.trim().to_lowercase();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(move |(_, s)| needle.is_empty() || s.haystack.contains(&needle))
     }
 
     /// All / None apply to the sessions the filter shows.

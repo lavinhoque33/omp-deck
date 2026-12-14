@@ -6,6 +6,8 @@
 //! module sends the requests (the gateway runs omp and the backends) and owns the cleanup shared
 //! with the sidebar's single-session actions.
 
+#[cfg(feature = "gpui-host")]
+pub(super) mod native;
 mod resume;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -149,6 +151,10 @@ struct Op {
 #[derive(Default)]
 pub(super) struct SessionHub {
     pub(super) open: bool,
+    /// How many times the hub was opened: a native host starts its own view state afresh when
+    /// this moves.
+    #[cfg(feature = "gpui-host")]
+    opened: u64,
     pub(super) model: Model,
     /// Ignore stale pin reads if an opening/refresh overlaps a completed bookmark edit.
     pins_request: u64,
@@ -173,6 +179,10 @@ pub(super) struct SessionHub {
     open_when_listed: Option<(PathBuf, Instant)>,
     /// The rename dialog, while open.
     rename: Option<resume::RenameDialog>,
+    /// The destination dialog of a bulk copy / move, while open (a hosted window asks for it
+    /// natively instead of the legacy "Choose folder…" dialog).
+    #[cfg(feature = "gpui-host")]
+    dest: Option<native::DestDialog>,
     /// Where the resume in flight goes (fixed when it was asked for).
     resume_dest: Option<resume::ResumeDest>,
     /// Which opening of the hub requests in flight belong to; see [`Epoch`].
@@ -218,6 +228,10 @@ impl App {
         hub.drop_waits();
         hub.resume_origin = None;
         hub.open = true;
+        #[cfg(feature = "gpui-host")]
+        {
+            hub.opened += 1;
+        }
         hub.view.release_focus = true;
         hub.model.filter = Default::default();
         hub.model.sel.clear();
@@ -364,13 +378,22 @@ impl App {
         });
     }
 
-    /// Per frame: draw the hub while it is open and run what it asks for.
-    pub(super) fn show_sessions(&mut self, ctx: &egui::Context) {
-        if !self.sessions.open {
-            return;
-        }
+    /// Per frame while the hub is open, whichever toolkit draws it: takes the gateway's inventory
+    /// into the model, tells it what runs and polls the live sessions.
+    pub(super) fn hub_inputs(&mut self, ctx: &egui::Context) {
         self.sync_hub_inputs();
         self.drive_run_poll(ctx);
+        // Ages tick over without any other event.
+        ctx.request_repaint_after(Duration::from_secs(30));
+    }
+
+    /// Per frame: draw the hub while it is open and run what it asks for. A hosted app draws it
+    /// in the host's toolkit (see [`native`]); only its inputs are kept current here.
+    pub(super) fn show_sessions(&mut self, ctx: &egui::Context) {
+        if !self.sessions.open || self.hosted {
+            return;
+        }
+        self.hub_inputs(ctx);
         let blocked = self.confirm.is_some()
             || self.folder_dialog.is_some()
             || self.dialog.is_some()
@@ -392,8 +415,6 @@ impl App {
             here,
         };
         let actions = sessions_view::show(ctx, &mut hub.model, &mut hub.run, &mut hub.view, &input);
-        // Ages tick over without any other event.
-        ctx.request_repaint_after(Duration::from_secs(30));
         for a in actions {
             self.apply_sessions_action(a);
         }
@@ -609,7 +630,15 @@ impl App {
                             .filter_map(|p| self.sessions.model.row_by_path(p))
                             .map(|r| r.entry.cwd.as_path()),
                     );
-                    self.folder_dialog = Some(FolderDialog::many(kind, paths, cwd));
+                    if self.hosted {
+                        // Only the native host sets `hosted`: it asks for the folder itself.
+                        #[cfg(feature = "gpui-host")]
+                        {
+                            self.sessions.dest = Some(native::DestDialog::new(kind, paths, cwd));
+                        }
+                    } else {
+                        self.folder_dialog = Some(FolderDialog::many(kind, paths, cwd));
+                    }
                 }
             },
             SessionsAction::Stop(paths) => self.request_stop_sessions(paths),

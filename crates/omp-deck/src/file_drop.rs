@@ -40,19 +40,18 @@ impl FileDrops {
     }
 
     /// Once the window exists: on Wayland, start receiving drops on its surface.
-    pub fn attach_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        #[cfg(target_os = "linux")]
-        {
-            if self.attached {
-                return;
-            }
-            self.attached = true;
-            if let Some((display, surface)) = crate::notify::wayland::window_pointers(frame) {
-                wayland::start(display, surface, self.tx.clone(), ctx.clone());
-            }
+    #[cfg(target_os = "linux")]
+    pub fn attach_window<W>(&mut self, ctx: &egui::Context, window: &W)
+    where
+        W: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle + ?Sized,
+    {
+        if self.attached {
+            return;
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (ctx, frame);
+        self.attached = true;
+        if let Some((display, surface)) = crate::notify::wayland::window_pointers(window) {
+            wayland::start(display, surface, self.tx.clone(), ctx.clone());
+        }
     }
 
     /// Adds what the Wayland thread received since the last frame to this frame's raw input.

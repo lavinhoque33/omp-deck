@@ -1,0 +1,646 @@
+pub(super) mod drag;
+
+use crate::{
+    Deck, NativeTab,
+    chrome::{ink as rgb, *},
+    live::Conversation,
+};
+use deck_core::config::SplitLayout;
+use gpui::{prelude::*, *};
+use std::collections::HashMap;
+
+use self::drag::TabPreview;
+
+const GUTTER: Pixels = px(8.);
+const HEADER: Pixels = px(32.);
+
+#[derive(Default)]
+pub(super) struct Panes {
+    pub others: HashMap<u64, Conversation>,
+    last_sweep: Option<std::time::Instant>,
+    divider_drag: Option<DividerDrag>,
+    tab_drag: Option<WeakEntity<TabPreview>>,
+}
+
+#[derive(Clone, Copy)]
+struct PaneSlot {
+    layout: SplitLayout,
+    index: usize,
+    uid: Option<u64>,
+}
+
+impl PaneSlot {
+    // Slot numbers describe a layout, not a tab. Recheck the displayed target
+    // before acting if a session opened or a pane changed since the last paint.
+    fn current(self, deck: &Deck) -> bool {
+        deck.desktop.split().is_some_and(|split| {
+            split.layout() == self.layout && split.slots().get(self.index) == Some(&self.uid)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DividerDrag {
+    layout: SplitLayout,
+    index: usize,
+    horizontal: bool,
+    start: Point<Pixels>,
+    ratio: f32,
+}
+
+fn pane_status(tab: &NativeTab) -> (&'static str, u32) {
+    if tab.exited {
+        ("Exited", MUTED)
+    } else if tab.attention {
+        ("Needs you", GOLD)
+    } else if tab.busy {
+        ("Working", BLUE)
+    } else {
+        ("Ready", TEAL)
+    }
+}
+
+fn pane_mode(tab: &NativeTab) -> &'static str {
+    if tab.terminal { "\u{e181}" } else { "\u{e40d}" }
+}
+
+impl Deck {
+    /// Keep the same reader when a tab moves between a split, a single pane
+    /// and the background. The terminal mirror remains the only writer.
+    pub(super) fn sweep_readers(&mut self) {
+        if self.panes.others.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .panes
+            .last_sweep
+            .is_some_and(|t| now.duration_since(t).as_secs() == 0)
+        {
+            return;
+        }
+        self.panes.last_sweep = Some(now);
+        let ttl = self.desktop.chat_cache_lifetime();
+        let split = self.desktop.split();
+        for (uid, live) in &mut self.panes.others {
+            if !split.is_some_and(|s| s.slot_of(*uid).is_some()) {
+                live.trim_if_idle(now, ttl);
+            }
+        }
+    }
+
+    pub(super) fn pane_area(
+        &mut self,
+        window: &mut Window,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(split) = self.desktop.split() else {
+            self.panes.divider_drag = None;
+            let single = self.conversation(window, width, cx);
+            if self.active.is_none() {
+                return single;
+            }
+            let surface = column().relative().flex_1().child(single);
+            return column()
+                .flex_1()
+                .gap_2()
+                .child(self.single_drop_zones(surface, width, cx))
+                .child(self.status_strip(width, cx));
+        };
+        let layout = split.layout();
+        let focused = split.focused();
+        let mut slots = [None; 4];
+        let slots = &mut slots[..split.slots().len()];
+        slots.copy_from_slice(split.slots());
+        let ratios = split.ratios();
+        let (xs, ys): (&[_], &[_]) = match layout {
+            SplitLayout::Columns2 => (&[0., ratios[0], 1.], &[0., 1.]),
+            SplitLayout::Columns3 => (&[0., ratios[0], ratios[1], 1.], &[0., 1.]),
+            SplitLayout::Grid4 => (&[0., ratios[0], 1.], &[0., ratios[1], 1.]),
+            SplitLayout::Rows2 => (&[0., 1.], &[0., ratios[0], 1.]),
+            SplitLayout::Single => (&[0., 1.], &[0., 1.]),
+        };
+        if !window.is_window_active()
+            || self.was_modal
+            || self.panes.divider_drag.is_some_and(|d| d.layout != layout)
+        {
+            self.panes.divider_drag = None;
+        }
+
+        let dragged_tab = self.pane_drag(cx);
+        let mut body = column().relative().flex_1().overflow_hidden();
+        for (y, yr) in ys.windows(2).enumerate() {
+            for (x, xr) in xs.windows(2).enumerate() {
+                let index = y * (xs.len() - 1) + x;
+                let slot = PaneSlot {
+                    layout,
+                    index,
+                    uid: slots[index],
+                };
+                let occupied = slot
+                    .uid
+                    .and_then(|id| self.tabs.iter().position(|t| t.uid == id));
+                // A slot with a uid not found in tabs is a pending launch, not
+                // an empty slot that can be filled by a click or drop.
+                let opening = occupied.is_none() && slot.uid.is_some();
+                let focus = index == focused;
+                let inner_width = (width * (xr[1] - xr[0]) - GUTTER - px(2.)).max(px(0.));
+                let header = self.pane_header(slot, occupied, focus, inner_width, cx);
+                let content = match occupied {
+                    Some(i) if focus && self.active == Some(i) => self
+                        .conversation(window, inner_width, cx)
+                        .into_any_element(),
+                    Some(i) => self.inactive_pane(slot, i, window, cx).into_any_element(),
+                    None if opening => column()
+                        .flex_1()
+                        .justify_center()
+                        .items_center()
+                        .gap_2()
+                        .child(busy_ring())
+                        .child(label("Starting session…"))
+                        .into_any_element(),
+                    None => self
+                        .empty_pane(slot, slots, focus, inner_width, cx)
+                        .into_any_element(),
+                };
+                body = body.child(
+                    column()
+                        .absolute()
+                        .top(relative(yr[0]))
+                        .left(relative(xr[0]))
+                        .w(relative(xr[1] - xr[0]))
+                        .h(relative(yr[1] - yr[0]))
+                        .p(GUTTER * 0.5)
+                        .child(
+                            panel()
+                                .relative()
+                                .flex_1()
+                                .border_color(rgb(if focus { BLUE } else { LINE }))
+                                .bg(rgb(0x0b1523))
+                                .shadow_sm()
+                                .child(header)
+                                .child(
+                                    column()
+                                        .id(match slot.uid {
+                                            Some(uid) => ("pane-content", uid),
+                                            None => ("empty-pane-content", index as u64),
+                                        })
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .child(content),
+                                )
+                                .when_some(dragged_tab.filter(|_| !opening), |p, tab| {
+                                    p.child(self.pane_drop_zone(
+                                        slot,
+                                        tab,
+                                        inner_width < px(135.),
+                                        cx,
+                                    ))
+                                }),
+                        ),
+                );
+            }
+        }
+        for (i, (horizontal, &cut)) in xs[1..xs.len() - 1]
+            .iter()
+            .map(|v| (false, v))
+            .chain(ys[1..ys.len() - 1].iter().map(|v| (true, v)))
+            .enumerate()
+        {
+            body = body.child(self.divider_grip(layout, i, horizontal, cut, cx));
+        }
+        if let Some(drag) = self.panes.divider_drag {
+            body = body.child(self.capture_divider(drag.horizontal, cx));
+        }
+        column()
+            .flex_1()
+            .gap_2()
+            .child(body)
+            .child(self.status_strip(width, cx))
+    }
+
+    fn pane_header(
+        &self,
+        slot: PaneSlot,
+        index: Option<usize>,
+        focus: bool,
+        width: Pixels,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let tab = index.map(|i| &self.tabs[i]);
+        let opening = tab.is_none() && slot.uid.is_some();
+        let title = tab.map_or(
+            if opening {
+                "Opening session…"
+            } else {
+                "Empty pane"
+            },
+            |t| t.label.as_str(),
+        );
+        let (status, tone) = tab.map_or(("Opening", BLUE), pane_status);
+        let enabled = !focus && !opening;
+        row()
+            .id(("pane-header", slot.index))
+            .h(HEADER)
+            .flex_none()
+            .min_w_0()
+            .overflow_hidden()
+            .px_1()
+            .gap_1()
+            .bg(rgb(if focus { SELECT } else { PANEL }))
+            .border_b_1()
+            .border_color(if focus {
+                rgb(BLUE).alpha(0.52)
+            } else {
+                rgb(LINE)
+            })
+            .when(enabled, |h| {
+                h.cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x213a55)))
+                    .on_navigate(cx.listener(move |d, _, _, cx| d.focus_split_slot(slot, cx)))
+            })
+            .when(width >= px(134.), |h| {
+                h.child(
+                    div()
+                        .flex_none()
+                        .rounded_md()
+                        .px_1()
+                        .bg(rgb(if focus { BLUE } else { LINE }).alpha(0.20))
+                        .text_color(rgb(if focus { BLUE } else { MUTED }))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child((slot.index + 1).to_string()),
+                )
+            })
+            .when(width >= px(79.) && (tab.is_some() || opening), |h| {
+                h.child(
+                    row()
+                        .id("pane-status")
+                        .flex_none()
+                        .gap_1()
+                        .tooltip(crate::inventory::tip(status))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(tone)))
+                        .when(width >= px(134.), |b| {
+                            b.child(
+                                icon(tab.map_or("\u{e098}", pane_mode))
+                                    .text_size(px(13.))
+                                    .text_color(rgb(MUTED)),
+                            )
+                        }),
+                )
+            })
+            .child(session_heading(title).flex_1().min_w_0().text_size(px(12.)))
+            .when(width >= px(235.) && (tab.is_some() || opening), |h| {
+                h.child(
+                    label(status)
+                        .flex_none()
+                        .px_1()
+                        .rounded_md()
+                        .bg(rgb(tone).alpha(0.12))
+                        .text_color(rgb(tone)),
+                )
+            })
+            .child(
+                button(("pane-close", slot.index))
+                    .flex_none()
+                    .size(px(24.))
+                    .p_0()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .tooltip(crate::inventory::tip("Close pane · leave tab open"))
+                    .child(icon("\u{e1b2}").text_size(px(13.)))
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        cx.stop_propagation();
+                        if slot.current(d) {
+                            d.desktop.pane(slot.index, true);
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+
+    fn focus_split_slot(&mut self, slot: PaneSlot, cx: &mut Context<Self>) {
+        if slot.current(self) {
+            self.desktop.pane(slot.index, false);
+            self.request_focus = true;
+            cx.notify();
+        }
+    }
+
+    fn place_in_slot(&mut self, slot: PaneSlot, uid: u64, cx: &mut Context<Self>) {
+        if slot.current(self) && self.desktop.can_split_tab(uid) {
+            self.desktop.place_tab(uid, slot.index);
+            self.request_focus = true;
+            cx.notify();
+        }
+    }
+
+    fn inactive_pane(
+        &mut self,
+        slot: PaneSlot,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let tab = &self.tabs[index];
+        let uid = tab.uid;
+        let waiting = if tab.exited {
+            "Process exited"
+        } else {
+            "Connecting to session…"
+        };
+        let placeholder = || {
+            column()
+                .flex_1()
+                .justify_center()
+                .items_center()
+                .child(label(waiting))
+        };
+        let view = if tab.terminal {
+            let size = self.desktop.terminal_size();
+            let pane = column().flex_1();
+            if let Some(term) = self.desktop.pane_terminal(uid) {
+                pane.child(self.terminal.view(term, uid, size, false, window, cx))
+            } else {
+                pane.child(placeholder())
+            }
+        } else {
+            let mut lane = column().flex_1();
+            if let Some(handle) = self.desktop.tsp(uid) {
+                // An empty slot may have keyboard focus without changing the active
+                // tab. Its visible neighbour still belongs to the active reader.
+                let live = if self.active == Some(index) {
+                    &mut self.live
+                } else {
+                    let reader = self.panes.others.entry(uid).or_default();
+                    reader.sync(&handle);
+                    reader
+                };
+                lane = lane.child(if live.ready() {
+                    live.view(Some(uid), cx)
+                } else {
+                    placeholder()
+                });
+            } else {
+                lane = lane.child(placeholder());
+            }
+            if let Some(editor) = self.drafts.get(&uid)
+                && let Some(preview) = editor
+                    .read(cx)
+                    .value()
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+            {
+                lane = lane.child(
+                    row()
+                        .mx_2()
+                        .mt_1()
+                        .p_1()
+                        .flex_none()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(SELECT))
+                        .child(icon("\u{e1f9}").flex_none().text_color(rgb(BLUE)))
+                        .child(label("Draft").flex_none().text_color(rgb(BLUE)))
+                        .child(
+                            label(preview.chars().take(160).collect::<String>())
+                                .min_w_0()
+                                .truncate(),
+                        ),
+                );
+            }
+            crate::workspace::chat_frame().child(lane)
+        };
+        column().flex_1().relative().child(view).child(
+            div()
+                .id(("activate-pane", uid))
+                .absolute()
+                .inset_0()
+                .block_mouse_except_scroll()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |d, _, _, cx| {
+                        cx.stop_propagation();
+                        d.focus_split_slot(slot, cx);
+                    }),
+                )
+                .drag_over::<ExternalPaths>(|s, _, _, _| {
+                    s.border_color(rgb(TEAL)).bg(rgb(TEAL).alpha(0.09))
+                })
+                .border_1()
+                .border_color(transparent_black())
+                .on_drop(cx.listener(move |d, paths: &ExternalPaths, w, cx| {
+                    if slot.current(d) {
+                        d.drop_paths(uid, paths, w, cx);
+                    }
+                })),
+        )
+    }
+
+    fn empty_pane(
+        &self,
+        slot: PaneSlot,
+        slots: &[Option<u64>],
+        focus: bool,
+        width: Pixels,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let mut choices = column().gap_1();
+        let mut has_choices = false;
+        for tab in self
+            .tabs
+            .iter()
+            .filter(|t| self.desktop.can_split_tab(t.uid))
+        {
+            has_choices = true;
+            let uid = tab.uid;
+            let from = slots.iter().position(|s| *s == Some(uid));
+            choices = choices.child(
+                button(("place-tab", uid))
+                    .tab_index(0)
+                    .focus_visible(|b| b.border_color(rgb(BLUE)))
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .bg(rgb(PANEL))
+                    .border_color(rgb(LINE))
+                    .overflow_hidden()
+                    .child(
+                        icon(pane_mode(tab))
+                            .flex_none()
+                            .text_size(px(13.))
+                            .text_color(rgb(BLUE)),
+                    )
+                    .child(
+                        session_heading(&tab.label)
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.)),
+                    )
+                    .when_some(from.filter(|_| width >= px(190.)), |r, from| {
+                        r.child(label(format!("Pane {}", from + 1)).flex_none())
+                    })
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        cx.stop_propagation();
+                        d.place_in_slot(slot, uid, cx);
+                    })),
+            );
+        }
+        column()
+            .id(("pane-picker", slot.index))
+            .tab_group()
+            .flex_1()
+            .overflow_y_scroll()
+            .items_center()
+            .p_2()
+            .when(!focus, |p| {
+                p.on_click(cx.listener(move |d, _, _, cx| d.focus_split_slot(slot, cx)))
+            })
+            .child(
+                column()
+                    .w_full()
+                    .max_w(px(360.))
+                    .gap_2()
+                    .child(
+                        column()
+                            .gap_1()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(rgb(LINE))
+                            .child(heading("Choose a tab").text_size(px(13.)))
+                            .child(
+                                label(if has_choices {
+                                    "Pick an open tab or drag one here."
+                                } else {
+                                    "Open a session from Projects to fill this pane."
+                                })
+                                .whitespace_normal(),
+                            ),
+                    )
+                    .child(choices),
+            )
+    }
+
+    fn divider_grip(
+        &self,
+        layout: SplitLayout,
+        index: usize,
+        horizontal: bool,
+        cut: f32,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let resizing = self.panes.divider_drag.is_some_and(|d| d.index == index);
+        let line = div()
+            .rounded_full()
+            .bg(rgb(if resizing { BLUE } else { LINE }));
+        let grip = row()
+            .id(("divider", index))
+            .absolute()
+            .justify_center()
+            .rounded_full()
+            .when(resizing, |s| s.bg(rgb(BLUE).alpha(0.46)))
+            .hover(|s| s.bg(rgb(BLUE).alpha(0.36)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |d, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(split) = d.desktop.split()
+                        && split.layout() == layout
+                        && let Some(&ratio) = split.ratios().get(index)
+                    {
+                        d.panes.divider_drag = Some(DividerDrag {
+                            layout,
+                            index,
+                            horizontal,
+                            start: e.position,
+                            ratio,
+                        });
+                        cx.notify();
+                    }
+                }),
+            );
+        if horizontal {
+            grip.top(relative(cut))
+                .mt(-GUTTER * 0.5)
+                .h(GUTTER)
+                .w_full()
+                .cursor(CursorStyle::ResizeUpDown)
+                .child(line.h(px(1.)).w(px(26.)))
+        } else {
+            grip.left(relative(cut))
+                .ml(-GUTTER * 0.5)
+                .w(GUTTER)
+                .h_full()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .child(line.w(px(1.)).h(px(26.)))
+        }
+    }
+
+    fn capture_divider(&self, horizontal: bool, cx: &Context<Self>) -> impl IntoElement {
+        let owner = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                window.set_window_cursor_style(if horizontal {
+                    CursorStyle::ResizeUpDown
+                } else {
+                    CursorStyle::ResizeLeftRight
+                });
+                let moved = owner.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = moved.update(cx, |d, cx| {
+                            if e.pressed_button == Some(MouseButton::Left) {
+                                if d.panes.divider_drag.is_some() {
+                                    cx.stop_propagation();
+                                    d.resize_divider(e.position, bounds.size);
+                                }
+                            } else {
+                                d.panes.divider_drag = None;
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                        let _ = owner.update(cx, |d, cx| {
+                            d.resize_divider(e.position, bounds.size);
+                            d.panes.divider_drag = None;
+                            cx.notify();
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn resize_divider(&mut self, point: Point<Pixels>, area: Size<Pixels>) {
+        let Some(drag) = self.panes.divider_drag else {
+            return;
+        };
+        let Some(split) = self.desktop.split().filter(|s| s.layout() == drag.layout) else {
+            self.panes.divider_drag = None;
+            return;
+        };
+        let delta = point - drag.start;
+        let (offset, extent) = if drag.horizontal {
+            (delta.y, area.height)
+        } else {
+            (delta.x, area.width)
+        };
+        if extent > px(0.) {
+            let ratio = drag.ratio + offset / extent;
+            if split.ratios()[drag.index] != ratio {
+                self.desktop.divider(drag.index, ratio);
+            }
+        }
+    }
+}

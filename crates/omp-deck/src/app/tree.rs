@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "gpui-host")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use deck_core::ctl::{BranchSummary, CtlCommand, CtlReply};
@@ -14,6 +16,8 @@ use deck_service::gateway::protocol::{Answer, Done, Mutation, Query, Topic, Topi
 use egui::{Key, Modifiers};
 
 use super::App;
+#[cfg(feature = "gpui-host")]
+use super::native_host::trails::{TrailsHead, TrailsInput};
 use super::spawn::Focus;
 use crate::agent_ctl::Link;
 use crate::tabs::{ClosedTab, TabRole};
@@ -23,9 +27,22 @@ use crate::tree_layout::Filter;
 use crate::tree_view::{self, TreeAction, TreeInput, TreeState};
 use deck_service::statusfmt::Activity;
 
+/// Opens counted: a native host starts its view state afresh for every open tree.
+#[cfg(feature = "gpui-host")]
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// The open tree window.
 pub(super) struct TreeUi {
     state: TreeState,
+    /// Which opening of the tree this is.
+    #[cfg(feature = "gpui-host")]
+    epoch: u64,
+    /// The title and file a native host shows, shared between frames.
+    #[cfg(feature = "gpui-host")]
+    head: Arc<TrailsHead>,
+    /// omp's `treeFilterMode`, once the settings answered and the user set it.
+    #[cfg(feature = "gpui-host")]
+    initial_filter: Option<Filter>,
     /// The session file shown.
     session: PathBuf,
     /// Working directory a forked tab starts in.
@@ -79,6 +96,15 @@ struct ForkFacts {
     tab: TabFact,
     omp: bool,
     run: RunFact,
+}
+
+/// The gates of the tree's actions and the progress text of the one in flight.
+struct TreeGates {
+    navigate: Result<(), &'static str>,
+    fork: Result<(), &'static str>,
+    label: Result<(), &'static str>,
+    busy: Option<&'static str>,
+    summarizing: bool,
 }
 
 const RUNNING: &str = "Session is running in the background without live control — open it and restart with live control to fork";
@@ -222,6 +248,15 @@ impl App {
         self.gw.subscribe(Topic::Tree(session.clone()));
         self.tree = Some(TreeUi {
             state: TreeState::new(title.clone()),
+            #[cfg(feature = "gpui-host")]
+            epoch: EPOCH.fetch_add(1, Ordering::Relaxed) + 1,
+            #[cfg(feature = "gpui-host")]
+            head: Arc::new(TrailsHead {
+                title: title.clone(),
+                session: session.clone(),
+            }),
+            #[cfg(feature = "gpui-host")]
+            initial_filter: None,
             session: session.clone(),
             cwd,
             id,
@@ -242,6 +277,10 @@ impl App {
             };
             if let Some(t) = app.tree.as_mut().filter(|t| t.session == session) {
                 t.summary_enabled = enabled;
+                #[cfg(feature = "gpui-host")]
+                {
+                    t.initial_filter = filter;
+                }
                 if let Some(f) = filter {
                     t.state.set_initial_filter(f);
                 }
@@ -433,15 +472,8 @@ impl App {
         }
     }
 
-    /// Per frame: draw the window and run what it asks for.
-    pub(super) fn show_tree(&mut self, ctx: &egui::Context) {
-        let Some(session) = self.tree.as_ref().map(|t| t.session.clone()) else {
-            return;
-        };
-        self.take_tree();
-        let navigate = self.tree_navigate_gate(&session);
-        let fork = self.tree_fork_gate(&session);
-        let label = self.tree_label_gate();
+    /// What the tree's actions may do right now, and what the session is busy with.
+    fn tree_gates(&self, session: &Path) -> TreeGates {
         let busy = self.tree_busy.as_ref().map(|b| match b.op {
             TreeOp::Navigate {
                 summarizing: true, ..
@@ -459,6 +491,89 @@ impl App {
                 }
             )
         });
+        TreeGates {
+            navigate: self.tree_navigate_gate(session),
+            fork: self.tree_fork_gate(session),
+            label: self.tree_label_gate(),
+            busy,
+            summarizing,
+        }
+    }
+
+    /// What a native host draws this frame: the tree (taken from the gateway's cache first) and
+    /// the gates of its actions. `None` while no tree is open.
+    #[cfg(feature = "gpui-host")]
+    pub(super) fn trails_input(&mut self) -> Option<TrailsInput> {
+        let session = self.tree.as_ref()?.session.clone();
+        self.take_tree();
+        let gates = self.tree_gates(&session);
+        let live_leaf = self
+            .live_snapshot()
+            .filter(|_| self.ctl_root() == Some(session.as_path()))
+            .and_then(|s| s.leaf.as_deref().map(str::to_owned));
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        let t = self.tree.as_ref()?;
+        Some(TrailsInput {
+            epoch: t.epoch,
+            head: Arc::clone(&t.head),
+            tree: t.tree.clone(),
+            revision: t.revision,
+            error: t.error.clone(),
+            live_leaf,
+            navigate: gates.navigate,
+            fork: gates.fork,
+            label: gates.label,
+            reanswer: gates.navigate,
+            summary_prompt: t.summary_enabled == Some(true),
+            busy: gates.busy,
+            summarizing: gates.summarizing,
+            now,
+            initial_filter: t.initial_filter,
+        })
+    }
+
+    /// Runs what the native tree view asked for.
+    #[cfg(feature = "gpui-host")]
+    pub(super) fn tree_apply(&mut self, action: TreeAction) {
+        let Some(session) = self.tree.as_ref().map(|t| t.session.clone()) else {
+            return;
+        };
+        self.apply_tree_action(&session, action);
+    }
+
+    fn apply_tree_action(&mut self, session: &Path, action: TreeAction) {
+        match action {
+            TreeAction::Close => self.close_tree(),
+            TreeAction::Fork { entry, what } => self.tree_fork(session, entry, what),
+            TreeAction::Navigate {
+                entry,
+                user,
+                summary,
+            } => self.tree_navigate(session, entry, user, summary),
+            TreeAction::SetLabel { entry, label } => self.tree_set_label(session, entry, label),
+            TreeAction::Reanswer { entry } => self.tree_reanswer(session, entry),
+            TreeAction::Copy { text, what } => self.copy_text(&text, what),
+            TreeAction::Notice(text) => self.toasts.info(&self.ctx, text),
+            TreeAction::CancelSummary => self.tree_cancel_summary(session),
+            TreeAction::OpenUrl(url) => self.open_chat_link(url),
+        }
+    }
+
+    /// Per frame: draw the window and run what it asks for.
+    pub(super) fn show_tree(&mut self, ctx: &egui::Context) {
+        let Some(session) = self.tree.as_ref().map(|t| t.session.clone()) else {
+            return;
+        };
+        self.take_tree();
+        let TreeGates {
+            navigate,
+            fork,
+            label,
+            busy,
+            summarizing,
+        } = self.tree_gates(&session);
         let live = self
             .live_snapshot()
             .filter(|_| self.ctl_root() == Some(session.as_path()));
@@ -488,23 +603,7 @@ impl App {
             },
         );
         for a in actions {
-            match a {
-                TreeAction::Close => self.close_tree(),
-                TreeAction::Fork { entry, what } => self.tree_fork(&session, entry, what),
-                TreeAction::Navigate {
-                    entry,
-                    user,
-                    summary,
-                } => self.tree_navigate(&session, entry, user, summary),
-                TreeAction::SetLabel { entry, label } => {
-                    self.tree_set_label(&session, entry, label)
-                }
-                TreeAction::Reanswer { entry } => self.tree_reanswer(&session, entry),
-                TreeAction::Copy { text, what } => self.copy_text(&text, what),
-                TreeAction::Notice(text) => self.toasts.info(&self.ctx, text),
-                TreeAction::CancelSummary => self.tree_cancel_summary(&session),
-                TreeAction::OpenUrl(url) => self.open_chat_link(url),
-            }
+            self.apply_tree_action(&session, a);
         }
     }
 

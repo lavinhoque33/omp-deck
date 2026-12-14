@@ -1,0 +1,984 @@
+//! Text of one TSP node as the chat shows it: markdown, styled spans, ANSI output and the line
+//! window a folded tool's preview keeps. Selection, copy and painting all derive from `shown`,
+//! so the text, its highlights and the offsets a drag records always agree.
+use super::*;
+use desktop::{DiffKind, Tok, classify_diff, parse_diff_hunk};
+use serde_json::Value;
+use std::{borrow::Cow, ops::Range};
+
+pub(crate) type Highlights = Vec<(Range<usize>, HighlightStyle)>;
+pub(super) type Links = Vec<(Range<usize>, String)>;
+
+pub(super) struct Shown {
+    pub text: String,
+    pub spans: Highlights,
+    pub links: Links,
+    /// Lines a folded preview left out.
+    pub hidden: usize,
+}
+
+/// Which lines of a line-based body (code, diff, output) a folded tool keeps.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Clamp {
+    Head(usize),
+    Tail(usize),
+}
+
+/// What a collapsed tool still shows of its body (`preview` prop).
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Preview {
+    None,
+    Lines(usize),
+    Tail(usize),
+    Children,
+}
+
+pub(super) fn preview_of(v: Option<&Value>) -> Preview {
+    let rows = |v: &Value| v.as_f64().map(|n| n.max(0.0) as usize);
+    match v {
+        Some(Value::String(s)) if s == "children" => Preview::Children,
+        Some(Value::Object(o)) => {
+            if let Some(n) = o.get("lines").and_then(rows) {
+                Preview::Lines(n)
+            } else if let Some(n) = o.get("tail").and_then(rows) {
+                Preview::Tail(n)
+            } else {
+                Preview::None
+            }
+        }
+        _ => Preview::None,
+    }
+}
+
+pub(super) fn line_kind(kind: &str) -> bool {
+    matches!(kind, "code" | "diff" | "pre" | "ansi" | "rows" | "json")
+}
+
+/// The line limit of a tool preview, with a child limit only in `children` mode.
+pub(super) fn preview_clamp(preview: Preview, n: &SNode) -> Option<Clamp> {
+    match preview {
+        Preview::Lines(k) => Some(Clamp::Head(k)),
+        Preview::Tail(k) => Some(Clamp::Tail(k)),
+        Preview::Children => match preview_of(n.get("preview")) {
+            Preview::Lines(k) => Some(Clamp::Head(k)),
+            Preview::Tail(k) => Some(Clamp::Tail(k)),
+            _ => None,
+        },
+        Preview::None => None,
+    }
+}
+
+/// `s` without the private-use glyphs omp's Nerd-Font icons arrive as.
+pub(super) fn clean(s: &str) -> Cow<'_, str> {
+    if s.chars().any(is_pua) {
+        s.chars().filter(|c| !is_pua(*c)).collect::<String>().into()
+    } else {
+        s.into()
+    }
+}
+
+pub(super) fn alpha(token: u32, a: f32) -> Hsla {
+    let mut c = rgb(token);
+    c.a = a;
+    c.into()
+}
+
+// ---- spans ----------------------------------------------------------------------------------
+
+fn hex(s: &str) -> Option<u32> {
+    let h = s.strip_prefix('#')?;
+    (h.len() == 6 && h.is_ascii())
+        .then(|| u32::from_str_radix(h, 16).ok())
+        .flatten()
+}
+
+/// Style a span's space separated tokens ask for; `None` hides the span.
+fn span_style(tokens: &str) -> Option<HighlightStyle> {
+    let mut st = HighlightStyle::default();
+    for t in tokens.split_whitespace() {
+        let color = match t {
+            "icon" | "hide" => return None,
+            "muted" | "dim" | "typo" | "thinkingText" => Some(MUTED),
+            "strong" | "toolTitle" => {
+                st.font_weight = Some(FontWeight::SEMIBOLD);
+                Some(INK)
+            }
+            "accent" | "info" | "key" | "statusLineModel" | "mdHeading" | "link" => Some(BLUE),
+            "success" | "ins" | "toolDiffAdded" | "statusLineGitClean" => Some(TEAL),
+            "warning" | "statusLineCost" | "statusLineSpend" => Some(GOLD),
+            "error" | "del" | "toolDiffRemoved" | "statusLineGitDirty" => Some(0xff8f8f),
+            "code" | "mdCode" => {
+                st.background_color = Some(rgb(SELECT).into());
+                Some(TEAL)
+            }
+            "mark" => {
+                st.background_color = Some(alpha(GOLD, 0.25));
+                None
+            }
+            _ => None,
+        };
+        match t {
+            "em" | "thinkingText" => st.font_style = Some(FontStyle::Italic),
+            "del" => {
+                st.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                })
+            }
+            "link" => {
+                st.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: false,
+                })
+            }
+            _ => {}
+        }
+        if let Some(c) = color {
+            st.color = Some(rgb(c).into());
+        }
+    }
+    Some(st)
+}
+
+/// A node's `spans` as plain text plus the styling their tokens ask for.
+pub(super) fn spans_text(n: &SNode) -> (String, Highlights) {
+    spans(n.arr("spans"))
+}
+
+pub(crate) fn spans(values: &[Value]) -> (String, Highlights) {
+    let mut out = String::new();
+    let mut hl = Vec::new();
+    for span in values {
+        let (t, tokens, fg) = match span {
+            Value::String(s) => (s.as_str(), "", None),
+            Value::Object(o) => (
+                o.get("t").and_then(Value::as_str).unwrap_or_default(),
+                o.get("s").and_then(Value::as_str).unwrap_or_default(),
+                o.get("fg").and_then(Value::as_str).and_then(hex),
+            ),
+            _ => continue,
+        };
+        let Some(mut st) = span_style(tokens) else {
+            continue;
+        };
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(c) = fg {
+            st.color = Some(rgb(c).into());
+        }
+        let start = out.len();
+        out.push_str(&clean(t));
+        if out.len() > start && st != HighlightStyle::default() {
+            hl.push((start..out.len(), st));
+        }
+    }
+    (out, hl)
+}
+
+// ---- ANSI ------------------------------------------------------------------------------------
+
+fn sgr_color(code: u32) -> Option<u32> {
+    Some(match code {
+        30 | 90 => MUTED,
+        31 | 91 => 0xff8f8f,
+        32 | 92 => TEAL,
+        33 | 93 => GOLD,
+        34 | 94 => BLUE,
+        35 | 95 => 0xd7a6ff,
+        36 | 96 => 0x7fe3ff,
+        37 | 97 => INK,
+        _ => return None,
+    })
+}
+
+pub(crate) fn ansi_source(n: &SNode) -> Cow<'_, str> {
+    let lines = n.arr("lines");
+    if lines.is_empty() {
+        return Cow::Borrowed(n.text());
+    }
+    let mut source = String::new();
+    for (i, line) in lines.iter().filter_map(Value::as_str).enumerate() {
+        if i != 0 {
+            source.push('\n');
+        }
+        source.push_str(line);
+    }
+    Cow::Owned(source)
+}
+
+/// Output text with its escape sequences removed; foreground colours and bold become highlights.
+pub(crate) fn ansi(src: &str) -> (String, Highlights) {
+    let mut out = String::with_capacity(src.len());
+    let mut hl: Highlights = Vec::new();
+    let mut fg: Option<u32> = None;
+    let mut bold = false;
+    let mut run = 0usize;
+    let flush =
+        |out: &String, hl: &mut Highlights, run: &mut usize, fg: Option<u32>, bold: bool| {
+            if out.len() > *run && (fg.is_some() || bold) {
+                hl.push((
+                    *run..out.len(),
+                    HighlightStyle {
+                        color: fg.map(|c| rgb(c).into()),
+                        font_weight: bold.then_some(FontWeight::BOLD),
+                        ..Default::default()
+                    },
+                ));
+            }
+            *run = out.len();
+        };
+    let mut it = src.char_indices().peekable();
+    while let Some((_, c)) = it.next() {
+        match c {
+            '\u{1b}' => match it.peek().map(|(_, c)| *c) {
+                Some('[') => {
+                    it.next();
+                    let start = it.peek().map_or(src.len(), |(j, _)| *j);
+                    let mut end = start;
+                    let mut fin = None;
+                    for (j, c) in it.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            fin = Some(c);
+                            end = j;
+                            break;
+                        }
+                    }
+                    if fin == Some('m') {
+                        flush(&out, &mut hl, &mut run, fg, bold);
+                        let mut params = src[start..end]
+                            .split(';')
+                            .map(|p| p.parse::<u32>().unwrap_or(0));
+                        if src[start..end].is_empty() {
+                            fg = None;
+                            bold = false;
+                        }
+                        while let Some(p) = params.next() {
+                            match p {
+                                0 => {
+                                    fg = None;
+                                    bold = false;
+                                }
+                                1 => bold = true,
+                                2 => fg = Some(MUTED),
+                                22 => bold = false,
+                                39 => fg = None,
+                                38 => match params.next() {
+                                    Some(5) => {
+                                        params.next();
+                                    }
+                                    Some(2) => {
+                                        let (r, g, b) = (
+                                            params.next().unwrap_or(0).min(255),
+                                            params.next().unwrap_or(0).min(255),
+                                            params.next().unwrap_or(0).min(255),
+                                        );
+                                        fg = Some(r << 16 | g << 8 | b);
+                                    }
+                                    _ => {}
+                                },
+                                c => {
+                                    if let Some(color) = sgr_color(c) {
+                                        fg = Some(color);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(']') => {
+                    // Operating system command: up to BEL or ST.
+                    for (_, c) in it.by_ref() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\r' => {
+                if !matches!(it.peek(), Some((_, '\n'))) {
+                    out.push('\n');
+                }
+            }
+            c if is_pua(c) || (c.is_control() && c != '\n' && c != '\t') => {}
+            c => out.push(c),
+        }
+    }
+    flush(&out, &mut hl, &mut run, fg, bold);
+    (out, hl)
+}
+
+// ---- line windows ------------------------------------------------------------------------------
+
+/// Byte range of the lines `clamp` keeps, the index of its first line and how many lines are
+/// left out. A trailing newline never makes an empty last line.
+pub(super) fn window(text: &str, clamp: Option<Clamp>) -> (Range<usize>, usize, usize) {
+    let text_end = text.trim_end_matches(['\n', '\r']).len();
+    let body = &text[..text_end];
+    let Some(clamp) = clamp else {
+        return (0..text_end, 0, 0);
+    };
+    let total = if body.is_empty() {
+        0
+    } else {
+        body.bytes().filter(|b| *b == b'\n').count() + 1
+    };
+    match clamp {
+        Clamp::Head(0) if total > 0 => (0..0, 0, total),
+        Clamp::Head(k) if total > k => {
+            let end = body
+                .match_indices('\n')
+                .nth(k.saturating_sub(1))
+                .map_or(text_end, |(i, _)| i);
+            (0..end, 0, total - k)
+        }
+        Clamp::Tail(k) if total > k => {
+            let skip = total - k;
+            let start = body
+                .match_indices('\n')
+                .nth(skip - 1)
+                .map_or(0, |(i, _)| i + 1);
+            (start..text_end, skip, skip)
+        }
+        _ => (0..text_end, 0, 0),
+    }
+}
+
+pub(super) fn line_count(text: &str) -> usize {
+    let body = text.trim_end_matches(['\n', '\r']);
+    if body.is_empty() {
+        0
+    } else {
+        body.bytes().filter(|b| *b == b'\n').count() + 1
+    }
+}
+
+pub(super) fn color(tok: Tok) -> u32 {
+    match tok {
+        Tok::Comment | Tok::Punct => MUTED,
+        Tok::Keyword | Tok::Macro | Tok::Tag => BLUE,
+        Tok::Str | Tok::Escape | Tok::Func => TEAL,
+        Tok::Number | Tok::Const | Tok::Key | Tok::Type | Tok::Attr => GOLD,
+        Tok::Err => 0xff8f8f,
+        Tok::Plain | Tok::Operator => INK,
+    }
+}
+
+// ---- diffs ----------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub(crate) struct DiffRow {
+    pub kind: DiffKind,
+    pub number: Option<u32>,
+}
+
+impl DiffRow {
+    pub(crate) fn accent(self) -> Option<u32> {
+        match self.kind {
+            DiffKind::Add => Some(TEAL),
+            DiffKind::Del => Some(DANGER),
+            DiffKind::Hunk => Some(BLUE),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DiffInput<'a> {
+    Unified(&'a str),
+    Hunks(&'a [Value]),
+}
+
+pub(crate) fn diff_rows(n: &SNode, emit: impl FnMut(DiffRow, &str)) {
+    DiffInput::of(n).visit(0..usize::MAX, emit);
+}
+
+impl<'a> DiffInput<'a> {
+    fn of(n: &'a SNode) -> Self {
+        let hunks = n.arr("hunks");
+        if hunks.is_empty() {
+            Self::Unified(n.text())
+        } else {
+            Self::Hunks(hunks)
+        }
+    }
+
+    fn hunk_lines(hunk: &'a Value) -> impl Iterator<Item = &'a str> {
+        hunk.get("lines")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::Unified(text) => text.lines().count(),
+            Self::Hunks(hunks) => {
+                hunks
+                    .iter()
+                    .map(|h| Self::hunk_lines(h).count())
+                    .sum::<usize>()
+                    + hunks.len().saturating_sub(1)
+            }
+        }
+    }
+
+    /// Visit only the chosen rows. Copy and the renderer use the same prefixes and byte offsets;
+    /// line numbers and backgrounds are separate, non-selectable decoration.
+    fn visit(self, rows: Range<usize>, mut emit: impl FnMut(DiffRow, &str)) {
+        if rows.is_empty() {
+            return;
+        }
+        match self {
+            Self::Unified(text) => {
+                let (mut old, mut new) = (0, 0);
+                let (mut old_left, mut new_left) = (0, 0);
+                let mut numbered = false;
+                for (idx, line) in text.lines().take(rows.end).enumerate() {
+                    let kind = classify_diff(line, old_left != 0 || new_left != 0);
+                    let number = match kind {
+                        DiffKind::Hunk => {
+                            if let Some(h) = parse_diff_hunk(line) {
+                                (old, old_left, new, new_left) = h;
+                                numbered = true;
+                            } else {
+                                (old_left, new_left) = (u32::MAX, u32::MAX);
+                            }
+                            None
+                        }
+                        _ => {
+                            if matches!(kind, DiffKind::Del | DiffKind::Ctx) {
+                                old_left = old_left.saturating_sub(1);
+                            }
+                            if matches!(kind, DiffKind::Add | DiffKind::Ctx) {
+                                new_left = new_left.saturating_sub(1);
+                            }
+                            diff_number(kind, &mut old, &mut new).filter(|_| numbered)
+                        }
+                    };
+                    if idx >= rows.start {
+                        emit(DiffRow { kind, number }, line);
+                    }
+                }
+            }
+            Self::Hunks(hunks) => {
+                let mut idx = 0;
+                for (hi, hunk) in hunks.iter().enumerate() {
+                    let start = |key| hunk.get(key).and_then(Value::as_u64).unwrap_or(1) as u32;
+                    let (mut old, mut new) = (start("oldStart"), start("newStart"));
+                    if hi > 0 {
+                        if idx >= rows.start {
+                            let header = format!("@@ -{old} +{new} @@");
+                            emit(
+                                DiffRow {
+                                    kind: DiffKind::Hunk,
+                                    number: None,
+                                },
+                                &header,
+                            );
+                        }
+                        idx += 1;
+                    }
+                    for line in Self::hunk_lines(hunk) {
+                        if idx == rows.end {
+                            return;
+                        }
+                        let kind = match line.as_bytes().first() {
+                            Some(b'+') => DiffKind::Add,
+                            Some(b'-') => DiffKind::Del,
+                            Some(b'\\') => DiffKind::NoEol,
+                            _ => DiffKind::Ctx,
+                        };
+                        let number = diff_number(kind, &mut old, &mut new);
+                        if idx >= rows.start {
+                            emit(DiffRow { kind, number }, line);
+                        }
+                        idx += 1;
+                    }
+                    if idx == rows.end {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn shown(self, clamp: Option<Clamp>, paint: bool) -> (Shown, Vec<DiffRow>) {
+        let (window, hidden) = match clamp {
+            Some(clamp) => {
+                let total = self.len();
+                let keep = match clamp {
+                    Clamp::Head(k) | Clamp::Tail(k) => k.min(total),
+                };
+                let hidden = total - keep;
+                let window = match clamp {
+                    Clamp::Head(_) => 0..keep,
+                    Clamp::Tail(_) => hidden..total,
+                };
+                (window, hidden)
+            }
+            None => (0..usize::MAX, 0),
+        };
+        let mut shown = Shown {
+            text: String::new(),
+            spans: Vec::new(),
+            links: Vec::new(),
+            hidden,
+        };
+        let mut decoration = Vec::new();
+        self.visit(window, |row, raw| {
+            if !shown.text.is_empty() {
+                shown.text.push('\n');
+            }
+            let from = shown.text.len();
+            if row.kind == DiffKind::Ctx && !raw.starts_with(' ') {
+                shown.text.push(' ');
+            }
+            shown.text.push_str(raw);
+            if paint {
+                let token = row.accent().or(match row.kind {
+                    DiffKind::Meta | DiffKind::NoEol => Some(MUTED),
+                    _ => None,
+                });
+                if let Some(token) = token.filter(|_| from != shown.text.len()) {
+                    shown.spans.push((
+                        from..shown.text.len(),
+                        HighlightStyle {
+                            color: Some(rgb(token).into()),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                decoration.push(row);
+            }
+        });
+        (shown, decoration)
+    }
+}
+
+fn diff_number(kind: DiffKind, old: &mut u32, new: &mut u32) -> Option<u32> {
+    let (before, after) = (*old, *new);
+    match kind {
+        DiffKind::Add => *new = new.saturating_add(1),
+        DiffKind::Del => *old = old.saturating_add(1),
+        DiffKind::Ctx => {
+            *old = old.saturating_add(1);
+            *new = new.saturating_add(1);
+        }
+        _ => return None,
+    }
+    Some(if kind == DiffKind::Del { before } else { after })
+}
+
+pub(super) fn diff_line_count(n: &SNode) -> usize {
+    DiffInput::of(n).len()
+}
+
+pub(super) fn edit_tool(n: &SNode) -> bool {
+    matches!(n.str("name"), Some("edit" | "ast_edit" | "apply_patch"))
+}
+
+/// `lines` is one preview budget for an edit card, not ten lines for every file in it.
+pub(super) fn edit_diff_limit(n: &SNode) -> Option<usize> {
+    if edit_tool(n)
+        && let Preview::Lines(limit) = preview_of(n.get("preview"))
+    {
+        Some(limit)
+    } else {
+        None
+    }
+}
+
+impl Conversation {
+    /// Count diff rows before `before`, stopping once a caller's budget is exhausted.
+    pub(super) fn edit_diff_rows(&self, n: &SNode, before: u32, max: usize) -> usize {
+        let mut rows = 0;
+        for c in self.snap.kids(n).take_while(|c| c.ord < before) {
+            if rows >= max {
+                break;
+            }
+            if c.hidden() || matches!(c.kind.as_str(), "tool" | "agent") {
+                continue;
+            }
+            rows += if c.kind == "diff" {
+                diff_line_count(c)
+            } else {
+                self.edit_diff_rows(c, before, max - rows)
+            };
+        }
+        rows
+    }
+
+    /// The folded tool body's line window for `n`, `None` when `n` shows whole.
+    pub(super) fn clamp_of(&self, n: &SNode) -> Option<Clamp> {
+        let mut cur = self.snap.parent_of(&n.id);
+        while let Some(p) = cur {
+            if p.kind == "tool" {
+                if !(p.flag("collapsible") && self.collapsed(p)) {
+                    return None;
+                }
+                if n.kind == "diff"
+                    && let Some(limit) = edit_diff_limit(p)
+                {
+                    let prior = self.edit_diff_rows(p, n.ord, limit);
+                    return Some(Clamp::Head(limit.saturating_sub(prior)));
+                }
+                return preview_clamp(preview_of(p.get("preview")), n);
+            }
+            cur = self.snap.parent_of(&p.id);
+        }
+        None
+    }
+
+    /// What `n` shows. Syntax colours need the deck's cache: `syn` is `None` for copy and
+    /// selection bookkeeping, which only need the text.
+    pub(super) fn shown(&self, n: &SNode, syn: Option<(&Entity<Deck>, &App)>) -> Shown {
+        if let Some(mut text) = structured_text(n) {
+            let (range, _, hidden) = window(&text, self.clamp_of(n));
+            text.truncate(range.end);
+            if range.start != 0 {
+                text.drain(..range.start);
+            }
+            return Shown {
+                text,
+                spans: Vec::new(),
+                links: Vec::new(),
+                hidden,
+            };
+        }
+        match n.kind.as_str() {
+            "md" => {
+                let (text, spans, links) = markdown_links(n.text());
+                Shown {
+                    text,
+                    spans,
+                    links,
+                    hidden: 0,
+                }
+            }
+            "diff" => self.shown_diff(n, false).0,
+            kind if line_kind(kind) => self.shown_lines(n, syn),
+            _ => {
+                let (text, spans) = if n.arr("spans").is_empty() {
+                    (clean(n.text()).into_owned(), Vec::new())
+                } else {
+                    spans_text(n)
+                };
+                Shown {
+                    text,
+                    spans,
+                    links: Vec::new(),
+                    hidden: 0,
+                }
+            }
+        }
+    }
+
+    pub(super) fn shown_diff(&self, n: &SNode, paint: bool) -> (Shown, Vec<DiffRow>) {
+        DiffInput::of(n).shown(self.clamp_of(n), paint)
+    }
+
+    fn shown_lines(&self, n: &SNode, syn: Option<(&Entity<Deck>, &App)>) -> Shown {
+        let terminal = matches!(n.kind.as_str(), "ansi" | "rows");
+        let raw = if terminal {
+            ansi_source(n)
+        } else {
+            Cow::Borrowed(n.text())
+        };
+        let (range, first, hidden) = window(&raw, self.clamp_of(n));
+        let slice = &raw[range];
+        if terminal {
+            let (text, spans) = ansi(slice);
+            return Shown {
+                text,
+                spans,
+                links: Vec::new(),
+                hidden,
+            };
+        }
+        let mut spans: Highlights = Vec::new();
+        let hl = syn.and_then(|(deck, cx)| {
+            deck.read(cx)
+                .desktop
+                .syntax(&self.syntax, &n.id, n.gen_, || desktop::Source {
+                    lang: n.str("lang").unwrap_or_default().into(),
+                    path: n.str("path").unwrap_or_default().into(),
+                    lines: raw.lines().map(str::to_owned).collect(),
+                    resets: vec![],
+                })
+        });
+        if syn.is_some() {
+            let mut pos = 0;
+            for (k, s) in slice.split_inclusive('\n').enumerate() {
+                let raw_line = s.trim_end_matches(['\r', '\n']);
+                if let Some(tokens) = hl.as_ref().and_then(|h| h.line(first + k, raw_line)) {
+                    let mut start = pos;
+                    for token in tokens {
+                        let end = pos + token.end as usize;
+                        if end > start && end <= pos + raw_line.len() && slice.is_char_boundary(end)
+                        {
+                            spans.push((
+                                start..end,
+                                HighlightStyle {
+                                    color: Some(rgb(color(token.tok)).into()),
+                                    ..Default::default()
+                                },
+                            ));
+                            start = end;
+                        }
+                    }
+                }
+                pos += s.len();
+            }
+        }
+        Shown {
+            text: slice.to_owned(),
+            spans,
+            links: Vec::new(),
+            hidden,
+        }
+    }
+}
+
+// ---- markdown ----------------------------------------------------------------------------------
+
+pub(crate) fn markdown(source: &str) -> (String, Highlights) {
+    let (text, spans, _) = markdown_links(source);
+    (text, spans)
+}
+
+/// Starts a block: a blank line after whatever came before.
+fn block(out: &mut String) {
+    if out.is_empty() {
+        return;
+    }
+    while !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+}
+
+fn line_end(out: &mut String) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+pub(super) fn markdown_links(source: &str) -> (String, Highlights, Links) {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut out = String::with_capacity(source.len());
+    let mut spans: Highlights = Vec::new();
+    let mut links: Links = Vec::new();
+    let mut bold = 0usize;
+    let mut italic = false;
+    let mut strike = false;
+    let mut code_block = false;
+    let mut quote = 0usize;
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut link: Option<(usize, String)> = None;
+    for e in Parser::new_ext(
+        source,
+        pulldown_cmark::Options::ENABLE_TABLES
+            | pulldown_cmark::Options::ENABLE_TASKLISTS
+            | pulldown_cmark::Options::ENABLE_STRIKETHROUGH,
+    ) {
+        let start = out.len();
+        let mut inline_code = false;
+        match e {
+            Event::Start(Tag::Paragraph) => {
+                if lists.is_empty() {
+                    block(&mut out);
+                } else {
+                    line_end(&mut out);
+                }
+                if quote > 0 {
+                    out.push_str("▎ ");
+                }
+            }
+            Event::Start(Tag::Heading { .. }) => {
+                block(&mut out);
+                bold += 1;
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                bold = bold.saturating_sub(1);
+                out.push('\n');
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                block(&mut out);
+                quote += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => quote = quote.saturating_sub(1),
+            Event::Start(Tag::List(first)) => {
+                if lists.is_empty() {
+                    block(&mut out);
+                } else {
+                    line_end(&mut out);
+                }
+                lists.push(first);
+            }
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                line_end(&mut out);
+                for _ in 1..lists.len() {
+                    out.push_str("  ");
+                }
+                match lists.last_mut() {
+                    Some(Some(n)) => {
+                        out.push_str(&format!("{n}. "));
+                        *n += 1;
+                    }
+                    _ => out.push_str("• "),
+                }
+            }
+            Event::End(TagEnd::Item) => line_end(&mut out),
+            Event::Start(Tag::Strong) => bold += 1,
+            Event::End(TagEnd::Strong) => bold = bold.saturating_sub(1),
+            Event::Start(Tag::Emphasis) => italic = true,
+            Event::End(TagEnd::Emphasis) => italic = false,
+            Event::Start(Tag::Strikethrough) => strike = true,
+            Event::End(TagEnd::Strikethrough) => strike = false,
+            Event::Start(Tag::CodeBlock(_)) => {
+                block(&mut out);
+                code_block = true;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                code_block = false;
+                line_end(&mut out);
+            }
+            Event::Start(Tag::Table(_)) => block(&mut out),
+            Event::Start(Tag::TableHead) => bold += 1,
+            Event::End(TagEnd::TableHead) => {
+                bold = bold.saturating_sub(1);
+                out.push('\n');
+            }
+            Event::End(TagEnd::TableCell) => out.push_str(" │ "),
+            Event::End(TagEnd::TableRow) => out.push('\n'),
+            Event::TaskListMarker(done) => out.push_str(if done { "☑ " } else { "☐ " }),
+            Event::Rule => {
+                block(&mut out);
+                out.push_str("────────────────");
+                out.push('\n');
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => link = Some((out.len(), dest_url.into())),
+            Event::End(TagEnd::Link) => {
+                if let Some((from, url)) = link.take()
+                    && out.len() > from
+                {
+                    links.push((from..out.len(), url));
+                }
+            }
+            Event::HardBreak | Event::SoftBreak => out.push('\n'),
+            Event::Code(s) => {
+                out.push_str(&s);
+                inline_code = true;
+            }
+            Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => out.push_str(&s),
+            _ => {}
+        }
+        if out.len() > start {
+            let mut st = HighlightStyle::default();
+            if bold > 0 {
+                st.font_weight = Some(FontWeight::BOLD);
+            }
+            if italic {
+                st.font_style = Some(FontStyle::Italic);
+            }
+            if strike {
+                st.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                });
+            }
+            if quote > 0 {
+                st.color = Some(rgb(MUTED).into());
+            }
+            if code_block || inline_code {
+                st.color = Some(rgb(TEAL).into());
+                st.background_color = Some(rgb(SELECT).into());
+            }
+            if link.is_some() {
+                st.color = Some(rgb(BLUE).into());
+                st.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: false,
+                });
+            }
+            if st != HighlightStyle::default() {
+                spans.push((start..out.len(), st));
+            }
+        }
+    }
+    let end = out.trim_end_matches(['\n', ' ']).len();
+    out.truncate(end);
+    spans.retain_mut(|(r, _)| {
+        r.end = r.end.min(end);
+        r.start < r.end
+    });
+    links.retain_mut(|(r, _)| {
+        r.end = r.end.min(end);
+        r.start < r.end
+    });
+    (out, spans, links)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Clamp, DiffInput, DiffKind};
+    use serde_json::json;
+
+    #[test]
+    fn structured_edit_preview_and_copy_use_the_same_rows_and_gutter_numbers() {
+        let hunks = [
+            json!({"oldStart": 98, "newStart": 101, "lines": [" keep", "--- old", "+++ new", "+🧪", " "]}),
+            json!({"oldStart": 513, "newStart": 517, "lines": ["-gone", "\\ No newline at end of file"]}),
+        ];
+        let diff = DiffInput::Hunks(&hunks);
+        let (preview, rows) = diff.shown(Some(Clamp::Head(3)), true);
+        assert_eq!(preview.hidden, 5);
+        assert_eq!(preview.text, " keep\n--- old\n+++ new");
+        assert_eq!(
+            rows.iter().map(|r| (r.kind, r.number)).collect::<Vec<_>>(),
+            [
+                (DiffKind::Ctx, Some(101)),
+                (DiffKind::Del, Some(99)),
+                (DiffKind::Add, Some(102))
+            ],
+        );
+        let (full, _) = diff.shown(None, false);
+        assert_eq!(
+            full.text,
+            " keep\n--- old\n+++ new\n+🧪\n \n@@ -513 +517 @@\n-gone\n\\ No newline at end of file",
+        );
+        let (tail, rows) = diff.shown(Some(Clamp::Tail(2)), true);
+        assert_eq!(tail.hidden, 6);
+        assert_eq!(tail.text, "-gone\n\\ No newline at end of file");
+        assert_eq!(rows[0].number, Some(513));
+        let (empty, _) = diff.shown(Some(Clamp::Head(0)), false);
+        assert_eq!((empty.text.as_str(), empty.hidden), ("", 8));
+    }
+
+    #[test]
+    fn unified_fallback_recognizes_file_headers_and_numbers_tail_rows() {
+        let diff = DiffInput::Unified(
+            "--- a/file\r\n+++ b/file\r\n@@ -9,2 +14,2 @@\r\n--- old\r\n+++ new\r\n keep\r\n",
+        );
+        let (_, rows) = diff.shown(None, true);
+        assert_eq!(rows[0].kind, DiffKind::Meta);
+        assert_eq!(rows[1].kind, DiffKind::Meta);
+        let (tail, rows) = diff.shown(Some(Clamp::Tail(3)), true);
+        assert_eq!(tail.text, "--- old\n+++ new\n keep");
+        assert_eq!(
+            rows.iter().map(|r| (r.kind, r.number)).collect::<Vec<_>>(),
+            [
+                (DiffKind::Del, Some(9)),
+                (DiffKind::Add, Some(14)),
+                (DiffKind::Ctx, Some(15))
+            ],
+        );
+    }
+}

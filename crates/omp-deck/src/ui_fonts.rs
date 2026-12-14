@@ -22,7 +22,7 @@ use egui::{Context, FontData, FontDefinitions, FontFamily};
 pub const NEUTRAL_FAMILY: &str = "ui-neutral";
 
 /// Every bundled UI face: (choice, font-data key = name of its preview family, bytes).
-static FACES: [(UiFont, &str, &[u8]); 18] = [
+pub(crate) static FACES: [(UiFont, &str, &[u8]); 18] = [
     (
         UiFont::JetBrainsMono,
         "ui-font-jetbrains-mono",
@@ -118,6 +118,8 @@ static FACES: [(UiFont, &str, &[u8]); 18] = [
 /// Font-data key of the face of the flat styles' default UI font.
 const NEUTRAL_FACE_KEY: &str = "ui-font-jetbrains-mono";
 static LUCIDE: &[u8] = include_bytes!("../assets/fonts/lucide.ttf");
+pub(crate) static NERD_SYMBOLS: &[u8] =
+    include_bytes!("../assets/fonts/OmpDeckSymbols-Regular.ttf");
 
 /// Name of the UI text family of `FACES[i]`: that face, then the whole Proportional chain.
 fn text_family_name(i: usize) -> String {
@@ -295,6 +297,18 @@ pub fn install(ctx: &Context, fonts: UiFonts) {
             },
         ],
     ));
+    // Keep Lucide ahead of the symbols face: their private-use ranges overlap.
+    ctx.add_font(FontInsert::new(
+        "nerd-symbols",
+        FontData::from_static(NERD_SYMBOLS),
+        [FontFamily::Proportional, FontFamily::Monospace]
+            .into_iter()
+            .map(|family| InsertFontFamily {
+                family,
+                priority: FontPriority::Lowest,
+            })
+            .collect(),
+    ));
 }
 
 /// `first` followed by every other face of the Proportional chain `prop`, in order.
@@ -359,6 +373,16 @@ mod tests {
     fn text_families_are_the_face_then_the_proportional_chain() {
         let ctx = Context::default();
         install(&ctx, UiFonts::none());
+        // GPUI's Linux renderer rejects even fallback faces without an 'm'.
+        let symbols = FontFamily::Name("symbols-only".into());
+        ctx.add_font(FontInsert::new(
+            "test-symbols",
+            FontData::from_static(NERD_SYMBOLS),
+            vec![InsertFontFamily {
+                family: symbols.clone(),
+                priority: FontPriority::Highest,
+            }],
+        ));
         ctx.run_ui(egui::RawInput::default(), |_| {})
             .textures_delta
             .clear();
@@ -366,6 +390,14 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |_| {})
             .textures_delta
             .clear();
+        ctx.fonts_mut(|fonts| {
+            let id = egui::FontId::new(14., neutral_family());
+            assert!(fonts.has_glyphs(&id, "\u{f1bd}\u{f41b}\u{f02ca}"));
+            assert!(fonts.has_glyphs(
+                &egui::FontId::new(14., symbols),
+                "m\u{f1bd}\u{f41b}\u{f02ca}"
+            ));
+        });
         let defs = ctx.fonts(|f| f.definitions().clone());
         let prop = &defs.families[&FontFamily::Proportional];
         let neutral = &defs.families[&neutral_family()];

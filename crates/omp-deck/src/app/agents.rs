@@ -136,7 +136,7 @@ fn collect_sources<'a>(
 /// Where the popup reads its agents from: the active tab's own view when it has the agent (with
 /// the live overlay), else the dashboard's view of that session. `bool` = the session is the
 /// active tab's.
-fn popup_source<'a>(
+pub(super) fn popup_source<'a>(
     target: Option<&AgentsTarget>,
     agents_view: &'a AgentsView,
     dash: &'a DashState,
@@ -495,27 +495,31 @@ impl App {
         })
         .inner;
         for a in actions {
-            match a {
-                DashAction::Close => self.close_dashboard(),
-                DashAction::OpenCard(key) => self.open_dash_card(&key),
-                DashAction::Agent { session, id } => self.open_dash_agent(&session, &id, None),
-                DashAction::AgentAt {
-                    session,
-                    id,
-                    anchor,
-                } => self.open_dash_agent(&session, &id, Some(anchor)),
-                DashAction::Kill(id) => self.request_kill_agent(id),
-                DashAction::Revive(id) => self.send_ctl_revive(id),
-                DashAction::OpenInChat { session, id } => self.open_in_chat_view(&session, &id),
-                DashAction::Delete {
-                    key,
-                    session,
-                    plan,
-                    scope,
-                } => self.request_delete_agents(key, session, plan, scope),
-                DashAction::Restart => self.request_restart_live(),
-                DashAction::Orch(a) => self.apply_orch_action(a),
-            }
+            self.dashboard_action(a);
+        }
+    }
+
+    pub(super) fn dashboard_action(&mut self, a: DashAction) {
+        match a {
+            DashAction::Close => self.close_dashboard(),
+            DashAction::OpenCard(key) => self.open_dash_card(&key),
+            DashAction::Agent { session, id } => self.open_dash_agent(&session, &id, None),
+            DashAction::AgentAt {
+                session,
+                id,
+                anchor,
+            } => self.open_dash_agent(&session, &id, Some(anchor)),
+            DashAction::Kill(id) => self.request_kill_agent(id),
+            DashAction::Revive(id) => self.send_ctl_revive(id),
+            DashAction::OpenInChat { session, id } => self.open_in_chat_view(&session, &id),
+            DashAction::Delete {
+                key,
+                session,
+                plan,
+                scope,
+            } => self.request_delete_agents(key, session, plan, scope),
+            DashAction::Restart => self.request_restart_live(),
+            DashAction::Orch(a) => self.apply_orch_action(a),
         }
     }
 
@@ -565,7 +569,7 @@ impl App {
     }
 
     /// "Open session for live control" in a read-only popup.
-    fn open_popup_session(&mut self) {
+    pub(super) fn open_popup_session(&mut self) {
         let Some(session) = self.popup.as_ref().map(|p| p.session.clone()) else {
             return;
         };
@@ -582,6 +586,19 @@ impl App {
         self.close_dashboard();
     }
 
+    pub(super) fn feed_popup(&mut self) {
+        let Some(st) = self.popup.as_mut() else {
+            return;
+        };
+        let topic = Topic::Transcript(st.transcript_path.clone());
+        let rev = self.gw.revision(&topic);
+        if rev != st.fed
+            && let Some(TopicValue::Transcript { revision, items }) = self.gw.topic(&topic)
+        {
+            st.feed(rev, revision, items);
+        }
+    }
+
     pub(super) fn show_agent_popup(&mut self, ctx: &egui::Context) {
         if self.popup.is_none() {
             return;
@@ -591,17 +608,10 @@ impl App {
             .popup
             .as_ref()
             .map_or(self.cfg.session_view, |p| self.session_view_of(&p.session));
+        self.feed_popup();
         let Some(st) = self.popup.as_mut() else {
             return;
         };
-        // The gateway's transcript, when it moved.
-        let topic = Topic::Transcript(st.transcript_path.clone());
-        let rev = self.gw.revision(&topic);
-        if rev != st.fed
-            && let Some(TopicValue::Transcript { revision, items }) = self.gw.topic(&topic)
-        {
-            st.feed(rev, revision, items);
-        }
         let session = st.session.clone();
         let tab = st.tab;
         let source = popup_source(

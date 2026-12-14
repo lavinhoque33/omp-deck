@@ -101,7 +101,7 @@ pub enum DashTab {
     Orchestration,
 }
 
-mod activity;
+pub mod activity;
 pub mod orchestration;
 
 /// Dashboard state owned by the app.
@@ -114,8 +114,8 @@ pub struct DashState {
     pub filter: StatusFilter,
     /// Subagent rows as a tree (who spawned whom) or a flat list.
     pub tree: bool,
-    expanded: HashSet<CardKey>,
-    expanded_ver: u64,
+    pub(crate) expanded: HashSet<CardKey>,
+    pub(crate) expanded_ver: u64,
     /// Scroll this card into view on the next frame.
     scroll_to: Option<CardKey>,
     focus_search: bool,
@@ -203,6 +203,86 @@ impl DashState {
         self.scroll_to = None;
         self.counts = [0; 4];
         self.manage.clear();
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn sync_agent_selection(&mut self) {
+        for c in &self.cards {
+            if let Some(path) = &c.session
+                && let Some(session) = self.sessions.get(path)
+                && !session.view.agents().is_empty()
+            {
+                self.manage
+                    .entry(c.key.clone())
+                    .or_default()
+                    .sync(path, &session.view);
+            } else {
+                self.manage.remove(&c.key);
+            }
+        }
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn cleanup_plan(&self, key: &CardKey) -> Option<&Plan> {
+        self.manage.get(key).map(|s| &s.cleanup)
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn status_counts(&self) -> [usize; 4] {
+        self.counts
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn picked(&self, key: &CardKey) -> Option<&HashSet<String>> {
+        self.manage
+            .get(key)
+            .filter(|s| s.selecting)
+            .map(|s| s.sel.ids())
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn select_agents(&mut self, key: &CardKey, enabled: bool) {
+        let s = self.manage.entry(key.clone()).or_default();
+        s.selecting = enabled;
+        s.sel.clear();
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn pick_agents(
+        &mut self,
+        key: &CardKey,
+        collapsed: &HashSet<String>,
+        click: Option<(&str, bool)>,
+    ) {
+        let Some(state) = self.manage.get_mut(key).filter(|s| s.selecting) else {
+            return;
+        };
+        let Some(session) = self
+            .cards
+            .iter()
+            .find(|c| &c.key == key)
+            .and_then(|c| c.session.as_ref())
+            .and_then(|p| self.sessions.get(p))
+        else {
+            return;
+        };
+        let view = &session.view;
+        let agents = view.agents();
+        let order =
+            crate::agent_model::visible(agents, |i| view.cards[i].live, self.tree, collapsed);
+        let ids = order
+            .iter()
+            .map(|&i| &agents[i])
+            .filter(|a| !a.advisor)
+            .map(|a| a.id.as_str())
+            .collect::<Vec<_>>();
+        if let Some((id, shift)) = click {
+            if ids.contains(&id) {
+                state.sel.click(&ids, id, shift);
+            }
+        } else {
+            state.sel.toggle_all(&ids);
+        }
     }
 
     /// Some card is in select mode.

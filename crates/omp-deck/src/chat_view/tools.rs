@@ -1905,7 +1905,7 @@ pub fn tile_agent<'a>(agents: &'a [AgentMeta], tile: &SNode, snap: &Snap) -> Opt
     named_agent(agents, &title)
 }
 
-pub(super) fn named_agent<'a>(agents: &'a [AgentMeta], title: &str) -> Option<&'a AgentMeta> {
+pub(crate) fn named_agent<'a>(agents: &'a [AgentMeta], title: &str) -> Option<&'a AgentMeta> {
     agents.iter().find(|a| a.id == title).or_else(|| {
         agents.iter().find(|a| {
             a.id.chars()

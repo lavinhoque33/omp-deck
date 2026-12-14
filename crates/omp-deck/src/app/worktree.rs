@@ -39,6 +39,8 @@ struct PendingMove {
 
 pub(super) struct WtUi {
     pub(super) dialog: Option<WorktreeDialog>,
+    // Edit generations restart in each dialog. Fence replies from a previous one too.
+    dialog_id: u64,
     /// omp's `worktree.base` setting, once the settings catalog was read.
     moves: Vec<PendingMove>,
     /// Each tab's session file as of the last relocation check.
@@ -75,6 +77,7 @@ impl WtUi {
     pub(super) fn new() -> WtUi {
         WtUi {
             dialog: None,
+            dialog_id: 0,
             moves: Vec::new(),
             seen: HashMap::new(),
             seen_cwd: HashMap::new(),
@@ -155,7 +158,12 @@ impl App {
         let dialog = WorktreeDialog::new(kind, unix_secs());
         let dir = dialog.dir().to_path_buf();
         self.wt.dialog = Some(dialog);
-        self.gw.query(Query::RepoInfo(dir), |app, r| {
+        self.wt.dialog_id += 1;
+        let id = self.wt.dialog_id;
+        self.gw.query(Query::RepoInfo(dir), move |app, r| {
+            if app.wt.dialog_id != id {
+                return;
+            }
             let info = unexpected(r, |a| match a {
                 Answer::RepoInfo(i) => Some(i),
                 _ => None,
@@ -168,6 +176,7 @@ impl App {
 
     /// Starts one dialog check: the gateway judges the branch name and the destination folder.
     fn run_check(&mut self, req: crate::worktree_dialog::CheckReq) {
+        let id = self.wt.dialog_id;
         let generation = req.generation;
         let branch = req.branch().to_owned();
         if branch.is_empty() {
@@ -183,7 +192,9 @@ impl App {
                         _ => None,
                     })
                     .map_err(|e| brief(&e));
-                    if let Some(d) = &mut app.wt.dialog {
+                    if app.wt.dialog_id == id
+                        && let Some(d) = &mut app.wt.dialog
+                    {
                         d.apply_branch(generation, verdict);
                     }
                 });
@@ -211,7 +222,9 @@ impl App {
                         _ => None,
                     })
                     .map_err(|e| brief(&e));
-                    if let Some(d) = &mut app.wt.dialog {
+                    if app.wt.dialog_id == id
+                        && let Some(d) = &mut app.wt.dialog
+                    {
                         d.apply_location(generation, LocationRes::answered(auto, verdict));
                     }
                 });
@@ -219,7 +232,7 @@ impl App {
         }
     }
 
-    pub(super) fn show_worktree_dialog(&mut self, ctx: &egui::Context) {
+    pub(super) fn validate_worktree(&mut self, ctx: &egui::Context) {
         let Some(dlg) = self.wt.dialog.as_mut() else {
             return;
         };
@@ -230,22 +243,35 @@ impl App {
         if let Some(req) = req {
             self.run_check(req);
         }
+    }
+    pub(super) fn show_worktree_dialog(&mut self, ctx: &egui::Context) {
+        self.validate_worktree(ctx);
         let Some(dlg) = self.wt.dialog.as_mut() else {
             return;
         };
-        match dlg.show(ctx, self.picker_available) {
+        let outcome = dlg.show(ctx, self.picker_available);
+        self.apply_worktree(outcome);
+    }
+    pub(super) fn apply_worktree(&mut self, outcome: Outcome) {
+        let Some(dlg) = self.wt.dialog.as_mut() else {
+            return;
+        };
+        match outcome {
             Outcome::Open => {}
             Outcome::Cancel => {
                 self.wt.dialog = None;
                 self.focus_pending = true;
             }
             Outcome::Browse => {
+                let id = self.wt.dialog_id;
                 dlg.browsing = true;
                 let start = dlg.start_dir(self.home.as_deref());
                 self.gw.native(
                     move || transfer::pick_folder(&start),
-                    |app, path| {
-                        if let Some(d) = &mut app.wt.dialog {
+                    move |app, path| {
+                        if app.wt.dialog_id == id
+                            && let Some(d) = &mut app.wt.dialog
+                        {
                             d.browsing = false;
                             if let Some(p) = path {
                                 d.picked(&p);
@@ -454,7 +480,7 @@ impl App {
 
     /// The finish job this window started on `path`: only its own jobs can be cancelled from
     /// here (the gateway refuses another client's).
-    fn finish_job(&self, path: &Path) -> Option<RequestKey> {
+    pub(super) fn finish_job(&self, path: &Path) -> Option<RequestKey> {
         self.wt.finish_jobs.get(path).cloned()
     }
 
@@ -732,7 +758,7 @@ impl App {
 
     // ------------------------------------------------------------ parked branches
 
-    fn parked_of(&self, entry: &SessionEntry) -> Option<ParkedBranch> {
+    pub(super) fn parked_of(&self, entry: &SessionEntry) -> Option<ParkedBranch> {
         self.cfg
             .parked_branches
             .iter()

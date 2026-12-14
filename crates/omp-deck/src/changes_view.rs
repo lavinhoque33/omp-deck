@@ -369,7 +369,12 @@ impl DiffModel {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "gpui-host")]
+    pub fn display_columns(&self) -> (usize, usize) {
+        (self.max_cols, MAX_COLS)
+    }
+
+    #[cfg(any(test, feature = "gpui-host"))]
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }
@@ -597,6 +602,8 @@ pub enum EditKind {
 }
 
 pub struct ViewState {
+    #[cfg(feature = "gpui-host")]
+    pub listing_revision: u64,
     pub load: LoadState,
     pub root: Option<PathBuf>,
     pub branch: Option<String>,
@@ -627,6 +634,8 @@ pub struct ViewState {
 impl Default for ViewState {
     fn default() -> Self {
         ViewState {
+            #[cfg(feature = "gpui-host")]
+            listing_revision: 0,
             load: LoadState::NoTab,
             root: None,
             branch: None,
@@ -651,6 +660,10 @@ impl Default for ViewState {
 impl ViewState {
     /// Takes a finished listing; the selection follows its file when it moved sections.
     pub fn apply_listing(&mut self, listing: Option<Changes>) {
+        #[cfg(feature = "gpui-host")]
+        {
+            self.listing_revision = self.listing_revision.wrapping_add(1);
+        }
         match listing {
             None => {
                 self.load = LoadState::NotRepo;
@@ -671,6 +684,10 @@ impl ViewState {
     }
 
     pub fn clear_listing(&mut self) {
+        #[cfg(feature = "gpui-host")]
+        {
+            self.listing_revision = self.listing_revision.wrapping_add(1);
+        }
         self.root = None;
         self.branch = None;
         self.files.clear();
@@ -713,7 +730,7 @@ impl ViewState {
 // ------------------------------------------------------------------ painting
 
 /// What the user asked for this frame; indices point into `ViewState::files`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChangesAction {
     Select(FileKey),
     Stage(Vec<usize>),

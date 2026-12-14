@@ -108,7 +108,7 @@ pub(super) enum Outcome {
 }
 
 /// What the name field says: why the name cannot be used, else what it means.
-fn name_check(
+pub(super) fn name_check(
     name: &str,
     target: Option<&Target>,
     catalog: &Catalog,

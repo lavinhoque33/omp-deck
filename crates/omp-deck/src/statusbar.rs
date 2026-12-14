@@ -254,6 +254,64 @@ impl BarView {
     }
 
     /// The live todo / goal progress; a change changes the Progress chip: bumps `rev`.
+    #[cfg(feature = "gpui-host")]
+    pub fn progress_label(&self) -> Option<&str> {
+        self.progress_label.as_ref().map(|(_, s)| s.as_str())
+    }
+    #[cfg(feature = "gpui-host")]
+    pub fn needs_login(&self) -> bool {
+        self.login_hint.nothing_logged_in || !self.login_hint.problems.is_empty()
+    }
+    #[cfg(feature = "gpui-host")]
+    pub fn hover_text(&self, kind: &str) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        match kind {
+            "Context" => {
+                if let Some((_, tip)) = &self.ctx_detail {
+                    let _ = writeln!(
+                        out,
+                        "{}  ·  {} {}",
+                        tip.window_label, tip.used_text, tip.pct_paren
+                    );
+                    for row in &tip.rows {
+                        let _ = writeln!(out, "{}  {}  {}", row.label, row.tokens, row.pct);
+                    }
+                    if let Some(threshold) = tip.threshold {
+                        let _ = writeln!(out, "Auto-compact at {:.0}%", threshold * 100.);
+                    }
+                    for (name, n) in &tip.tools {
+                        let _ = writeln!(out, "{name}  {n}");
+                    }
+                } else {
+                    out.push_str(&self.ctx_tip);
+                }
+            }
+            "Cost" => return self.cost_tip.native_text(),
+            "Progress" => {
+                if let Some(p) = &self.progress {
+                    if let Some(g) = &p.goal {
+                        let _ = writeln!(out, "{} · {:?}", g.objective, g.status);
+                    }
+                    for phase in &p.phases {
+                        let _ = writeln!(out, "{}", phase.name);
+                        for task in &phase.tasks {
+                            let _ = writeln!(out, "{:?} · {}", task.status, task.content);
+                        }
+                    }
+                }
+            }
+            _ => {
+                let t = &self.tokens_tip;
+                let _ = write!(
+                    out,
+                    "Input {} · Output {}\nCache read {} · written {}",
+                    t.input, t.output, t.cache_read, t.cache_write
+                );
+            }
+        }
+        out
+    }
     pub fn set_progress(&mut self, progress: Option<&Progress>) {
         let progress = progress.filter(|p| !p.is_empty());
         if self.progress.as_ref() != progress {
@@ -1189,7 +1247,7 @@ fn login_button(ui: &mut Ui) -> bool {
 
 /// The selected model's provider card and which of its pages is the tab's
 /// ([`CardView::serving`]: the account omp selected for the session, never the Usage view's pick).
-fn usage_chip_card(v: &BarView) -> Option<(&CardView, Serving<'_>)> {
+pub(crate) fn usage_chip_card(v: &BarView) -> Option<(&CardView, Serving<'_>)> {
     let (provider, _) = v.model_selector.as_deref()?.split_once('/')?;
     let card = v.usage.as_deref()?.card_of(provider)?;
     Some((card, card.serving(v.account.as_ref())))

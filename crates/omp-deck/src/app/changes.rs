@@ -45,7 +45,7 @@ pub(super) struct PendingWrite {
 #[derive(Default)]
 pub(super) struct ChangesUi {
     pub(super) open: bool,
-    view: ViewState,
+    pub(super) view: ViewState,
     /// Tab the listing belongs to.
     uid: Option<u64>,
     /// Folder the panel follows.
@@ -671,7 +671,7 @@ impl App {
         }
     }
 
-    fn apply_changes_action(&mut self, action: ChangesAction) {
+    pub(super) fn apply_changes_action(&mut self, action: ChangesAction) {
         match action {
             ChangesAction::Select(key) => {
                 if self.changes.view.selected.as_ref() != Some(&key) {

@@ -1,0 +1,2043 @@
+//! The transcript's blocks: user bubbles, assistant text, and one semantic card per tool kind
+//! (todo lists, file writes, shell runs, searches, subagents, thinking). Everything is drawn from
+//! the borrowed TSP props; nothing here copies a message body.
+use super::{text::*, *};
+use desktop::prop_value;
+use serde_json::Value;
+use std::time::Duration;
+
+pub(super) struct Pass<'a> {
+    pub deck: &'a Entity<Deck>,
+    pub cx: &'a App,
+    pub uid: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Flow {
+    depth: u8,
+    /// Thinking text: smaller and quieter.
+    dim: bool,
+    /// Inside a tool body, whose card already shows the elapsed time.
+    tool: bool,
+}
+
+// ---- small pieces ------------------------------------------------------------------------------
+
+fn light() -> bool {
+    let p = rgb(PANEL);
+    p.r + p.g + p.b > 1.9
+}
+
+/// A token as an accent: the raw hues darken on a light theme.
+pub(crate) fn tint(token: u32) -> Rgba {
+    let c = rgb(token);
+    if light() && matches!(token, VIOLET | SKY | ROSE) {
+        Rgba {
+            r: c.r * 0.6,
+            g: c.g * 0.6,
+            b: c.b * 0.6,
+            a: c.a,
+        }
+    } else {
+        c
+    }
+}
+
+fn mixc(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a,
+    }
+}
+
+fn wash(c: Rgba, a: f32) -> Rgba {
+    Rgba { a, ..c }
+}
+
+fn glyph_plain(code: &'static str, size: f32) -> Div {
+    div()
+        .flex_none()
+        .font_family("lucide")
+        .text_size(px(size))
+        .line_height(px(size))
+        .child(code)
+}
+
+fn glyph(code: &'static str, size: f32, color: Rgba) -> Div {
+    glyph_plain(code, size).text_color(color)
+}
+
+fn pill(text: impl Into<SharedString>, token: u32) -> Div {
+    let c = tint(token);
+    div()
+        .flex_none()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(wash(c, 0.38))
+        .bg(wash(c, 0.14))
+        .text_color(c)
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(text.into())
+}
+
+fn tone_token(tone: Option<&str>) -> u32 {
+    match tone {
+        Some("success" | "ok") => TEAL,
+        Some("warning" | "warn") => GOLD,
+        Some("error" | "danger") => DANGER,
+        Some("muted" | "dim") => MUTED,
+        _ => BLUE,
+    }
+}
+
+fn fmt_ms(ms: f64) -> String {
+    let s = ms / 1000.0;
+    if ms < 1000.0 {
+        format!("{}ms", ms.round() as i64)
+    } else if s < 60.0 {
+        format!("{s:.1}s")
+    } else if s < 3600.0 {
+        format!("{}m {:02}s", (s / 60.0) as i64, (s % 60.0) as i64)
+    } else {
+        format!(
+            "{}h {:02}m",
+            (s / 3600.0) as i64,
+            ((s % 3600.0) / 60.0) as i64
+        )
+    }
+}
+
+fn fmt_tokens(n: f64) -> String {
+    if n >= 1_000_000.0 {
+        format!("{:.1}M", n / 1_000_000.0)
+    } else if n >= 1000.0 {
+        format!("{:.1}k", n / 1000.0)
+    } else {
+        format!("{}", n as i64)
+    }
+}
+
+fn split_path(p: &str) -> (&str, &str) {
+    match p.rfind('/') {
+        Some(i) if i + 1 < p.len() => p.split_at(i + 1),
+        _ => ("", p),
+    }
+}
+
+fn title_case(id: &str) -> String {
+    let s = id.replace(['-', '_'], " ");
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
+}
+
+fn chevron(open: bool, color: Rgba) -> Div {
+    glyph(if open { "\u{e06d}" } else { "\u{e06f}" }, 13., color)
+}
+
+fn bar(frac: f32, width: f32, token: u32) -> Div {
+    div()
+        .flex_none()
+        .w(px(width))
+        .h(px(4.))
+        .rounded_full()
+        .bg(wash(rgb(LINE), 0.9))
+        .child(
+            div()
+                .h_full()
+                .w(relative(frac.clamp(0., 1.)))
+                .rounded_full()
+                .bg(tint(token)),
+        )
+}
+
+/// Match the desktop checklist: a muted track and a clockwise arc from noon.
+fn progress_ring(fraction: f32, color: Rgba) -> Div {
+    let fraction = fraction.clamp(0., 1.);
+    div().flex_none().size(px(16.)).child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let center = bounds.center();
+                let radius = px(6.5);
+                window.paint_quad(quad(
+                    bounds,
+                    px(8.),
+                    transparent_black(),
+                    px(1.5),
+                    wash(color, 0.35),
+                    BorderStyle::default(),
+                ));
+                if fraction == 0. {
+                    return;
+                }
+                let mut path = PathBuilder::stroke(px(2.));
+                path.move_to(point(center.x, center.y - radius));
+                let angle = std::f32::consts::TAU * fraction;
+                let end = point(
+                    center.x + radius * angle.sin(),
+                    center.y - radius * angle.cos(),
+                );
+                if fraction == 1. {
+                    path.arc_to(
+                        point(radius, radius),
+                        px(0.),
+                        false,
+                        true,
+                        point(center.x, center.y + radius),
+                    );
+                }
+                path.arc_to(
+                    point(radius, radius),
+                    px(0.),
+                    fraction > 0.5 && fraction < 1.,
+                    true,
+                    end,
+                );
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
+fn pulse(id: impl Into<ElementId>, el: Div) -> AnyElement {
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(1300))
+            .repeat()
+            .with_easing(pulsating_between(0.3, 1.0)),
+        |el, t| el.opacity(t),
+    )
+    .into_any_element()
+}
+
+fn toggler(p: &Pass, id: &str) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let deck = p.deck.clone();
+    let uid = p.uid;
+    let id = id.to_owned();
+    move |_, _, cx| {
+        deck.update(cx, |d, cx| d.chat_toggle(uid, &id, cx));
+    }
+}
+
+fn more_lines(p: &Pass, ord: u32, owner: &str, hidden: usize) -> AnyElement {
+    div()
+        .id(("more", ord as usize))
+        .px_3()
+        .py(px(4.))
+        .border_t_1()
+        .border_color(wash(rgb(LINE), 0.8))
+        .text_size(px(11.5))
+        .text_color(rgb(MUTED))
+        .cursor_pointer()
+        .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+        .child(format!(
+            "{hidden} more line{} · expand",
+            if hidden == 1 { "" } else { "s" }
+        ))
+        .on_click(toggler(p, owner))
+        .into_any_element()
+}
+
+fn phase_items(phase: &Value) -> &[Value] {
+    phase
+        .get("items")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn item_status(item: &Value) -> &str {
+    item.get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("pending")
+}
+
+/// `(closed, total)` of a checklist; dropped items count as closed.
+fn counts(phases: &[Value]) -> (usize, usize) {
+    let mut closed = 0;
+    let mut total = 0;
+    for it in phases.iter().flat_map(phase_items) {
+        total += 1;
+        closed += matches!(item_status(it), "done" | "dropped") as usize;
+    }
+    (closed, total)
+}
+
+// ---- rows ----------------------------------------------------------------------------------------
+
+impl Conversation {
+    pub(super) fn row(&self, n: &SNode, i: usize, deck: &Entity<Deck>, cx: &App) -> AnyElement {
+        let owner = deck.read(cx);
+        let p = Pass {
+            deck,
+            cx,
+            uid: owner
+                .desktop
+                .active()
+                .filter(|_| std::ptr::eq(self, &owner.live)),
+        };
+        // The first answer of a turn carries the byline; later segments after tools do not.
+        let first_answer = || {
+            self.rows[..i]
+                .iter()
+                .rev()
+                .filter_map(|(id, _)| self.snap.get(id))
+                .find(|r| r.role() == "omp.user" || r.role() == "omp.assistant")
+                .is_none_or(|r| r.role() == "omp.user")
+        };
+        let user = n.kind == "card" && n.role() == "omp.user";
+        let assistant = n.kind == "col" && n.role() == "omp.assistant";
+        let body = if user {
+            self.user(n, &p)
+        } else if assistant {
+            self.assistant(n, &p, first_answer())
+        } else {
+            self.node(n, &p, Flow::default())
+                .unwrap_or_else(|| div().into_any_element())
+        };
+        let surface = div().w_full().min_w_0().py(px(if user { 7. } else { 3. }));
+        if let Some(uid) = p.uid
+            && (user || assistant)
+            && menu::has_menu(n)
+        {
+            menu::wire_card(
+                surface
+                    .id(("chat-message-card", n.ord as usize))
+                    .children(menu::hover_actions(self, n, &p))
+                    .child(body),
+                deck,
+                uid,
+                n,
+                false,
+            )
+            .into_any_element()
+        } else {
+            surface.child(body).into_any_element()
+        }
+    }
+
+    fn user(&self, n: &SNode, p: &Pass) -> AnyElement {
+        let group = SharedString::from(format!("user-{}", n.ord));
+        let mut time = None;
+        let mut acts = Vec::new();
+        for tools in self.snap.kids(n).filter(|c| c.role() == "omp.user.tools") {
+            for c in self.snap.kids(tools) {
+                if c.role() == "omp.user.time" {
+                    time = Some(desktop::node_plain(c));
+                } else if c.kind == "icon" && c.click().is_some() {
+                    acts.push(self.icon_button(c, p));
+                }
+            }
+        }
+        let head = row()
+            .gap(px(6.))
+            .child(glyph("\u{e19f}", 12., tint(BLUE)))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tint(BLUE))
+                    .child("You"),
+            )
+            .child(div().flex_1())
+            .when(!acts.is_empty(), |h| {
+                h.child(
+                    div()
+                        .flex()
+                        .gap(px(2.))
+                        .opacity(0.)
+                        .group_hover(group.clone(), |s| s.opacity(1.))
+                        .children(acts),
+                )
+            })
+            .when_some(time, |h, t| {
+                h.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(t))
+            });
+        let flow = Flow::default();
+        let mut bubble = column()
+            .group(group)
+            .gap(px(3.))
+            .px_3()
+            .py(px(6.))
+            .rounded_xl()
+            .bg(rgb(SELECT))
+            .border_1()
+            .border_color(rgb(0x40658d))
+            .shadow_sm()
+            .child(head);
+        for c in self.snap.kids(n).filter(|c| c.role() != "omp.user.tools") {
+            if let Some(e) = self.node(c, p, flow) {
+                bubble = bubble.child(e);
+            }
+        }
+        div()
+            .w_full()
+            .flex()
+            .justify_end()
+            .pl(px(24.))
+            .child(bubble.min_w_0())
+            .into_any_element()
+    }
+
+    fn assistant(&self, n: &SNode, p: &Pass, byline: bool) -> AnyElement {
+        let mut col = column().w_full().gap(px(8.));
+        if byline {
+            let model = self
+                .bylines
+                .borrow_mut()
+                .entry(n.id.clone())
+                .or_insert_with(|| self.model_name().unwrap_or_default())
+                .clone();
+            let teal = tint(TEAL);
+            col = col.child(
+                row()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.))
+                            .rounded(px(6.))
+                            .bg(wash(teal, 0.16))
+                            .border_1()
+                            .border_color(wash(teal, 0.4))
+                            .child(glyph("\u{e1bb}", 12., teal)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(teal)
+                            .child("omp"),
+                    )
+                    .when(!model.is_empty(), |r| {
+                        r.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .text_size(px(11.))
+                                .text_color(rgb(MUTED))
+                                .child(model),
+                        )
+                    }),
+            );
+        }
+        for c in self.snap.kids(n) {
+            let e = if c.role() == "omp.turn.usage" {
+                self.usage(c, p)
+            } else {
+                self.node(c, p, Flow::default())
+            };
+            if let Some(e) = e {
+                col = col.child(e);
+            }
+        }
+        col.into_any_element()
+    }
+
+    /// The footer under an answer: copy button and the turn's numbers, without the separator dot.
+    fn usage(&self, n: &SNode, p: &Pass) -> Option<AnyElement> {
+        let mut acts = Vec::new();
+        let mut label = String::new();
+        for c in self.snap.kids(n) {
+            if c.kind == "icon" && c.click().is_some() {
+                acts.push(self.icon_button(c, p));
+            } else if c.kind == "text" {
+                let t = desktop::node_plain(c);
+                if !t.trim().is_empty() && t.trim() != "·" {
+                    if !label.is_empty() {
+                        label.push_str(" · ");
+                    }
+                    label.push_str(t.trim());
+                }
+            }
+        }
+        if acts.is_empty() && label.is_empty() {
+            return None;
+        }
+        Some(
+            row()
+                .gap(px(4.))
+                .pt(px(2.))
+                .children(acts)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(rgb(MUTED))
+                        .child(label),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn icon_button(&self, n: &SNode, p: &Pass) -> AnyElement {
+        let name = n.str("name").unwrap_or_default();
+        let code = desktop::chat_glyph(match name {
+            "icon.git" => "git-branch",
+            "tool.bash" => "terminal",
+            other => other,
+        });
+        let caption = n
+            .str("title")
+            .or_else(|| n.str("aria"))
+            .filter(|s| !s.is_empty());
+        if n.click().is_none() {
+            let color = n.tone().map_or(MUTED, |tone| tone_token(Some(tone)));
+            return glyph(code, 14., tint(color))
+                .id(("indicator", n.ord as usize))
+                .when_some(caption, |d, t| d.tooltip(crate::inventory::tip(t)))
+                .into_any_element();
+        }
+        let id = n.id.clone();
+        let stamp = n.gen_;
+        let deck = p.deck.clone();
+        let uid = p.uid;
+        glyph_plain(code, 13.)
+            .id(("icon", n.ord as usize))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(22.))
+            .rounded_md()
+            .border_1()
+            .border_color(transparent_black())
+            .text_color(rgb(MUTED))
+            .cursor_pointer()
+            .tooltip(crate::inventory::tip(caption.unwrap_or(name)))
+            .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                deck.update(cx, |d, cx| d.chat_click(uid, &id, stamp, cx));
+            })
+            .into_any_element()
+    }
+
+    // ---- generic nodes ---------------------------------------------------------------------------
+
+    pub(super) fn node(&self, n: &SNode, p: &Pass, f: Flow) -> Option<AnyElement> {
+        if blank(&self.snap, n) {
+            return None;
+        }
+        let body = match n.kind.as_str() {
+            "tool" => Some(self.tool(n, p, f)),
+            "agent" => Some(self.agent(n, p, f)),
+            "checklist" => self.checklist(n, p),
+            "diff" | "json" => Some(self.text_block(n, p, f)),
+            "item" if n.get("label").is_some() && n.click().is_none() => {
+                Some(self.text_block(n, p, f))
+            }
+            "col" if n.role() == "omp.job.tile" => {
+                let deck = p.deck.read(p.cx);
+                let meta = p
+                    .uid
+                    .and(deck.active)
+                    .and_then(|i| deck.tabs[i].path.as_deref())
+                    .and_then(|path| deck.desktop.chat_agent(path, &self.snap, n));
+                let mut tile = column()
+                    .id(("job-tile", n.ord as usize))
+                    .w_full()
+                    .gap_1()
+                    .p_2()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .rounded_md()
+                    .bg(rgb(PANEL))
+                    .when_some(n.str("title"), |d, title| {
+                        d.tooltip(crate::inventory::tip(title))
+                    });
+                if n.click().is_some() {
+                    let target = p.deck.clone();
+                    let uid = p.uid;
+                    let id = n.id.clone();
+                    let stamp = n.gen_;
+                    tile = tile
+                        .cursor_pointer()
+                        .hover(|s| lift(s).bg(rgb(SELECT)))
+                        .on_click(move |_, _, cx| {
+                            target.update(cx, |d, cx| d.chat_click(uid, &id, stamp, cx))
+                        });
+                }
+                for child in self.snap.kids(n) {
+                    if let Some(content) = self.node(child, p, f) {
+                        tile = tile.child(content);
+                        if child.role() == "omp.job.tile.head"
+                            && let Some(meta) = meta
+                        {
+                            tile = tile.child(
+                                row()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .when_some(meta.agent.as_deref(), |r, s| {
+                                        r.child(pill(s.to_owned(), VIOLET))
+                                    })
+                                    .when_some(meta.model.as_deref(), |r, s| {
+                                        r.child(label(s.to_owned()).truncate())
+                                    })
+                                    .when_some(meta.thinking.as_deref(), |r, s| {
+                                        r.child(pill(s.to_owned(), BLUE))
+                                    }),
+                            );
+                        }
+                    }
+                }
+                Some(tile.into_any_element())
+            }
+            "row" if n.role_under("omp.notice") => {
+                let tone = n.role().strip_prefix("omp.notice.").or(n.tone());
+                let color = tint(tone_token(tone));
+                let icon = self.snap.kids(n).find(|c| c.kind == "icon");
+                let code = match tone {
+                    Some("success") => "\u{e076}",
+                    _ => desktop::chat_glyph(icon.and_then(|c| c.str("name")).unwrap_or("info")),
+                };
+                let lines = self
+                    .snap
+                    .kids(n)
+                    .filter(|c| c.kind != "icon")
+                    .filter_map(|c| self.node(c, p, f));
+                Some(
+                    row()
+                        .items_start()
+                        .gap_2()
+                        .py_1()
+                        .child(div().mt(px(3.)).flex_none().child(glyph(code, 14., color)))
+                        .child(column().flex_1().gap_1().children(lines))
+                        .into_any_element(),
+                )
+            }
+            "meter" => {
+                let v = n.num("value")?.clamp(0., 1.) as f32;
+                let label = n
+                    .str("label")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{:.0}%", v * 100.));
+                Some(
+                    row()
+                        .id(("meter", n.ord as usize))
+                        .gap_1()
+                        .child(progress_ring(v, tint(BLUE)))
+                        .child(div().text_size(px(11.5)).child(label))
+                        .when_some(n.str("title"), |d, title| {
+                            d.tooltip(crate::inventory::tip(title))
+                        })
+                        .into_any_element(),
+                )
+            }
+            "chart" if n.str("kind") == Some("bars") => {
+                let low = n.num("min").unwrap_or_default();
+                let range = (n.num("max").unwrap_or(1.) - low).max(f64::EPSILON);
+                let bars = n.arr("series").iter().filter_map(|s| {
+                    let height = ((s.get("value")?.as_f64()? - low) / range).clamp(0., 1.);
+                    Some(
+                        div()
+                            .flex_1()
+                            .h(px(2. + 20. * height as f32))
+                            .bg(tint(BLUE)),
+                    )
+                });
+                Some(
+                    row()
+                        .id(("chart", n.ord as usize))
+                        .items_end()
+                        .gap(px(2.))
+                        .h(px(22.))
+                        .w_full()
+                        .children(bars)
+                        .when_some(n.str("summary"), |d, text| {
+                            d.tooltip(crate::inventory::tip(text))
+                        })
+                        .into_any_element(),
+                )
+            }
+            "section" => self.section(n, p, f),
+            "card" => self.panel(n, p, f),
+            "badge" => Some(pill(desktop::node_plain(n), tone_token(n.tone())).into_any_element()),
+            "icon" => Some(self.icon_button(n, p)),
+            "elapsed" => {
+                if f.tool {
+                    return None;
+                }
+                let ms = n.num("age")?;
+                let live = if n.num("stopped").is_some() || n.flag("stopped") {
+                    ms
+                } else {
+                    ms + n.changed.elapsed().as_secs_f64() * 1000.0
+                };
+                Some(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child(fmt_ms(live))
+                        .into_any_element(),
+                )
+            }
+            "rule" => {
+                let label = n.get("label").map(prop_value).filter(|s| !s.is_empty());
+                let line = || div().flex_1().h(px(1.)).bg(rgb(LINE));
+                Some(
+                    row()
+                        .w_full()
+                        .gap_2()
+                        .child(line())
+                        .when_some(label, |r, l| {
+                            r.child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(l))
+                                .child(line())
+                        })
+                        .into_any_element(),
+                )
+            }
+            "progress" => {
+                let label = n.get("label").map(prop_value).filter(|s| !s.is_empty());
+                Some(
+                    row()
+                        .gap_2()
+                        .child(bar(n.num("value").unwrap_or(0.) as f32, 140., BLUE))
+                        .when_some(label, |r, l| {
+                            r.child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(l))
+                        })
+                        .into_any_element(),
+                )
+            }
+            "kv" => {
+                let items = n.arr("items");
+                if items.is_empty() {
+                    return None;
+                }
+                Some(
+                    column()
+                        .gap(px(2.))
+                        .children(items.iter().map(|it| {
+                            let k = it.get("k").map(prop_value).unwrap_or_default();
+                            let v = it.get("v").map(prop_value).unwrap_or_default();
+                            row()
+                                .items_start()
+                                .gap(px(10.))
+                                .text_size(px(12.5))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .min_w(px(70.))
+                                        .text_color(rgb(MUTED))
+                                        .child(k),
+                                )
+                                .child(div().min_w_0().flex_1().child(v))
+                        }))
+                        .into_any_element(),
+                )
+            }
+            "shell" => self.command_block(n),
+            _ => self.generic(n, p, f),
+        }?;
+        if let Some(uid) = p.uid
+            && !matches!(n.kind.as_str(), "tool" | "agent" | "section")
+            && (menu::has_menu(n) || n.flag("collapsible") || n.click() == Some("toggle"))
+        {
+            let controls = menu::hover_actions(self, n, p);
+            let card = column()
+                .id(("chat-card-surface", n.ord as usize))
+                .w_full()
+                .children(controls.map(|actions| row().justify_end().child(actions)))
+                .child(body);
+            Some(menu::wire_card(card, p.deck, uid, n, collapsible(n)).into_any_element())
+        } else {
+            Some(body)
+        }
+    }
+
+    fn tool_of<'a>(&'a self, n: &SNode) -> Option<&'a SNode> {
+        let mut cur = self.snap.parent_of(&n.id);
+        while let Some(p) = cur {
+            if p.kind == "tool" {
+                return Some(p);
+            }
+            cur = self.snap.parent_of(&p.id);
+        }
+        None
+    }
+
+    /// The command a shell tool ran, as the tool prop carries it (the node has no text).
+    fn command_block(&self, n: &SNode) -> Option<AnyElement> {
+        let command = self.tool_of(n)?.str("command")?;
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .gap(px(8.))
+                .px_3()
+                .py(px(6.))
+                .rounded_md()
+                .bg(rgb(0x09111d))
+                .border_1()
+                .border_color(wash(rgb(LINE), 0.8))
+                .font_family("JetBrains Mono")
+                .text_size(px(12.5))
+                .line_height(px(19.))
+                .child(div().flex_none().text_color(tint(TEAL)).child("$"))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .whitespace_normal()
+                        .child(command.trim_end().to_owned()),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn generic(&self, n: &SNode, p: &Pass, f: Flow) -> Option<AnyElement> {
+        let mut parts: Vec<AnyElement> = Vec::new();
+        if let Some(action) = n.click().filter(|_| n.kind != "image") {
+            let id = n.id.clone();
+            let name = n
+                .str("label")
+                .or_else(|| n.str("title"))
+                .or_else(|| n.str("text"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(action);
+            let target = p.deck.clone();
+            let stamp = n.gen_;
+            let uid = p.uid;
+            let toggle = action == "toggle";
+            let collapsed = toggle && self.collapsed(n);
+            let b = button(("chat-action", n.ord as usize))
+                .when(toggle, |b| b.child(chevron(!collapsed, rgb(MUTED))))
+                .child(name.to_owned())
+                .on_click(move |_, _, cx| {
+                    target.update(cx, |d, cx| d.chat_click(uid, &id, stamp, cx));
+                })
+                .into_any_element();
+            if n.kind == "button" || collapsed {
+                return Some(b);
+            }
+            parts.push(b);
+        }
+        if n.kind == "image"
+            && let Some(id) = n.str("blob")
+            && let Some(image) = self.surface_image(&self.snap, id)
+        {
+            let target = p.deck.clone();
+            parts.push(
+                div()
+                    .id(("zoom", n.ord as usize))
+                    .cursor_pointer()
+                    .self_start()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        img(image.clone())
+                            .object_fit(ObjectFit::Contain)
+                            .h(px(220.))
+                            .max_w_full(),
+                    )
+                    .on_click(move |_, _, cx| {
+                        target.update(cx, |d, cx| {
+                            d.live.zoom = Some(image.clone());
+                            cx.notify();
+                        })
+                    })
+                    .into_any_element(),
+            );
+        }
+        if n.kind == "table"
+            && let Some(table) = crate::omp_screen::table(n)
+        {
+            parts.push(table.into_any_element());
+        } else if !n.text().is_empty() || !n.arr("spans").is_empty() || !n.arr("lines").is_empty() {
+            parts.push(self.text_block(n, p, f));
+        }
+        for c in self.snap.kids(n) {
+            if let Some(e) = self.node(c, p, f) {
+                parts.push(e);
+            }
+        }
+        match parts.len() {
+            0 => None,
+            1 if n.kind != "row" => parts.pop(),
+            _ if n.kind == "row" => Some(
+                row()
+                    .flex_wrap()
+                    .gap_x(px(8.))
+                    .gap_y(px(2.))
+                    .children(parts)
+                    .into_any_element(),
+            ),
+            _ => Some(column().gap(px(6.)).children(parts).into_any_element()),
+        }
+    }
+
+    /// The tool whose card folds the lines `n` shows, for the "N more lines" footer.
+    fn text_block(&self, n: &SNode, p: &Pass, f: Flow) -> AnyElement {
+        let mono = line_kind(&n.kind);
+        let mut line = div().whitespace_normal().min_w_0();
+        if mono {
+            line = line
+                .font_family("JetBrains Mono")
+                .text_size(px(12.5))
+                .line_height(px(19.));
+        } else {
+            line = line.line_height(rems(if f.dim { 1.4 } else { 1.5 }));
+            if f.dim {
+                line = line.text_size(px(13.)).text_color(rgb(MUTED)).italic();
+            } else if matches!(n.kind.as_str(), "md") {
+                line = line.text_size(rems(1.));
+            }
+        }
+        match n.tone() {
+            Some("danger" | "error") => line = line.text_color(rgb(DANGER)),
+            Some("success") => line = line.text_color(rgb(TEAL)),
+            Some("warning") => line = line.text_color(rgb(GOLD)),
+            Some("muted" | "dim") => line = line.text_color(rgb(MUTED)).text_size(px(12.)),
+            _ => {}
+        }
+        if !mono {
+            return self.selectable(n, line, p.deck, p.cx).0.into_any_element();
+        }
+        let scroll = n.get("wrap") == Some(&Value::Bool(false));
+        let line = if scroll {
+            line.whitespace_nowrap()
+        } else {
+            line
+        };
+        let owner = self.tool_of(n);
+        let (line, hidden) = if n.kind == "diff" {
+            let (line, hidden) = self.diff_lines(n, p, line);
+            let hidden = if owner.and_then(edit_diff_limit).is_some() {
+                0
+            } else {
+                hidden
+            };
+            if line.is_none() && hidden == 0 {
+                return div().absolute().into_any_element();
+            }
+            (line.unwrap_or_else(div), hidden)
+        } else {
+            self.selectable(n, line, p.deck, p.cx)
+        };
+        let body = div().px_3().py(px(7.));
+        let body = if scroll {
+            body.child(
+                div()
+                    .id(("scroll", n.ord as usize))
+                    .overflow_x_scroll()
+                    .child(line),
+            )
+        } else {
+            body.child(line)
+        };
+        column()
+            .w_full()
+            .rounded_md()
+            .overflow_hidden()
+            .bg(rgb(0x09111d))
+            .border_1()
+            .border_color(wash(rgb(LINE), 0.8))
+            .child(body)
+            .when_some(owner.filter(|_| hidden != 0), |c, owner| {
+                c.child(more_lines(p, n.ord, &owner.id, hidden))
+            })
+            .into_any_element()
+    }
+
+    fn diff_lines(&self, n: &SNode, p: &Pass, line: Div) -> (Option<Div>, usize) {
+        let (shown, rows) = self.shown_diff(n, true);
+        let hidden = shown.hidden;
+        if rows.is_empty() {
+            return (None, hidden);
+        }
+        let digits = rows
+            .iter()
+            .filter_map(|r| r.number)
+            .max()
+            .map_or(0, |n| n.checked_ilog10().unwrap_or(0) + 1);
+        let gutter = px(if digits == 0 {
+            8.
+        } else {
+            13. + digits as f32 * 8.
+        });
+        let (line, layout) = self.select_shown(n, line.pl(gutter), shown, p.deck);
+        let art = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                // Siblings complete prepaint before the canvas paints. Use the text's laid-out
+                // wraps, not character counts or one GPUI element per line, to align the gutter.
+                let clip = window.content_mask().bounds;
+                let mut y = layout.bounds().top();
+                let height = layout.line_height();
+                let face = gpui::font("JetBrains Mono");
+                for (row, wrap) in rows.into_iter().zip(layout.line_layouts()) {
+                    let h = wrap.size(height).height;
+                    let top = y;
+                    y += h;
+                    if top >= clip.bottom() {
+                        break;
+                    }
+                    if y <= clip.top() {
+                        continue;
+                    }
+                    let accent = row.accent().map(rgb);
+                    if let Some(color) = accent {
+                        let from = point(bounds.left(), top);
+                        window.paint_quad(fill(
+                            Bounds::new(from, size(bounds.size.width, h)),
+                            wash(color, 0.12),
+                        ));
+                        window.paint_quad(fill(
+                            Bounds::new(from, size(px(2.), h)),
+                            wash(color, 0.72),
+                        ));
+                    }
+                    if let Some(number) = row.number {
+                        let number = number.to_string();
+                        let run = TextRun {
+                            len: number.len(),
+                            font: face.clone(),
+                            color: accent.unwrap_or_else(|| rgb(MUTED)).into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped =
+                            window
+                                .text_system()
+                                .shape_line(number.into(), px(12.5), &[run], None);
+                        let x = bounds.left() + gutter - px(6.) - shaped.width();
+                        let _ =
+                            shaped.paint(point(x, top), height, TextAlign::Left, None, window, cx);
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+        (
+            Some(div().relative().min_w_0().child(art).child(line)),
+            hidden,
+        )
+    }
+
+    fn panel(&self, n: &SNode, p: &Pass, f: Flow) -> Option<AnyElement> {
+        let irc = n.role_under("omp.irc") || n.role_under("omp.agentMessage");
+        let mut body = Vec::new();
+        for c in self.snap.kids(n) {
+            if let Some(e) = self.node(c, p, f) {
+                body.push(e);
+            }
+        }
+        if body.is_empty() {
+            return self.generic(n, p, f);
+        }
+        let gold = tint(GOLD);
+        Some(
+            column()
+                .w_full()
+                .gap(px(6.))
+                .px_3()
+                .py(px(8.))
+                .rounded_lg()
+                .border_1()
+                .border_color(if irc { gold } else { rgb(LINE) })
+                .bg(if irc { wash(gold, 0.06) } else { rgb(PANEL) })
+                .when(irc, |c| {
+                    c.child(
+                        row().gap(px(6.)).child(glyph("\u{e40d}", 12., gold)).child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gold)
+                                .child("irc"),
+                        ),
+                    )
+                })
+                .children(body)
+                .into_any_element(),
+        )
+    }
+
+    // ---- folds -------------------------------------------------------------------------------------
+
+    fn section(&self, n: &SNode, p: &Pass, f: Flow) -> Option<AnyElement> {
+        let thinking = n.role_under("omp.thinking");
+        let divider = matches!(n.role(), "omp.compaction" | "omp.handoff" | "omp.branch");
+        let kids: Vec<&SNode> = self.snap.kids(n).collect();
+        let head_child = n
+            .str("head")
+            .and_then(|h| kids.iter().copied().find(|k| k.id == h))
+            .or_else(|| {
+                (thinking && n.get("head").is_none())
+                    .then(|| kids.first().copied())
+                    .flatten()
+            });
+        let body: Vec<&SNode> = kids
+            .iter()
+            .copied()
+            .filter(|k| head_child.is_none_or(|h| h.id != k.id) && !blank(&self.snap, k))
+            .collect();
+        let mut label = match head_child {
+            Some(h) => desktop::node_plain(h),
+            None => n.get("head").map(prop_value).unwrap_or_default(),
+        };
+        if label.trim().is_empty() && thinking {
+            label = "Thinking".into();
+        }
+        let foldable = collapsible(n);
+        let collapsed = foldable && self.collapsed(n);
+        let can_fold = foldable && (collapsed || !body.is_empty());
+        if body.is_empty() && label.trim().is_empty() {
+            return None;
+        }
+        let took = n.num("took").filter(|t| *t > 0.).map(fmt_ms);
+        let color = if thinking { rgb(MUTED) } else { rgb(INK) };
+        let mut head = if divider {
+            row()
+                .w_full()
+                .gap_2()
+                .child(div().flex_1().h(px(1.)).bg(rgb(LINE)))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(MUTED))
+                        .when(can_fold, |d| d.child(chevron(!collapsed, rgb(MUTED))))
+                        .child(label),
+                )
+                .child(div().flex_1().h(px(1.)).bg(rgb(LINE)))
+                .into_any_element()
+        } else {
+            row()
+                .gap(px(6.))
+                .when(can_fold, |r| r.child(chevron(!collapsed, rgb(MUTED))))
+                .when(thinking, |r| r.child(glyph("\u{e3c6}", 13., rgb(MUTED))))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(color)
+                        .when(thinking, |d| d.italic())
+                        .when(!thinking, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(label),
+                )
+                .when_some(took, |r, t| {
+                    r.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(t))
+                })
+                .into_any_element()
+        };
+        if foldable {
+            head = div()
+                .id(("fold", n.ord as usize))
+                .py(px(2.))
+                .when(can_fold, |d| d.cursor_pointer())
+                .on_click(toggler(p, &n.id))
+                .child(head)
+                .into_any_element();
+        }
+        let flow = Flow {
+            depth: f.depth + 1,
+            dim: thinking || f.dim,
+            ..f
+        };
+        let mut shown: Vec<AnyElement> = Vec::new();
+        if !collapsed {
+            for c in body {
+                if let Some(e) = self.node(c, p, flow) {
+                    shown.push(e);
+                }
+            }
+        }
+        let mut col = column()
+            .w_full()
+            .gap(px(4.))
+            .children(
+                menu::hover_actions(self, n, p).map(|actions| row().justify_end().child(actions)),
+            )
+            .child(head);
+        if !shown.is_empty() {
+            col = col.child(
+                column()
+                    .gap(px(6.))
+                    .pl(px(12.))
+                    .border_l_2()
+                    .border_color(rgb(LINE))
+                    .children(shown),
+            );
+        }
+        Some(
+            if let Some(uid) = p.uid
+                && (can_fold || menu::has_menu(n))
+            {
+                menu::wire_card(
+                    col.id(("section-card", n.ord as usize)),
+                    p.deck,
+                    uid,
+                    n,
+                    can_fold,
+                )
+                .into_any_element()
+            } else {
+                col.into_any_element()
+            },
+        )
+    }
+
+    // ---- tools ---------------------------------------------------------------------------------------
+
+    /// Whether folding `n` would hide anything more than its preview already does.
+    pub(super) fn hides_more(&self, n: &SNode, pv: Preview) -> bool {
+        fn walk(this: &Conversation, n: &SNode, pv: Preview, shared_diff: bool) -> bool {
+            for c in this.snap.kids(n) {
+                if blank(&this.snap, c) {
+                    continue;
+                }
+                match c.kind.as_str() {
+                    "tool" | "agent" => {}
+                    "diff" if shared_diff => {}
+                    k if line_kind(k) => {
+                        if let Some(Clamp::Head(k) | Clamp::Tail(k)) = preview_clamp(pv, c) {
+                            let lines = match c.kind.as_str() {
+                                "diff" => diff_line_count(c),
+                                "json" => structured_text(c).map_or(0, |text| line_count(&text)),
+                                "ansi" | "rows" if !c.arr("lines").is_empty() => {
+                                    c.arr("lines").len()
+                                }
+                                _ => line_count(c.text()),
+                            };
+                            if lines > k {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {
+                        if walk(this, c, pv, shared_diff) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        let shared = edit_diff_limit(n);
+        pv == Preview::None
+            || shared.is_some_and(|k| self.edit_diff_rows(n, u32::MAX, k.saturating_add(1)) > k)
+            || walk(self, n, pv, shared.is_some())
+    }
+
+    fn progress_of(&self, n: &SNode) -> Option<(usize, usize)> {
+        if let Some(list) = self.snap.find(n, &|c| c.kind == "checklist") {
+            let c = counts(list.arr("phases"));
+            if c.1 > 0 {
+                return Some(c);
+            }
+        }
+        let (a, b) = n.str("target")?.split_once('/')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    }
+
+    fn tool(&self, n: &SNode, p: &Pass, f: Flow) -> AnyElement {
+        let name = n.str("name").unwrap_or_default();
+        let status = n.str("status").unwrap_or("done");
+        let running = status == "running";
+        let errored = status == "error";
+        let title = n
+            .get("title")
+            .map(prop_value)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| title_case(name));
+        let irc = n.role() == "omp.tool.irc"
+            || (matches!(name, "write" | "wait") && title.trim().eq_ignore_ascii_case("irc"));
+        let (code, token) = if irc {
+            tool_style("irc")
+        } else {
+            tool_style(name)
+        };
+        let accent = tint(if errored { DANGER } else { token });
+        let compact = f.depth > 0 || n.str("frame") == Some("inline");
+        let foldable = n.flag("collapsible");
+        let collapsed = foldable && self.collapsed(n);
+        let has_body = self.snap.kids(n).any(|c| !blank(&self.snap, c));
+        let show_body = has_body && !self.tool_body_hidden(n);
+        let can_fold = foldable && has_body;
+        let has_shell =
+            n.str("command").is_some() && self.snap.find(n, &|c| c.kind == "shell").is_some();
+
+        let ms = if running {
+            n.num("age")
+                .map(|a| a + n.changed.elapsed().as_secs_f64() * 1000.0)
+        } else {
+            n.num("took").or_else(|| n.num("age"))
+        };
+        let meta = n
+            .arr("meta")
+            .iter()
+            .map(prop_value)
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let progress = self.progress_of(n);
+
+        let tile = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(if compact { 18. } else { 20. }))
+            .rounded(px(7.))
+            .bg(wash(accent, 0.16))
+            .border_1()
+            .border_color(wash(accent, 0.42))
+            .child(glyph(code, 12.5, accent));
+        let head = div()
+            .id(("tool-head", n.ord as usize))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(if compact { 28. } else { 32. }))
+            .pl(px(14.))
+            .pr_3()
+            .when(can_fold, |h| {
+                h.on_click(toggler(p, &n.id))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(wash(accent, 0.07)))
+            })
+            .when(can_fold, |h| h.child(chevron(!collapsed, rgb(MUTED))))
+            .child(tile)
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .when(progress.is_none(), |d| {
+                        d.children(self.target(n, accent, has_shell))
+                    }),
+            )
+            .when(!meta.is_empty(), |h| {
+                h.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.5))
+                        .text_color(rgb(MUTED))
+                        .child(meta),
+                )
+            })
+            .when_some(progress, |h, (done, total)| {
+                h.child(pill(
+                    format!("{done}/{total}"),
+                    if done == total { TEAL } else { BLUE },
+                ))
+                .child(bar(
+                    if total == 0 {
+                        0.
+                    } else {
+                        done as f32 / total as f32
+                    },
+                    44.,
+                    if done == total { TEAL } else { BLUE },
+                ))
+            })
+            .children(n.arr("badges").iter().filter_map(|b| {
+                let t = b.get("text").and_then(Value::as_str)?;
+                Some(pill(
+                    clean(t).into_owned(),
+                    tone_token(b.get("tone").and_then(Value::as_str)),
+                ))
+            }))
+            .when_some(
+                n.get("note")
+                    .map(prop_value)
+                    .filter(|s| !s.trim().is_empty()),
+                |h, note| h.child(pill(note, GOLD)),
+            )
+            .when_some(n.num("exit").filter(|c| *c != 0.0), |h, code| {
+                h.child(pill(format!("exit {}", code as i64), DANGER))
+            })
+            .children(menu::hover_actions(self, n, p))
+            .child(self.status_view(n, status, ms));
+
+        let stripe = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(3.))
+            .bg(accent);
+        let stripe = if running {
+            pulse(("stripe", n.ord as usize), stripe)
+        } else {
+            stripe.into_any_element()
+        };
+
+        let sep = mixc(rgb(LINE), accent, 0.22);
+        let flow = Flow {
+            depth: f.depth + 1,
+            tool: true,
+            ..f
+        };
+        let body =
+            show_body.then(|| {
+                let mut col = column()
+                    .gap(px(6.))
+                    .pl(px(11.))
+                    .pr_3()
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(sep);
+                if let Some(intent) = n.str("intent").map(str::trim).filter(|i| {
+                    !i.is_empty() && n.get("target").map(prop_value).as_deref() != Some(*i)
+                }) {
+                    col = col.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .italic()
+                            .child(clean(intent).into_owned()),
+                    );
+                }
+                for c in self.snap.kids(n) {
+                    if let Some(e) = self.node(c, p, flow) {
+                        col = col.child(e);
+                    }
+                }
+                if collapsed && let Some(limit) = edit_diff_limit(n) {
+                    let hidden = self
+                        .edit_diff_rows(n, u32::MAX, usize::MAX)
+                        .saturating_sub(limit);
+                    if hidden != 0 {
+                        col = col.child(more_lines(p, n.ord, &n.id, hidden));
+                    }
+                }
+                col
+            });
+        let panel = rgb(PANEL);
+        column()
+            .id(("tool-card", n.ord as usize))
+            .relative()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(if running {
+                mixc(rgb(LINE), accent, 0.5)
+            } else {
+                mixc(rgb(LINE), accent, 0.28)
+            })
+            .bg(mixc(panel, accent, if compact { 0.04 } else { 0.07 }))
+            .hover(|s| s.border_color(mixc(rgb(LINE), accent, 0.8)))
+            .when_some(p.uid, |c, uid| menu::wire_card(c, p.deck, uid, n, can_fold))
+            .child(stripe)
+            .child(head)
+            .children(body)
+            .into_any_element()
+    }
+
+    /// The primary argument of a tool call, styled by its kind.
+    fn target(&self, n: &SNode, accent: Rgba, has_shell: bool) -> Option<AnyElement> {
+        let mut kind = n.str("targetKind").unwrap_or("text");
+        let mut plain = n
+            .get("target")
+            .map(prop_value)
+            .filter(|s| !s.trim().is_empty());
+        if plain.is_none()
+            && !has_shell
+            && let Some(cmd) = n.str("command")
+        {
+            plain = Some(cmd.lines().next().unwrap_or_default().trim().to_owned());
+            kind = "command";
+        }
+        let plain = plain?;
+        let one = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        Some(match kind {
+            "path" => {
+                let (dir, name) = split_path(&plain);
+                let href = n
+                    .str("href")
+                    .filter(|s| {
+                        s.starts_with("file:///")
+                            || s.starts_with("https://")
+                            || s.starts_with("http://")
+                    })
+                    .map(str::to_owned);
+                let chip = div()
+                    .id(("path", n.ord as usize))
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(wash(accent, 0.3))
+                    .bg(wash(accent, 0.10))
+                    .text_size(px(12.5))
+                    .when(!dir.is_empty(), |c| {
+                        c.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(MUTED))
+                                .child(dir.to_owned()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(INK))
+                            .child(name.to_owned()),
+                    );
+                match href {
+                    Some(url) => chip
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(wash(accent, 0.8)).bg(wash(accent, 0.2)))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&url);
+                        })
+                        .into_any_element(),
+                    None => chip.into_any_element(),
+                }
+            }
+            "command" => div()
+                .min_w_0()
+                .truncate()
+                .font_family("JetBrains Mono")
+                .text_size(px(12.))
+                .text_color(rgb(INK))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(div().flex_none().text_color(tint(TEAL)).child("$"))
+                        .child(one),
+                )
+                .into_any_element(),
+            "pattern" | "query" => div()
+                .min_w_0()
+                .truncate()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded_md()
+                .border_1()
+                .border_color(wash(accent, 0.3))
+                .bg(wash(accent, 0.10))
+                .font_family("JetBrains Mono")
+                .text_size(px(12.))
+                .text_color(accent)
+                .child(format!("\"{one}\""))
+                .into_any_element(),
+            _ => div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.5))
+                .text_color(rgb(INK))
+                .child(one)
+                .into_any_element(),
+        })
+    }
+
+    fn status_view(&self, n: &SNode, status: &str, ms: Option<f64>) -> AnyElement {
+        let (code, token, label) = match status {
+            "running" => ("\u{e345}", BLUE, "running"),
+            "pending" => ("\u{e076}", GOLD, "pending"),
+            "error" => ("\u{e084}", DANGER, "error"),
+            "cancelled" => ("\u{e051}", MUTED, "cancelled"),
+            _ => ("\u{e06c}", TEAL, ""),
+        };
+        let c = tint(token);
+        let mark = glyph(code, 13., c);
+        let mark = if status == "running" {
+            pulse(("status", n.ord as usize), mark)
+        } else {
+            mark.into_any_element()
+        };
+        row()
+            .flex_none()
+            .gap(px(6.))
+            .text_size(px(11.5))
+            .when(!label.is_empty(), |r| {
+                r.child(div().text_color(c).child(label))
+            })
+            .when_some(ms, |r, ms| {
+                r.child(div().text_color(rgb(MUTED)).child(fmt_ms(ms)))
+            })
+            .child(mark)
+            .into_any_element()
+    }
+
+    // ---- subagents -------------------------------------------------------------------------------------
+
+    fn agent(&self, n: &SNode, p: &Pass, f: Flow) -> AnyElement {
+        let status = n.str("status").unwrap_or("pending");
+        let running = status == "running";
+        let (code, token, label) = match status {
+            "running" => ("\u{e345}", BLUE, "running"),
+            "done" => ("\u{e06c}", TEAL, "done"),
+            "failed" => ("\u{e084}", DANGER, "failed"),
+            "aborted" => ("\u{e051}", MUTED, "aborted"),
+            "parked" => ("\u{e12e}", MUTED, "parked"),
+            "idle" => ("\u{e076}", MUTED, "idle"),
+            _ => ("\u{e076}", GOLD, "pending"),
+        };
+        let accent = tint(if status == "failed" { DANGER } else { ROSE });
+        let sc = tint(token);
+        let foldable = n.flag("collapsible");
+        let collapsed = foldable && self.collapsed(n);
+        let has_body = self.snap.kids(n).any(|c| !blank(&self.snap, c));
+        let can_fold = foldable && has_body;
+        let indent = n.num("depth").unwrap_or(0.).clamp(0., 4.) as f32 * 14.;
+        let name = n
+            .str("name")
+            .map(|s| clean(s).into_owned())
+            .unwrap_or_default();
+        let deck = p.deck.read(p.cx);
+        let meta = p
+            .uid
+            .and(deck.active)
+            .and_then(|i| deck.tabs[i].path.as_deref())
+            .and_then(|path| deck.desktop.chat_agent(path, &self.snap, n));
+        let model = n
+            .str("model")
+            .or_else(|| meta.and_then(|a| a.model.as_deref()))
+            .map(|m| m.rsplit('/').next().unwrap_or(m).to_owned());
+        let thinking = n
+            .str("thinking")
+            .or_else(|| meta.and_then(|a| a.thinking.as_deref()))
+            .filter(|t| !t.is_empty() && *t != "off")
+            .map(str::to_owned);
+        let task = n
+            .get("task")
+            .map(prop_value)
+            .filter(|s| !s.trim().is_empty());
+        let stats = n.obj("stats").map(|s| {
+            let num = |k: &str| s.get(k).and_then(Value::as_f64);
+            let mut parts = Vec::new();
+            if let Some(t) = num("tools") {
+                let t = t as i64;
+                parts.push(format!("{t} {}", if t == 1 { "tool" } else { "tools" }));
+            }
+            if let Some(t) = num("tokens") {
+                parts.push(format!("{} tok", fmt_tokens(t)));
+            }
+            if let Some(c) = num("cost") {
+                parts.push(format!("${c:.2}"));
+            }
+            parts.join(" · ")
+        });
+        let ms = n
+            .obj("stats")
+            .and_then(|s| s.get("age"))
+            .and_then(Value::as_f64)
+            .map(|a| {
+                if running {
+                    a + n.changed.elapsed().as_secs_f64() * 1000.0
+                } else {
+                    a
+                }
+            });
+        let head = div()
+            .id(("agent-head", n.ord as usize))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(30.))
+            .pl(px(14.))
+            .pr_3()
+            .when(can_fold, |h| {
+                h.on_click(toggler(p, &n.id))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(wash(accent, 0.07)))
+            })
+            .when(can_fold, |h| h.child(chevron(!collapsed, rgb(MUTED))))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(22.))
+                    .rounded(px(7.))
+                    .bg(wash(accent, 0.16))
+                    .border_1()
+                    .border_color(wash(accent, 0.42))
+                    .child(glyph("\u{e1bb}", 12.5, accent)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK))
+                    .child(name),
+            )
+            .when_some(model, |h, m| {
+                h.child(
+                    div()
+                        .flex_none()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(m),
+                )
+            })
+            .when_some(thinking, |h, t| {
+                h.child(
+                    row()
+                        .flex_none()
+                        .gap(px(3.))
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(glyph("\u{e3c6}", 11., rgb(MUTED)))
+                        .child(t),
+                )
+            })
+            .child(div().flex_1())
+            .children(menu::hover_actions(self, n, p))
+            .children(n.arr("badges").iter().filter_map(|b| {
+                let t = b.get("text").and_then(Value::as_str)?;
+                Some(pill(
+                    clean(t).into_owned(),
+                    tone_token(b.get("tone").and_then(Value::as_str)),
+                ))
+            }))
+            .child(
+                row()
+                    .flex_none()
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .child(div().text_color(sc).child(label))
+                    .when_some(ms, |r, ms| {
+                        r.child(div().text_color(rgb(MUTED)).child(fmt_ms(ms)))
+                    })
+                    .child(if running {
+                        pulse(("agent-status", n.ord as usize), glyph(code, 13., sc))
+                    } else {
+                        glyph(code, 13., sc).into_any_element()
+                    }),
+            );
+        let flow = Flow {
+            depth: f.depth + 1,
+            tool: true,
+            ..f
+        };
+        let detail = task.is_some() || stats.as_deref().is_some_and(|s| !s.is_empty());
+        let body = (has_body && !collapsed).then(|| {
+            let mut col = column()
+                .gap(px(8.))
+                .pl(px(14.))
+                .pr_3()
+                .py(px(9.))
+                .border_t_1()
+                .border_color(mixc(rgb(LINE), accent, 0.22));
+            for c in self.snap.kids(n) {
+                if let Some(e) = self.node(c, p, flow) {
+                    col = col.child(e);
+                }
+            }
+            col
+        });
+        column()
+            .id(("agent-card", n.ord as usize))
+            .relative()
+            .w_full()
+            .min_w_0()
+            .ml(px(indent))
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(mixc(rgb(LINE), accent, if running { 0.5 } else { 0.28 }))
+            .bg(mixc(rgb(PANEL), accent, 0.05))
+            .hover(|s| s.border_color(mixc(rgb(LINE), accent, 0.8)))
+            .when_some(p.uid, |c, uid| menu::wire_card(c, p.deck, uid, n, can_fold))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.))
+                    .bg(accent),
+            )
+            .child(head)
+            .when(detail, |c| {
+                c.child(
+                    column()
+                        .gap(px(2.))
+                        .pl(px(14.))
+                        .pr_3()
+                        .pb(px(8.))
+                        .when_some(task, |c, t| {
+                            c.child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(MUTED))
+                                    .line_clamp(2)
+                                    .child(t),
+                            )
+                        })
+                        .when_some(stats.filter(|s| !s.is_empty()), |c, s| {
+                            c.child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(s))
+                        }),
+                )
+            })
+            .children(body)
+            .into_any_element()
+    }
+
+    // ---- todo lists --------------------------------------------------------------------------------------
+
+    fn checklist(&self, n: &SNode, p: &Pass) -> Option<AnyElement> {
+        let phases = n.arr("phases");
+        let (closed, total) = counts(phases);
+        match n.str("mode") {
+            Some("hud") => {
+                if total == 0 {
+                    return None;
+                }
+                Some(
+                    row()
+                        .gap_2()
+                        .child(pill(format!("{closed}/{total}"), BLUE))
+                        .child(bar(closed as f32 / total as f32, 90., BLUE))
+                        .into_any_element(),
+                )
+            }
+            Some("reminder") => {
+                let open: Vec<&Value> = phases
+                    .iter()
+                    .flat_map(phase_items)
+                    .filter(|it| !matches!(item_status(it), "done" | "dropped"))
+                    .collect();
+                if open.is_empty() {
+                    return None;
+                }
+                let gold = tint(GOLD);
+                Some(
+                    column()
+                        .w_full()
+                        .gap(px(5.))
+                        .px_3()
+                        .py(px(8.))
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(wash(gold, 0.5))
+                        .bg(wash(gold, 0.07))
+                        .child(
+                            row().gap(px(6.)).child(glyph("\u{e193}", 13., gold)).child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gold)
+                                    .child(format!(
+                                        "{} incomplete {}",
+                                        open.len(),
+                                        if open.len() == 1 { "todo" } else { "todos" }
+                                    )),
+                            ),
+                        )
+                        .children(open.into_iter().map(|it| self.todo_item(it, false)))
+                        .into_any_element(),
+                )
+            }
+            _ => {
+                if total == 0 {
+                    return None;
+                }
+                let running = self
+                    .snap
+                    .parent_of(&n.id)
+                    .is_some_and(|t| t.kind == "tool" && t.str("status") == Some("running"));
+                let multi = phases.len() > 1;
+                let mut col = column().w_full().gap(px(10.));
+                for (i, ph) in phases.iter().enumerate() {
+                    let default_open = !ph
+                        .get("collapsed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || !multi;
+                    let flipped = self.phases.iter().any(|(id, k)| *id == n.id && *k == i);
+                    let open = default_open != flipped;
+                    let title = ph
+                        .get("title")
+                        .map(prop_value)
+                        .filter(|t| !t.trim().is_empty());
+                    let titled = multi || title.as_deref().is_some_and(|t| t != "Tasks");
+                    let items = phase_items(ph);
+                    let (c, t) = counts(std::slice::from_ref(ph));
+                    let mut block = column().gap(px(6.));
+                    if titled {
+                        let deck = p.deck.clone();
+                        let id = n.id.clone();
+                        block = block.child(
+                            div()
+                                .id(("phase", n.ord as usize * 64 + i))
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    deck.update(cx, |d, cx| {
+                                        d.live.flip_phase(&id, i);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(chevron(open, rgb(MUTED)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(INK))
+                                        .child(title.unwrap_or_default()),
+                                )
+                                .child(pill(
+                                    format!("{c}/{t}"),
+                                    if c == t && t > 0 { TEAL } else { BLUE },
+                                ))
+                                .when(t > 0, |r| {
+                                    r.child(bar(
+                                        c as f32 / t as f32,
+                                        46.,
+                                        if c == t { TEAL } else { BLUE },
+                                    ))
+                                }),
+                        );
+                    }
+                    if open {
+                        block = block.child(
+                            column()
+                                .gap(px(6.))
+                                .when(titled, |c| c.pl(px(18.)))
+                                .children(items.iter().map(|it| self.todo_item(it, running))),
+                        );
+                    }
+                    col = col.child(block);
+                }
+                Some(col.into_any_element())
+            }
+        }
+    }
+
+    fn todo_item(&self, it: &Value, live: bool) -> Div {
+        let status = item_status(it);
+        let text = it.get("text").map(prop_value).unwrap_or_default();
+        let note = it
+            .get("note")
+            .map(prop_value)
+            .filter(|s| !s.trim().is_empty());
+        let (token, strike) = match status {
+            "done" => (MUTED, true),
+            "dropped" => (MUTED, true),
+            "active" => (BLUE, false),
+            "blocked" => (GOLD, false),
+            _ => (INK, false),
+        };
+        let mark: AnyElement = match status {
+            "done" => {
+                let c = tint(TEAL);
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(17.))
+                    .rounded_full()
+                    .bg(wash(c, 0.2))
+                    .border_1()
+                    .border_color(wash(c, 0.6))
+                    .child(glyph("\u{e06c}", 10., c))
+                    .into_any_element()
+            }
+            "active" => {
+                let ring = progress_ring(0.5, tint(BLUE));
+                if live {
+                    pulse(("todo-active", 0usize), ring)
+                } else {
+                    ring.into_any_element()
+                }
+            }
+            "blocked" => div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(17.))
+                .child(glyph("\u{e193}", 14., tint(GOLD)))
+                .into_any_element(),
+            "dropped" => div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(17.))
+                .child(glyph("\u{e11c}", 14., rgb(MUTED)))
+                .into_any_element(),
+            _ => div()
+                .size(px(17.))
+                .rounded_full()
+                .border_1()
+                .border_color(wash(rgb(MUTED), 0.7))
+                .into_any_element(),
+        };
+        let color = tint(token);
+        row()
+            .items_start()
+            .gap(px(9.))
+            .child(div().flex_none().mt(px(1.)).child(mark))
+            .child(
+                column()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .line_height(px(19.))
+                            .text_color(color)
+                            .when(status == "active", |d| d.font_weight(FontWeight::MEDIUM))
+                            .when(strike, |d| d.line_through())
+                            .child(text),
+                    )
+                    .when_some(note, |c, note| {
+                        c.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(if status == "blocked" {
+                                    tint(GOLD)
+                                } else {
+                                    rgb(MUTED)
+                                })
+                                .child(note),
+                        )
+                    }),
+            )
+    }
+}

@@ -1095,7 +1095,7 @@ pub struct NodeRef {
 }
 
 /// What a card or row asked for.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum OrchAction {
     /// Focus its tab, or open it.
     Open(NodeRef),

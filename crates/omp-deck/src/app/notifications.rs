@@ -17,6 +17,7 @@ use crate::tabs::{ClosedTab, TabRole};
 
 pub(super) struct NotifyUi {
     raiser: WindowRaiser,
+    #[cfg(target_os = "linux")]
     window_attached: bool,
     /// What the gateway was last told about this window.
     reported: Option<ClientState>,
@@ -26,6 +27,7 @@ impl NotifyUi {
     pub(super) fn new(ctx: &egui::Context) -> NotifyUi {
         NotifyUi {
             raiser: WindowRaiser::start(ctx.clone()),
+            #[cfg(target_os = "linux")]
             window_attached: false,
             reported: None,
         }
@@ -40,11 +42,7 @@ impl NotifyUi {
 impl App {
     /// Per tick (from `App::logic`, so also while the window is minimized or on another
     /// desktop): tell the gateway whether this window is focused and which sessions it shows.
-    pub(super) fn drive_notifications(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        if !self.notify.window_attached {
-            self.notify.window_attached = true;
-            self.notify.raiser.attach_window(frame);
-        }
+    pub(super) fn drive_notifications(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let visible = self.visible_uids();
         let state = ClientState {
@@ -66,6 +64,22 @@ impl App {
             match signal {
                 Signal::RaiseFailed => self.raise_attention(),
             }
+        }
+    }
+
+    /// Once the window exists: on Wayland, the notification raise path and the file-drop target
+    /// bind to its surface (once; later calls do nothing).
+    #[cfg(target_os = "linux")]
+    pub(super) fn attach_window<W>(&mut self, window: &W)
+    where
+        W: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle + ?Sized,
+    {
+        if !self.hosted {
+            self.file_drops.attach_window(&self.ctx, window);
+        }
+        if !self.notify.window_attached {
+            self.notify.window_attached = true;
+            self.notify.raiser.attach_window(window);
         }
     }
 

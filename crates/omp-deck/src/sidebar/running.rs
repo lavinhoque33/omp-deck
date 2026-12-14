@@ -41,13 +41,13 @@ fn header_h() -> f32 {
 
 /// One live session of the section.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Row {
+pub(crate) struct Row {
     /// The backend session name.
-    name: String,
+    pub(crate) name: String,
     /// Strip index of the tab showing it.
-    tab: Option<usize>,
+    pub(crate) tab: Option<usize>,
     /// `(group, session)` in the sessions snapshot: the session file it holds open.
-    loc: Option<(usize, usize)>,
+    pub(crate) loc: Option<(usize, usize)>,
     /// The status it shows is `Busy` or `Attention` (omp is in a turn).
     active: bool,
     /// The gateway's recency instant (`RunningSnapshot::recent_of`).
@@ -74,16 +74,42 @@ type Key = ((u64, usize), Option<PathBuf>, u64);
 
 /// The rows, valid for one [`Key`] (the path lookups run once per change, not per frame).
 #[derive(Default)]
-pub(super) struct RunningCache {
+pub(crate) struct RunningCache {
     key: Option<Key>,
-    rows: Vec<Row>,
+    pub(crate) rows: Vec<Row>,
     /// Dock order before folder filtering: a worktree may be outside the scope of its primary.
     pub(super) ranks: HashMap<(usize, usize), usize>,
     pub(super) revision: u64,
 }
 
+pub(crate) struct DockInput<'a> {
+    pub groups: Option<&'a [deck_core::sessions::ProjectGroup]>,
+    pub generation: u64,
+    pub running: &'a super::RunningSnapshot,
+    pub tabs: &'a [tabs::Tab],
+    pub active_tab: usize,
+    pub scope: Option<&'a Path>,
+}
+
+impl<'a> From<&SidebarInput<'a>> for DockInput<'a> {
+    fn from(input: &SidebarInput<'a>) -> Self {
+        Self {
+            groups: input.groups,
+            generation: input.generation,
+            running: input.running,
+            tabs: input.tabs,
+            active_tab: input.active_tab,
+            scope: input.scope,
+        }
+    }
+}
+
 impl RunningCache {
     fn sync(&mut self, input: &SidebarInput<'_>) -> &[Row] {
+        self.sync_dock(&input.into())
+    }
+
+    pub(crate) fn sync_dock(&mut self, input: &DockInput<'_>) -> &[Row] {
         let key = (
             (
                 input.generation,
@@ -104,7 +130,7 @@ impl RunningCache {
 /// What the rows depend on besides the sessions snapshot: which sessions live, hold which files,
 /// are in a turn and how recent they are (order independent), and the tab strip's session names,
 /// folders and turn flags. Allocates nothing: it runs every frame.
-fn fingerprint(input: &SidebarInput<'_>) -> u64 {
+fn fingerprint(input: &DockInput<'_>) -> u64 {
     let snap = input.running;
     let live = snap.alive.iter().fold(0u64, |acc, name| {
         let mut h = DefaultHasher::new();
@@ -125,7 +151,7 @@ fn fingerprint(input: &SidebarInput<'_>) -> u64 {
     h.finish()
 }
 
-fn build(input: &SidebarInput<'_>, ranks: &mut HashMap<(usize, usize), usize>) -> Vec<Row> {
+fn build(input: &DockInput<'_>, ranks: &mut HashMap<(usize, usize), usize>) -> Vec<Row> {
     ranks.clear();
     if input.running.blind || input.running.alive.is_empty() {
         return Vec::new();
@@ -182,7 +208,7 @@ fn build(input: &SidebarInput<'_>, ranks: &mut HashMap<(usize, usize), usize>) -
         }
     }
     for row in &mut rows {
-        row.active = is_active(status_of(input, row));
+        row.active = is_active(row_status(input.tabs, input.active_tab, input.running, row));
     }
     order(&mut rows);
     for (rank, row) in rows.iter().enumerate() {
@@ -210,9 +236,18 @@ fn build(input: &SidebarInput<'_>, ranks: &mut HashMap<(usize, usize), usize>) -
 
 /// The live state of a row: its tab's, else what the session's terminal title says.
 fn status_of(input: &SidebarInput<'_>, row: &Row) -> TabStatus {
-    match row.tab.and_then(|i| input.tabs.get(i).map(|t| (i, t))) {
-        Some((i, tab)) => tab.status(i == input.active_tab),
-        None => TabStatus::of(None, input.running.activity_of(&row.name), false),
+    row_status(input.tabs, input.active_tab, input.running, row)
+}
+
+fn row_status(
+    tabs: &[tabs::Tab],
+    active: usize,
+    running: &super::RunningSnapshot,
+    row: &Row,
+) -> TabStatus {
+    match row.tab.and_then(|i| tabs.get(i).map(|t| (i, t))) {
+        Some((i, tab)) => tab.status(i == active),
+        None => TabStatus::of(None, running.activity_of(&row.name), false),
     }
 }
 
@@ -1018,8 +1053,8 @@ mod tests {
             &[("omp-a", 400), ("omp-b", 50), ("omp-c", 200)],
         );
         assert_ne!(
-            with_input(&idle, fingerprint),
-            with_input(&wrote, fingerprint)
+            with_input(&idle, |i| fingerprint(&i.into())),
+            with_input(&wrote, |i| fingerprint(&i.into()))
         );
         let rows = with_input(&wrote, |i| names(cache.sync(i)).join(","));
         assert_eq!(rows, "omp-b,omp-a,omp-c");

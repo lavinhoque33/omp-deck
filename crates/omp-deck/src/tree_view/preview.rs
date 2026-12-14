@@ -28,14 +28,12 @@ use crate::icons::{
 use crate::theme::{self, Palette};
 use crate::transcript_view::TranscriptView;
 use crate::tree_layout::{self};
-use crate::tree_view::{
-    GoPlan, TreeAction, TreeInput, TreeState, clip, cost_amount, finish_label, fork_blocked,
-    go_blocked, go_plan, label_here, reanswer_blocked, selected_row,
+use crate::tree_view::shared::{
+    GoPlan, PREVIEW_CACHE_CAP as CACHE_CAP, PreviewData, clip, clock_hhmm, cost_amount,
+    entry_title, fork_blocked, go_blocked, go_plan, reanswer_blocked, row_text_of, short_id,
 };
+use crate::tree_view::{TreeAction, TreeInput, TreeState, finish_label, label_here, selected_row};
 use crate::widgets::{DraftButton, DraftKind};
-
-/// Cached preview answers (by node id).
-const CACHE_CAP: usize = 32;
 
 /// What the preview pane shows for the selected row.
 pub struct PreviewState {
@@ -78,18 +76,6 @@ impl Default for PreviewState {
             bottom_h: 64.0,
         }
     }
-}
-
-struct PreviewData {
-    /// Shared with the reading view: stored once when the answer lands, never cloned per frame.
-    items: std::sync::Arc<Vec<TranscriptItem>>,
-    truncated: bool,
-    /// The row text fallback (non-message kinds with empty items show the row text).
-    row_text: String,
-    /// Item text the Copy button copies, built once with the answer.
-    copy_text: String,
-    /// Error text when the entry could not be read.
-    error: Option<String>,
 }
 
 /// One worker request: read node `node` of the session file at tree revision `revision`.
@@ -170,15 +156,7 @@ pub fn poll(st: &mut TreeState, input: &TreeInput<'_>, ctx: &egui::Context) {
         }
         match a.result {
             Ok(detail) => {
-                let row_text = row_text_of(tree, &a.id);
-                let copy_text = copy_text_of(&detail.items, &row_text);
-                let data = PreviewData {
-                    items: std::sync::Arc::new(detail.items),
-                    truncated: detail.truncated,
-                    row_text,
-                    copy_text,
-                    error: None,
-                };
+                let data = PreviewData::loaded(detail, row_text_of(tree, &a.id));
                 insert_cached(pv, a.id.clone(), data);
                 pv.invalid.remove(&a.id);
                 if fresh {
@@ -198,14 +176,7 @@ pub fn poll(st: &mut TreeState, input: &TreeInput<'_>, ctx: &egui::Context) {
                 }
             }
             Err(e) => {
-                let row_text = row_text_of(tree, &a.id);
-                let data = PreviewData {
-                    items: std::sync::Arc::new(Vec::new()),
-                    truncated: false,
-                    row_text,
-                    copy_text: String::new(),
-                    error: Some(e.to_string()),
-                };
+                let data = PreviewData::failed(row_text_of(tree, &a.id), e.to_string());
                 insert_cached(pv, a.id.clone(), data);
                 pv.invalid.remove(&a.id);
                 if fresh {
@@ -238,14 +209,6 @@ pub fn poll(st: &mut TreeState, input: &TreeInput<'_>, ctx: &egui::Context) {
         return;
     }
     request(pv, ctx, input, node, id, revision);
-}
-
-fn row_text_of(tree: &SessionTree, id: &str) -> String {
-    tree.index
-        .get(id)
-        .and_then(|&i| tree.nodes.get(i))
-        .map(|n| n.text.clone())
-        .unwrap_or_default()
 }
 
 fn insert_cached(pv: &mut PreviewState, id: String, data: PreviewData) {
@@ -463,25 +426,19 @@ fn head_fill_shape(rect: Rect, pts: &[Pos2], ink: &Ink) -> egui::Shape {
 
 /// Kind title, icon and tint of a node.
 fn kind_title(node: &deck_core::tree::TreeNode) -> (String, crate::icons::Icon, Color32) {
-    let plain = |t: &str, i: crate::icons::Icon| (t.to_owned(), i, Color32::TRANSPARENT);
-    match &node.kind {
-        NodeKind::User => plain("User prompt", ICON_USER),
-        NodeKind::Assistant => plain("Assistant reply", ICON_SPARKLES),
-        NodeKind::ToolResult => match node.tool_name.as_deref() {
-            Some(name) => plain(&format!("Tool result · {name}"), ICON_WRENCH),
-            None => plain("Tool result", ICON_WRENCH),
-        },
-        NodeKind::BashExecution => plain("Bash execution", ICON_WRENCH),
-        NodeKind::Developer => plain("Developer note", ICON_SCROLL_TEXT),
-        NodeKind::Compaction => plain("Compaction", ICON_FOLD_VERTICAL),
-        NodeKind::BranchSummary => plain("Branch summary", ICON_SCROLL_TEXT),
-        NodeKind::ModelChange => plain("Model change", ICON_CROSSHAIR),
-        NodeKind::CustomMessage(t) | NodeKind::Custom(t) => plain(t, ICON_MESSAGES_SQUARE),
-        NodeKind::Label => plain("Label", ICON_BOOKMARK),
-        NodeKind::ModelUsage => plain("Model usage", ICON_COINS),
-        NodeKind::ThinkingChange => plain("Thinking change", ICON_SPARKLES),
-        NodeKind::OtherRole(role) | NodeKind::Setting(role) => plain(role, ICON_LIST_TREE),
-    }
+    let icon = match &node.kind {
+        NodeKind::User => ICON_USER,
+        NodeKind::Assistant | NodeKind::ThinkingChange => ICON_SPARKLES,
+        NodeKind::ToolResult | NodeKind::BashExecution => ICON_WRENCH,
+        NodeKind::Developer | NodeKind::BranchSummary => ICON_SCROLL_TEXT,
+        NodeKind::Compaction => ICON_FOLD_VERTICAL,
+        NodeKind::ModelChange => ICON_CROSSHAIR,
+        NodeKind::CustomMessage(_) | NodeKind::Custom(_) => ICON_MESSAGES_SQUARE,
+        NodeKind::Label => ICON_BOOKMARK,
+        NodeKind::ModelUsage => ICON_COINS,
+        NodeKind::OtherRole(_) | NodeKind::Setting(_) => ICON_LIST_TREE,
+    };
+    (entry_title(node), icon, Color32::TRANSPARENT)
 }
 
 fn tag(ui: &mut Ui, ink: &Ink, text: &str, color: Color32) {
@@ -575,26 +532,6 @@ fn meta_row(
         Stroke::new(1.0, pal.stroke.gamma_multiply(0.7)),
     );
     copy_id
-}
-
-fn clock_hhmm(ts: i64) -> String {
-    let clock = tree_layout::clock(ts);
-    // `tree_layout::clock` gives `2026-10-21 12:34:56 UTC`; the meta row shows `HH:MM`.
-    clock
-        .split(' ')
-        .nth(1)
-        .and_then(|t| t.get(..5))
-        .unwrap_or(&clock)
-        .to_owned()
-}
-
-fn short_id(id: &str) -> String {
-    const KEEP: usize = 8;
-    if id.len() <= KEEP + 3 {
-        id.to_owned()
-    } else {
-        format!("{}…", &id[..KEEP])
-    }
 }
 
 /// The model of the entry's assistant item, when the cached detail has one.
@@ -855,42 +792,6 @@ fn byline(ui: &mut Ui, model: Option<&str>, node: &deck_core::tree::TreeNode) {
         Stroke::new(1.0, pal.stroke.gamma_multiply(0.7)),
     );
     ui.add_space(6.0);
-}
-
-/// Plain text of the entry for the Copy button.
-fn copy_text_of(items: &[TranscriptItem], row_text: &str) -> String {
-    if items.is_empty() {
-        return row_text.to_owned();
-    }
-    let mut parts = Vec::new();
-    for it in items {
-        match it {
-            TranscriptItem::User { text, .. }
-            | TranscriptItem::Assistant { text, .. }
-            | TranscriptItem::Thinking { text }
-            | TranscriptItem::Notice { text, .. }
-            | TranscriptItem::Irc { text, .. } => parts.push(text.clone()),
-            TranscriptItem::ToolCall { summary, args, .. } => {
-                if !summary.is_empty() {
-                    parts.push(summary.clone());
-                }
-                if !args.trim().is_empty() {
-                    parts.push(args.clone());
-                }
-            }
-            TranscriptItem::ToolResult { text, .. } => parts.push(text.clone()),
-            TranscriptItem::Compaction { summary, .. } => parts.push(summary.clone()),
-            TranscriptItem::Error { message } => parts.push(message.clone()),
-            TranscriptItem::ModelChange { model } => parts.push(format!("Model → {model}")),
-            TranscriptItem::Exit { reason } => parts.push(reason.clone()),
-        }
-    }
-    let joined = parts.join("\n\n");
-    if joined.trim().is_empty() {
-        row_text.to_owned()
-    } else {
-        joined
-    }
 }
 
 /// The label editor in the preview pane (omp edits labels in the preview).

@@ -81,6 +81,10 @@ mod ctl;
 mod desktop;
 mod login;
 mod mobile;
+#[cfg(feature = "gpui-host")]
+pub use mobile::native as phone;
+#[cfg(feature = "gpui-host")]
+pub mod native_host;
 mod notifications;
 mod orchestration;
 mod palette;
@@ -550,6 +554,13 @@ pub struct App {
     file_drops: crate::file_drop::FileDrops,
     /// The command palette / quick switcher while open.
     palette: Option<PaletteState>,
+    /// Hosted inside another toolkit's window: that window owns the decorations and the geometry,
+    /// so the title bar is drawn without window chrome and the geometry is not tracked. Never
+    /// persisted; `cfg.native_decorations` keeps the user's own choice.
+    hosted: bool,
+    /// Final results of the commands the native composer submitted, until it takes them.
+    #[cfg(feature = "gpui-host")]
+    deliveries: Vec<(u64, Result<(), String>)>,
 }
 
 /// Minimum time between two window-title updates.
@@ -563,7 +574,12 @@ fn unix_ms() -> u128 {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, init: AppInit) -> App {
-        let ctx = cc.egui_ctx.clone();
+        Self::create(&cc.egui_ctx, init, false)
+    }
+
+    /// The app on `ctx`: [`App::new`] for eframe's window, or hosted inside another window.
+    fn create(ctx: &egui::Context, init: AppInit, hosted: bool) -> App {
+        let ctx = ctx.clone();
         // Order matters: install_fonts replaces the whole font set; icons and the UI face are added after.
         let report = deck_term::install_fonts(&ctx);
         log::info!("terminal fonts: {report:?}");
@@ -633,6 +649,7 @@ impl App {
         let (events_tx, events_rx) = mpsc::channel();
 
         let mut app = App {
+            notify: notifications::NotifyUi::new(&ctx),
             ctx,
             cfg_base: Arc::new(cfg.clone()),
             cfg_rev: 0,
@@ -742,9 +759,11 @@ impl App {
             changes: changes::ChangesUi::default(),
             agent_tools: agent_tools::AgentToolsUi::default(),
             app_update: app_update::AppUpdateUi::new(),
-            notify: notifications::NotifyUi::new(&cc.egui_ctx),
             file_drops: crate::file_drop::FileDrops::new(),
             palette: None,
+            hosted,
+            #[cfg(feature = "gpui-host")]
+            deliveries: Vec::new(),
         };
         if let Some(e) = startup_error {
             app.toasts.error(&app.ctx, format!("Folder ignored: {e}"));
@@ -761,8 +780,14 @@ impl App {
             app.open_external(url);
         }
         // Widget copies (a selection in the chat transcript) go to the system clipboard.
-        clipboard_bridge::install(&cc.egui_ctx, &app.clipboard);
+        clipboard_bridge::install(&app.ctx, &app.clipboard);
         app
+    }
+
+    /// Whether the title bar is drawn with its own window controls and resize edges: not when the
+    /// user chose native decorations, nor inside a host window that has its own.
+    fn client_decorations(&self) -> bool {
+        !self.cfg.native_decorations && !self.hosted
     }
 
     // ---------------------------------------------------------------- gateway
@@ -1519,6 +1544,15 @@ impl App {
         }
     }
 
+    fn set_native_theme(&mut self, choice: deck_core::theme::NativeTheme) {
+        let (style, theme) = choice.settings();
+        if (self.cfg.style, self.cfg.theme) != (style, theme) {
+            self.cfg.style = style;
+            self.cfg.theme = theme;
+            self.restyle();
+        }
+    }
+
     fn set_style(&mut self, style: UiStyle) {
         if self.cfg.style != style {
             self.cfg.style = style;
@@ -1777,13 +1811,41 @@ impl App {
             self.activate(i);
             return;
         }
-        let cwd = self.home.clone().unwrap_or_else(platform::home_or_root);
+        let Some(snapshot) = self.gw.running().filter(|s| s.is_alive(&name)) else {
+            self.toasts
+                .info(&self.ctx, "This session is no longer running");
+            return;
+        };
+        if self.running_blind() || !self.backends_available() {
+            self.toasts
+                .info(&self.ctx, "Cannot verify the session backend right now");
+            return;
+        }
+        // No indexed file to supply a directory. A live controller can follow a
+        // change of folder; after it detaches, use the most recent tab instead.
+        let controllers = self.gw.controllers();
+        let controller = controllers.iter().flat_map(|list| list.iter()).find(|c| {
+            c.exit_code.is_none()
+                && matches!(&c.backend,
+                deck_service::gateway::protocol::BackendRef::Mux { name: live, kind }
+                if *live == name && snapshot.owner_of(&name).is_none_or(|owner| owner == *kind))
+        });
+        let (cwd, view) = if let Some(c) = controller {
+            (c.live_cwd.as_ref().unwrap_or(&c.cwd).clone(), c.view)
+        } else if let Some(t) = self.closed.latest(|t| t.mux_name.as_ref() == Some(&name)) {
+            (t.cwd.clone(), t.view)
+        } else {
+            (
+                self.home.clone().unwrap_or_else(platform::home_or_root),
+                self.cfg.session_view,
+            )
+        };
         self.open_resolved(ClosedTab {
             mux_name: Some(name),
             cwd,
             session_path: None,
             title,
-            view: self.cfg.session_view,
+            view,
         });
     }
 
@@ -1920,7 +1982,7 @@ impl App {
                     },
                 },
             },
-            csd: !self.cfg.native_decorations,
+            csd: self.client_decorations(),
             maximized,
             settings_active: self.settings_open,
             can_reopen: !self.closed.is_empty(),
@@ -2365,85 +2427,89 @@ impl App {
             || self.accounts.wizard.is_some();
         let actions = settings_page::window(ctx, &mut self.settings, &input, blocked);
         for a in actions {
-            match a {
-                SettingsAction::Close => self.close_settings(),
-                SettingsAction::ShowPage(page) => self.settings.show_ompdeck_page(page),
-                SettingsAction::RefreshHealth => {
-                    if let Some(epoch) = self.settings.health.begin(gateway.as_deref()) {
-                        self.gw.query(Query::Health, move |app, answer| {
-                            let result = match answer {
-                                Ok(Answer::Health(report)) => Ok(report),
-                                Ok(_) => Err("Unexpected gateway response".to_owned()),
-                                Err(e) => Err(e),
-                            };
-                            let groups = app.groups();
-                            app.settings.health.finish(
-                                epoch,
-                                result,
-                                groups.as_deref().map(Vec::as_slice).unwrap_or_default(),
-                            );
-                        });
-                    }
+            self.settings_action(a);
+        }
+    }
+
+    fn settings_action(&mut self, a: SettingsAction) {
+        match a {
+            SettingsAction::Close => self.close_settings(),
+            SettingsAction::ShowPage(page) => self.settings.show_ompdeck_page(page),
+            SettingsAction::RefreshHealth => {
+                if let Some(epoch) = self.settings.health.begin(self.gw.gateway().as_deref()) {
+                    self.gw.query(Query::Health, move |app, answer| {
+                        let result = match answer {
+                            Ok(Answer::Health(report)) => Ok(report),
+                            Ok(_) => Err("Unexpected gateway response".to_owned()),
+                            Err(e) => Err(e),
+                        };
+                        let groups = app.groups();
+                        app.settings.health.finish(
+                            epoch,
+                            result,
+                            groups.as_deref().map(Vec::as_slice).unwrap_or_default(),
+                        );
+                    });
                 }
-                SettingsAction::ReviewSession(index) => self.review_session_health(index),
-                SettingsAction::FontSize(s) => self.set_font_size(s),
-                SettingsAction::UiScale(s) => self.set_ui_scale(s),
-                SettingsAction::Theme(t) => self.set_theme(t),
-                SettingsAction::Style(v) => self.set_style(v),
-                SettingsAction::Density(v) => self.set_density(v),
-                SettingsAction::SeparatedPanels(v) => self.set_separated_panels(v),
-                SettingsAction::UiFont(v) => self.set_ui_font(v),
-                SettingsAction::SessionBackend(v) => self.set_session_backend(v),
-                SettingsAction::SessionView(v) => {
-                    self.cfg.session_view = v;
-                    self.dirty = true;
-                }
-                SettingsAction::Memory(v) => {
-                    self.cfg.memory = v.normalized();
-                    self.dirty = true;
-                }
-                SettingsAction::NativeDecorations(v) => self.set_native_decorations(v),
-                SettingsAction::AgentTools(v) => {
-                    self.cfg.agent_tools = v;
-                    self.dirty = true;
-                }
-                SettingsAction::Checkpoints(v) => {
-                    self.cfg.checkpoints = v;
-                    self.dirty = true;
-                }
-                SettingsAction::FollowAgentWorktree(v) => {
-                    self.cfg.follow_agent_worktree = v;
-                    self.dirty = true;
-                }
-                SettingsAction::SetCheckUpdates(v) => {
-                    self.cfg.check_updates = v;
-                    self.dirty = true;
-                }
-                SettingsAction::CheckUpdates => self.check_updates_manually(),
-                SettingsAction::LoadCatalog => self.load_catalog(),
-                SettingsAction::WriteSetting { setting, value } => {
-                    self.write_setting(*setting, value);
-                }
-                SettingsAction::ResetSetting { key } => self.reset_setting(key),
-                SettingsAction::CopyKey(key) => self.copy_text(&key, "setting key"),
-                SettingsAction::CopyDetails(text) => {
-                    self.copy_text(&text, "error details");
-                }
-                SettingsAction::InstallOmp => {
-                    // The installer runs in a tab: show it.
-                    self.close_settings();
-                    self.open_install_tab();
-                }
-                SettingsAction::Backup(a) => self.apply_backup_action(a),
-                SettingsAction::Sync(a) => self.apply_sync_action(a),
-                SettingsAction::Notify(a) => self.apply_notify_action(a),
-                SettingsAction::AppUpdate(a) => self.apply_app_update_setting(a),
-                SettingsAction::GatewayMode(mode) => self.set_gateway_mode(mode),
-                SettingsAction::Agents(a) => self.apply_agents_action(a),
-                SettingsAction::Plugins(a) => self.apply_plugins_action(a),
-                SettingsAction::Advisor(a) => self.apply_advisor_action(a),
-                SettingsAction::Mobile(a) => self.apply_mobile_action(a),
             }
+            SettingsAction::ReviewSession(index) => self.review_session_health(index),
+            SettingsAction::FontSize(s) => self.set_font_size(s),
+            SettingsAction::UiScale(s) => self.set_ui_scale(s),
+            SettingsAction::Theme(t) => self.set_theme(t),
+            SettingsAction::Style(v) => self.set_style(v),
+            SettingsAction::Density(v) => self.set_density(v),
+            SettingsAction::SeparatedPanels(v) => self.set_separated_panels(v),
+            SettingsAction::UiFont(v) => self.set_ui_font(v),
+            SettingsAction::SessionBackend(v) => self.set_session_backend(v),
+            SettingsAction::SessionView(v) => {
+                self.cfg.session_view = v;
+                self.dirty = true;
+            }
+            SettingsAction::Memory(v) => {
+                self.cfg.memory = v.normalized();
+                self.dirty = true;
+            }
+            SettingsAction::NativeDecorations(v) => self.set_native_decorations(v),
+            SettingsAction::AgentTools(v) => {
+                self.cfg.agent_tools = v;
+                self.dirty = true;
+            }
+            SettingsAction::Checkpoints(v) => {
+                self.cfg.checkpoints = v;
+                self.dirty = true;
+            }
+            SettingsAction::FollowAgentWorktree(v) => {
+                self.cfg.follow_agent_worktree = v;
+                self.dirty = true;
+            }
+            SettingsAction::SetCheckUpdates(v) => {
+                self.cfg.check_updates = v;
+                self.dirty = true;
+            }
+            SettingsAction::CheckUpdates => self.check_updates_manually(),
+            SettingsAction::LoadCatalog => self.load_catalog(),
+            SettingsAction::WriteSetting { setting, value } => {
+                self.write_setting(*setting, value);
+            }
+            SettingsAction::ResetSetting { key } => self.reset_setting(key),
+            SettingsAction::CopyKey(key) => self.copy_text(&key, "setting key"),
+            SettingsAction::CopyDetails(text) => {
+                self.copy_text(&text, "error details");
+            }
+            SettingsAction::InstallOmp => {
+                // The installer runs in a tab: show it.
+                self.close_settings();
+                self.open_install_tab();
+            }
+            SettingsAction::Backup(a) => self.apply_backup_action(a),
+            SettingsAction::Sync(a) => self.apply_sync_action(a),
+            SettingsAction::Notify(a) => self.apply_notify_action(a),
+            SettingsAction::AppUpdate(a) => self.apply_app_update_setting(a),
+            SettingsAction::GatewayMode(mode) => self.set_gateway_mode(mode),
+            SettingsAction::Agents(a) => self.apply_agents_action(a),
+            SettingsAction::Plugins(a) => self.apply_plugins_action(a),
+            SettingsAction::Advisor(a) => self.apply_advisor_action(a),
+            SettingsAction::Mobile(a) => self.apply_mobile_action(a),
         }
     }
 
@@ -2607,16 +2673,20 @@ impl App {
     /// A confirmation or form dialog (or the Settings window) is open.
     fn modal_open(&self) -> bool {
         self.confirm.is_some()
-            || self.dialog.is_some()
+            || self.sessions.open
             || self.folder_dialog.is_some()
             || self.wt.dialog.is_some()
+            || self.accounts.wizard.is_some()
+            || self.other_modal_open()
+    }
+
+    fn other_modal_open(&self) -> bool {
+        self.dialog.is_some()
             || self.backup.modal_open()
             || self.sync.modal_open()
             || self.mobile_modal_open()
-            || self.sessions.open
             || self.palette.is_some()
             || self.settings_open
-            || self.accounts.wizard.is_some()
     }
 
     fn show_confirm(&mut self, ctx: &egui::Context) {
@@ -2632,6 +2702,10 @@ impl App {
         let Some(answer) = answer else {
             return;
         };
+        self.answer_confirm(answer);
+    }
+
+    fn answer_confirm(&mut self, answer: bool) {
         let Some((_, pending)) = self.confirm.take() else {
             return;
         };
@@ -2948,7 +3022,10 @@ impl App {
     }
 
     fn housekeeping(&mut self, ctx: &egui::Context) {
-        self.track_geometry(ctx);
+        // A hosting window reports its own geometry, not the embedded surface rectangle.
+        if !self.hosted {
+            self.track_geometry(ctx);
+        }
 
         let tab_title = self
             .tabs
@@ -3568,7 +3645,15 @@ impl App {
         let Some(dlg) = self.folder_dialog.as_mut() else {
             return;
         };
-        match dlg.show(ctx, self.home.as_deref(), self.picker_available) {
+        let outcome = dlg.show(ctx, self.home.as_deref(), self.picker_available);
+        self.apply_folder_outcome(outcome);
+    }
+
+    fn apply_folder_outcome(&mut self, outcome: FolderOutcome) {
+        let Some(dlg) = self.folder_dialog.as_mut() else {
+            return;
+        };
+        match outcome {
             FolderOutcome::Open => {}
             FolderOutcome::Cancel => {
                 self.folder_dialog = None;
@@ -3698,37 +3783,68 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if !self.terminal_focused {
-            clipboard_bridge::rewrite_raw_input(raw, &self.clipboard);
-        }
-        self.file_drops.feed(ctx, raw);
+        self.rewrite_raw_input(ctx, raw);
     }
 
     /// Runs every tick, also while the window is minimized or on another desktop (when eframe
     /// skips `ui`): gateway results, terminal polling and what the gateway is told about this
     /// window must not depend on painting.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.file_drops.attach_window(ctx, frame);
+        #[cfg(target_os = "linux")]
+        self.attach_window(&*frame);
+        #[cfg(not(target_os = "linux"))]
+        let _ = frame;
+        self.tick(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.run_ui(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown();
+    }
+}
+
+impl App {
+    /// Raw input before a pass: the clipboard shortcuts and the drops of other applications.
+    fn rewrite_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !self.terminal_focused {
+            clipboard_bridge::rewrite_raw_input(raw, &self.clipboard);
+        }
+        self.file_drops.feed(ctx, raw);
+    }
+
+    /// What every tick does, painted or not: gateway results, terminal polling and what the
+    /// gateway is told about this window.
+    fn tick(&mut self, ctx: &egui::Context) {
         self.pump_gateway();
         self.run_desktop_opens();
         self.poll_tabs();
         self.poll_settings();
         self.poll_gateway_mode();
-        self.drive_notifications(ctx, frame);
+        self.drive_notifications(ctx);
         if ctx.input(|i| i.viewport().minimized == Some(true)) {
             self.sweep_chat_caches(ctx);
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        if !self.fonts_finalized {
-            self.fonts_finalized = true;
-            ui_fonts::finalize(&ctx);
-        }
-        self.count_frame(&ctx);
-        self.handle_shortcuts(&ctx);
-        self.drain_events(&ctx);
+    /// Everything a painted pass does that does not draw: the session restore and launch queue,
+    /// the periodic reads, the drives of each panel's gateway topics and the settings flush.
+    /// [`Self::run_ui`] runs these in line when it maintains; a window that skips its UI passes
+    /// runs them here.
+    #[cfg(feature = "gpui-host")]
+    fn maintain(&mut self, ctx: &egui::Context) {
+        self.maintain_early(ctx);
+        self.maintain_drives(ctx);
+        self.maintain_late(ctx);
+        self.housekeeping(ctx);
+    }
+
+    /// Per pass, before drawing: events, the restore of last run's tabs, caches, panes and which
+    /// terminals are on screen.
+    fn maintain_early(&mut self, ctx: &egui::Context) {
+        self.drain_events(ctx);
 
         if self.gw.gateway().is_some()
             && let Some(snap) = self.gw.running()
@@ -3736,11 +3852,10 @@ impl eframe::App for App {
             self.restore_tabs(&snap);
             self.open_deferred();
         }
-        let snap = self.running_snapshot();
         self.refresh_sessions_cache();
         self.tick_omp();
         self.tick_omp_update();
-        self.backup_tick(&ctx);
+        self.backup_tick(ctx);
 
         // Panes follow the tab list; then only the tabs on screen repaint promptly on output
         // (the others coalesce). Polling for title/bell/exit happens in `logic`.
@@ -3757,6 +3872,39 @@ impl eframe::App for App {
                 };
             tab.terminal().set_visible(shown);
         }
+    }
+
+    /// Each panel's gateway topics follow what is open.
+    fn maintain_drives(&mut self, ctx: &egui::Context) {
+        self.drive_status();
+        self.drive_ctl();
+        self.drive_usage();
+        self.drive_login();
+        self.drive_agents();
+        self.drive_dashboard();
+        self.drive_changes(ctx);
+        self.drive_agent_tools();
+    }
+
+    /// Per pass, after drawing: worktrees, update tabs and queue, the app's own update.
+    fn maintain_late(&mut self, ctx: &egui::Context) {
+        self.drive_worktrees();
+        self.check_update_tabs();
+        self.pump_update_queue();
+        self.tick_app_update(ctx);
+    }
+
+    /// The stable eframe window interleaves the shared maintenance phases with drawing.
+    fn run_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if !self.fonts_finalized {
+            self.fonts_finalized = true;
+            ui_fonts::finalize(&ctx);
+        }
+        self.count_frame(&ctx);
+        self.handle_shortcuts(&ctx);
+        self.maintain_early(&ctx);
+        let snap = self.running_snapshot();
 
         // The terminal keeps keyboard focus: take it back whenever nothing else (a text field,
         // an open menu, a modal) legitimately holds it.
@@ -3784,14 +3932,7 @@ impl eframe::App for App {
         theme::skin::paint_backdrop(ui.painter(), ui.max_rect(), Palette::of_ui(ui));
         self.show_bar(ui, maximized);
         self.show_banners(ui);
-        self.drive_status();
-        self.drive_ctl();
-        self.drive_usage();
-        self.drive_login();
-        self.drive_agents();
-        self.drive_dashboard();
-        self.drive_changes(&ctx);
-        self.drive_agent_tools();
+        self.maintain_drives(&ctx);
         self.show_sidebar(ui, &snap);
         // The status bar belongs to the open tab view: it spans the area right of the sidebar
         // (sidebar first, so the bar's panel takes its width from what is left), under the
@@ -3813,27 +3954,31 @@ impl eframe::App for App {
         self.show_action_dialog(&ctx);
         self.show_folder_dialog(&ctx);
         self.show_worktree_dialog(&ctx);
-        self.drive_worktrees();
-        self.check_update_tabs();
-        self.pump_update_queue();
-        self.tick_app_update(&ctx);
+        self.maintain_late(&ctx);
         // Age chips tick over without any other event.
         ctx.request_repaint_after(AGE_REFRESH);
-        match self.toasts.show(&ctx) {
-            Some(ToastClick::Action(TOAST_QUIT)) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            Some(ToastClick::Details(text)) => self.copy_text(&text, "error details"),
-            Some(ToastClick::Action(_)) | None => {}
+        if let Some(click) = self.toasts.show(&ctx) {
+            self.handle_toast(click);
         }
-        if !self.cfg.native_decorations {
+        if self.client_decorations() {
             titlebar::window_chrome(&ctx, maximized);
         }
         self.sweep_chat_caches(&ctx);
         self.housekeeping(&ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn handle_toast(&mut self, click: ToastClick) {
+        match click {
+            ToastClick::Action(TOAST_QUIT) => {
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+            }
+            ToastClick::Details(text) => self.copy_text(&text, "error details"),
+            ToastClick::Action(_) => {}
+        }
+    }
+
+    /// The last settings go out when the app ends.
+    fn shutdown(&mut self) {
         // Closing the window detaches its views only: the gateway keeps the sessions (and any
         // accepted work) running. What is left is this window's last settings. Whatever is still
         // in flight settles first; then the final state goes through the same compare-and-set

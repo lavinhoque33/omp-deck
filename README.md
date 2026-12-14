@@ -910,6 +910,38 @@ Google Drive sign-in and other desktop-only steps are handed to the desktop ("Si
 The Rust workspace includes the native desktop, persistent session host, shared service, gateway and relay.
 The phone UI lives in `pwa/`; `android/` bundles it in the native Android shell.
 
+For the separate **GPUI desktop preview**, build all three binaries together, then run the desktop:
+```sh
+cargo build --manifest-path crates/omp-deck-gpui/Cargo.toml
+crates/omp-deck-gpui/target/debug/omp-deck-gpui
+```
+This is a live gateway client, not a read-only viewer. Opening a session can start omp.
+GPUI draws the chat, terminal, split panes, settings and management screens directly. The preview
+shares its gateway, sessions and settings with the stable desktop. Use **Tools** or Ctrl+Shift+K
+for commands and the gear for preferences and full settings. Tabs follow their projects; selecting
+a project lets you browse without switching tabs. Hover over the project rail for names, session totals,
+bookmarks and running counts. Star projects to keep them first in the preview. Click the project header
+to search or hide the rail. Running lists sessions across projects. Closing a tab detaches it.
+Drag tabs to reorder them, or drop a tab on a split pane to move it there. Dropping on another
+visible session swaps their panes. Ctrl+Alt+Arrow moves pane focus. Drop files on a conversation
+to insert quoted paths into its draft, or on the composer to attach the files.
+
+Ctrl+, opens preferences. In **Appearance**, choose Carbon or Ultraviolet for a true-black canvas,
+Blueprint for cool blue, Copper for warm dark colors, or Porcelain for light. New GPUI profiles
+start in Carbon. Existing styles are shown as their closest match; selecting a theme also updates
+the shared desktop preference. Ctrl+PageUp/PageDown switches sections while preferences are open.
+Alt+P opens the model picker; use the arrow keys and Enter to choose a result.
+
+Chat and the composer share a centered reading column. Use the double chevron in the composer to
+expand it for longer drafts. **Details** toggles the session inspector; on smaller screens it starts
+closed to leave more room for chat. Running agents expand in Details and collapse when they finish.
+Hover the lightning bolt to the right of the composer for a vertical shortcut bar, or open **Details**
+for the same actions with labels. Right-click the conversation or composer for selection and editing
+commands. The Agents heading in Details folds the list. **Agents** on the session bar opens
+the dashboard with the current session expanded first. Choose **Orchestration** to follow child
+sessions and dependencies. Only linked worktree sessions show branch badges in the sidebar.
+The preview is not part of the release build.
+
 <details><summary>Build commands, architecture, mobile protocol and release checks</summary>
 
 ```sh
@@ -977,8 +1009,10 @@ Bundled third-party assets: the UI fonts [JetBrains Mono](https://github.com/Jet
 [Figtree](https://github.com/erikdkennedy/figtree), [Urbanist](https://github.com/coreyhu/Urbanist),
 [Red Hat Mono](https://github.com/RedHatOfficial/RedHatFont), [Martian Mono](https://github.com/evilmartians/mono)
 and [Victor Mono](https://github.com/rubjo/victor-mono-font) (SIL Open Font License 1.1, all license texts in
-`crates/omp-deck/assets/fonts/UI-FONTS-OFL.txt`) and [lucide](https://lucide.dev) icons (ISC,
-`crates/omp-deck/assets/fonts/lucide-LICENSE.txt`). The Windows build ships Microsoft's ConPTY
+`crates/omp-deck/assets/fonts/UI-FONTS-OFL.txt`), [lucide](https://lucide.dev) icons (ISC,
+`crates/omp-deck/assets/fonts/lucide-LICENSE.txt`) and [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts)
+(adapted as OmpDeck Symbols) for session icons (`crates/omp-deck/assets/fonts/NerdFonts-LICENSE.txt`).
+The Windows build ships Microsoft's ConPTY
 (`conpty.dll`, `OpenConsole.exe` from the `Microsoft.Windows.Console.ConPTY` package, MIT).
 
 </details>

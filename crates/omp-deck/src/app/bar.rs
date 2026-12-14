@@ -352,7 +352,7 @@ impl App {
         }
     }
 
-    fn apply_bar_action(&mut self, action: BarAction) {
+    pub(super) fn apply_bar_action(&mut self, action: BarAction) {
         match action {
             BarAction::Picker(PickerAction::Refresh) => self.reload_models(),
             BarAction::Picker(PickerAction::Switch { selector, level }) => {
@@ -782,9 +782,12 @@ impl App {
                 },
             ),
         };
-        let Some(ok) = result else {
-            return;
-        };
+        if let Some(ok) = result {
+            self.answer_action(ok);
+        }
+    }
+
+    pub(super) fn answer_action(&mut self, ok: bool) {
         self.focus_pending = true;
         let Some(dialog) = self.dialog.take() else {
             return;

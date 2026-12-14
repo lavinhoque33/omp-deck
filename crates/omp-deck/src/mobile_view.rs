@@ -46,7 +46,7 @@ pub struct MobileInput<'a> {
     pub now_ms: u64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MobileAction {
     /// "Set relay…" / "Change…".
     EditRelay,

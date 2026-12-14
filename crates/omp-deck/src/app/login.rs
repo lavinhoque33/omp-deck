@@ -111,36 +111,43 @@ impl App {
         };
         let actions = login_view::show(ctx, w, view.as_deref(), omp_found);
         for a in actions {
-            match a {
-                LoginAction::Start(id) => self.start_login(id),
-                LoginAction::Answer { job, seq, value } => self.gw.login_answer(job, seq, value),
-                LoginAction::Cancel(job) => self.cancel_login(job),
-                LoginAction::OpenUrl(url) => self.open_external(url),
-                LoginAction::Copy(text, what) => self.copy_text(&text, what),
-                LoginAction::Reload => {
-                    self.gw.mutate(Mutation::OmpAccountsRefresh, |app, r| {
-                        if let Err(e) = r {
-                            app.toasts
-                                .error(&app.ctx, format!("Could not read omp's providers: {e}"));
-                        }
-                    });
-                }
-                LoginAction::Close => {
-                    // The known job is cancelled even before the view shows it; a stale cancel
-                    // is harmless.
-                    let job = self.accounts.wizard.as_mut().and_then(|w| {
-                        w.forget_fields(ctx);
-                        w.job_to_cancel(view.as_deref())
-                    });
-                    if let Some(job) = job {
-                        self.cancel_login(job);
+            self.apply_login_action(a);
+            if self.accounts.wizard.is_none() {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn apply_login_action(&mut self, a: LoginAction) {
+        match a {
+            LoginAction::Start(id) => self.start_login(id),
+            LoginAction::Answer { job, seq, value } => self.gw.login_answer(job, seq, value),
+            LoginAction::Cancel(job) => self.cancel_login(job),
+            LoginAction::OpenUrl(url) => self.open_external(url),
+            LoginAction::Copy(text, what) => self.copy_text(&text, what),
+            LoginAction::Reload => {
+                self.gw.mutate(Mutation::OmpAccountsRefresh, |app, r| {
+                    if let Err(e) = r {
+                        app.toasts
+                            .error(&app.ctx, format!("Could not read omp's providers: {e}"));
                     }
-                    self.accounts.wizard = None;
-                    self.accounts.start_gen += 1;
-                    self.focus_pending = true;
-                    self.drive_login();
-                    return;
+                });
+            }
+            LoginAction::Close => {
+                // The known job is cancelled even before the view shows it; a stale cancel
+                // is harmless.
+                let view = self.gw.accounts().filter(|_| self.accounts.subscribed);
+                let job = self.accounts.wizard.as_mut().and_then(|w| {
+                    w.forget_fields(&self.ctx);
+                    w.job_to_cancel(view.as_deref())
+                });
+                if let Some(job) = job {
+                    self.cancel_login(job);
                 }
+                self.accounts.wizard = None;
+                self.accounts.start_gen += 1;
+                self.focus_pending = true;
+                self.drive_login();
             }
         }
     }

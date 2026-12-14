@@ -10,6 +10,9 @@ homepage.workspace = true
 authors.workspace = true
 readme.workspace = true
 
+[features]
+gpui-host = ["deck-term/native"]
+
 [dependencies]
 deck-core.workspace = true
 deck-term.workspace = true
@@ -98,6 +101,7 @@ assets = [
     ["../../LICENSE-APACHE", "usr/share/doc/omp-deck/LICENSE-APACHE", "644"],
     ["assets/fonts/UI-FONTS-OFL.txt", "usr/share/doc/omp-deck/UI-FONTS-OFL.txt", "644"],
     ["assets/fonts/lucide-LICENSE.txt", "usr/share/doc/omp-deck/lucide-LICENSE.txt", "644"],
+    ["assets/fonts/NerdFonts-LICENSE.txt", "usr/share/doc/omp-deck/NerdFonts-LICENSE.txt", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -123,6 +127,7 @@ assets = [
     { source = "../../LICENSE-APACHE", dest = "/usr/share/doc/omp-deck/LICENSE-APACHE", mode = "644", doc = true },
     { source = "assets/fonts/UI-FONTS-OFL.txt", dest = "/usr/share/licenses/omp-deck/UI-FONTS-OFL.txt", mode = "644", doc = true },
     { source = "assets/fonts/lucide-LICENSE.txt", dest = "/usr/share/licenses/omp-deck/lucide-LICENSE.txt", mode = "644", doc = true },
+    { source = "assets/fonts/NerdFonts-LICENSE.txt", dest = "/usr/share/licenses/omp-deck/NerdFonts-LICENSE.txt", mode = "644", doc = true },
 ]
 
 [package.metadata.generate-rpm.requires]

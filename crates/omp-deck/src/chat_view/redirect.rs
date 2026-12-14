@@ -62,7 +62,7 @@ pub enum Redirect {
 /// The redirect `text` stands for when Enter submits it. `popup`: the name of the slash menu's
 /// selected item while the menu is open (Enter accepts it); only valid while the menu was
 /// drawn for exactly this `text`, i.e. when nothing was typed since.
-fn command(text: &str, popup: Option<&str>) -> Option<Redirect> {
+pub(crate) fn command(text: &str, popup: Option<&str>) -> Option<Redirect> {
     let rest = text.strip_prefix('/')?;
     if rest.contains('\n') {
         return None;
@@ -111,7 +111,7 @@ fn command(text: &str, popup: Option<&str>) -> Option<Redirect> {
 
 /// The name of the slash menu's selected item (`list/<name>`, the item's key after the list's own
 /// id), while omp's autocomplete is open.
-fn popup_item(snap: &Snap) -> Option<&str> {
+pub(crate) fn popup_item(snap: &Snap) -> Option<&str> {
     let layer = snap.region("layer")?;
     let popup = snap.kids(layer).find(|n| n.role() == "omp.autocomplete")?;
     let list = snap.find(popup, &|n| n.kind == "list")?;

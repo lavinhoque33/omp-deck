@@ -1,6 +1,8 @@
 //! Settings → Plugins and Advisor over the gateway, the project settings file behind the
 //! "overridden by" badges, and the follow-up of `defaultThinkingLevel` on the open session.
 
+#[cfg(feature = "gpui-host")]
+use std::path::Path;
 use std::path::PathBuf;
 
 use deck_core::omp::{AdvisorScope, PluginScope};
@@ -22,7 +24,7 @@ fn unexpected<T: std::fmt::Debug>(other: T) -> String {
 
 impl App {
     /// The folder of the active session tab: where project-scoped changes are recorded.
-    fn settings_project(&self) -> Option<PathBuf> {
+    pub(super) fn settings_project(&self) -> Option<PathBuf> {
         match self.tabs.get(self.active) {
             Some(t) if t.role == TabRole::Session => Some(t.cwd.clone()),
             _ => None,
@@ -30,11 +32,24 @@ impl App {
     }
 
     /// The session plugin changes and saved advisors are applied to: the active omp tab.
-    fn live_target(&self) -> Option<SessionTarget> {
+    pub(super) fn live_target(&self) -> Option<SessionTarget> {
         let tab = self.tabs.get(self.active)?;
         (tab.role == TabRole::Session && !tab.terminal().is_exited())
             .then(|| self.active_target())
             .flatten()
+    }
+
+    /// What the Agents, Plugins and Advisor pages know of the app around them: the folder of the
+    /// active session tab and whether an omp session is open to apply changes to (the page
+    /// inputs `project` and `live_tab`).
+    #[cfg(feature = "gpui-host")]
+    pub(super) fn settings_context(&self) -> (Option<&Path>, bool) {
+        match self.tabs.get(self.active) {
+            Some(t) if t.role == TabRole::Session => {
+                (Some(t.cwd.as_path()), !t.terminal().is_exited())
+            }
+            _ => (None, false),
+        }
     }
 
     /// Per frame while Settings is open: follow the active tab's project settings file.

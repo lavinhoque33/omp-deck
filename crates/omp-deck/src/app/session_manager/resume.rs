@@ -28,16 +28,16 @@ const LISTED_WAIT: Duration = Duration::from_secs(10);
 
 /// The rename dialog of the hub (a row's Rename…, Ctrl+R).
 pub(super) struct RenameDialog {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     /// The title as it was, shown as the fact above the editor.
-    was: String,
-    text: String,
+    pub(super) was: String,
+    pub(super) text: String,
     /// Focus the editor the first frame.
     first: bool,
     /// The request is out.
-    busy: bool,
+    pub(super) busy: bool,
     /// What the last attempt failed with.
-    error: Option<String>,
+    pub(super) error: Option<String>,
 }
 
 /// The tab Resume here acts on, or why there is none.
@@ -255,7 +255,7 @@ impl App {
         }
     }
 
-    fn send_rename(&mut self) {
+    pub(super) fn send_rename(&mut self) {
         let Some(d) = self.sessions.rename.as_mut() else {
             return;
         };
@@ -524,6 +524,10 @@ impl SessionHub {
         self.view.resume.flow.reset();
         self.resume_dest = None;
         self.rename = None;
+        #[cfg(feature = "gpui-host")]
+        {
+            self.dest = None;
+        }
         // Whatever is still in flight answers into a manager that is no longer this one.
         self.resume_epoch.advance();
     }

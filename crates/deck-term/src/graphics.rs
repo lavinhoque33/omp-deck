@@ -495,8 +495,8 @@ enum ImageState {
     Pending,
     Ready {
         size: [usize; 2],
-        /// Decoded pixels until the texture is created (UI thread, first paint).
-        pixels: Option<ColorImage>,
+        /// Native clients can switch renderers without a fresh image upload.
+        pixels: Option<Arc<ColorImage>>,
         texture: Option<TextureHandle>,
     },
 }
@@ -590,7 +590,7 @@ impl Store {
             img.used = used;
             img.state = ImageState::Ready {
                 size: pixels.size,
-                pixels: Some(pixels),
+                pixels: Some(Arc::new(pixels)),
                 texture: None,
             };
         }
@@ -653,6 +653,25 @@ impl Store {
         })
     }
 
+    #[cfg(feature = "native")]
+    pub(crate) fn decoded(
+        &mut self,
+        id: u32,
+        pid: u32,
+    ) -> Option<(u64, Arc<ColorImage>, [u32; 2])> {
+        let place = self.placement(id, pid)?;
+        let image = self.images.get_mut(&id)?;
+        image.used = self.tick;
+        let ImageState::Ready {
+            pixels: Some(pixels),
+            ..
+        } = &image.state
+        else {
+            return None;
+        };
+        Some((image.generation, pixels.clone(), [place.cols, place.rows]))
+    }
+
     /// Texture, pixel size and placement box (cells, 0 = unspecified) for placeholder cells
     /// of (id, pid); creates the texture on first use. UI thread only.
     pub(crate) fn target(
@@ -674,6 +693,9 @@ impl Store {
             return None;
         };
         if texture.is_none() {
+            #[cfg(feature = "native")]
+            let pixels = pixels.clone()?;
+            #[cfg(not(feature = "native"))]
             let pixels = pixels.take()?;
             *texture =
                 Some(ctx.load_texture(format!("kitty-image-{id}"), pixels, TextureOptions::LINEAR));

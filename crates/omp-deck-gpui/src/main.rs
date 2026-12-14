@@ -1,0 +1,444 @@
+//! Native workspace shell. All views share one gateway client and one set of tabs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod advanced;
+mod backups;
+mod changes;
+mod chrome;
+mod commands;
+mod composer;
+mod context_menu;
+mod controls;
+mod destination;
+mod extensions;
+mod feedback;
+mod fleet;
+mod frame;
+mod inventory;
+mod live;
+mod omp_screen;
+mod phone;
+mod preferences;
+mod projects;
+mod questions;
+mod search;
+mod sidebar;
+mod split;
+mod terminal;
+mod trails;
+mod transcript;
+mod usage;
+mod welcome;
+mod workspace;
+
+use composer::Composer;
+use deck_core::{
+    agents::{TranscriptWatcher, TranscriptWindow},
+    sessions::{SessionEntry, SessionsRoot},
+};
+use desktop::{Desktop, NativeAction, NativeTab};
+use gpui::{prelude::*, *};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+const PAGE: usize = 64;
+struct Reader {
+    watch: TranscriptWatcher,
+    snapshot: TranscriptWindow,
+    list: ListState,
+    expanded: HashSet<u64>,
+}
+
+struct Deck {
+    sessions: projects::Projects,
+    wake: async_channel::Sender<()>,
+    desktop: Desktop,
+    tabs: Vec<NativeTab>,
+    drafts: HashMap<u64, Entity<Composer>>,
+    inserting: HashSet<u64>,
+    live: live::Conversation,
+    panes: split::Panes,
+    terminal: terminal::TerminalPane,
+    fleet: fleet::Fleet,
+    action_field: Option<Entity<Composer>>,
+    was_modal: bool,
+    workspace_focus: FocusHandle,
+    backups: backups::State,
+    extensions: extensions::State,
+    updates: Option<FocusHandle>,
+    phone: phone::Phone,
+    advanced: advanced::Advanced,
+    commands: Option<commands::Commands>,
+    preferences: Option<preferences::Preferences>,
+    menu: Option<context_menu::Menu>,
+    title_press: Option<Point<Pixels>>,
+    frame_override: bool,
+    questions: questions::Inbox,
+    inventory: inventory::Inventory,
+    trails: trails::Trails,
+    review: changes::ReviewPanel,
+    destination: destination::Inputs,
+    usage: usage::UsageUi,
+    tools: bool,
+    picker: Option<controls::Picker>,
+    closing: bool,
+    request_focus: bool,
+    awaiting_open: Option<std::path::PathBuf>,
+    timer: Option<(Instant, Task<()>)>,
+    deadline: Arc<Mutex<Option<Instant>>>,
+    caption: String,
+    active: Option<usize>,
+    nav: sidebar::Navigation,
+    reader: Option<Reader>,
+    inspector: Option<bool>,
+    sidebar: bool,
+    // Manual Details overrides expire when the agent starts or stops running.
+    agent_folds: HashMap<String, bool>,
+    inspector_agents_folded: bool,
+}
+
+fn wake(tx: &async_channel::Sender<()>) -> impl Fn() + Send + 'static {
+    let tx = tx.clone();
+    move || {
+        let _ = tx.try_send(());
+    }
+}
+
+impl Deck {
+    fn new(init: desktop::AppInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let root = SessionsRoot::at(init.profile.sessions_root.clone());
+        let frame_override = frame::frame_override(window, init.cfg.native_decorations);
+        // One pending wake is enough: each watcher publishes its latest snapshot.
+        let (tx, rx) = async_channel::bounded(1);
+        cx.spawn_in(window, async move |this, cx| {
+            while rx.recv().await.is_ok() {
+                if cx
+                    .update(|window, cx| {
+                        this.update(cx, |deck, cx| {
+                            deck.refresh(cx);
+                            if !window.visibility().is_visible() {
+                                deck.tick(window, cx);
+                            }
+                        })
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let deadline = Arc::new(Mutex::new(None));
+        let pending = deadline.clone();
+        let repaint = tx.clone();
+        let mut desktop = Desktop::new(init, move |delay| {
+            if delay.is_zero() {
+                let _ = repaint.try_send(());
+            } else if let Some(at) = Instant::now().checked_add(delay) {
+                let mut next = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if next.is_none_or(|old| at < old) {
+                    *next = Some(at);
+                    let _ = repaint.try_send(());
+                }
+            }
+        });
+        #[cfg(target_os = "linux")]
+        desktop.attach_window(window);
+        cx.observe_window_visibility(window, |d, v, w, cx| {
+            if v == WindowVisibility::Hidden {
+                d.tick(w, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe_window_bounds(window, |deck, w, cx| {
+            if let WindowBounds::Windowed(bounds) | WindowBounds::Maximized(bounds) =
+                w.window_bounds()
+            {
+                let maximized = w.is_maximized();
+                let mut geometry = deck_core::config::WindowGeometry {
+                    width: bounds.size.width.into(),
+                    height: bounds.size.height.into(),
+                    // Under a reparenting X11 WM these offsets are relative to the frame.
+                    x: cfg!(windows).then(|| bounds.origin.x.into()),
+                    y: cfg!(windows).then(|| bounds.origin.y.into()),
+                    maximized,
+                };
+                if maximized && let Some(prev) = deck.desktop.preferences().window {
+                    geometry = deck_core::config::WindowGeometry { maximized, ..prev };
+                }
+                deck.desktop.geometry(geometry);
+            }
+            cx.notify();
+        })
+        .detach();
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |deck, cx| deck.request_close(cx)).is_err()
+        });
+        cx.on_release(|deck, _| deck.desktop.shutdown()).detach();
+        Self {
+            desktop,
+            drafts: HashMap::new(),
+            inserting: HashSet::new(),
+            live: live::Conversation::default(),
+            panes: Default::default(),
+            terminal: Default::default(),
+            fleet: Default::default(),
+            action_field: None,
+            was_modal: false,
+            workspace_focus: cx.focus_handle(),
+            backups: Default::default(),
+            extensions: Default::default(),
+            updates: None,
+            phone: Default::default(),
+            advanced: Default::default(),
+            preferences: None,
+            commands: None,
+            menu: None,
+            title_press: None,
+            frame_override,
+            questions: Default::default(),
+            inventory: Default::default(),
+            trails: Default::default(),
+            review: Default::default(),
+            destination: Default::default(),
+            usage: Default::default(),
+            tools: false,
+            picker: None,
+            closing: false,
+            request_focus: false,
+            awaiting_open: None,
+            timer: None,
+            deadline,
+            sessions: projects::Projects::spawn(root, wake(&tx)),
+            wake: tx,
+            tabs: vec![],
+            caption: String::new(),
+            active: None,
+            nav: sidebar::Navigation::new(cx),
+            reader: None,
+            inspector: None,
+            sidebar: true,
+            agent_folds: HashMap::new(),
+            inspector_agents_folded: false,
+        }
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let at = *self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = at
+            && self.timer.as_ref().is_none_or(|(due, _)| *due != at)
+        {
+            self.timer = Some((
+                at,
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(at.saturating_duration_since(Instant::now()))
+                        .await;
+                    let _ = this.update(cx, |deck, cx| {
+                        let mut next = deck
+                            .deadline
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *next == Some(at) {
+                            *next = None;
+                            cx.notify();
+                        }
+                    });
+                }),
+            ));
+        }
+        if let Some(groups) = self.sessions.latest()
+            && !Arc::ptr_eq(&self.nav.groups, &groups)
+        {
+            self.nav.set_groups(groups);
+            if let Some(path) = self.awaiting_open.as_ref()
+                && self.nav.lookup(path).is_some()
+            {
+                self.nav.follow(path, cx);
+                self.awaiting_open = None;
+            }
+        }
+        if let Some(reader) = &mut self.reader {
+            reader.refresh();
+        }
+        cx.notify();
+    }
+
+    fn open(&mut self, entry: &SessionEntry, cx: &mut Context<Self>) {
+        self.desktop.open(entry);
+        self.nav.follow(&entry.path, cx);
+        self.request_focus = true;
+        cx.notify();
+    }
+
+    fn select(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(tab) = index.and_then(|i| self.tabs.get(i)) {
+            self.desktop.activate(tab.uid);
+            // A switch follows the new path once in sync_workspace.
+            if self.active == index
+                && let Some(path) = &tab.path
+            {
+                if let Some((owner, _)) = self.nav.lookup(path)
+                    && !self.desktop.in_scope(&self.nav.groups[owner].path)
+                {
+                    self.desktop
+                        .sidebar_action(desktop::SidebarAction::SetScope(None));
+                }
+                self.nav.follow(path, cx);
+            }
+            self.request_focus = true;
+            cx.notify();
+        }
+    }
+
+    fn read_path(&mut self, path: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if let Some(old) = self.reader.take() {
+            // TranscriptWatcher joins its indexer on drop. Never wait for it on the UI thread.
+            cx.background_executor()
+                .spawn(async move {
+                    drop(old.watch);
+                })
+                .detach();
+        }
+        if let Some(path) = path {
+            let watch = TranscriptWatcher::spawn_window(path, None, PAGE, wake(&self.wake));
+            let snapshot = watch.window();
+            let list = ListState::new(snapshot.items.len(), ListAlignment::Bottom, px(250.));
+            list.set_follow_mode(FollowMode::Tail);
+            self.reader = Some(Reader {
+                watch,
+                snapshot,
+                list,
+                expanded: HashSet::new(),
+            });
+        }
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use desktop::WindowEffect as E;
+        let mut close = std::mem::take(&mut self.closing);
+        let hidden = !window.visibility().is_visible();
+        self.desktop.tick(
+            window.is_window_active() && !hidden,
+            hidden,
+            close,
+            |effect| match effect {
+                E::Title(title) => window.set_window_title(&title),
+                E::Minimize => window.minimize_window(),
+                E::Maximize(want) => {
+                    if want != window.is_maximized() {
+                        window.zoom_window();
+                    }
+                }
+                E::Fullscreen(want) => {
+                    if want != window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
+                }
+                E::Focus => window.activate_window(),
+                E::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                E::OpenUrl(url) => cx.open_url(&url),
+                E::Close(want) => close = want,
+            },
+        );
+        if close {
+            window.remove_window();
+        }
+    }
+    fn request_close(&mut self, cx: &mut Context<Self>) {
+        self.closing = true;
+        cx.notify();
+    }
+
+    fn close(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(i) {
+            self.desktop.close(tab.uid);
+            cx.notify();
+        }
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    deck_host::configure_allocator();
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some(deck_service::gateway::GATEWAY_FLAG) {
+        std::process::exit(deck_service::gateway::cli::main(args));
+    }
+    let Some(init) = desktop::startup()? else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    let platform = gpui_platform_linux::current_platform(false);
+    #[cfg(windows)]
+    let platform = std::rc::Rc::new(gpui_platform_windows::WindowsPlatform::new(false)?);
+    Application::with_platform(platform).run(move |cx| {
+        search::Search::bind(cx);
+        Composer::bind(cx);
+        let icons = include_bytes!("../../omp-deck/assets/fonts/lucide.ttf").as_slice();
+        let fonts = desktop::bundled_fonts()
+            .chain([icons])
+            .map(Cow::Borrowed)
+            .collect();
+        if let Err(e) = cx.text_system().add_fonts(fonts) {
+            eprintln!("Bundled fonts: {e}");
+        }
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let geometry = init.cfg.window.as_ref();
+        let dimensions = geometry.map_or(size(px(1340.), px(850.)), |g| {
+            size(px(g.width.max(720.)), px(g.height.max(485.)))
+        });
+        let bounds = match geometry.and_then(|g| g.x.zip(g.y)) {
+            Some((x, y)) if x.is_finite() && y.is_finite() => {
+                Bounds::new(point(px(x), px(y)), dimensions)
+            }
+            _ => Bounds::centered(None, dimensions, cx),
+        };
+        let bounds = if geometry.is_some_and(|w| w.maximized) {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        };
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                titlebar: Some(TitlebarOptions {
+                    appears_transparent: !init.cfg.native_decorations,
+                    ..Default::default()
+                }),
+                window_decorations: Some(if init.cfg.native_decorations {
+                    WindowDecorations::Server
+                } else {
+                    WindowDecorations::Client
+                }),
+                app_id: Some("omp-deck-gpui".into()),
+                window_min_size: Some(size(px(720.), px(485.))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title("OmpDeck");
+                cx.new(|cx| Deck::new(init, window, cx))
+            },
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+    desktop::finish();
+    Ok(())
+}

@@ -1,0 +1,271 @@
+//! The model dropdown of an agent or an advisor: the catalog the session picker shows, choosing
+//! into the page's own draft instead of switching the session.
+
+use desktop::{LoadState, ModelRow, PickerAction, extensions::ModelPick};
+use gpui::{prelude::*, *};
+
+use super::*;
+use crate::chrome::ink as rgb;
+
+/// Whose model the dropdown sets.
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Agent,
+    Advisor(usize),
+}
+
+pub(super) struct Open {
+    target: Target,
+    search: Entity<Search>,
+    scroll: UniformListScrollHandle,
+    /// The selector the model currently is (the dropdown marks it and offers its levels).
+    current: Option<String>,
+    level: Option<String>,
+    /// The model can be removed.
+    clear: bool,
+}
+
+impl Deck {
+    pub(super) fn extensions_open_picker(
+        &mut self,
+        target: Target,
+        current: Option<String>,
+        level: Option<String>,
+        clear: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let search = cx.new(|cx| Search::new("Search models", cx));
+        cx.subscribe(&search, |_, _, _: &Changed, cx| cx.notify())
+            .detach();
+        search.update(cx, |s, cx| s.focus(w, cx));
+        self.extensions.picker = Some(Open {
+            target,
+            search,
+            scroll: UniformListScrollHandle::new(),
+            current,
+            level,
+            clear,
+        });
+        cx.notify();
+    }
+
+    fn extensions_choose(&mut self, pick: ModelPick, cx: &mut Context<Self>) {
+        if let Some(open) = self.extensions.picker.take() {
+            match open.target {
+                Target::Agent => self.desktop.agents_pick(pick),
+                Target::Advisor(i) => self.desktop.advisor_pick(i, pick),
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn extensions_picker(&self, p: &Open, cx: &Context<Self>) -> Div {
+        let catalog = self.desktop.catalog();
+        let models = catalog.all();
+        let fav = self.desktop.favorites();
+        let provider = self.desktop.provider();
+        let roles = catalog.roles();
+        let mut rows =
+            desktop::build_rows_with_roles(models, roles, p.search.read(cx).value(), provider, fav);
+        if p.clear {
+            rows.insert(0, ModelRow::ClearOverride);
+        }
+        let mut providers = row()
+            .id("ext-providers")
+            .overflow_x_scroll()
+            .flex_shrink_0()
+            .gap_1();
+        let names = models
+            .iter()
+            .map(|m| m.provider.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for (i, name) in std::iter::once(None)
+            .chain(names.into_iter().map(Some))
+            .enumerate()
+        {
+            let name = name.map(str::to_owned);
+            providers = providers.child(
+                button(("ext-provider", i))
+                    .flex_shrink_0()
+                    .when(provider == name.as_deref(), |b| b.bg(rgb(SELECT)))
+                    .child(name.clone().unwrap_or_else(|| "All".into()))
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        d.desktop
+                            .extensions_model_control(PickerAction::SetProvider(name.clone()));
+                        if let Some(p) = &d.extensions.picker {
+                            p.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut levels = row().flex_wrap().gap_1();
+        if let Some(model) = p.current.as_deref().and_then(|s| catalog.get(s)) {
+            for (i, l) in desktop::level_options(Some(model)).into_iter().enumerate() {
+                levels = levels.child(
+                    button(("ext-level", i))
+                        .when(p.level.as_ref() == Some(&l), |b| {
+                            b.bg(rgb(SELECT)).text_color(rgb(TEAL))
+                        })
+                        .child(l.clone())
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            d.extensions_choose(ModelPick::Effort(l.clone()), cx);
+                        })),
+                );
+            }
+        }
+        let empty = rows.is_empty();
+        let current = p.current.clone();
+        let list = uniform_list(
+            "ext-catalog",
+            rows.len(),
+            cx.processor(move |d, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|i| d.extensions_model_row(&rows[i], i, current.as_deref(), cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&p.scroll)
+        .flex_1();
+        let content = panel()
+            .shadow_lg()
+            .w(px(610.))
+            .max_w_full()
+            .h(px(540.))
+            .max_h_full()
+            .p_4()
+            .gap_2()
+            .child(
+                row()
+                    .child(heading("Model & effort").flex_1())
+                    .child(
+                        button("ext-model-refresh")
+                            .child("Refresh")
+                            .on_click(cx.listener(|d, _, _, cx| {
+                                d.desktop.extensions_model_control(PickerAction::Refresh);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("ext-model-login")
+                            .child("Log in")
+                            .on_click(cx.listener(|d, _, _, cx| {
+                                d.desktop
+                                    .extensions_model_control(PickerAction::Login(None));
+                                d.extensions.picker = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(button("ext-model-close").child(icon("\u{e1b2}")).on_click(
+                        cx.listener(|d, _, _, cx| {
+                            d.extensions.picker = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(p.search.clone())
+            .child(providers)
+            .child(levels)
+            .when(catalog.is_loading(), |d| {
+                d.child(label("Refreshing models…"))
+            })
+            .when_some(
+                if let LoadState::Failed(msg) = &catalog.state {
+                    Some(msg)
+                } else {
+                    None
+                },
+                |d, msg| d.child(label(msg.clone()).text_color(rgb(GOLD))),
+            )
+            .when(empty && !catalog.is_loading(), |d| {
+                d.child(label("No matching models"))
+            })
+            .child(list);
+        overlay(content)
+    }
+
+    fn extensions_model_row(
+        &self,
+        r: &ModelRow,
+        i: usize,
+        current: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Div {
+        use ModelRow::*;
+        let cat = self.desktop.catalog();
+        let mut line = row().h(px(36.)).gap_1();
+        let (selector, name, star, enabled) = match r {
+            Header(name) => return line.child(label(name.clone()).text_color(rgb(BLUE))),
+            FavoritesHeader => return line.child(label("Favorites").text_color(rgb(GOLD))),
+            RolesHeader => return line.child(label("Roles").text_color(rgb(TEAL))),
+            Role(j) => {
+                let role = &cat.roles()[*j];
+                (
+                    role.selector(),
+                    format!(
+                        "@{}   {}",
+                        role.role,
+                        role.model.as_deref().unwrap_or("Not configured")
+                    ),
+                    None,
+                    role.model.is_some(),
+                )
+            }
+            ClearOverride => (String::new(), "Remove the model".to_owned(), None, true),
+            Model(j) | Favorite(j) => {
+                let m = &cat.all()[*j];
+                (
+                    m.selector.clone(),
+                    m.selector.clone(),
+                    Some(self.desktop.favorites().contains(&m.selector)),
+                    true,
+                )
+            }
+            UnavailableFavorite(j) => {
+                let s = &self.desktop.favorites()[*j];
+                (
+                    s.clone(),
+                    format!("{s} · Not available now"),
+                    Some(true),
+                    false,
+                )
+            }
+        };
+        if let Some(on) = star {
+            let key = selector.clone();
+            line = line.child(
+                button(("ext-star", i))
+                    .when(on, |b| b.text_color(rgb(GOLD)))
+                    .child(if on { "★" } else { "☆" })
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        d.desktop
+                            .extensions_model_control(PickerAction::ToggleFavorite(key.clone()));
+                        cx.notify();
+                    })),
+            );
+        }
+        if !enabled {
+            return line.child(label(name));
+        }
+        line.child(
+            button(("ext-pick", i))
+                .flex_1()
+                .when(current == Some(selector.as_str()), |b| {
+                    b.bg(rgb(SELECT)).text_color(rgb(TEAL))
+                })
+                .child(div().truncate().child(name))
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    let pick = if selector.is_empty() {
+                        ModelPick::Clear
+                    } else {
+                        ModelPick::Switch {
+                            selector: selector.clone(),
+                            level: None,
+                        }
+                    };
+                    d.extensions_choose(pick, cx);
+                })),
+        )
+    }
+}

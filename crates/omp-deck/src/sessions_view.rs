@@ -5,7 +5,7 @@
 //! mutating the model for view-local state (scope, filter, sort, selection, detail) and returning
 //! [`SessionsAction`]s for everything that touches the outside world.
 
-mod resume;
+pub(crate) mod resume;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -184,12 +184,10 @@ pub fn show(
             }) {
                 st.focus_filter = true;
             }
-            if input.omp
-                && input.op.is_none()
-                && !model.sel.is_empty()
+            if let Some(delete) = delete_selection(model, input)
                 && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
             {
-                out.push(SessionsAction::Delete(selected_paths(model)));
+                out.push(delete);
             }
             session_keys(ctx, model, input, &mut out);
         }
@@ -226,7 +224,7 @@ pub fn show(
 
 /// omp's resume-picker keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RowKey {
+pub enum RowKey {
     Rename,
     Bookmark,
     RemoveBookmark,
@@ -253,7 +251,11 @@ fn row_key(ctx: &egui::Context) -> Option<RowKey> {
 }
 
 /// What `key` does to the session `row`.
-fn row_key_action(key: RowKey, row: &Row, input: &ViewInput<'_>) -> Option<SessionsAction> {
+pub(crate) fn row_key_action(
+    key: RowKey,
+    row: &Row,
+    input: &ViewInput<'_>,
+) -> Option<SessionsAction> {
     if !input.omp {
         return None;
     }
@@ -268,7 +270,7 @@ fn row_key_action(key: RowKey, row: &Row, input: &ViewInput<'_>) -> Option<Sessi
 }
 
 /// Bookmark `row` (`on`) or remove its bookmark.
-fn bookmark_action(row: &Row, on: bool) -> SessionsAction {
+pub(crate) fn bookmark_action(row: &Row, on: bool) -> SessionsAction {
     SessionsAction::Pin {
         id: row.entry.id.clone(),
         pinned: on,
@@ -276,7 +278,7 @@ fn bookmark_action(row: &Row, on: bool) -> SessionsAction {
 }
 
 /// Hover text of a bookmark toggle on `row`.
-fn bookmark_tip(row: &Row) -> &'static str {
+pub fn bookmark_tip(row: &Row) -> &'static str {
     if row.bookmarked {
         "Remove the bookmark (Alt+Shift+K)"
     } else {
@@ -291,17 +293,38 @@ fn session_keys(
     input: &ViewInput<'_>,
     out: &mut Vec<SessionsAction>,
 ) {
-    let Some(row) = model.detail.as_deref().and_then(|p| model.row_by_path(p)) else {
+    if model
+        .detail
+        .as_deref()
+        .and_then(|p| model.row_by_path(p))
+        .is_none()
+    {
         return;
-    };
+    }
     if let Some(key) = row_key(ctx)
-        && let Some(a) = row_key_action(key, row, input)
+        && let Some(a) = detail_key(model, input, key)
     {
         out.push(a);
     }
 }
 
-fn selected_paths(model: &Model) -> Vec<PathBuf> {
+/// What a row key does to the session whose details are open.
+pub(crate) fn detail_key(
+    model: &Model,
+    input: &ViewInput<'_>,
+    key: RowKey,
+) -> Option<SessionsAction> {
+    let row = model.detail.as_deref().and_then(|p| model.row_by_path(p))?;
+    row_key_action(key, row, input)
+}
+
+/// The Delete key: remove the checked sessions (when omp is there and nothing else is running).
+pub(crate) fn delete_selection(model: &Model, input: &ViewInput<'_>) -> Option<SessionsAction> {
+    (input.omp && input.op.is_none() && !model.sel.is_empty())
+        .then(|| SessionsAction::Delete(selected_paths(model)))
+}
+
+pub(crate) fn selected_paths(model: &Model) -> Vec<PathBuf> {
     model
         .selected_rows()
         .iter()
@@ -764,6 +787,34 @@ struct Col {
     right: bool,
     /// Place in the order columns are dropped when the table is too narrow (`0` = never).
     drop: u8,
+}
+
+/// A Sessions table column as a host that measures its own cells lays it out.
+#[cfg(feature = "gpui-host")]
+#[derive(Clone, Copy, Debug)]
+pub struct ColumnSpec {
+    pub col: Column,
+    pub label: &'static str,
+    pub tip: &'static str,
+    /// Numbers: aligned to the right edge.
+    pub right: bool,
+    /// Place in the order columns are dropped when the table is too narrow (`0` = never).
+    pub drop: u8,
+}
+
+/// Every column of the Sessions table in order (`Project` only over several projects).
+#[cfg(feature = "gpui-host")]
+pub fn column_specs(all_projects: bool) -> Vec<ColumnSpec> {
+    columns(all_projects)
+        .into_iter()
+        .map(|c| ColumnSpec {
+            col: c.col,
+            label: c.label,
+            tip: c.tip,
+            right: c.right,
+            drop: c.drop,
+        })
+        .collect()
 }
 
 /// The columns that fit the table's width, with their measured widths.
@@ -1908,6 +1959,107 @@ fn small_copy(ui: &mut Ui, tip: &str) -> bool {
         .clicked()
 }
 
+/// One line of the details pane below the identity rows; both toolkits draw it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fact {
+    Section(&'static str),
+    Pair(&'static str, String),
+    /// A muted note (the statistics are still being read).
+    Note(String),
+    /// A failure note.
+    Failure(String),
+}
+
+/// Time, memory, size and usage of a session as text.
+pub fn detail_facts(row: &Row, now: SystemTime) -> Vec<Fact> {
+    let e = &row.entry;
+    let pair = |key, value: String| Fact::Pair(key, value);
+    let mut out = vec![
+        Fact::Section("Time"),
+        pair(
+            "Created",
+            e.created.map_or_else(
+                || "unknown".to_owned(),
+                |c| format!("{} ({} ago)", utc_stamp(c), format_age(now, c)),
+            ),
+        ),
+        pair(
+            "Last activity",
+            format!(
+                "{} ({} ago)",
+                utc_stamp(row.activity()),
+                format_age(now, row.activity())
+            ),
+        ),
+    ];
+    if let Some(m) = row.ram {
+        out.push(Fact::Section("Running"));
+        out.push(pair(
+            "Memory",
+            format!(
+                "{} · {}",
+                human_size(m.bytes),
+                plural(m.processes as usize, "process", "processes")
+            ),
+        ));
+    }
+    out.push(Fact::Section("Size on disk"));
+    out.push(pair("Total", human_size(e.total_bytes())));
+    out.push(pair("Session file", human_size(e.jsonl_bytes)));
+    out.push(pair(
+        "Artifacts",
+        format!(
+            "{} in {} files",
+            human_size(e.artifact_bytes),
+            e.artifact_files
+        ),
+    ));
+    out.push(pair("Subagents", e.subagents.to_string()));
+    out.push(Fact::Section("Usage"));
+    match &row.stats {
+        StatsSlot::Ready(s) => {
+            out.push(pair("Prompts", s.user_messages.to_string()));
+            out.push(pair("Turns", s.assistant_turns.to_string()));
+            out.push(pair(
+                "Tokens",
+                format!(
+                    "{} in · {} out",
+                    compact(s.input_tokens),
+                    compact(s.output_tokens)
+                ),
+            ));
+            out.push(pair(
+                "Cache",
+                format!(
+                    "{} read · {} write",
+                    compact(s.cache_read_tokens),
+                    compact(s.cache_write_tokens)
+                ),
+            ));
+            out.push(pair(
+                "Cost",
+                format!(
+                    "{} session + {} subagents",
+                    money(s.cost),
+                    money(s.subagent_cost)
+                ),
+            ));
+            out.push(pair("Compactions", s.compactions.to_string()));
+            out.push(pair(
+                "Models",
+                if s.models.is_empty() {
+                    "—".to_owned()
+                } else {
+                    s.models.join("\n")
+                },
+            ));
+        }
+        StatsSlot::Pending => out.push(Fact::Note("Reading the transcript…".to_owned())),
+        StatsSlot::Failed(err) => out.push(Fact::Failure(format!("Could not read it: {err}"))),
+    }
+    out
+}
+
 fn detail_body(
     ui: &mut Ui,
     row: &Row,
@@ -2015,97 +2167,16 @@ fn detail_body(
             }
         },
     );
-    kv_label(ui, "Time");
-    kv(
-        ui,
-        "Created",
-        &e.created.map_or_else(
-            || "unknown".to_owned(),
-            |c| format!("{} ({} ago)", utc_stamp(c), format_age(now, c)),
-        ),
-    );
-    kv(
-        ui,
-        "Last activity",
-        &format!(
-            "{} ({} ago)",
-            utc_stamp(row.activity()),
-            format_age(now, row.activity())
-        ),
-    );
-    if let Some(m) = row.ram {
-        kv_label(ui, "Running");
-        kv(
-            ui,
-            "Memory",
-            &format!(
-                "{} · {}",
-                human_size(m.bytes),
-                plural(m.processes as usize, "process", "processes")
-            ),
-        );
-    }
-    kv_label(ui, "Size on disk");
-    kv(ui, "Total", &human_size(e.total_bytes()));
-    kv(ui, "Session file", &human_size(e.jsonl_bytes));
-    kv(
-        ui,
-        "Artifacts",
-        &format!(
-            "{} in {} files",
-            human_size(e.artifact_bytes),
-            e.artifact_files
-        ),
-    );
-    kv(ui, "Subagents", &e.subagents.to_string());
-    kv_label(ui, "Usage");
-    match &row.stats {
-        StatsSlot::Ready(s) => {
-            kv(ui, "Prompts", &s.user_messages.to_string());
-            kv(ui, "Turns", &s.assistant_turns.to_string());
-            kv(
-                ui,
-                "Tokens",
-                &format!(
-                    "{} in · {} out",
-                    compact(s.input_tokens),
-                    compact(s.output_tokens)
-                ),
-            );
-            kv(
-                ui,
-                "Cache",
-                &format!(
-                    "{} read · {} write",
-                    compact(s.cache_read_tokens),
-                    compact(s.cache_write_tokens)
-                ),
-            );
-            kv(
-                ui,
-                "Cost",
-                &format!(
-                    "{} session + {} subagents",
-                    money(s.cost),
-                    money(s.subagent_cost)
-                ),
-            );
-            kv(ui, "Compactions", &s.compactions.to_string());
-            kv(
-                ui,
-                "Models",
-                &if s.models.is_empty() {
-                    "—".to_owned()
-                } else {
-                    s.models.join("\n")
-                },
-            );
-        }
-        StatsSlot::Pending => {
-            ui.label(RichText::new("Reading the transcript…").color(pal.weak));
-        }
-        StatsSlot::Failed(err) => {
-            ui.label(RichText::new(format!("Could not read it: {err}")).color(pal.danger));
+    for fact in detail_facts(row, now) {
+        match fact {
+            Fact::Section(title) => kv_label(ui, title),
+            Fact::Pair(key, value) => kv(ui, key, &value),
+            Fact::Note(text) => {
+                ui.label(RichText::new(text).color(pal.weak));
+            }
+            Fact::Failure(text) => {
+                ui.label(RichText::new(text).color(pal.danger));
+            }
         }
     }
 }

@@ -19,24 +19,46 @@ mod btw;
 mod code;
 mod ctx;
 mod dock;
-mod events;
+#[cfg(feature = "gpui-host")]
+pub use dock::utf16_to_char;
+pub mod events;
 mod glyphs;
+#[cfg(feature = "gpui-host")]
+pub use code::{Kind as DiffKind, classify as classify_diff, parse_hunk as parse_diff_hunk};
+#[cfg(feature = "gpui-host")]
+pub use glyphs::lucide as chat_glyph;
 mod highlight;
+#[cfg(feature = "gpui-host")]
+pub use highlight::{Cache as SyntaxCache, Hl, Source, Tok};
+#[cfg(feature = "gpui-host")]
+pub use text::node_plain;
 mod layer;
+#[cfg(feature = "gpui-host")]
+pub use ctx::Toast as ChatToast;
+#[cfg(feature = "gpui-host")]
+pub use layer::{
+    Entry as PickerEntry, PickerItems, merge_toasts, ordered, refresh_items, toast_of,
+};
+#[cfg(feature = "gpui-host")]
+pub use text::{prop, prop_value};
 mod md;
 mod menu;
 #[cfg(all(test, unix))]
 mod native_canary;
 mod page;
 pub(crate) mod paint;
-mod redirect;
+pub(crate) mod redirect;
 mod render;
 mod select;
-mod snap;
+#[cfg(feature = "gpui-host")]
+pub use select::{ComposerSel, caret_edit, line_at, word_at};
+pub mod snap;
 mod style;
 mod tan;
 mod text;
 mod tools;
+#[cfg(feature = "gpui-host")]
+pub(crate) use tools::{named_agent, tile_agent};
 mod transcript;
 mod tsel;
 

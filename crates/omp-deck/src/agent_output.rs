@@ -245,6 +245,27 @@ impl OutputPane {
 
     /// Starts a (re)load when the agent's file or activity changed, or the periodic re-check is
     /// due. Only called while the Output tab is on screen.
+    #[cfg(feature = "gpui-host")]
+    pub(crate) fn native(
+        &mut self,
+        ctx: &egui::Context,
+        a: &AgentSummary,
+    ) -> (&str, bool, Option<usize>) {
+        self.sync(ctx, a);
+        if let Some(data) = &self.loaded {
+            return (&data.text, data.truncated, Some(self.generation));
+        }
+        (
+            self.error.as_deref().unwrap_or(if self.loading.is_some() {
+                "Loading output…"
+            } else {
+                "No output file"
+            }),
+            false,
+            None,
+        )
+    }
+
     fn sync(&mut self, ctx: &egui::Context, a: &AgentSummary) {
         if a.output_path != self.path {
             self.path = a.output_path.clone();

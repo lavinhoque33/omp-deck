@@ -151,7 +151,6 @@ impl App {
         if !self.usage_open {
             return;
         }
-        let now = Instant::now();
         let live = self.live_snapshot();
         let accounts = self.gw.accounts();
         let project = match self.tabs.get(self.active) {
@@ -178,67 +177,71 @@ impl App {
         // "Updated Xs ago" ticks while the view is open.
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         for a in actions {
-            match a {
-                UsageAction::Close => self.close_usage(),
-                UsageAction::Refresh => {
-                    if self.usage.can_refresh() {
-                        self.start_usage_fetch();
-                        if self.usage.activity_due(now) {
-                            self.start_activity_read();
-                        }
+            self.apply_usage_action(a);
+        }
+    }
+    pub(super) fn apply_usage_action(&mut self, a: UsageAction) {
+        let now = Instant::now();
+        match a {
+            UsageAction::Close => self.close_usage(),
+            UsageAction::Refresh => {
+                if self.usage.can_refresh() {
+                    self.start_usage_fetch();
+                    if self.usage.activity_due(now) {
+                        self.start_activity_read();
                     }
                 }
-                UsageAction::InstallOmp => {
-                    self.close_usage();
-                    self.open_install_tab();
-                }
-                UsageAction::SaveAccounts {
-                    provider,
-                    name,
-                    policies,
-                } => self.save_account_policies(provider, name, policies),
-                UsageAction::Prefer {
-                    provider,
-                    name,
-                    account,
-                    label,
-                    project,
-                } => self.prefer_account(provider, name, account, label, project),
-                UsageAction::Pin {
-                    provider,
-                    credential,
-                    label,
-                } => self.pin_account(provider, credential, label),
-                UsageAction::LoadResets => self.load_resets(),
-                UsageAction::SpendReset {
-                    provider,
-                    credential,
-                    question,
-                } => {
-                    self.confirm = Some((
-                        Confirm {
-                            title: "Spend a saved reset?".to_owned(),
-                            body: format!(
-                                "{question} The limit it covers clears right away; this cannot \
-                                 be undone."
-                            ),
-                            confirm_label: "Spend reset".to_owned(),
-                            danger: false,
-                        },
-                        PendingConfirm::SpendReset {
-                            provider,
-                            credential,
-                        },
-                    ));
-                }
-                UsageAction::Login(preselect) => self.open_login(preselect),
-                UsageAction::Logout {
-                    provider,
-                    credential_id,
-                    label,
-                    name,
-                } => self.ask_logout(provider, credential_id, label, name),
             }
+            UsageAction::InstallOmp => {
+                self.close_usage();
+                self.open_install_tab();
+            }
+            UsageAction::SaveAccounts {
+                provider,
+                name,
+                policies,
+            } => self.save_account_policies(provider, name, policies),
+            UsageAction::Prefer {
+                provider,
+                name,
+                account,
+                label,
+                project,
+            } => self.prefer_account(provider, name, account, label, project),
+            UsageAction::Pin {
+                provider,
+                credential,
+                label,
+            } => self.pin_account(provider, credential, label),
+            UsageAction::LoadResets => self.load_resets(),
+            UsageAction::SpendReset {
+                provider,
+                credential,
+                question,
+            } => {
+                self.confirm = Some((
+                    Confirm {
+                        title: "Spend a saved reset?".to_owned(),
+                        body: format!(
+                            "{question} The limit it covers clears right away; this cannot \
+                                 be undone."
+                        ),
+                        confirm_label: "Spend reset".to_owned(),
+                        danger: false,
+                    },
+                    PendingConfirm::SpendReset {
+                        provider,
+                        credential,
+                    },
+                ));
+            }
+            UsageAction::Login(preselect) => self.open_login(preselect),
+            UsageAction::Logout {
+                provider,
+                credential_id,
+                label,
+                name,
+            } => self.ask_logout(provider, credential_id, label, name),
         }
     }
 

@@ -1,0 +1,217 @@
+use super::Desktop;
+pub use crate::{
+    agent_ctl::{Link, Restart, chat_disabled_reason},
+    agent_manage::{Gate, Scope, selected},
+    agent_model::{status_label, visible as roster},
+    dashboard::{
+        DashAction, DashState, DashTab,
+        activity::{Kind, Scope as Range, anchor_of},
+        orchestration::{
+            Edge, Node, NodeRef, OrchAction, PlanView, RootCard, Row, TaskRow, WatchEnd, WatchRow,
+            task_finished,
+        },
+    },
+    dashboard_model::{CardKey, FILTERS, Query, visible},
+};
+pub use crate::{agent_popup::PopupTab, sidebar::format_age, transcript_view::Anchor};
+use crate::{
+    app::chat_focus,
+    chat_view::{FocusOutcome, events},
+    dashboard::activity,
+};
+use deck_core::agents::{AgentSummary, TranscriptItem};
+use std::sync::Arc;
+use std::{collections::HashMap, path::PathBuf};
+pub struct AgentDetail<'a> {
+    pub agent: &'a AgentSummary,
+    pub active: bool,
+    pub items: &'a Arc<Vec<TranscriptItem>>,
+    pub anchor: Option<Anchor>,
+    pub tab: PopupTab,
+    pub output: Option<(&'a str, bool, Option<usize>)>,
+}
+
+impl Desktop {
+    pub fn detail_open(&self) -> bool {
+        self.app.popup.is_some()
+    }
+    pub fn close_detail(&mut self) {
+        self.app.close_agent_popup();
+    }
+    pub fn detail_tab(&mut self, tab: PopupTab) {
+        if let Some(s) = &mut self.app.popup {
+            s.tab = tab;
+        }
+    }
+    pub fn copy_agent_output(&mut self) {
+        let a = &mut self.app;
+        if let Some(st) = &mut a.popup
+            && st.tab == PopupTab::Output
+        {
+            match st.output.copy_clicked(&a.ctx) {
+                Ok(Some(text)) => a.ctx.copy_text(text),
+                Ok(None) => {}
+                Err(e) => a.toasts.error(&a.ctx, e),
+            }
+        }
+    }
+    pub fn detail_chat(&mut self) {
+        if let Some(s) = &self.app.popup {
+            let (session, id) = (s.session.clone(), s.agent_id.clone());
+            self.app.open_in_chat_view(&session, &id);
+        }
+    }
+    pub fn detail_session(&mut self) {
+        self.app.open_popup_session();
+    }
+    pub fn detail(&mut self) -> Option<AgentDetail<'_>> {
+        let a = &mut self.app;
+        a.feed_popup();
+        let st = a.popup.as_mut()?;
+        let (view, active) = super::super::agents::popup_source(
+            a.agents_target.as_ref(),
+            &a.agents_view,
+            &a.dash,
+            &st.session,
+            &st.agent_id,
+        )?;
+        let agent = view.agents().iter().find(|x| x.id == st.agent_id)?;
+        if let Some(result) = st.output.poll() {
+            match result {
+                Ok(text) => a.ctx.copy_text(text),
+                Err(e) => a.toasts.error(&a.ctx, e),
+            }
+        }
+        let output = (st.tab == PopupTab::Output).then(|| st.output.native(&a.ctx, agent));
+        Some(AgentDetail {
+            agent,
+            active,
+            items: &st.items,
+            anchor: if st.fed != 0 {
+                st.native_anchor.take()
+            } else {
+                None
+            },
+            tab: st.tab,
+            output,
+        })
+    }
+    pub fn dashboard(&self) -> Option<&DashState> {
+        self.app.dash.open.then_some(&self.app.dash)
+    }
+    pub fn dashboard_mut(&mut self) -> &mut DashState {
+        &mut self.app.dash
+    }
+    pub fn dashboard_action(&mut self, action: DashAction) {
+        if self.app.dash.open {
+            self.app.dashboard_action(action);
+        }
+    }
+    pub fn agent_controls(&self) -> crate::agent_ctl::CtlView<'_> {
+        crate::agent_ctl::CtlView {
+            link: self.app.ctl_link(),
+            restart: self.app.restart_offer(),
+            reqs: &self.app.ctl_reqs,
+            errors: &self.app.ctl_errors,
+        }
+    }
+    pub fn dashboard_gates(&self) -> HashMap<CardKey, Gate> {
+        self.app.delete_gates()
+    }
+    pub fn expanded(&self, key: &CardKey) -> bool {
+        self.app.dash.expanded.contains(key)
+    }
+    pub fn expand(&mut self, key: CardKey) {
+        let d = &mut self.app.dash;
+        if !d.expanded.remove(&key) {
+            d.expanded.insert(key);
+        }
+        d.expanded_ver += 1;
+    }
+    pub fn activity_sessions(&mut self) -> Vec<(PathBuf, String)> {
+        let d = &mut self.app.dash;
+        let sessions = activity::sessions_with_agents(d);
+        activity::prepare(&self.app.ctx, d, &sessions);
+        sessions
+    }
+    pub fn activity_offset(&mut self, current: f32, stride: f32) -> f32 {
+        self.app.dash.activity.reader_offset(current, stride)
+    }
+    pub fn activity_listing(&self) -> (&[deck_core::agents::ActivityRow], &activity::Listing) {
+        let a = &self.app.dash.activity;
+        (&a.rows, &a.listing)
+    }
+
+    pub fn agent_chat_blocked(&self, key: &CardKey, advisor: bool) -> Option<&'static str> {
+        let view = match key {
+            CardKey::Tab(uid) => self
+                .app
+                .tabs
+                .iter()
+                .find(|t| t.uid == *uid)
+                .map(|t| t.view()),
+            CardKey::Backend(_) => None,
+        };
+        crate::agent_ctl::chat_blocked(advisor, view.unwrap_or(self.app.cfg.session_view))
+    }
+    pub fn can_message_agent(&self, key: &CardKey, agent: &str) -> bool {
+        let Some(dash) = self.dashboard() else {
+            return false;
+        };
+        let Some(s) = dash
+            .cards
+            .iter()
+            .find(|c| c.active && &c.key == key)
+            .and_then(|c| c.session.as_ref())
+            .and_then(|p| dash.sessions.get(p))
+        else {
+            return false;
+        };
+        let ctl = self.agent_controls();
+        ctl.pending(agent).is_none()
+            && s.view.agents().iter().enumerate().any(|(i, a)| {
+                a.id == agent
+                    && !a.advisor
+                    && crate::agent_ctl::can_chat(ctl.link, s.view.cards[i].live)
+            })
+    }
+
+    pub fn agent_chat(&mut self, key: &CardKey, agent: &str, text: String) {
+        if self.app.dash.open
+            && self
+                .app
+                .dash
+                .cards
+                .iter()
+                .any(|c| c.active && c.key == *key)
+            && !text.trim().is_empty()
+        {
+            self.app.send_ctl_chat(agent.to_owned(), text);
+        }
+    }
+    pub fn focus_agent(&mut self, snap: &crate::snap::Snap) {
+        let app = &mut self.app;
+        if app.pending_focus.is_none() {
+            return;
+        }
+        let Some(tab) = app.tabs.get(app.active) else {
+            return;
+        };
+        let Some(id) =
+            chat_focus::request(app.pending_focus.as_ref(), tab, true, app.focus_ready())
+        else {
+            return;
+        };
+        let outcome = match events::focus(snap, id) {
+            None => return,
+            Some(events::FocusStep::Viewing) => FocusOutcome::Done,
+            Some(events::FocusStep::Send(ev)) => {
+                match app.tabs[app.active].terminal_mut().send_tsp(&ev) {
+                    Ok(_) => FocusOutcome::Done,
+                    Err(err) => FocusOutcome::Refused(err),
+                }
+            }
+        };
+        app.finish_focus(outcome);
+    }
+}

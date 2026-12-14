@@ -1,4 +1,5 @@
 /target
+/crates/omp-deck-gpui/target
 /dist
 .omp/
 *.png

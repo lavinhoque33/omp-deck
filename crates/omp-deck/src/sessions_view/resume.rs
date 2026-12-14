@@ -43,7 +43,7 @@ const GUTTER: f32 = 34.0;
 
 /// The picked list entry, resolved.
 #[derive(Clone, Copy)]
-enum Cur<'a> {
+pub(crate) enum Cur<'a> {
     Omp(&'a Row),
     Foreign(&'a ForeignSession),
 }
@@ -69,7 +69,7 @@ impl Env<'_> {
 // ------------------------------------------------------------------ picking
 
 /// The entry the pick names, if the list still holds it.
-fn current<'a>(model: &'a Model, r: &'a ResumeState) -> Option<Cur<'a>> {
+pub(crate) fn current<'a>(model: &'a Model, r: &'a ResumeState) -> Option<Cur<'a>> {
     match (&r.pick, r.source) {
         (Some(Pick::Session(p)), Source::Omp) => model.row_by_path(p).map(Cur::Omp),
         (Some(Pick::Foreign(id)), Source::Foreign(f)) => match r.foreign(f) {
@@ -81,7 +81,7 @@ fn current<'a>(model: &'a Model, r: &'a ResumeState) -> Option<Cur<'a>> {
 }
 
 /// Position of the pick in the list.
-fn pick_pos(model: &Model, r: &ResumeState) -> Option<usize> {
+pub(crate) fn pick_pos(model: &Model, r: &ResumeState) -> Option<usize> {
     let order = r.order();
     match (&r.pick, r.source) {
         (Some(Pick::Session(p)), Source::Omp) => order
@@ -98,7 +98,7 @@ fn pick_pos(model: &Model, r: &ResumeState) -> Option<usize> {
 }
 
 /// The entry at list position `pos`, as a pick.
-fn pick_at(model: &Model, r: &ResumeState, pos: usize) -> Option<Pick> {
+pub(crate) fn pick_at(model: &Model, r: &ResumeState, pos: usize) -> Option<Pick> {
     let i = *r.order().get(pos)?;
     match r.source {
         Source::Omp => model
@@ -121,7 +121,7 @@ fn row_h(source: Source) -> f32 {
 
 /// Brings the list up to date and makes sure the pick names an entry of it (the first one when
 /// it names none: omp's picker always has a highlighted row).
-fn sync(model: &Model, st: &mut ViewState) {
+pub(crate) fn sync(model: &Model, st: &mut ViewState) {
     let r = &mut st.resume;
     match r.source {
         Source::Omp => r.ensure_order(model.cells_rev(), |scope, text| {
@@ -135,7 +135,7 @@ fn sync(model: &Model, st: &mut ViewState) {
 }
 
 /// Moves the pick by `step` entries (clamped) and scrolls it into view.
-fn move_pick(model: &Model, r: &mut ResumeState, step: isize) {
+pub(crate) fn move_pick(model: &Model, r: &mut ResumeState, step: isize) {
     let n = r.order().len();
     if n == 0 {
         return;
@@ -158,7 +158,7 @@ fn move_pick(model: &Model, r: &mut ResumeState, step: isize) {
 // ------------------------------------------------------------------ actions
 
 /// Resume `cur` into the origin tab (an imported session first).
-fn resume_action(cur: Cur<'_>, input: &ViewInput<'_>) -> Option<SessionsAction> {
+pub(crate) fn resume_action(cur: Cur<'_>, input: &ViewInput<'_>) -> Option<SessionsAction> {
     if !input.omp || input.here.is_err() {
         return None;
     }
@@ -174,7 +174,7 @@ fn resume_action(cur: Cur<'_>, input: &ViewInput<'_>) -> Option<SessionsAction> 
 }
 
 /// Open `cur` in a tab of its own (an imported session first).
-fn open_action(cur: Cur<'_>, input: &ViewInput<'_>) -> Option<SessionsAction> {
+pub(crate) fn open_action(cur: Cur<'_>, input: &ViewInput<'_>) -> Option<SessionsAction> {
     if !input.omp {
         return None;
     }
@@ -190,12 +190,12 @@ fn open_action(cur: Cur<'_>, input: &ViewInput<'_>) -> Option<SessionsAction> {
 }
 
 /// Enter / double-click: resume here; with nowhere to resume into, open in a new tab.
-fn primary_action(cur: Cur<'_>, input: &ViewInput<'_>) -> Option<SessionsAction> {
+pub(crate) fn primary_action(cur: Cur<'_>, input: &ViewInput<'_>) -> Option<SessionsAction> {
     resume_action(cur, input).or_else(|| open_action(cur, input))
 }
 
 /// The tooltip of the Resume here button: what it does, or why it cannot.
-fn resume_tip(input: &ViewInput<'_>) -> String {
+pub(crate) fn resume_tip(input: &ViewInput<'_>) -> String {
     match input.here {
         Ok(title) => format!("Resume here — switch the tab “{title}” to this session (Enter)"),
         Err(why) => why.to_owned(),
@@ -218,13 +218,7 @@ pub(super) fn keys(
     if input.blocked || egui::Popup::is_any_open(ctx) {
         return;
     }
-    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        if st.resume.filter.is_empty() {
-            out.push(SessionsAction::Close);
-            return;
-        }
-        st.resume.filter.clear();
-    }
+    let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     let step: isize = ctx.input_mut(|i| {
         [
             (Key::ArrowDown, 1),
@@ -236,21 +230,61 @@ pub(super) fn keys(
         .find_map(|(k, s)| i.consume_key(Modifiers::NONE, k).then_some(s))
         .unwrap_or(0)
     });
-    if step != 0 {
-        move_pick(model, &mut st.resume, step);
-    }
     let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-    let key = row_key(ctx);
+    let row = row_key(ctx);
+    let keys = ResumeKeys {
+        escape,
+        step,
+        enter,
+        row,
+    };
+    apply_keys(model, st, input, keys, out);
+}
+
+/// The keys resume mode reacts to, as one frame's worth (the toolkit reads them, the rules are
+/// [`apply_keys`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResumeKeys {
+    /// Esc: clears the filter, then closes the manager.
+    pub escape: bool,
+    /// Arrows and Page keys: how far the pick moves.
+    pub step: isize,
+    /// Enter: the primary action.
+    pub enter: bool,
+    /// Ctrl+R, Alt+K, Alt+Shift+K, Ctrl+D on the pick.
+    pub row: Option<super::RowKey>,
+}
+
+/// What the keys do to the resume list and the pick.
+pub(crate) fn apply_keys(
+    model: &Model,
+    st: &mut ViewState,
+    input: &ViewInput<'_>,
+    keys: ResumeKeys,
+    out: &mut Vec<SessionsAction>,
+) {
+    if keys.escape {
+        if st.resume.filter.is_empty() {
+            out.push(SessionsAction::Close);
+            return;
+        }
+        st.resume.filter.clear();
+    }
+    if keys.step != 0 {
+        move_pick(model, &mut st.resume, keys.step);
+    }
     if !st.resume.flow.is_idle() {
         return;
     }
     let Some(cur) = current(model, &st.resume) else {
         return;
     };
-    if enter && let Some(a) = primary_action(cur, input) {
+    if keys.enter
+        && let Some(a) = primary_action(cur, input)
+    {
         out.push(a);
     }
-    if let (Some(key), Cur::Omp(row)) = (key, cur)
+    if let (Some(key), Cur::Omp(row)) = (keys.row, cur)
         && let Some(a) = row_key_action(key, row, input)
     {
         out.push(a);
@@ -1163,7 +1197,8 @@ fn footer(
     );
 }
 
-fn flow_text(r: &ResumeState) -> String {
+/// What the primary action is doing, for the footer.
+pub fn flow_text(r: &ResumeState) -> String {
     match &r.flow {
         Flow::Idle => String::new(),
         Flow::Resuming { force: false, .. } => "Resuming the session in the tab…".to_owned(),

@@ -1,0 +1,1987 @@
+use super::{
+    Deck, NativeAction,
+    chrome::*,
+    search::{Changed, Search},
+};
+use crate::chrome::ink as rgb;
+use deck_service::session_actions::{self, ActionCtx, Availability, Kind};
+use desktop::{LoadState, ModelRow, PickerAction};
+use gpui::{prelude::*, *};
+use std::{cell::Cell, rc::Rc, time::Duration};
+
+mod tips;
+use tips::{StatusTip, dock_tip};
+
+fn dock_glyph(glyph: &'static str, color: u32) -> Div {
+    icon(glyph)
+        .flex_shrink_0()
+        .text_size(px(14.))
+        .text_color(rgb(color))
+}
+
+fn dock_chip(id: impl Into<ElementId>, glyph: &'static str, color: u32) -> Stateful<Div> {
+    button(id)
+        .h(px(26.))
+        .min_w_0()
+        .max_w_full()
+        .px(px(6.))
+        .py_0()
+        .gap(px(4.))
+        .bg(rgb(0x192a3f))
+        .border_color(rgb(0x527fab))
+        .text_color(rgb(INK))
+        .shadow_sm()
+        .active(|s| s.bg(rgb(0x0b1523)))
+        .child(dock_glyph(glyph, color))
+}
+
+fn readout(id: &'static str) -> Stateful<Div> {
+    row()
+        .id(id)
+        .h(px(26.))
+        .min_w_0()
+        .max_w_full()
+        .px(px(6.))
+        .gap(px(4.))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0x405f80))
+        .bg(rgb(0x0b1523))
+        .hover(|s| lift(s).bg(rgb(SELECT)))
+}
+
+fn dock_text(text: impl Into<SharedString>) -> Div {
+    div().min_w_0().truncate().child(text.into())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DockMenu {
+    Compact,
+    Shake,
+    More,
+}
+
+#[derive(Clone, Copy)]
+enum DockPick {
+    Command(&'static str),
+    Menu(DockMenu),
+    Palette,
+}
+
+struct DockAction {
+    title: &'static str,
+    glyph: &'static str,
+    kind: Option<Kind>,
+    pick: DockPick,
+    hint: &'static str,
+}
+
+impl DockAction {
+    const fn command(
+        title: &'static str,
+        glyph: &'static str,
+        kind: Kind,
+        id: &'static str,
+        hint: &'static str,
+    ) -> Self {
+        Self {
+            title,
+            glyph,
+            kind: Some(kind),
+            pick: DockPick::Command(id),
+            hint,
+        }
+    }
+
+    fn disabled(&self, ctx: &ActionCtx) -> Option<&'static str> {
+        match self
+            .kind
+            .map(|kind| session_actions::availability(kind, ctx))
+        {
+            Some(Availability::Disabled(why)) => Some(why),
+            _ => None,
+        }
+    }
+}
+
+const TREE: DockAction = DockAction::command(
+    "Tree",
+    "\u{e408}",
+    Kind::Tree,
+    "session.tree",
+    "Browse the session's branches (Ctrl+Shift+B).",
+);
+const COMPACT: &str = "\u{e43c}";
+const SHAKE: &str = "\u{e223}";
+const PALETTE: DockAction = DockAction {
+    title: "Command palette",
+    glyph: "\u{e0b6}",
+    kind: None,
+    pick: DockPick::Palette,
+    hint: "Find any action (Ctrl+Shift+K).",
+};
+const DOCK_ACTIONS: &[DockAction] = &[
+    DockAction::command(
+        "Stop",
+        "\u{e167}",
+        Kind::Stop,
+        "session.stop_turn",
+        "Stop the current turn (Esc). Before the first output, omp may return the prompt to the composer.",
+    ),
+    DockAction::command(
+        "Retry",
+        "\u{e148}",
+        Kind::Retry,
+        "session.retry",
+        "Retry the failed turn.",
+    ),
+    DockAction::command(
+        "Plan mode",
+        "\u{e110}",
+        Kind::PlanMode,
+        "session.plan",
+        "Toggle plan mode.",
+    ),
+    DockAction::command(
+        "Handoff",
+        "\u{e5c0}",
+        Kind::Handoff,
+        "session.handoff_focus",
+        "Hand off to a fresh context, with an optional focus.",
+    ),
+    DockAction {
+        title: "Compact",
+        glyph: COMPACT,
+        kind: Some(Kind::Compact),
+        pick: DockPick::Menu(DockMenu::Compact),
+        hint: "Choose how to compact the context.",
+    },
+    DockAction {
+        title: "Shake",
+        glyph: SHAKE,
+        kind: Some(Kind::Shake),
+        pick: DockPick::Menu(DockMenu::Shake),
+        hint: "Choose what heavy content to remove from the context.",
+    },
+    DockAction::command(
+        "Fork",
+        "\u{e28d}",
+        Kind::Fork,
+        "session.fork",
+        "Fork into a new tab.",
+    ),
+    TREE,
+    DockAction {
+        title: "Changes",
+        glyph: "\u{e317}",
+        kind: None,
+        pick: DockPick::Command("view.changes"),
+        hint: "Review changes in this project (Ctrl+Shift+G).",
+    },
+    DockAction {
+        title: "More",
+        glyph: "\u{e0b6}",
+        kind: None,
+        pick: DockPick::Menu(DockMenu::More),
+        hint: "Rename, copy, export, or open the command palette.",
+    },
+];
+
+impl DockMenu {
+    fn actions(self) -> &'static [DockAction] {
+        const COMPACTION: &[DockAction] = &[
+            DockAction::command(
+                "Compact",
+                COMPACT,
+                Kind::Compact,
+                "session.compact",
+                "Summarize the context.",
+            ),
+            DockAction::command(
+                "Compact (soft)",
+                COMPACT,
+                Kind::Compact,
+                "session.compact_soft",
+                "Compact with omp's soft mode.",
+            ),
+            DockAction::command(
+                "Snapcompact",
+                COMPACT,
+                Kind::Compact,
+                "session.compact_snap",
+                "Compact using a snapshot.",
+            ),
+            DockAction::command(
+                "Compact with focus…",
+                "\u{e1f9}",
+                Kind::Compact,
+                "session.compact_focus",
+                "Specify what the compaction should preserve.",
+            ),
+        ];
+        const SHAKING: &[DockAction] = &[
+            DockAction::command(
+                "Shake tool results + large blocks",
+                SHAKE,
+                Kind::Shake,
+                "session.shake",
+                "Elide tool results and other large blocks.",
+            ),
+            DockAction::command(
+                "Shake images",
+                SHAKE,
+                Kind::Shake,
+                "session.shake_images",
+                "Remove images from the context.",
+            ),
+            DockAction::command(
+                "Shake thinking",
+                SHAKE,
+                Kind::Shake,
+                "session.shake_thinking",
+                "Remove thinking blocks from the context.",
+            ),
+        ];
+        const MORE: &[DockAction] = &[
+            TREE,
+            DockAction::command(
+                "Rename…",
+                "\u{e1f9}",
+                Kind::Rename,
+                "session.rename",
+                "Choose a new session title.",
+            ),
+            DockAction::command(
+                "Auto-name",
+                "\u{e412}",
+                Kind::AutoName,
+                "session.autoname",
+                "Generate a session title.",
+            ),
+            DockAction::command(
+                "Copy last response",
+                "\u{e09e}",
+                Kind::CopyLast,
+                "session.copy_last",
+                "Copy the latest assistant reply.",
+            ),
+            DockAction::command(
+                "Export as HTML",
+                "\u{e0b2}",
+                Kind::Export,
+                "session.export",
+                "Export this session to HTML.",
+            ),
+            DockAction {
+                title: "Usage…",
+                glyph: "\u{e1bf}",
+                kind: None,
+                pick: DockPick::Command("view.usage"),
+                hint: "Open provider usage and accounts (Ctrl+Shift+U).",
+            },
+            PALETTE,
+        ];
+        match self {
+            Self::Compact => COMPACTION,
+            Self::Shake => SHAKING,
+            Self::More => MORE,
+        }
+    }
+}
+
+struct DockPopup {
+    menu: Option<(DockMenu, Point<Pixels>)>,
+    focus: FocusHandle,
+    previous: Option<FocusHandle>,
+}
+
+impl DockPopup {
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if let Some(previous) = self.previous.take()
+            && self.focus.is_focused(window)
+        {
+            window.focus(&previous, cx);
+        }
+        cx.notify();
+    }
+}
+
+fn dock_action_tip(
+    chip: Stateful<Div>,
+    action: &DockAction,
+    disabled: Option<&'static str>,
+) -> Stateful<Div> {
+    let DockAction { title, hint, .. } = *action;
+    chip.hoverable_tooltip(move |_, cx| {
+        let body = disabled.map_or_else(|| hint.into(), |why| format!("{hint}\n{why}"));
+        cx.new(|_| StatusTip(title, body)).into()
+    })
+}
+
+fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Stateful<Div> {
+    let tone = if matches!(action.kind, Some(Kind::Stop | Kind::Retry)) {
+        GOLD
+    } else {
+        BLUE
+    };
+    row()
+        .id(action.title)
+        .gap_1()
+        .h(px(29.))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0x405f80))
+        .bg(rgb(0x192a3f))
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(1.), rgb(INK).alpha(0.09).into()).inset(),
+            BoxShadow::new(px(0.), px(2.), gpui::black().alpha(0.22)).blur_radius(px(3.)),
+        ])
+        .text_size(px(12.))
+        .text_color(rgb(INK))
+        .child(dock_glyph(action.glyph, tone))
+        .w(px(105.))
+        .flex_grow(1.)
+        .px_2()
+        .child(div().min_w_0().flex_1().truncate().child(action.title))
+        .when(matches!(action.pick, DockPick::Menu(_)), |b| {
+            b.child(icon("\u{e06d}").text_size(px(11.)).text_color(rgb(MUTED)))
+        })
+        .when(disabled.is_some(), |b| b.cursor_not_allowed().opacity(0.48))
+        .when(disabled.is_none(), |b| {
+            b.cursor_pointer()
+                .hover(|s| lift(s).bg(rgb(SELECT)))
+                .active(|s| s.bg(rgb(0x0b1523)).border_color(rgb(BLUE)))
+        })
+}
+
+/// Hover waits briefly before opening and lingers before closing, so a pointer crossing the
+/// composer toolbar or the gap to the menu never flickers it.
+const HOVER_OPEN: Duration = Duration::from_millis(90);
+const HOVER_CLOSE: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy)]
+enum Over {
+    Button,
+    Panel,
+}
+
+/// The composer's upward Actions menu: opened by hover, pinned by click or keyboard.
+struct ActionsMenu {
+    open: bool,
+    /// Click or keyboard opened: stays until Escape, an outside click or a pick.
+    pinned: bool,
+    over_button: bool,
+    over_panel: bool,
+    selected: usize,
+    expanded: Option<DockMenu>,
+    focus: FocusHandle,
+    previous: Option<FocusHandle>,
+    scroll: ScrollHandle,
+    /// The trigger's bounds, recorded each paint, so the menu sits on its top edge.
+    anchor: Rc<Cell<Bounds<Pixels>>>,
+    timer: Option<Task<()>>,
+}
+
+impl ActionsMenu {
+    fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            open: false,
+            pinned: false,
+            over_button: false,
+            over_panel: false,
+            selected: 0,
+            expanded: None,
+            focus: cx.focus_handle(),
+            previous: None,
+            scroll: ScrollHandle::new(),
+            anchor: Rc::default(),
+            timer: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.open = false;
+        self.pinned = false;
+        self.over_button = false;
+        self.over_panel = false;
+        self.selected = 0;
+        self.expanded = None;
+        self.timer = None;
+    }
+
+    fn hover(&mut self, over: Over, inside: bool, cx: &mut Context<Self>) {
+        match over {
+            Over::Button => self.over_button = inside,
+            Over::Panel => self.over_panel = inside,
+        }
+        let want = self.pinned || self.over_button || self.over_panel;
+        if want == self.open {
+            self.timer = None;
+            return;
+        }
+        let delay = if want { HOVER_OPEN } else { HOVER_CLOSE };
+        self.timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |menu, cx| {
+                if let Some(task) = menu.timer.take() {
+                    task.detach();
+                }
+                let want = menu.pinned || menu.over_button || menu.over_panel;
+                if want != menu.open {
+                    if want {
+                        menu.open = true;
+                    } else {
+                        menu.reset();
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn pin(&mut self, previous: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open = true;
+        self.pinned = true;
+        self.timer = None;
+        self.previous = previous;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn toggle(
+        &mut self,
+        previous: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pinned {
+            self.close(window, cx);
+        } else {
+            self.pin(previous, window, cx);
+        }
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.previous.take();
+        let focused = self.focus.is_focused(window);
+        self.reset();
+        if focused && let Some(previous) = previous {
+            window.focus(&previous, cx);
+        }
+        cx.notify();
+    }
+
+    fn step(&mut self, key: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let at = self.selected.min(count - 1);
+        self.selected = match key {
+            "up" => (at + count - 1) % count,
+            "down" => (at + 1) % count,
+            "home" => 0,
+            _ => count - 1,
+        };
+        self.scroll.scroll_to_item(self.selected);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Item {
+    action: &'static DockAction,
+    nested: bool,
+    disabled: Option<&'static str>,
+}
+
+fn items(context: &ActionCtx, expanded: Option<DockMenu>) -> Vec<Item> {
+    let mut items = Vec::with_capacity(DOCK_ACTIONS.len() + 4);
+    for action in DOCK_ACTIONS {
+        if action
+            .kind
+            .is_some_and(|kind| !session_actions::visible(kind, context))
+        {
+            continue;
+        }
+        items.push(Item {
+            action,
+            nested: false,
+            disabled: action.disabled(context),
+        });
+        if let DockPick::Menu(menu) = action.pick
+            && expanded == Some(menu)
+        {
+            for nested in menu.actions() {
+                // Skip duplicate commands, not the default Compact command
+                // whose title is also the name of its parent group.
+                if matches!(nested.kind, Some(Kind::Tree)) {
+                    continue;
+                }
+                items.push(Item {
+                    action: nested,
+                    nested: true,
+                    disabled: nested.disabled(context),
+                });
+            }
+        }
+    }
+    items
+}
+
+fn run(deck: &mut Deck, pick: DockPick, cx: &mut Context<Deck>) {
+    match pick {
+        DockPick::Command(id) => {
+            deck.desktop.run_command_id(id);
+            deck.request_focus = true;
+            cx.notify();
+        }
+        DockPick::Palette => deck.command(NativeAction::Palette, cx),
+        DockPick::Menu(_) => {}
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct DockActions {
+    deck: WeakEntity<Deck>,
+    uid: Option<u64>,
+    context: Option<ActionCtx>,
+    named: bool,
+    modal: bool,
+    /// The quick menu's trigger focus handle and the composer's, for keyboard access.
+    keys: Option<(FocusHandle, FocusHandle)>,
+}
+
+impl DockActions {
+    /// Makes the quick menu's trigger reachable and operable from the keyboard:
+    /// `trigger` receives focus from the composer, `back` is what Escape returns to.
+    pub(super) fn keyboard(mut self, trigger: FocusHandle, back: FocusHandle) -> Self {
+        self.keys = Some((trigger, back));
+        self
+    }
+
+    /// Whether the quick menu has anything to show for the active tab.
+    pub(super) fn available(&self) -> bool {
+        !self.named && self.uid.is_some() && self.context.is_some()
+    }
+
+    fn pick(
+        &self,
+        state: &Entity<DockPopup>,
+        pick: DockPick,
+    ) -> impl Fn(&Point<Pixels>, &mut Window, &mut App) + 'static + use<> {
+        let deck = self.deck.clone();
+        let uid = self.uid;
+        let state = state.clone();
+        move |event, window, cx| {
+            let _ = deck.update(cx, |d, cx| {
+                if d.desktop.active() != uid {
+                    return;
+                }
+                if let DockPick::Menu(menu) = pick {
+                    state.update(cx, |popup, cx| {
+                        popup.previous = window.focused(cx);
+                        popup.menu = Some((menu, *event + point(px(0.), px(16.))));
+                        window.focus(&popup.focus, cx);
+                        cx.notify();
+                    });
+                } else {
+                    if state.read(cx).menu.is_some() {
+                        state.update(cx, |popup, cx| popup.close(window, cx));
+                    }
+                    run(d, pick, cx);
+                }
+            });
+        }
+    }
+
+    /// The details panel's full strip of actions, each with its menu opening below it.
+    fn strip(self, window: &mut Window, cx: &mut App) -> AnyElement {
+        let mut strip = row().max_w_full().flex_wrap().gap(px(5.)).flex_shrink_0();
+        let Some((uid, context)) = self.uid.zip(self.context) else {
+            return strip.into_any_element();
+        };
+        let key = "details-actions";
+        // Separate the menu focus handle and discard an open menu beneath a modal.
+        let popup_key = if self.modal { "blocked-details" } else { key };
+        let state = window.use_keyed_state((popup_key, uid), cx, |_, cx| DockPopup {
+            menu: None,
+            focus: cx.focus_handle(),
+            previous: None,
+        });
+        let menu = state.read(cx).menu;
+        for action in DOCK_ACTIONS {
+            if action
+                .kind
+                .is_some_and(|kind| !session_actions::visible(kind, &context))
+            {
+                continue;
+            }
+            let disabled = action.disabled(&context);
+            let chip = action_button(action, disabled).when(menu.is_none() && !self.modal, |b| {
+                dock_action_tip(b, action, disabled)
+            });
+            strip = strip.child(chip.when(!self.modal && disabled.is_none(), |chip| {
+                let pick = self.pick(&state, action.pick);
+                if matches!(action.pick, DockPick::Menu(_)) {
+                    chip.on_navigate(pick)
+                } else {
+                    chip.on_click(move |e, w, cx| pick(&e.position(), w, cx))
+                }
+            }));
+        }
+        if !self.modal
+            && let Some((menu, position)) = menu
+        {
+            let focus = state.read(cx).focus.clone();
+            let outside = state.clone();
+            let viewport = window.viewport_size();
+            let backdrop = div()
+                .w(viewport.width)
+                .h(viewport.height)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    outside.update(cx, |popup, cx| popup.close(window, cx));
+                    cx.stop_propagation();
+                });
+            let escape = state.clone();
+            let mut list = panel()
+                .occlude()
+                .track_focus(&focus)
+                .p_1()
+                .gap(px(1.))
+                .shadow_lg()
+                .text_size(px(12.))
+                .on_key_down(move |event, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        escape.update(cx, |popup, cx| popup.close(window, cx));
+                    }
+                    cx.stop_propagation();
+                });
+            let title = match menu {
+                DockMenu::Compact => "Compact context",
+                DockMenu::Shake => "Shake context",
+                DockMenu::More => "Session actions",
+            };
+            list = list.child(
+                heading(title)
+                    .px_2()
+                    .py_1()
+                    .text_color(rgb(BLUE))
+                    .border_b_1()
+                    .border_color(rgb(LINE)),
+            );
+            for (i, action) in menu.actions().iter().enumerate() {
+                let disabled = action.disabled(&context);
+                let item = dock_action_tip(
+                    button(("dock-menu-action", i))
+                        .h(px(26.))
+                        .py_0()
+                        .gap_1()
+                        .child(dock_glyph(action.glyph, BLUE))
+                        .child(action.title),
+                    action,
+                    disabled,
+                );
+                list = list.child(if disabled.is_some() {
+                    item.cursor_not_allowed().opacity(0.48)
+                } else {
+                    let pick = self.pick(&state, action.pick);
+                    item.on_click(move |e, w, cx| pick(&e.position(), w, cx))
+                });
+            }
+            strip = strip
+                .child(
+                    deferred(anchored().position(point(px(0.), px(0.))).child(backdrop))
+                        .with_priority(1),
+                )
+                .child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopRight)
+                            .position(position)
+                            .snap_to_window_with_margin(px(6.))
+                            .child(list),
+                    )
+                    .with_priority(2),
+                );
+        }
+        strip.id(key).w_full().into_any_element()
+    }
+
+    /// The composer's Actions trigger and its upward menu. Every action stays reachable:
+    /// compound ones (Compact, Shake, More) unfold in place instead of opening a second menu.
+    fn quick(self, window: &mut Window, cx: &mut App) -> AnyElement {
+        let Some((uid, context)) = self.uid.zip(self.context) else {
+            return div().into_any_element();
+        };
+        let state =
+            window.use_keyed_state(("composer-actions", uid), cx, |_, cx| ActionsMenu::new(cx));
+        if self.modal && state.read(cx).open {
+            state.update(cx, |menu, _| menu.reset());
+        }
+        let (open, pinned, selected, expanded) = {
+            let menu = state.read(cx);
+            (menu.open, menu.pinned, menu.selected, menu.expanded)
+        };
+        let anchor = state.read(cx).anchor.clone();
+        let keys = self.keys.clone();
+
+        let mut trigger = button("composer-actions")
+            .size(px(36.))
+            .justify_center()
+            .p_0()
+            .flex_shrink_0()
+            .bg(rgb(PANEL))
+            .border_color(rgb(LINE))
+            .child(dock_glyph("\u{e1b4}", BLUE).text_size(px(18.)))
+            .when(!open, |b| {
+                b.tooltip(crate::inventory::tip("Session actions"))
+            });
+        if self.modal {
+            trigger = trigger.cursor_not_allowed().opacity(0.48);
+        } else {
+            trigger = trigger
+                .when(open, |b| {
+                    b.bg(rgb(SELECT))
+                        .border_color(rgb(BLUE))
+                        .text_color(rgb(INK))
+                })
+                .on_hover({
+                    let state = state.clone();
+                    move |inside, _, cx| {
+                        state.update(cx, |menu, cx| menu.hover(Over::Button, *inside, cx));
+                    }
+                })
+                .on_click({
+                    let state = state.clone();
+                    let keys = keys.clone();
+                    move |event, window, cx| {
+                        let previous = match (&keys, event) {
+                            (Some((trigger, _)), ClickEvent::Keyboard(_)) => Some(trigger.clone()),
+                            (Some((_, back)), _) => Some(back.clone()),
+                            (None, _) => window.focused(cx),
+                        };
+                        state.update(cx, |menu, cx| menu.toggle(previous, window, cx));
+                    }
+                });
+            if let Some((handle, back)) = keys {
+                let state = state.clone();
+                let from = handle.clone();
+                trigger = trigger
+                    .track_focus(&handle)
+                    .focus(|s| lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+                    .on_key_down(move |event, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "escape" | "tab" => back.focus(window, cx),
+                            "up" | "down" => {
+                                let from = from.clone();
+                                state.update(cx, |menu, cx| menu.pin(Some(from), window, cx));
+                            }
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    });
+            }
+        }
+        let mut host = div()
+            .relative()
+            .flex_shrink_0()
+            .child(
+                canvas(move |bounds, _, _| anchor.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .child(trigger);
+        if !open || self.modal {
+            return host.into_any_element();
+        }
+
+        let rows = items(&context, expanded);
+        let selected = selected.min(rows.len().saturating_sub(1));
+        let viewport = window.viewport_size();
+        let (focus, scroll, bounds) = {
+            let menu = state.read(cx);
+            (menu.focus.clone(), menu.scroll.clone(), menu.anchor.get())
+        };
+        let infos: Rc<[Item]> = rows.into();
+        let deck = self.deck.clone();
+
+        let activate = {
+            let state = state.clone();
+            move |item: Item, window: &mut Window, cx: &mut App| {
+                if item.disabled.is_some() {
+                    return;
+                }
+                if let DockPick::Menu(menu) = item.action.pick {
+                    state.update(cx, |popup, cx| {
+                        popup.expanded = (popup.expanded != Some(menu)).then_some(menu);
+                        cx.notify();
+                    });
+                    return;
+                }
+                state.update(cx, |popup, cx| popup.close(window, cx));
+                let pick = item.action.pick;
+                let _ = deck.update(cx, |d, cx| {
+                    if d.desktop.active() == Some(uid) {
+                        run(d, pick, cx);
+                    }
+                });
+            }
+        };
+
+        let mut list = div()
+            .id("composer-actions-list")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(3.))
+            .max_h((bounds.top() - px(16.)).max(px(64.)))
+            .overflow_y_scroll()
+            .track_scroll(&scroll);
+        for (i, item) in infos.iter().copied().enumerate() {
+            let Item {
+                action,
+                nested,
+                disabled,
+            } = item;
+            let tone = if matches!(action.kind, Some(Kind::Stop | Kind::Retry)) {
+                GOLD
+            } else {
+                BLUE
+            };
+            let menu = match action.pick {
+                DockPick::Menu(menu) => Some(menu),
+                _ => None,
+            };
+            let hover = state.clone();
+            let activate = activate.clone();
+            let glyph = match action.pick {
+                DockPick::Command("session.compact_soft") => "\u{e43e}",
+                DockPick::Command("session.compact_snap") => "\u{e1f5}",
+                DockPick::Command("session.shake_images") => "\u{e0f6}",
+                DockPick::Command("session.shake_thinking") => "\u{e3c6}",
+                DockPick::Palette => "\u{e284}",
+                _ => action.glyph,
+            };
+            let chip = row()
+                .id(("composer-action", i))
+                .relative()
+                .size(px(30.))
+                .flex_shrink_0()
+                .justify_center()
+                .rounded_md()
+                .border_1()
+                .border_color(transparent_black())
+                .when(nested, |r| r.bg(rgb(SELECT)))
+                .when(selected == i && pinned, |r| r.border_color(rgb(BLUE)))
+                .when(disabled.is_none(), |r| r.hover(|s| lift(s).bg(rgb(SELECT))))
+                .child(dock_glyph(glyph, if nested { INK } else { tone }).text_size(px(16.)))
+                .when_some(menu, |r, group| {
+                    r.child(
+                        div()
+                            .absolute()
+                            .bottom(px(2.))
+                            .right(px(2.))
+                            .size(px(4.))
+                            .rounded_full()
+                            .bg(rgb(if expanded == Some(group) { TEAL } else { MUTED })),
+                    )
+                });
+            list = list.child(
+                dock_action_tip(chip, action, disabled)
+                    .when(disabled.is_some(), |r| r.cursor_not_allowed().opacity(0.48))
+                    .when(disabled.is_none(), |r| r.cursor_pointer())
+                    .on_hover(move |inside, _, cx| {
+                        if *inside {
+                            hover.update(cx, |popup, cx| {
+                                if popup.selected != i {
+                                    popup.selected = i;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .on_click(move |_, window, cx| activate(item, window, cx)),
+            );
+        }
+
+        let keys_state = state.clone();
+        let keys_infos = infos.clone();
+        let keys_activate = activate.clone();
+        // Only the outer hover region occludes: blocking it from inside
+        // would dismiss a hover-opened menu as the pointer enters a row.
+        let menu = panel()
+            .track_focus(&focus)
+            .w(px(38.))
+            .border_color(rgb(0x527fab))
+            .shadow_lg()
+            .on_key_down(move |event, window, cx| {
+                let k = &event.keystroke;
+                if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+                    return;
+                }
+                match k.key.as_str() {
+                    "escape" | "tab" => {
+                        keys_state.update(cx, |popup, cx| popup.close(window, cx));
+                    }
+                    key @ ("up" | "down" | "home" | "end") => {
+                        keys_state.update(cx, |popup, cx| {
+                            popup.step(key, keys_infos.len());
+                            cx.notify();
+                        });
+                    }
+                    "enter" | "space" => {
+                        let at = keys_state.read(cx).selected;
+                        let last = keys_infos.len().saturating_sub(1);
+                        if let Some(item) = keys_infos.get(at.min(last)).copied() {
+                            keys_activate(item, window, cx);
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            })
+            .child(list);
+
+        // The bottom padding keeps the pointer inside the hover region between trigger and menu.
+        let hover = state.clone();
+        let menu = div()
+            .id("composer-actions-menu")
+            .occlude()
+            .pb(px(5.))
+            .on_hover(move |inside, _, cx| {
+                hover.update(cx, |popup, cx| popup.hover(Over::Panel, *inside, cx));
+            })
+            .child(menu);
+        if pinned {
+            let outside = state.clone();
+            let backdrop = div()
+                .w(viewport.width)
+                .h(viewport.height)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    outside.update(cx, |popup, cx| popup.close(window, cx));
+                    cx.stop_propagation();
+                });
+            host = host.child(
+                deferred(anchored().position(point(px(0.), px(0.))).child(backdrop))
+                    .with_priority(1),
+            );
+        }
+        host.child(
+            deferred(
+                anchored()
+                    .anchor(Anchor::BottomRight)
+                    .attach(bounds, Anchor::TopRight)
+                    .snap_to_window_with_margin(px(6.))
+                    .child(menu),
+            )
+            .with_priority(2),
+        )
+        .into_any_element()
+    }
+}
+
+impl RenderOnce for DockActions {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.named {
+            self.strip(window, cx)
+        } else {
+            self.quick(window, cx)
+        }
+    }
+}
+
+fn picker_option(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+    button(id)
+        .h(px(26.))
+        .gap(px(5.))
+        .flex_shrink_0()
+        .text_size(px(12.))
+        .border_color(rgb(LINE))
+        .bg(rgb(0x0b1523))
+        .when(selected, |b| {
+            b.border_color(rgb(0x5282b8))
+                .bg(rgb(SELECT))
+                .text_color(rgb(BLUE))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+}
+
+fn catalog_heading(
+    line: Div,
+    glyph: &'static str,
+    title: impl Into<SharedString>,
+    accent: u32,
+) -> Div {
+    line.px_2()
+        .child(dock_glyph(glyph, accent))
+        .child(
+            label(title)
+                .text_color(rgb(accent))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(div().flex_1().h(px(1.)).bg(rgb(LINE)))
+}
+
+pub(super) struct Picker {
+    pub search: Entity<Search>,
+    tasks: bool,
+    highlighted: Option<usize>,
+    scroll: UniformListScrollHandle,
+}
+impl Deck {
+    pub(super) fn shortcut(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::context_menu::popup_focused(window, cx) {
+            return;
+        }
+        let k = &ev.keystroke;
+        if self.desktop.confirmation().is_some() {
+            if k.key == "escape" {
+                self.desktop.confirm(false);
+                self.request_focus = true;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.questions.open {
+            if k.key == "escape" {
+                self.questions.open = false;
+                self.request_focus = true;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.phone.open || self.desktop.mobile_form().is_some() {
+            if k.key == "escape" {
+                self.phone_reply(None, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.desktop.action_prompt().is_some() {
+            if k.key == "escape" {
+                self.finish_action(false, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.updates.is_some() {
+            if k.key == "escape" {
+                self.updates = None;
+                self.request_focus = true;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.desktop.extensions_open() || self.desktop.backups_open() {
+            if k.modifiers.control && k.key == "s" && self.desktop.extensions_open() {
+                self.save_extension();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if k.key == "enter"
+                && let Some(path) = self.desktop.sync_path()
+                && !path.checking
+                && !path.text.trim().is_empty()
+            {
+                self.desktop
+                    .sync_path_answer(desktop::backups::PathAnswer::Confirm(path.text.clone()));
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if k.key == "escape" {
+                if self.desktop.extensions_open() {
+                    self.extensions_escape(cx);
+                } else {
+                    self.backups_escape(cx);
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.desktop.destination_open() {
+            self.destination_key(k, window, cx);
+            return;
+        }
+        if self.commands.is_some() {
+            self.command_key(ev, window, cx);
+            return;
+        }
+        if self.menu.is_some() {
+            if k.key == "escape" {
+                self.menu = None;
+                self.request_focus = true;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.preferences.is_some() {
+            self.preference_key(k, window, cx);
+            return;
+        }
+        // Non-modal workspace panels can open the palette or switcher without
+        // first discarding their state. The host rejects these during a wizard.
+        let m = k.modifiers;
+        if !ev.prefer_character_input
+            && m.control
+            && m.shift
+            && !m.alt
+            && !m.platform
+            && matches!(k.key.as_str(), "k" | "e")
+            && self.picker.is_none()
+            && self.live.zoom.is_none()
+        {
+            self.command(
+                if k.key == "k" {
+                    NativeAction::Palette
+                } else {
+                    NativeAction::Switcher
+                },
+                cx,
+            );
+            cx.stop_propagation();
+            return;
+        }
+        if self.desktop.usage_open() {
+            if k.key == "escape" || (k.modifiers.control && k.modifiers.shift && k.key == "u") {
+                self.close_usage(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.desktop.trails_open() {
+            self.trails_key(ev, window, cx);
+            return;
+        }
+        if self.desktop.inventory_open() {
+            self.inventory_key(ev, window, cx);
+            return;
+        }
+        if self.desktop.advanced_page().is_some() {
+            self.advanced_key(ev, window, cx);
+            return;
+        }
+        if self.desktop.changes().is_some() {
+            self.review_key(k, cx);
+            return;
+        }
+        if self.desktop.detail_open() {
+            if k.key == "escape" {
+                self.close_detail(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.live.zoom.is_some() {
+            if k.key == "escape" {
+                self.live.zoom = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.picker.is_some() {
+            self.model_key(k, cx);
+            return;
+        }
+        if self.desktop.dashboard().is_some() {
+            if k.key == "escape" || (k.modifiers.control && k.modifiers.shift && k.key == "a") {
+                if k.key != "escape" || !self.cancel_fleet_edit(cx) {
+                    self.close_fleet(cx);
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.transcript_menu_key(k, window, cx) {
+            return;
+        }
+        if k.modifiers.control
+            && k.key == "c"
+            && !self.live.interactive()
+            && self.active.is_some_and(|i| {
+                !self.tabs[i].terminal
+                    && self
+                        .drafts
+                        .get(&self.tabs[i].uid)
+                        .is_none_or(|e| !e.read(cx).focused(window))
+            })
+            && self.live.copy(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if ev.prefer_character_input || k.modifiers.platform {
+            return;
+        }
+        if k.modifiers.control && k.modifiers.alt && self.desktop.split().is_some() {
+            let dir = match k.key.as_str() {
+                "left" => desktop::Dir::Left,
+                "right" => desktop::Dir::Right,
+                "up" => desktop::Dir::Up,
+                "down" => desktop::Dir::Down,
+                _ => return,
+            };
+            self.desktop.move_focus(dir);
+            self.request_focus = true;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        use NativeAction::*;
+        match (
+            k.modifiers.control,
+            k.modifiers.shift,
+            k.modifiers.alt,
+            k.key.as_str(),
+        ) {
+            (true, false, false, "pageup" | "pagedown") if !self.tabs.is_empty() => {
+                let len = self.tabs.len();
+                let i = self.active.unwrap_or_default();
+                self.select(
+                    Some(if k.key == "pageup" {
+                        (i + len - 1) % len
+                    } else {
+                        (i + 1) % len
+                    }),
+                    cx,
+                );
+            }
+            // XKB folds Shift into printable symbols, unlike the Windows backend.
+            (true, _, false, "+") | (true, true, false, "=") => self.desktop.resize_font(1),
+            (true, _, false, "_") | (true, true, false, "-") => self.desktop.resize_font(-1),
+            (true, _, false, ")") | (true, true, false, "0") => self.desktop.resize_font(0),
+            (true, false, false, ",") => self.command(Settings, cx),
+            (true, true, false, "t") => self.desktop.reopen(),
+            (true, true, false, "u") => self.command(Usage, cx),
+            (true, true, false, "i") => self.command(NeedsYou, cx),
+            (true, true, false, "g") => self.command(Changes, cx),
+            (true, true, false, "b") => self.command(Tree, cx),
+            (true, true, false, "a") => self.command(Agents, cx),
+            (true, true, false, "s") => self.command(Sessions, cx),
+            (false, false, true, "p") => self.command(Models, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+    pub(super) fn session_actions(
+        &self,
+        named: bool,
+        blocked: bool,
+        cx: &Context<Self>,
+    ) -> DockActions {
+        DockActions {
+            deck: cx.weak_entity(),
+            uid: self.desktop.active(),
+            context: self.desktop.status_action_context(),
+            named,
+            modal: blocked || self.menu.is_some(),
+            keys: None,
+        }
+    }
+    pub(super) fn status_strip(&self, width: Pixels, cx: &Context<Self>) -> Div {
+        let b = self.desktop.bar();
+        let git = b.git.as_ref();
+        let quota = dock_tip(
+            dock_chip("quota", "\u{e1bf}", TEAL)
+                .h_auto()
+                .min_h(px(26.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(self.desktop.quota().unwrap_or_else(|| "Usage".into())),
+                )
+                .on_click(cx.listener(|d, _, _, cx| d.command(NativeAction::Usage, cx))),
+            "Usage",
+            cx,
+            |d| {
+                d.desktop
+                    .quota()
+                    .unwrap_or_else(|| "Open provider usage and accounts".into())
+            },
+        );
+        let agents = dock_tip(
+            dock_chip("agents", "\u{e1bb}", BLUE)
+                .when(width >= px(510.), |b| b.child("Agents"))
+                .when(width < px(510.), |b| b.w(px(26.)).px_0().justify_center())
+                .on_click(cx.listener(|d, _, _, cx| d.command(NativeAction::Agents, cx))),
+            "Agents",
+            cx,
+            |_| "Open the agents dashboard (Ctrl+Shift+A).".into(),
+        );
+        let mut details = row()
+            .min_w(px(112.))
+            .flex_1()
+            .flex_wrap()
+            .gap(px(5.))
+            .child(dock_tip(
+                dock_chip(
+                    "git",
+                    if git.is_some() {
+                        "\u{e0e2}"
+                    } else {
+                        "\u{e0d7}"
+                    },
+                    if git.is_some_and(|g| g.dirty) {
+                        GOLD
+                    } else {
+                        BLUE
+                    },
+                )
+                .max_w(px(150.))
+                .child(dock_text(git.map_or(&b.path_text, |g| &g.branch).clone()))
+                .when_some(git, |chip, g| {
+                    let mut changes = String::new();
+                    for part in [&g.sync, &g.staged, &g.unstaged, &g.untracked] {
+                        if !part.is_empty() {
+                            if !changes.is_empty() {
+                                changes.push(' ');
+                            }
+                            changes.push_str(part);
+                        }
+                    }
+                    chip.when(!changes.is_empty(), |chip| {
+                        chip.child(dock_text(changes).flex_shrink_0().text_color(rgb(MUTED)))
+                    })
+                })
+                .on_click(cx.listener(|d, _, _, cx| d.command(NativeAction::Changes, cx))),
+                if git.is_some() {
+                    "Git changes"
+                } else {
+                    "Working directory"
+                },
+                cx,
+                |d| {
+                    let b = d.desktop.bar();
+                    b.git.as_ref().map_or_else(
+                        || b.path_full.clone(),
+                        |g| {
+                            let c = g.counts;
+                            format!(
+                                "{}\nAhead {} · Behind {}\nStaged {} · Unstaged {} · Untracked {}",
+                                g.branch, c.ahead, c.behind, c.staged, c.unstaged, c.untracked
+                            )
+                        },
+                    )
+                },
+            ));
+        if self.active.is_some_and(|i| self.tabs[i].terminal) && !b.model_name.is_empty() {
+            details = details.child(
+                dock_chip("terminal-model", "\u{e0a9}", BLUE)
+                    .max_w(px(152.))
+                    .child(dock_text(format!(
+                        "{} · {}",
+                        b.model_name,
+                        b.level.as_deref().unwrap_or("Auto")
+                    )))
+                    .on_click(cx.listener(|d, _, _, cx| d.command(NativeAction::Models, cx))),
+            );
+        }
+        if b.needs_login() {
+            details = details.child(
+                dock_chip("login", "\u{e10d}", GOLD)
+                    .child(dock_text("Log in"))
+                    .on_click(cx.listener(|d, _, _, cx| {
+                        d.desktop.run_command_id("accounts.login");
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let metric = |id, kind, glyph, color, value: &str| {
+            (!value.is_empty()).then(|| {
+                dock_tip(
+                    readout(id)
+                        .child(dock_glyph(glyph, color))
+                        .child(dock_text(value.to_owned())),
+                    kind,
+                    cx,
+                    move |d| d.desktop.bar().hover_text(kind),
+                )
+            })
+        };
+        if !b.ctx_label.is_empty() {
+            use deck_service::statusfmt::ContextLevel;
+            let tone = match b.ctx_level {
+                Some(ContextLevel::Critical) => 0xff8e9e,
+                Some(ContextLevel::Warn | ContextLevel::High) => GOLD,
+                _ => BLUE,
+            };
+            details = details.child(dock_tip(
+                readout("context")
+                    .relative()
+                    .overflow_hidden()
+                    .child(dock_glyph("\u{e06b}", tone))
+                    .child(dock_text(b.ctx_label.clone()))
+                    .when_some(b.ctx_frac, |chip, fraction| {
+                        chip.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .h(px(2.))
+                                .w(relative(fraction))
+                                .bg(rgb(tone)),
+                        )
+                    }),
+                "Context",
+                cx,
+                |d| d.desktop.bar().hover_text("Context"),
+            ));
+        }
+        if !b.tokens_in.is_empty() || !b.tokens_out.is_empty() {
+            let mut tokens = readout("tokens");
+            for (glyph, value) in [("\u{e04a}", &b.tokens_in), ("\u{e042}", &b.tokens_out)] {
+                if !value.is_empty() {
+                    tokens = tokens.child(
+                        row()
+                            .gap_1()
+                            .min_w_0()
+                            .child(dock_glyph(glyph, TEAL))
+                            .child(dock_text(value.clone())),
+                    );
+                }
+            }
+            details = details.child(dock_tip(tokens, "Tokens", cx, |d| {
+                d.desktop.bar().hover_text("Tokens")
+            }));
+        }
+        details = details
+            .children(metric("cost", "Cost", "\u{e097}", GOLD, &b.cost))
+            .child(quota);
+        let tools = row()
+            .flex_shrink_0()
+            .gap(px(5.))
+            .children(metric(
+                "progress",
+                "Progress",
+                "\u{e1d0}",
+                BLUE,
+                b.progress_label().unwrap_or_default(),
+            ))
+            .child(agents);
+
+        let status = column()
+            .w_full()
+            .flex_shrink_0()
+            .border_1()
+            .rounded_xl()
+            .border_color(rgb(0x405f80))
+            .bg(rgb(PANEL))
+            .child(
+                row()
+                    .id("session-status")
+                    .min_h(px(38.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(5.))
+                    .text_size(px(12.))
+                    .text_color(rgb(INK))
+                    .child(details)
+                    .child(tools),
+            );
+        column().flex_shrink_0().child(status)
+    }
+    pub(super) fn open_models(&mut self, cx: &mut Context<Self>) {
+        let search = cx.new(|cx| Search::new("Search models or @roles", cx));
+        cx.subscribe(&search, |d, _, _: &Changed, cx| {
+            if let Some(p) = &mut d.picker {
+                p.highlighted = None;
+                p.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
+            cx.notify();
+        })
+        .detach();
+        self.picker = Some(Picker {
+            search,
+            tasks: false,
+            highlighted: None,
+            scroll: Default::default(),
+        });
+        self.desktop.change_model(PickerAction::Refresh);
+        cx.notify();
+    }
+    fn dismiss_models(&mut self, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.request_focus = true;
+        cx.notify();
+    }
+    fn model_rows(&self, p: &Picker, cx: &Context<Self>) -> Vec<ModelRow> {
+        let catalog = self.desktop.catalog();
+        let roles = if p.tasks { &[][..] } else { catalog.roles() };
+        let query = p.search.read(cx).value();
+        let mut rows = desktop::build_rows_with_roles(
+            catalog.all(),
+            roles,
+            query,
+            self.desktop.provider(),
+            self.desktop.favorites(),
+        );
+        if p.tasks && query.trim().is_empty() {
+            rows.insert(0, ModelRow::ClearOverride);
+        }
+        rows
+    }
+
+    fn choose_model(&mut self, tasks: bool, selector: String, cx: &mut Context<Self>) {
+        if tasks {
+            self.desktop
+                .task_model((!selector.is_empty()).then_some(selector));
+        } else {
+            self.desktop.change_model(PickerAction::Switch {
+                selector,
+                level: None,
+            });
+        }
+        self.dismiss_models(cx);
+    }
+
+    fn model_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
+        let Some(picker) = &self.picker else { return };
+        let k = key.key.as_str();
+        if k == "escape" || (k == "p" && key.modifiers.alt) {
+            self.dismiss_models(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key.modifiers.modified() || !matches!(k, "up" | "down" | "enter") {
+            return;
+        }
+        cx.stop_propagation();
+        let rows = self.model_rows(picker, cx);
+        let catalog = self.desktop.catalog();
+        let enabled = |i: &usize| match rows[*i] {
+            ModelRow::Role(j) => catalog.roles()[j].model.is_some(),
+            ModelRow::Model(_) | ModelRow::Favorite(_) | ModelRow::ClearOverride => true,
+            _ => false,
+        };
+        let current = picker.highlighted.filter(|i| *i < rows.len() && enabled(i));
+        let index = match k {
+            "up" => (0..current.unwrap_or(rows.len()))
+                .rev()
+                .find(enabled)
+                .or(current),
+            "down" => (current.map_or(0, |i| i + 1)..rows.len())
+                .find(enabled)
+                .or(current),
+            _ => current.or_else(|| (0..rows.len()).find(enabled)),
+        };
+        let Some(i) = index else { return };
+        if k == "enter" {
+            let selector = match rows[i] {
+                ModelRow::Model(j) | ModelRow::Favorite(j) => catalog.all()[j].selector.clone(),
+                ModelRow::Role(j) => catalog.roles()[j].selector(),
+                ModelRow::ClearOverride if current.is_some() => String::new(),
+                _ => return,
+            };
+            self.choose_model(picker.tasks, selector, cx);
+        } else if let Some(picker) = &mut self.picker {
+            picker.highlighted = Some(i);
+            picker.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn model_picker(&self, p: &Picker, cx: &Context<Self>) -> Div {
+        let catalog = self.desktop.catalog();
+        let models = catalog.all();
+        let provider = self.desktop.provider();
+        let rows = self.model_rows(p, cx);
+        let empty = rows.is_empty();
+        let tasks = p.tasks;
+        let mut providers = row()
+            .id("providers")
+            .min_w_0()
+            .overflow_x_scroll()
+            .flex_shrink_0()
+            .gap(px(5.));
+        let names = models
+            .iter()
+            .map(|m| m.provider.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for (i, name) in std::iter::once(None)
+            .chain(names.into_iter().map(Some))
+            .enumerate()
+        {
+            let name = name.map(str::to_owned);
+            providers = providers.child(
+                picker_option(("provider", i), provider == name.as_deref())
+                    .when(provider == name.as_deref(), |b| {
+                        b.child(dock_glyph("\u{e06c}", BLUE))
+                    })
+                    .child(name.clone().unwrap_or_else(|| "All".into()))
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        d.desktop
+                            .change_model(PickerAction::SetProvider(name.clone()));
+                        if let Some(p) = &mut d.picker {
+                            p.highlighted = None;
+                            p.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let bar = self.desktop.bar();
+        let effort = if tasks {
+            Vec::new()
+        } else {
+            desktop::level_options(bar.model_selector.as_deref().and_then(|s| catalog.get(s)))
+        };
+        let levels = (!effort.is_empty()).then(|| {
+            row()
+                .flex_wrap()
+                .gap(px(5.))
+                .child(
+                    row()
+                        .pr_1()
+                        .gap_1()
+                        .child(dock_glyph("\u{e3c6}", BLUE))
+                        .child(label("Effort")),
+                )
+                .children(effort.into_iter().enumerate().map(|(i, l)| {
+                    picker_option(("level", i), bar.current_level() == Some(l.as_str()))
+                        .child(l.clone())
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            d.desktop.change_model(PickerAction::Effort(l.clone()));
+                            d.dismiss_models(cx);
+                        }))
+                }))
+        });
+        let targets = row().flex_wrap().gap(px(5.)).children(
+            [
+                (false, "This session", "\u{e40d}"),
+                (true, "Task agents", "\u{e1bb}"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (target, name, glyph))| {
+                picker_option(("model-target", i), tasks == target)
+                    .child(dock_glyph(
+                        glyph,
+                        if tasks == target { BLUE } else { MUTED },
+                    ))
+                    .child(name)
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        if let Some(p) = &mut d.picker
+                            && p.tasks != target
+                        {
+                            p.tasks = target;
+                            p.highlighted = None;
+                            p.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            cx.notify();
+                        }
+                    }))
+            }),
+        );
+        let list = uniform_list(
+            "catalog",
+            rows.len(),
+            cx.processor(move |d, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|i| d.model_row(&rows[i], i, tasks, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&p.scroll)
+        .w_full()
+        .min_h_0()
+        .flex_1();
+        let content = panel()
+            .shadow_lg()
+            .border_color(rgb(0x405f80))
+            .w(px(590.))
+            .max_w_full()
+            .h(px(535.))
+            .max_h_full()
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .bg(rgb(SELECT))
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        row()
+                            .size(px(35.))
+                            .flex_shrink_0()
+                            .justify_center()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(0x405f80))
+                            .bg(rgb(PANEL))
+                            .child(icon("\u{e0a9}").text_color(rgb(BLUE))),
+                    )
+                    .child(
+                        column()
+                            .flex_1()
+                            .child(heading("Model & effort").text_size(px(15.)))
+                            .child(
+                                label(if tasks {
+                                    "Set the model used by task agents"
+                                } else {
+                                    "Choose a model and thinking effort"
+                                })
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        button("close-models")
+                            .flex_shrink_0()
+                            .border_color(rgb(LINE))
+                            .bg(rgb(PANEL))
+                            .child(dock_glyph("\u{e1b2}", MUTED))
+                            .on_click(cx.listener(|d, _, _, cx| d.dismiss_models(cx))),
+                    ),
+            )
+            .child(
+                column()
+                    .flex_shrink_0()
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        row().flex_wrap().justify_between().child(targets).child(
+                            picker_option("login", false)
+                                .child(dock_glyph("\u{e10d}", GOLD))
+                                .child("Log in")
+                                .on_click(cx.listener(|d, _, _, cx| {
+                                    d.desktop.change_model(PickerAction::Login(None));
+                                    d.dismiss_models(cx);
+                                })),
+                        ),
+                    )
+                    .child(p.search.clone())
+                    .child(
+                        row()
+                            .min_w_0()
+                            .child(label("Provider").flex_shrink_0())
+                            .child(providers.flex_1()),
+                    )
+                    .when_some(levels, |d, levels| d.child(levels)),
+            )
+            .child(
+                column()
+                    .flex_1()
+                    .mx_3()
+                    .mb_3()
+                    .px_1()
+                    .py_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(0x0b1523))
+                    .when(catalog.is_loading(), |d| {
+                        d.child(
+                            row()
+                                .p_2()
+                                .child(dock_glyph("\u{e145}", BLUE))
+                                .child(label("Refreshing models…")),
+                        )
+                    })
+                    .when_some(
+                        if let LoadState::Failed(msg) = &catalog.state {
+                            Some(msg)
+                        } else {
+                            None
+                        },
+                        |d, msg| {
+                            d.child(
+                                row()
+                                    .p_2()
+                                    .child(dock_glyph("\u{e077}", GOLD))
+                                    .child(label(msg.clone()).min_w_0().text_color(rgb(GOLD))),
+                            )
+                        },
+                    )
+                    .when(empty && !catalog.is_loading(), |d| {
+                        d.child(
+                            row()
+                                .p_2()
+                                .child(dock_glyph("\u{e4ad}", MUTED))
+                                .child(label("No matching models")),
+                        )
+                    })
+                    .child(list),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .justify_center()
+            .items_center()
+            .p_4()
+            .bg(rgba(0x030813bb))
+            .child(content)
+    }
+    fn model_row(&self, r: &ModelRow, i: usize, tasks: bool, cx: &Context<Self>) -> Div {
+        use ModelRow::*;
+        let cat = self.desktop.catalog();
+        let line = row().w_full().h(px(44.)).py(px(2.)).gap_1();
+        let (selector, name, detail, glyph, star, enabled) = match r {
+            Header(name) => return catalog_heading(line, "\u{e4ff}", name.clone(), BLUE),
+            FavoritesHeader => return catalog_heading(line, "\u{e176}", "Favorites", GOLD),
+            RolesHeader => return catalog_heading(line, "\u{e180}", "Roles", TEAL),
+            Role(j) => {
+                let role = &cat.roles()[*j];
+                let selector = role.selector();
+                (
+                    selector.clone(),
+                    selector,
+                    role.model
+                        .clone()
+                        .unwrap_or_else(|| "Not configured".into()),
+                    "\u{e180}",
+                    None,
+                    role.model.is_some(),
+                )
+            }
+            ClearOverride => (
+                String::new(),
+                "Clear task model override".to_owned(),
+                "Use the configured task-agent model".to_owned(),
+                "\u{e148}",
+                None,
+                true,
+            ),
+            Model(j) | Favorite(j) => {
+                let m = &cat.all()[*j];
+                (
+                    m.selector.clone(),
+                    if m.name.is_empty() {
+                        m.id.clone()
+                    } else {
+                        m.name.clone()
+                    },
+                    m.selector.clone(),
+                    "\u{e0a9}",
+                    Some(self.desktop.favorites().contains(&m.selector)),
+                    true,
+                )
+            }
+            UnavailableFavorite(j) => {
+                let s = &self.desktop.favorites()[*j];
+                (
+                    s.clone(),
+                    s.clone(),
+                    "Not available now".to_owned(),
+                    "\u{e0a9}",
+                    Some(true),
+                    false,
+                )
+            }
+        };
+        let current = self.desktop.bar().model_selector.as_deref() == Some(selector.as_str());
+        let details = row()
+            .min_w_0()
+            .flex_1()
+            .child(
+                row()
+                    .size(px(26.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .rounded_md()
+                    .bg(rgb(if current { PANEL } else { SELECT }))
+                    .child(dock_glyph(glyph, if enabled { BLUE } else { MUTED })),
+            )
+            .child(
+                column()
+                    .flex_1()
+                    .child(heading(name).text_size(px(13.)).text_color(rgb(if enabled {
+                        INK
+                    } else {
+                        MUTED
+                    })))
+                    .child(label(detail).truncate()),
+            )
+            .when(current, |details| {
+                details.child(
+                    row()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .px_1()
+                        .rounded_md()
+                        .bg(rgb(PANEL))
+                        .child(dock_glyph("\u{e06c}", TEAL))
+                        .child(
+                            label(if tasks { "Session model" } else { "Current" })
+                                .text_color(rgb(TEAL)),
+                        ),
+                )
+            });
+        let favorite = star.map(|on| {
+            let key = selector.clone();
+            let action = if on {
+                "Remove from favorites"
+            } else {
+                "Add to favorites"
+            };
+            button(("star", i))
+                .size(px(30.))
+                .flex_shrink_0()
+                .justify_center()
+                .px_0()
+                .border_color(rgb(LINE))
+                .bg(rgb(if on { SELECT } else { PANEL }))
+                .text_color(rgb(if on { GOLD } else { MUTED }))
+                .child(div().text_size(px(17.)).child(if on { "★" } else { "☆" }))
+                .hoverable_tooltip(move |_, cx| {
+                    cx.new(|_| StatusTip("Favorites", action.into())).into()
+                })
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    d.desktop
+                        .change_model(PickerAction::ToggleFavorite(key.clone()));
+                    if let Some(p) = &mut d.picker {
+                        p.highlighted = None;
+                    }
+                    cx.notify();
+                }))
+        });
+        line.child(if enabled {
+            button(("pick", i))
+                .h_full()
+                .min_w_0()
+                .flex_1()
+                .py_0()
+                .border_color(rgb(if current { 0x5282b8 } else { LINE }))
+                .bg(rgb(if current { SELECT } else { PANEL }))
+                .when(
+                    self.picker.as_ref().and_then(|p| p.highlighted) == Some(i),
+                    |b| b.bg(rgb(SELECT)).border_color(rgb(BLUE)).border_l_4(),
+                )
+                .child(details)
+                .on_click(
+                    cx.listener(move |d, _, _, cx| d.choose_model(tasks, selector.clone(), cx)),
+                )
+                .into_any_element()
+        } else {
+            row()
+                .h_full()
+                .min_w_0()
+                .flex_1()
+                .px_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(LINE))
+                .child(details)
+                .into_any_element()
+        })
+        .children(favorite)
+    }
+}

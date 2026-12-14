@@ -100,6 +100,7 @@ pub struct ViewInput<'a> {
     pub keys: bool,
 }
 
+#[derive(Clone)]
 pub enum UsageAction {
     Close,
     Refresh,

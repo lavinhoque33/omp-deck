@@ -18,13 +18,13 @@ use crate::mobile_view::{self, MobileAction};
 use crate::theme::{self, Palette};
 use crate::widgets::{DraftButton, card_frame, setting_row};
 
-const VERIFIED: &str = env!("OMPDECK_VERIFIED_OMP");
+pub(crate) const VERIFIED: &str = env!("OMPDECK_VERIFIED_OMP");
 
 #[derive(Default)]
 pub(crate) struct State {
-    epoch: Option<ServiceEpoch>,
-    pending: bool,
-    result: Option<Result<HealthReport, String>>,
+    pub(crate) epoch: Option<ServiceEpoch>,
+    pub(crate) pending: bool,
+    pub(crate) result: Option<Result<HealthReport, String>>,
 }
 
 impl State {
@@ -237,7 +237,7 @@ fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     ui.add_space(12.0);
 }
 
-fn comparison(version: Option<&str>, baseline: &str) -> (&'static str, Hue) {
+pub(crate) fn comparison(version: Option<&str>, baseline: &str) -> (&'static str, Hue) {
     match version {
         Some(v) if v == baseline => ("Matches", Hue::Green),
         Some(v) if is_newer(v, baseline) => ("Newer", Hue::Amber),
@@ -251,7 +251,7 @@ fn version_badge(ui: &mut Ui, version: Option<&str>) {
     badge::show(ui, None, text, hue, 12.0);
 }
 
-fn host_detail(host: Option<&deck_host::protocol::Hello>, protocol: u32) -> String {
+pub(crate) fn host_detail(host: Option<&deck_host::protocol::Hello>, protocol: u32) -> String {
     match host {
         Some(h) if h.protocol != protocol => format!(
             "Host {}  ·  protocol v{}, need v{protocol}",
@@ -262,7 +262,10 @@ fn host_detail(host: Option<&deck_host::protocol::Hello>, protocol: u32) -> Stri
     }
 }
 
-fn host_status(host: Option<&deck_host::protocol::Hello>, protocol: u32) -> (&'static str, Hue) {
+pub(crate) fn host_status(
+    host: Option<&deck_host::protocol::Hello>,
+    protocol: u32,
+) -> (&'static str, Hue) {
     match host {
         Some(h) if h.protocol != protocol => ("Incompatible", Hue::Rose),
         _ => comparison(host.map(|h| h.version.as_str()), CURRENT),
@@ -273,7 +276,7 @@ fn short(revision: &str) -> &str {
     revision.get(..10).unwrap_or(revision)
 }
 
-fn control_status(hello: Option<&ControlHello>, expected: &str) -> (&'static str, Hue) {
+pub(crate) fn control_status(hello: Option<&ControlHello>, expected: &str) -> (&'static str, Hue) {
     let Some(hello) = hello else {
         return ("No connection", Hue::Rose);
     };
@@ -292,6 +295,19 @@ fn session_row(
     protocol: u32,
     recovery: impl FnOnce(&mut Ui),
 ) {
+    let (status, hue, detail, drift) = session_detail(row, expected, protocol);
+    setting_row(ui, &row.label, &detail, |ui| {
+        badge::show(ui, None, status, hue, 12.0);
+        if drift {
+            recovery(ui);
+        }
+    });
+}
+pub(crate) fn session_detail(
+    row: &SessionHealth,
+    expected: &str,
+    protocol: u32,
+) -> (&'static str, Hue, String, bool) {
     let (status, hue) = control_status(row.control.as_ref(), expected);
     let mut detail = match &row.control {
         Some(h) => format!(
@@ -332,12 +348,7 @@ fn session_row(
             detail.push_str("\nRestart to load the installed versions.");
         }
     }
-    setting_row(ui, &row.label, &detail, |ui| {
-        badge::show(ui, None, status, hue, 12.0);
-        if hue != Hue::Green || host_drift {
-            recovery(ui);
-        }
-    });
+    (status, hue, detail, hue != Hue::Green || host_drift)
 }
 
 fn mobile(ui: &mut Ui, input: &SettingsInput<'_>, gw: &GatewayStatus, out: &mut Vec<Action>) {

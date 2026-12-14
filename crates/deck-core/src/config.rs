@@ -363,7 +363,11 @@ impl Default for AppConfig {
             theme: Theme::Dark,
             open_tabs: Vec::new(),
             active_tab: None,
-            style: UiStyle::default(),
+            style: if cfg!(feature = "native-themes") {
+                crate::theme::NativeTheme::Carbon.settings().0
+            } else {
+                UiStyle::default()
+            },
             style_rev: STYLE_REV,
             density: Density::default(),
             ui_font: UiFont::default(),

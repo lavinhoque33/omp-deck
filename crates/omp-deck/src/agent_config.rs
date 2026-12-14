@@ -13,6 +13,8 @@
 //! them is never overwritten silently (the editor asks which version to keep).
 
 mod create;
+#[cfg(feature = "gpui-host")]
+pub(crate) mod native;
 #[cfg(test)]
 mod tests;
 

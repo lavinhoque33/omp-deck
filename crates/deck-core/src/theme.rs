@@ -7,6 +7,12 @@
 
 use crate::config::UiStyle;
 
+mod native;
+pub use native::NativeTheme;
+
+/// Only the standalone GPUI workspace enables this, including its gateway binary.
+pub const NATIVE_THEMES: bool = cfg!(feature = "native-themes");
+
 /// An 8-bit colour with **premultiplied** alpha, i.e. component for component what
 /// `egui::Color32` stores. Every token is opaque except the Neon hover lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -1050,7 +1050,7 @@ pub fn classify(line: &str, in_hunk: bool) -> Kind {
 }
 
 /// `@@ -a[,b] +c[,d] @@` → (a, b, c, d); a missing length is 1.
-fn parse_hunk(line: &str) -> Option<(u32, u32, u32, u32)> {
+pub fn parse_hunk(line: &str) -> Option<(u32, u32, u32, u32)> {
     let rest = line.strip_prefix("@@ -")?;
     let (old, rest) = rest.split_once(" +")?;
     let new = rest.split_once(" @@").map_or(rest, |(n, _)| n);

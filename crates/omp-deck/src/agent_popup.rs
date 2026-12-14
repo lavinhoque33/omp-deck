@@ -72,12 +72,14 @@ pub struct PopupState {
     /// The transcript file followed through the gateway.
     pub transcript_path: PathBuf,
     /// The gateway's transcript, as last fed by the app.
-    items: Arc<Vec<TranscriptItem>>,
+    pub(crate) items: Arc<Vec<TranscriptItem>>,
+    #[cfg(feature = "gpui-host")]
+    pub(crate) native_anchor: Option<Anchor>,
     items_revision: u64,
     /// The cache revision of the topic last taken (0 = nothing yet).
     pub fed: u64,
     transcript: TranscriptView,
-    output: OutputPane,
+    pub(crate) output: OutputPane,
     task_md: MdPane,
     /// Position of this agent in the hub's filtered order, while it was in it.
     nav_pos: Cell<Option<usize>>,
@@ -99,6 +101,8 @@ impl PopupState {
             tab,
             transcript_path: agent.path.clone(),
             items: Arc::default(),
+            #[cfg(feature = "gpui-host")]
+            native_anchor: None,
             items_revision: 0,
             fed: 0,
             transcript: TranscriptView::new(agent.status == AgentStatus::Running),
@@ -115,6 +119,10 @@ impl PopupState {
 
     /// Opens the transcript at `anchor` (the Activity tab's row) instead of the end.
     pub fn at(mut self, anchor: Anchor) -> PopupState {
+        #[cfg(feature = "gpui-host")]
+        {
+            self.native_anchor = Some(anchor.clone());
+        }
         self.transcript.anchor(anchor);
         self
     }

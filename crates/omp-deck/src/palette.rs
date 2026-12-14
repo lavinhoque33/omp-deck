@@ -263,7 +263,7 @@ pub fn rank(items: &[Item], query: &str, recent: &[String]) -> Vec<Ranked> {
 // ------------------------------------------------------------------ overlay
 
 /// Rows drawn at most (a query narrows long session lists long before this matters).
-const MAX_ROWS: usize = 200;
+pub(crate) const MAX_ROWS: usize = 200;
 const WIDTH: f32 = 640.0;
 const LIST_HEIGHT: f32 = 380.0;
 
@@ -277,10 +277,10 @@ pub enum Outcome {
 
 pub struct PaletteState {
     pub mode: Mode,
-    query: String,
-    selected: usize,
-    items: Vec<Item>,
-    ranked: Vec<Ranked>,
+    pub(crate) query: String,
+    pub(crate) selected: usize,
+    pub(crate) items: Vec<Item>,
+    pub(crate) ranked: Vec<Ranked>,
     ranked_for: Option<String>,
     recent: Vec<String>,
     scroll_to_selected: bool,
@@ -303,7 +303,7 @@ impl PaletteState {
         }
     }
 
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         if self.ranked_for.as_deref() != Some(self.query.as_str()) {
             self.ranked = rank(&self.items, &self.query, &self.recent);
             self.ranked_for = Some(self.query.clone());
@@ -319,11 +319,11 @@ impl PaletteState {
             .unwrap_or(0)
     }
 
-    fn shown(&self) -> usize {
+    pub(crate) fn shown(&self) -> usize {
         self.ranked.len().min(MAX_ROWS)
     }
 
-    fn step(&mut self, delta: isize) {
+    pub(crate) fn step(&mut self, delta: isize) {
         let n = self.shown();
         if n == 0 {
             return;
@@ -332,7 +332,7 @@ impl PaletteState {
         self.scroll_to_selected = true;
     }
 
-    fn selected_target(&self) -> Option<Target> {
+    pub(crate) fn selected_target(&self) -> Option<Target> {
         let r = self.ranked.get(self.selected)?;
         let item = &self.items[r.index];
         item.disabled.is_none().then(|| item.target.clone())

@@ -20,6 +20,8 @@ use deck_core::sessions::{SessionEntry, abbreviate_home};
 use deck_service::controller::RequestKey;
 use deck_service::gateway::protocol::{Answer, Done, Mutation, Progress, Query, Topic};
 
+#[cfg(feature = "gpui-host")]
+use super::native_host::backups::{BackupDialogView, RestoreView, SyncManagerView, SyncPageState};
 use super::{App, human_size};
 use crate::backup_view::BackupCard;
 use crate::confirm::{self, Confirm};
@@ -136,6 +138,9 @@ pub(super) struct SyncUi {
     sessions: Option<SessionsDialog>,
     /// Size cells by folder, rebuilt when sizes arrive or exclusions change.
     cells: HashMap<PathBuf, Cells>,
+    /// When a native host's Sync page last measured every folder.
+    #[cfg(feature = "gpui-host")]
+    measured: Option<std::time::Instant>,
 }
 
 impl SyncUi {
@@ -158,6 +163,8 @@ impl SyncUi {
             manager: None,
             sessions: None,
             cells: HashMap::new(),
+            #[cfg(feature = "gpui-host")]
+            measured: None,
         }
     }
 
@@ -266,6 +273,16 @@ fn cells_of(sizes: Option<&Result<ProjectSizes, String>>, excluded: &BTreeSet<St
                 },
             }
         }
+    }
+}
+
+/// How many of the folder's sessions the exclusions leave out.
+fn excluded_count(cells: &Cells) -> usize {
+    match cells.sessions {
+        SessionsCell::Ready {
+            count, included, ..
+        } => usize::try_from(count.saturating_sub(included)).unwrap_or(0),
+        _ => 0,
     }
 }
 
@@ -883,13 +900,14 @@ impl App {
             return;
         };
         let cells = cells_of(self.sync.sizes.get(&d.path), &d.excluded_ids);
-        d.excluded = match cells.sessions {
-            SessionsCell::Ready {
-                count, included, ..
-            } => usize::try_from(count.saturating_sub(included)).unwrap_or(0),
-            _ => 0,
-        };
-        match sync_view::backup_dialog(ctx, d, &cells, busy, &account) {
+        d.excluded = excluded_count(&cells);
+        let answer = sync_view::backup_dialog(ctx, d, &cells, busy, &account);
+        self.apply_backup_answer(answer);
+    }
+
+    /// What the sidebar backup dialog asks; both the legacy and the native dialog end here.
+    pub(super) fn apply_backup_answer(&mut self, answer: BackupAnswer) {
+        match answer {
             BackupAnswer::Open => {}
             BackupAnswer::Cancel => {
                 self.sync.backup = None;
@@ -897,6 +915,17 @@ impl App {
             }
             BackupAnswer::ChooseSessions => self.open_backup_sessions_dialog(),
             BackupAnswer::Run => {
+                let Some(d) = &self.sync.backup else {
+                    return;
+                };
+                // The legacy button is disabled in these cases; a host must not get around that.
+                let cells = cells_of(self.sync.sizes.get(&d.path), &d.excluded_ids);
+                let any = (d.omp && cells.omp_usable())
+                    || (d.sessions && cells.sessions_usable())
+                    || (d.memory && cells.memory_usable());
+                if !any || self.sync.job.is_some() {
+                    return;
+                }
                 let Some(d) = self.sync.backup.take() else {
                     return;
                 };
@@ -1144,6 +1173,15 @@ impl App {
             self.show_delete_confirm(ctx);
             return;
         };
+        self.apply_restore_action(action);
+    }
+
+    /// What the restore dialog asks; both the legacy and the native dialog end here.
+    pub(super) fn apply_restore_action(&mut self, action: RestoreAction) {
+        let busy = self.sync.job.is_some();
+        let Some(r) = &mut self.sync.restore else {
+            return;
+        };
         match action {
             RestoreAction::Retry => self.start_project_listing(),
             RestoreAction::Browse => self.pick_folder(Pick::RestoreTarget),
@@ -1153,9 +1191,18 @@ impl App {
             }
             RestoreAction::Select(p, v) => self.select_version(p, v),
             RestoreAction::Delete(p, v) => self.ask_delete_version(p, v),
-            RestoreAction::Continue => self.restore_prepare(),
+            RestoreAction::Continue => {
+                // The legacy button is disabled otherwise; a host must not get around that.
+                if matches!(r.dlg.step, Step::Pick) && r.dlg.can_continue(busy) {
+                    self.restore_prepare();
+                }
+            }
             RestoreAction::ChooseSessions => self.open_restore_sessions_dialog(),
-            RestoreAction::Confirm => self.restore_apply(),
+            RestoreAction::Confirm => {
+                if matches!(&r.dlg.step, Step::Confirm(plan) if plan.any_work()) {
+                    self.restore_apply();
+                }
+            }
             RestoreAction::Cancel => match r.dlg.step {
                 Step::Applying => {
                     r.dlg.cancelling = true;
@@ -1483,10 +1530,22 @@ impl App {
         let Some(p) = &mut self.sync.prompt else {
             return;
         };
-        match sync_view::path_dialog(ctx, p) {
+        let answer = sync_view::path_dialog(ctx, p);
+        self.apply_path_answer(answer);
+    }
+
+    /// What the typed-path prompt asks; both the legacy and the native dialog end here.
+    pub(super) fn apply_path_answer(&mut self, answer: PathAnswer) {
+        match answer {
             PathAnswer::Open => {}
             PathAnswer::Cancel => self.sync.prompt = None,
             PathAnswer::Confirm(text) => {
+                let Some(p) = &mut self.sync.prompt else {
+                    return;
+                };
+                if text.trim().is_empty() || p.checking {
+                    return;
+                }
                 let purpose = p.purpose;
                 match transfer::lexical_dest(&text, self.home.as_deref()) {
                     Err(e) => p.error = Some(e),
@@ -1572,7 +1631,13 @@ impl App {
         let Some(d) = &mut self.sync.sessions else {
             return;
         };
-        match sync_view::sessions_dialog(ctx, d) {
+        let answer = sync_view::sessions_dialog(ctx, d);
+        self.apply_sessions_answer(answer);
+    }
+
+    /// What the session chooser asks; both the legacy and the native dialog end here.
+    pub(super) fn apply_sessions_answer(&mut self, answer: SessionsAnswer) {
+        match answer {
             SessionsAnswer::Open => {}
             SessionsAnswer::Cancel => {
                 self.sync.sessions = None;
@@ -1753,6 +1818,14 @@ impl App {
         else {
             return;
         };
+        self.apply_manager_action(action);
+    }
+
+    /// What the cloud backup manager asks; both the legacy and the native dialog end here.
+    pub(super) fn apply_manager_action(&mut self, action: ManagerAction) {
+        let Some(m) = &mut self.sync.manager else {
+            return;
+        };
         match action {
             ManagerAction::Refresh => self.start_project_listing(),
             ManagerAction::Toggle(b, on) => m.dlg.set_version(b, on),
@@ -1805,38 +1878,49 @@ impl App {
         let Some((index, confirm)) = &r.pending_delete else {
             return;
         };
-        let backup_index = *index;
-        let Some(backup) = r.backups.get(backup_index).cloned() else {
+        if r.backups.get(*index).is_none() {
             r.pending_delete = None;
             return;
+        }
+        if let Some(yes) = confirm::show(ctx, "sync-delete-backup", confirm) {
+            self.answer_sync_delete(yes);
+        }
+    }
+
+    /// The answer to the restore dialog's "delete this version" question.
+    pub(super) fn answer_sync_delete(&mut self, yes: bool) {
+        let Some(r) = &mut self.sync.restore else {
+            return;
         };
-        match confirm::show(ctx, "sync-delete-backup", confirm) {
-            None => {}
-            Some(false) => r.pending_delete = None,
-            Some(true) => {
-                r.pending_delete = None;
-                let was_selected = r.dlg.version().is_some_and(|v| backup_index == v.backup);
-                if self.start_delete(vec![backup]) {
-                    if let Some(r) = &mut self.sync.restore {
-                        r.dlg.list = ListState::Loading;
-                        r.dlg.sel = None;
-                        if was_selected {
-                            // Back to the state of a freshly opened dialog with nothing picked.
-                            r.dlg.omp = false;
-                            r.dlg.sessions = false;
-                            r.dlg.memory = false;
-                            r.dlg.error = None;
-                            if !r.dlg.target_fixed && !r.target_touched {
-                                r.dlg.target.clear();
-                                r.dlg.target_status = TargetStatus::Unknown;
-                                r.probe_generation += 1;
-                            }
-                        }
+        let Some((backup_index, _)) = r.pending_delete.take() else {
+            return;
+        };
+        if !yes {
+            return;
+        }
+        let Some(backup) = r.backups.get(backup_index).cloned() else {
+            return;
+        };
+        let was_selected = r.dlg.version().is_some_and(|v| backup_index == v.backup);
+        if self.start_delete(vec![backup]) {
+            if let Some(r) = &mut self.sync.restore {
+                r.dlg.list = ListState::Loading;
+                r.dlg.sel = None;
+                if was_selected {
+                    // Back to the state of a freshly opened dialog with nothing picked.
+                    r.dlg.omp = false;
+                    r.dlg.sessions = false;
+                    r.dlg.memory = false;
+                    r.dlg.error = None;
+                    if !r.dlg.target_fixed && !r.target_touched {
+                        r.dlg.target.clear();
+                        r.dlg.target_status = TargetStatus::Unknown;
+                        r.probe_generation += 1;
                     }
-                } else {
-                    self.toasts.info(&self.ctx, LANE_BUSY);
                 }
             }
+        } else {
+            self.toasts.info(&self.ctx, LANE_BUSY);
         }
     }
 
@@ -1873,6 +1957,131 @@ impl App {
                 danger: true,
             };
             r.pending_delete = Some((version.backup, confirm));
+        }
+    }
+}
+
+/// What a native host reads and edits of the project sync dialogs (the views are in
+/// `native_host::backups`; the state is this module's).
+#[cfg(feature = "gpui-host")]
+impl App {
+    /// Sizes measured longer ago than this are measured again when the page is shown.
+    const SIZES_FRESH: Duration = Duration::from_secs(30);
+
+    /// The Sync page was drawn: measures the folders (again when stale) and reads the gateway's
+    /// record of what was backed up when, once per change. Cheap and loop-free when called per
+    /// frame.
+    pub(super) fn sync_page_shown(&mut self) {
+        let stale = self
+            .sync
+            .measured
+            .is_none_or(|at| at.elapsed() > Self::SIZES_FRESH);
+        if stale {
+            self.sync.measured = Some(std::time::Instant::now());
+            self.measure_rows();
+        } else {
+            let unmeasured: Vec<PathBuf> = self
+                .cfg
+                .project_sync
+                .iter()
+                .filter(|r| !self.sync.sizes.contains_key(&r.path))
+                .map(|r| r.path.clone())
+                .collect();
+            for path in unmeasured {
+                self.measure_path(&path);
+            }
+        }
+        self.sync.seen = true;
+        let rev = self.gw.revision(&Topic::Backup);
+        if self.sync.state_rev != Some(rev) && self.sync.job.is_none() {
+            self.refresh_sync_state();
+        }
+    }
+
+    pub(super) fn sync_page_state(&self) -> SyncPageState {
+        SyncPageState {
+            account: self.backup_card(),
+            rows: self.sync_rows(),
+            interval: self.cfg.project_sync_interval,
+            lane_busy: self.sync.job.is_some(),
+            picking: self.sync.picking,
+        }
+    }
+
+    /// The sidebar backup dialog, with the sizes it shows.
+    pub(super) fn sync_backup_view(&self) -> Option<BackupDialogView<'_>> {
+        let d = self.sync.backup.as_ref()?;
+        let cells = cells_of(self.sync.sizes.get(&d.path), &d.excluded_ids);
+        Some(BackupDialogView {
+            excluded: excluded_count(&cells),
+            cells,
+            dialog: d,
+            busy: self.sync.job.is_some(),
+            account: self.backup_card(),
+        })
+    }
+
+    pub(super) fn sync_backup_mut(&mut self) -> Option<&mut BackupDialog> {
+        self.sync.backup.as_mut()
+    }
+
+    pub(super) fn sync_restore_view(&self) -> Option<RestoreView<'_>> {
+        let r = self.sync.restore.as_ref()?;
+        Some(RestoreView {
+            dialog: &r.dlg,
+            progress: self.restore_progress(),
+            lane_busy: self.sync.job.is_some(),
+            place: self.backup_place(),
+            delete: r.pending_delete.as_ref().map(|(_, q)| q),
+        })
+    }
+
+    pub(super) fn sync_restore_mut(&mut self) -> Option<&mut RestoreDialog> {
+        self.sync.restore.as_mut().map(|r| &mut r.dlg)
+    }
+
+    /// The restore target was typed: the original folder is no longer offered, the new one is
+    /// checked.
+    pub(super) fn sync_restore_target(&mut self, text: &str) {
+        let Some(r) = &mut self.sync.restore else {
+            return;
+        };
+        if r.dlg.target_fixed || r.dlg.target == text {
+            return;
+        }
+        r.dlg.target = text.to_owned();
+        self.apply_restore_action(RestoreAction::TargetEdited);
+    }
+
+    pub(super) fn sync_manager_view(&self) -> Option<SyncManagerView<'_>> {
+        let m = self.sync.manager.as_ref()?;
+        Some(SyncManagerView {
+            dialog: &m.dlg,
+            progress: self.delete_progress(),
+            lane_busy: self.sync.job.is_some(),
+            place: self.backup_place(),
+        })
+    }
+
+    pub(super) fn sync_sessions_view(&self) -> Option<&SessionsDialog> {
+        self.sync.sessions.as_ref()
+    }
+
+    pub(super) fn sync_sessions_mut(&mut self) -> Option<&mut SessionsDialog> {
+        self.sync.sessions.as_mut()
+    }
+
+    pub(super) fn sync_path_view(&self) -> Option<&PathPrompt> {
+        self.sync.prompt.as_ref()
+    }
+
+    /// The typed folder changed: a shown error no longer applies.
+    pub(super) fn sync_path_text(&mut self, text: &str) {
+        if let Some(p) = &mut self.sync.prompt
+            && p.text != text
+        {
+            p.text = text.to_owned();
+            p.error = None;
         }
     }
 }

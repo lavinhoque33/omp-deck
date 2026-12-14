@@ -189,6 +189,21 @@ impl Split {
         self.slot_of(uid).is_some_and(|s| self.focus_slot(s))
     }
 
+    /// An explicit drop moves an existing pane's contents rather than duplicating the tab.
+    #[cfg(any(feature = "gpui-host", test))]
+    pub(crate) fn place(&mut self, uid: u64, slot: usize) -> bool {
+        if !self.is_split() || self.is_reserved(slot) || !self.focus_slot(slot) {
+            return false;
+        }
+        if let Some(from) = self.slot_of(uid) {
+            self.slots.swap(from, slot);
+            self.touch(slot);
+        } else {
+            self.show(uid);
+        }
+        true
+    }
+
     /// A tab became the active one: its pane takes focus when it already has one, otherwise it
     /// replaces the focused pane's tab. Keeps "a tab is in at most one pane".
     pub fn show(&mut self, uid: u64) {
@@ -701,6 +716,23 @@ mod tests {
         s.show(1);
         s.open_split(Some(2), Side::Right);
         s
+    }
+
+    #[test]
+    fn pane_drop_swaps_or_replaces_without_stealing_pending_launches() {
+        let mut s = two();
+        assert!(s.place(1, 1));
+        assert_eq!(s.slots(), &[Some(2), Some(1)]);
+        assert_eq!(s.focused_uid(), Some(1));
+        assert!(s.place(3, 0));
+        assert_eq!(s.slots(), &[Some(3), Some(1)]);
+        let ticket = s.reserve_split(Side::Down);
+        let slot = s.slot_of(ticket).unwrap();
+        assert!(!s.place(1, slot));
+        assert!(!s.place(1, 4));
+        assert_eq!(s.focused_uid(), Some(3));
+        assert!(s.fill_reserved(ticket, 4));
+        assert_eq!(s.slot_of(4), Some(slot));
     }
 
     #[test]
