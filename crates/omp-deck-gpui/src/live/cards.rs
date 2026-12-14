@@ -234,6 +234,13 @@ fn toggler(p: &Pass, id: &str) -> impl Fn(&Point<Pixels>, &mut Window, &mut App)
 }
 
 pub(super) fn more_lines(p: &Pass, ord: u32, owner: &str, hidden: Option<usize>) -> AnyElement {
+    line_control(ord, hidden, false)
+        .on_navigate(toggler(p, owner))
+        .into_any_element()
+}
+
+fn line_control(ord: u32, hidden: Option<usize>, tail: bool) -> Stateful<Div> {
+    let direction = if tail { "earlier" } else { "more" };
     div()
         .id(("more", ord as usize))
         .px_3()
@@ -246,10 +253,13 @@ pub(super) fn more_lines(p: &Pass, ord: u32, owner: &str, hidden: Option<usize>)
         .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
         .child(hidden.map_or_else(
             || "Show less".to_owned(),
-            |n| format!("{n} more line{} · expand", if n == 1 { "" } else { "s" }),
+            |n| {
+                format!(
+                    "{n} {direction} line{} · expand",
+                    if n == 1 { "" } else { "s" }
+                )
+            },
         ))
-        .on_navigate(toggler(p, owner))
-        .into_any_element()
 }
 
 fn phase_items(phase: &Value) -> &[Value] {
@@ -1073,6 +1083,38 @@ impl Conversation {
             return self.diff_card(n, owner, p, line, scroll);
         }
         let (line, hidden) = self.selectable(n, line, p);
+        let expanded = self.expanded_blocks.contains(&n.id);
+        let mut tail = false;
+        let control = (hidden != 0 || expanded)
+            .then(|| self.folded_clamp(n))
+            .flatten()
+            .map(|limit| {
+                tail = matches!(limit, Clamp::Tail(_));
+                let button = line_control(n.ord, (!expanded).then_some(hidden), tail);
+                if let Some(tool) =
+                    owner.filter(|t| preview_of(t.get("preview")) != Preview::Children)
+                {
+                    return button.on_navigate(toggler(p, &tool.id));
+                }
+                let deck = p.deck.downgrade();
+                let (uid, reset, id) = (p.uid, self.snap.resets, n.id.clone());
+                button.on_navigate(move |_, _, cx| {
+                    let _ = deck.update(cx, |d, cx| {
+                        if uid.is_some()
+                            && d.desktop.active() == uid
+                            && d.live.snap.resets == reset
+                            && d.live.snap.get(&id).is_some()
+                        {
+                            if !d.live.expanded_blocks.remove(&id) {
+                                d.live.expanded_blocks.insert(id.clone());
+                            }
+                            d.live.clear_selection();
+                            d.live.remeasure(&id);
+                            cx.notify();
+                        }
+                    });
+                })
+            });
         let copy = p.uid.map(|uid| {
             let deck = p.deck.downgrade();
             let id = n.id.clone();
@@ -1118,9 +1160,10 @@ impl Conversation {
             .when_some(copy, |c, copy| {
                 c.child(row().justify_end().px_2().pt_1().child(copy))
             })
-            .child(body)
-            .when_some(owner.filter(|_| hidden != 0), |c, owner| {
-                c.child(more_lines(p, n.ord, &owner.id, Some(hidden)))
+            .map(|c| match control {
+                Some(button) if tail => c.child(button).child(body),
+                Some(button) => c.child(body).child(button),
+                None => c.child(body),
             })
             .into_any_element()
     }

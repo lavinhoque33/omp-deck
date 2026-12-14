@@ -238,8 +238,10 @@ impl Conversation {
         }
         let preview = preview_of(n.get("preview"));
         if self.folds.get(&n.id).is_some_and(|v| v.0) {
-            // A long edit goes back to its compact diff after expanding, not a blank card.
-            return !(edit_tool(n) && preview != Preview::None && self.hides_more(n, preview));
+            // A tool with clamped children or a shared edit budget returns to its preview.
+            return !((preview == Preview::Children || edit_tool(n))
+                && preview != Preview::None
+                && self.hides_more(n, preview));
         }
         preview == Preview::None && self.collapsed(n)
     }
@@ -675,6 +677,39 @@ mod tests {
         assert_eq!(
             live.selection_text().as_deref(),
             Some("-old\n+new\n-before")
+        );
+    }
+
+    #[test]
+    fn eval_shows_input_head_and_followed_output_tail_independently() {
+        let mut live = reader(json!([
+            ["add","eval","main",null,{"id":"eval","k":"tool","p":{
+                "name":"eval","collapsible":true,"collapsed":true,"preview":"children"
+            },"c":[{"id":"run","k":"col","p":{"role":"omp.run"},"c":[
+                {"id":"input","k":"code","p":{"preview":{"lines":2},"text":"first\nsecond\nthird"}},
+                {"id":"output","k":"ansi","p":{"follow":true,"preview":{"lines":2},"text":"one\ntwo\nthree\nfour"}}
+            ]}]}]
+        ]));
+        live.select_all();
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("first\nsecond\nthree\nfour")
+        );
+        live.expanded_blocks.insert("input".into());
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("first\nsecond\nthird\nthree\nfour")
+        );
+        live.expanded_blocks.clear();
+        live.fold("eval", false);
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("first\nsecond\nthird\none\ntwo\nthree\nfour")
+        );
+        live.fold("eval", true);
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("first\nsecond\nthree\nfour")
         );
     }
 

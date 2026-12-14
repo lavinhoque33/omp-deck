@@ -59,11 +59,13 @@ pub(super) fn preview_clamp(preview: Preview, n: &SNode) -> Option<Clamp> {
     match preview {
         Preview::Lines(k) => Some(Clamp::Head(k)),
         Preview::Tail(k) => Some(Clamp::Tail(k)),
-        Preview::Children => match preview_of(n.get("preview")) {
-            Preview::Lines(k) => Some(Clamp::Head(k)),
-            Preview::Tail(k) => Some(Clamp::Tail(k)),
-            _ => None,
-        },
+        Preview::Children => desktop::fold_preview(n).map(|limit| {
+            if limit.tail && n.kind != "code" {
+                Clamp::Tail(limit.lines)
+            } else {
+                Clamp::Head(limit.lines)
+            }
+        }),
         Preview::None => None,
     }
 }
@@ -651,6 +653,13 @@ impl Conversation {
 
     /// The folded tool body's line window for `n`, `None` when `n` shows whole.
     pub(super) fn clamp_of(&self, n: &SNode) -> Option<Clamp> {
+        if self.expanded_blocks.contains(&n.id) {
+            return None;
+        }
+        self.folded_clamp(n)
+    }
+
+    pub(super) fn folded_clamp(&self, n: &SNode) -> Option<Clamp> {
         let mut cur = self.snap.parent_of(&n.id);
         while let Some(p) = cur {
             if p.kind == "tool" {

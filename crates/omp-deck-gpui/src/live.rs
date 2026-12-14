@@ -140,6 +140,8 @@ pub(super) struct Conversation {
     /// (Reader's choice, last omp flag). Keep an acknowledged choice: an explicit
     /// collapse hides even a short preview, unlike the initial compact view.
     folds: HashMap<String, (bool, bool)>,
+    /// Local "more lines" choices within a compact tool, independent of sibling blocks.
+    expanded_blocks: HashSet<String>,
     /// Checklist phases flipped against their default, by `(checklist, phase)`.
     phases: HashSet<(String, usize)>,
     /// The model each assistant block started under, kept when the composer's model changes.
@@ -252,6 +254,7 @@ impl Conversation {
                     .collect(),
             }),
             folds: std::mem::take(&mut self.folds),
+            expanded_blocks: std::mem::take(&mut self.expanded_blocks),
             phases: std::mem::take(&mut self.phases),
             nested_tools: std::mem::take(&mut self.nested_tools),
             selection: self.selection.take(),
@@ -465,6 +468,7 @@ impl Conversation {
             self.side_bounds.get_mut().clear();
             if resume.is_none() {
                 self.folds.clear();
+                self.expanded_blocks.clear();
                 self.phases.clear();
                 self.nested_tools.clear();
                 self.selection = None;
@@ -544,6 +548,7 @@ impl Conversation {
         });
         self.phases.retain(|(id, _)| snap.get(id).is_some());
         self.diff_modes.retain(|id, _| snap.get(id).is_some());
+        self.expanded_blocks.retain(|id| snap.get(id).is_some());
         self.nested_tools.retain(|id| snap.get(id).is_some());
     }
     pub(super) fn view(&self, other: Option<u64>, cx: &Context<Deck>) -> Div {

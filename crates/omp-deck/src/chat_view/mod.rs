@@ -24,6 +24,8 @@ pub use dock::utf16_to_char;
 pub mod events;
 mod glyphs;
 #[cfg(feature = "gpui-host")]
+pub use ansi::fold_preview;
+#[cfg(feature = "gpui-host")]
 pub use code::{Kind as DiffKind, classify as classify_diff, parse_hunk as parse_diff_hunk};
 #[cfg(feature = "gpui-host")]
 pub use glyphs::lucide as chat_glyph;

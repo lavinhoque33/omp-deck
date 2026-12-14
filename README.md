@@ -955,7 +955,8 @@ Hover the lightning bolt to the right of the composer for a vertical shortcut ba
 for the same actions with labels. Right-click the conversation or composer for selection and editing
 commands. Up on the first line recalls recent prompts from the current omp profile. Down on the last
 line moves forward to your draft. Drag past the conversation edge to select across screens.
-Use **Copy** on a code or output block to copy the whole block without the surrounding conversation. Use
+Compact eval cards show the first lines of code and the last lines of output. Click **more lines**
+or **earlier lines** to expand just that block. **Copy** takes the whole block, including hidden lines. Use
 **Split** or **Unified** on an edit preview to compare changes side by side or in one column.
 
 The Agents heading in Details folds the list. **Agents** on the session bar opens
