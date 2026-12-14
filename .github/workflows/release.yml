@@ -440,11 +440,73 @@ jobs:
             dist/omp-deck-*-windows.zip
             dist/omp-deck-*-windows.zip.sha256
 
+  gpui:
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y libfontconfig1-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/omp-deck-gpui
+      - name: Build portable GPUI desktop and matching helpers
+        env:
+          OMP_DECK_GOOGLE_CLIENT_ID: ${{ secrets.OMP_DECK_GOOGLE_CLIENT_ID }}
+          OMP_DECK_GOOGLE_CLIENT_SECRET: ${{ secrets.OMP_DECK_GOOGLE_CLIENT_SECRET }}
+        run: cargo build --release --locked --bins --manifest-path crates/omp-deck-gpui/Cargo.toml
+      - name: Fetch ConPTY
+        if: runner.os == 'Windows'
+        run: ./packaging/windows/fetch-conpty.ps1 -OutDir conpty -Arch x64 -NoticeFile conpty/THIRD-PARTY-ConPTY.txt
+      - name: Package standalone preview
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          name="omp-deck-gpui-$version-x86_64-${{ matrix.platform }}"
+          mkdir -p "dist/$name"
+          ext=
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ext=.exe
+            cp conpty/{conpty.dll,OpenConsole.exe,THIRD-PARTY-ConPTY.txt} "dist/$name/"
+          fi
+          for bin in omp-deck-gpui omp-deck-host omp-deck-gateway; do
+            cp "crates/omp-deck-gpui/target/release/$bin$ext" "dist/$name/"
+          done
+          cp LICENSE-MIT LICENSE-APACHE README.md crates/omp-deck/assets/fonts/*.txt "dist/$name/"
+          cd dist
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            archive="$name.zip"
+            7z a -tzip "$archive" "$name"
+          else
+            archive="$name.tar.gz"
+            tar -czf "$archive" "$name"
+          fi
+          sha256sum "$archive" > "$archive.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-gpui-${{ matrix.platform }}
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.sha256
+
   publish:
-    needs: [linux, windows, android]
+    needs: [linux, windows, android, gpui]
     # Runs even if the best-effort arm64 job failed (its failure is already masked by continue-on-error);
     # Never publish unless Linux, Windows x64 and the signed Android APK succeed.
-    if: ${{ github.event_name == 'push' && !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.android.result == 'success' }}
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.android.result == 'success' && needs.gpui.result == 'success' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -457,7 +519,10 @@ jobs:
         working-directory: dist
         run: |
           ls -l
-          test -n "$(ls omp-deck-*-x86_64-windows.zip)"
+          version=${GITHUB_REF_NAME#v}
+          test -s "omp-deck-$version-x86_64-windows.zip"
+          test -s "omp-deck-gpui-$version-x86_64-windows.zip"
+          test -s "omp-deck-gpui-$version-x86_64-linux.tar.gz"
           cat ./*.sha256 > SHA256SUMS
           cat SHA256SUMS
 
@@ -479,6 +544,10 @@ jobs:
             dist/OmpDeck-*.apk
             dist/OmpDeck-*.apk.sha256
             dist/SHA256SUMS
+          body: |
+            **Try the GPUI desktop preview:** download the `omp-deck-gpui` archive for Linux or Windows x64, extract it into its own folder and run `omp-deck-gpui`. Keep the included gateway and host beside it. It shares your sessions and settings with the stable desktop.
+
+            The regular OmpDeck installers and automatic updates still use egui.
           generate_release_notes: true
 
       - name: Publish complete release

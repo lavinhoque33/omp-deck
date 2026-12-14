@@ -910,7 +910,12 @@ Google Drive sign-in and other desktop-only steps are handed to the desktop ("Si
 The Rust workspace includes the native desktop, persistent session host, shared service, gateway and relay.
 The phone UI lives in `pwa/`; `android/` bundles it in the native Android shell.
 
-For the separate **GPUI desktop preview**, build all three binaries together, then run the desktop:
+For the separate **GPUI desktop preview**, download the `omp-deck-gpui` archive for Linux or
+Windows x64 from [Releases](https://github.com/lavinhoque33/omp-deck/releases/latest).
+Extract it into its own folder, keep the gateway and host beside the desktop, and run
+`omp-deck-gpui` (`omp-deck-gpui.exe` on Windows). The regular installers still use egui.
+
+To build the preview from source, build all three binaries together, then run the desktop:
 ```sh
 cargo build --manifest-path crates/omp-deck-gpui/Cargo.toml
 crates/omp-deck-gpui/target/debug/omp-deck-gpui
