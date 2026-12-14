@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 mod agent;
 mod document;
+mod explorer;
 mod history;
 mod images;
 mod selection;

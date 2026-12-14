@@ -95,6 +95,24 @@ fn plural(n: usize) -> &'static str {
 }
 
 impl PluginsState {
+    /// Searching the installed manifests must not open cards, start config
+    /// reads or expose configured values (including credentials).
+    pub(crate) fn setting_index(&self) -> Vec<(&str, &str, Option<&str>)> {
+        self.list
+            .iter()
+            .flat_map(|list| &list.npm)
+            .flat_map(|plugin| {
+                plugin.manifest.settings.iter().map(move |(key, setting)| {
+                    (
+                        plugin.name.as_str(),
+                        key.as_str(),
+                        setting.description.as_deref(),
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// Per frame: the reads the page owes (the list, the settings of every open plugin).
     pub fn native_pump(&mut self) -> Vec<PluginsAction> {
         let mut out = Vec::new();

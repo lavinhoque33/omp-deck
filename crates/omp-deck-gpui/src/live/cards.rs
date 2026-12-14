@@ -129,7 +129,7 @@ fn split_path(p: &str) -> (&str, &str) {
     }
 }
 
-fn title_case(id: &str) -> String {
+pub(super) fn title_case(id: &str) -> String {
     let s = id.replace(['-', '_'], " ");
     let mut c = s.chars();
     c.next()
@@ -438,17 +438,62 @@ impl Conversation {
                     }),
             );
         }
-        for c in self.snap.kids(n) {
-            let e = if c.role() == "omp.turn.usage" {
-                self.usage(c, p)
+        col.children(self.grouped_children(n, p, Flow::default()))
+            .into_any_element()
+    }
+
+    fn grouped_children(&self, n: &SNode, p: &Pass, flow: Flow) -> Vec<AnyElement> {
+        let mut children = self.snap.kids(n).peekable();
+        let mut body = Vec::new();
+        while let Some(first) = children.next() {
+            let tool = |node: &SNode| find_source::is_tool(node) && !node.hidden();
+            if tool(first) && children.peek().is_some_and(|node| tool(node)) {
+                let mut run = vec![first];
+                while children.peek().is_some_and(|node| tool(node)) {
+                    run.extend(children.next());
+                }
+                let key = first.id.clone();
+                let uid = p.uid;
+                let reset = self.snap.resets;
+                let closed = self.nested_tools.contains(&key);
+                let head = explorer::tool_group(
+                    ("nested-tool-run", first.ord as usize),
+                    run.len(),
+                    closed,
+                    p.deck.downgrade(),
+                    move |d, cx| {
+                        if uid.is_some()
+                            && d.desktop.active() == uid
+                            && d.live.snap.resets == reset
+                            && d.live.snap.get(&key).is_some_and(find_source::is_tool)
+                        {
+                            if !d.live.nested_tools.remove(&key) {
+                                d.live.nested_tools.insert(key.clone());
+                            }
+                            d.live.remeasure(&key);
+                            cx.notify();
+                        }
+                    },
+                );
+                body.push(
+                    column()
+                        .gap_1()
+                        .child(head)
+                        .when(!closed, |r| {
+                            r.children(run.into_iter().filter_map(|c| self.node(c, p, flow)))
+                        })
+                        .into_any_element(),
+                );
             } else {
-                self.node(c, p, Flow::default())
-            };
-            if let Some(e) = e {
-                col = col.child(e);
+                let child = if first.role() == "omp.turn.usage" {
+                    self.usage(first, p)
+                } else {
+                    self.node(first, p, flow)
+                };
+                body.extend(child);
             }
         }
-        col.into_any_element()
+        body
     }
 
     /// The footer under an answer: copy button and the turn's numbers, without the separator dot.
@@ -743,7 +788,7 @@ impl Conversation {
                         .into_any_element(),
                 )
             }
-            "shell" => self.command_block(n),
+            "shell" => self.command_block(n, p),
             _ => self.generic(n, p, f),
         }?;
         if let Some(uid) = p.uid
@@ -774,7 +819,7 @@ impl Conversation {
     }
 
     /// The command a shell tool ran, as the tool prop carries it (the node has no text).
-    fn command_block(&self, n: &SNode) -> Option<AnyElement> {
+    fn command_block(&self, n: &SNode, p: &Pass) -> Option<AnyElement> {
         let command = self.tool_of(n)?.str("command")?;
         Some(
             div()
@@ -791,13 +836,13 @@ impl Conversation {
                 .text_size(px(12.5))
                 .line_height(px(19.))
                 .child(div().flex_none().text_color(tint(TEAL)).child("$"))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .whitespace_normal()
-                        .child(command.trim_end().to_owned()),
-                )
+                .child(self.match_text(
+                    n,
+                    0,
+                    command.trim_end().to_owned(),
+                    div().min_w_0().flex_1().whitespace_normal(),
+                    p.deck,
+                ))
                 .into_any_element(),
         )
     }
@@ -1240,7 +1285,11 @@ impl Conversation {
             || walk(self, n, pv, shared.is_some())
     }
 
-    fn progress_of(&self, n: &SNode) -> Option<(usize, usize)> {
+    pub(super) fn has_shell(&self, n: &SNode) -> bool {
+        n.str("command").is_some() && self.snap.find(n, &|c| c.kind == "shell").is_some()
+    }
+
+    pub(super) fn progress_of(&self, n: &SNode) -> Option<(usize, usize)> {
         if let Some(list) = self.snap.find(n, &|c| c.kind == "checklist") {
             let c = counts(list.arr("phases"));
             if c.1 > 0 {
@@ -1256,11 +1305,7 @@ impl Conversation {
         let status = n.str("status").unwrap_or("done");
         let running = status == "running";
         let errored = status == "error";
-        let title = n
-            .get("title")
-            .map(prop_value)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| title_case(name));
+        let title = find_source::tool_title(n);
         let irc = n.role() == "omp.tool.irc"
             || (matches!(name, "write" | "wait") && title.trim().eq_ignore_ascii_case("irc"));
         let (code, token) = if irc {
@@ -1275,8 +1320,7 @@ impl Conversation {
         let has_body = self.snap.kids(n).any(|c| !blank(&self.snap, c));
         let show_body = has_body && !self.tool_body_hidden(n);
         let can_fold = foldable && has_body;
-        let has_shell =
-            n.str("command").is_some() && self.snap.find(n, &|c| c.kind == "shell").is_some();
+        let has_shell = self.has_shell(n);
 
         let ms = if running {
             n.num("age")
@@ -1320,12 +1364,17 @@ impl Conversation {
             .when(can_fold, |h| h.child(chevron(!collapsed, rgb(MUTED))))
             .child(tile)
             .child(
-                div()
-                    .flex_none()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(INK))
-                    .child(title),
+                self.match_text(
+                    n,
+                    0,
+                    title,
+                    div()
+                        .flex_none()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK)),
+                    p.deck,
+                ),
             )
             .child(
                 div()
@@ -1335,7 +1384,7 @@ impl Conversation {
                     .items_center()
                     .overflow_hidden()
                     .when(progress.is_none(), |d| {
-                        d.children(self.target(n, accent, has_shell))
+                        d.children(self.target(n, accent, has_shell, p))
                     }),
             )
             .when(!meta.is_empty(), |h| {
@@ -1400,41 +1449,34 @@ impl Conversation {
             tool: true,
             ..f
         };
-        let body =
-            show_body.then(|| {
-                let mut col = column()
-                    .gap(px(6.))
-                    .pl(px(11.))
-                    .pr_3()
-                    .py(px(6.))
-                    .border_t_1()
-                    .border_color(sep);
-                if let Some(intent) = n.str("intent").map(str::trim).filter(|i| {
-                    !i.is_empty() && n.get("target").map(prop_value).as_deref() != Some(*i)
-                }) {
-                    col = col.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .italic()
-                            .child(clean(intent).into_owned()),
-                    );
+        let body = show_body.then(|| {
+            let mut col = column()
+                .gap(px(6.))
+                .pl(px(11.))
+                .pr_3()
+                .py(px(6.))
+                .border_t_1()
+                .border_color(sep);
+            if let Some(intent) = find_source::tool_intent(n) {
+                col = col.child(self.match_text(
+                    n,
+                    1,
+                    intent.into_owned(),
+                    div().text_size(px(12.)).text_color(rgb(MUTED)).italic(),
+                    p.deck,
+                ));
+            }
+            col = col.children(self.grouped_children(n, p, flow));
+            if collapsed && let Some(limit) = edit_diff_limit(n) {
+                let hidden = self
+                    .edit_diff_rows(n, u32::MAX, usize::MAX)
+                    .saturating_sub(limit);
+                if hidden != 0 {
+                    col = col.child(more_lines(p, n.ord, &n.id, hidden));
                 }
-                for c in self.snap.kids(n) {
-                    if let Some(e) = self.node(c, p, flow) {
-                        col = col.child(e);
-                    }
-                }
-                if collapsed && let Some(limit) = edit_diff_limit(n) {
-                    let hidden = self
-                        .edit_diff_rows(n, u32::MAX, usize::MAX)
-                        .saturating_sub(limit);
-                    if hidden != 0 {
-                        col = col.child(more_lines(p, n.ord, &n.id, hidden));
-                    }
-                }
-                col
-            });
+            }
+            col
+        });
         let panel = rgb(PANEL);
         column()
             .id(("tool-card", n.ord as usize))
@@ -1459,24 +1501,13 @@ impl Conversation {
     }
 
     /// The primary argument of a tool call, styled by its kind.
-    fn target(&self, n: &SNode, accent: Rgba, has_shell: bool) -> Option<AnyElement> {
-        let mut kind = n.str("targetKind").unwrap_or("text");
-        let mut plain = n
-            .get("target")
-            .map(prop_value)
-            .filter(|s| !s.trim().is_empty());
-        if plain.is_none()
-            && !has_shell
-            && let Some(cmd) = n.str("command")
-        {
-            plain = Some(cmd.lines().next().unwrap_or_default().trim().to_owned());
-            kind = "command";
-        }
-        let plain = plain?;
-        let one = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    fn target(&self, n: &SNode, accent: Rgba, has_shell: bool, p: &Pass) -> Option<AnyElement> {
+        let (kind, plain) = find_source::tool_target(n, has_shell)?;
+        let text = |plain, line| self.match_text(n, 2, plain, line, p.deck);
         Some(match kind {
             "path" => {
-                let (dir, name) = split_path(&plain);
+                let (dir, _) = split_path(&plain);
+                let prefix = dir.len();
                 let href = n
                     .str("href")
                     .filter(|s| {
@@ -1499,21 +1530,29 @@ impl Conversation {
                     .border_color(wash(accent, 0.3))
                     .bg(wash(accent, 0.10))
                     .text_size(px(12.5))
-                    .when(!dir.is_empty(), |c| {
-                        c.child(
+                    .child(
+                        self.match_text_styled(
+                            n,
+                            2,
+                            plain,
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(rgb(MUTED))
-                                .child(dir.to_owned()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(INK))
-                            .child(name.to_owned()),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(INK)),
+                            if prefix == 0 {
+                                Vec::new()
+                            } else {
+                                vec![(
+                                    0..prefix,
+                                    HighlightStyle {
+                                        color: Some(rgb(MUTED).into()),
+                                        ..Default::default()
+                                    },
+                                )]
+                            },
+                            p.deck,
+                        ),
                     );
                 match href {
                     Some(url) => chip
@@ -1538,30 +1577,34 @@ impl Conversation {
                         .flex()
                         .gap(px(6.))
                         .child(div().flex_none().text_color(tint(TEAL)).child("$"))
-                        .child(one),
+                        .child(text(plain, div().min_w_0().truncate())),
                 )
                 .into_any_element(),
-            "pattern" | "query" => div()
-                .min_w_0()
-                .truncate()
-                .px(px(8.))
-                .py(px(2.))
-                .rounded_md()
-                .border_1()
-                .border_color(wash(accent, 0.3))
-                .bg(wash(accent, 0.10))
-                .font_family("JetBrains Mono")
-                .text_size(px(12.))
-                .text_color(accent)
-                .child(format!("\"{one}\""))
-                .into_any_element(),
-            _ => div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(12.5))
-                .text_color(rgb(INK))
-                .child(one)
-                .into_any_element(),
+            "pattern" | "query" => text(
+                plain,
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(wash(accent, 0.3))
+                    .bg(wash(accent, 0.10))
+                    .font_family("JetBrains Mono")
+                    .text_size(px(12.))
+                    .text_color(accent),
+            )
+            .into_any_element(),
+            _ => text(
+                plain,
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(rgb(INK)),
+            )
+            .into_any_element(),
         })
     }
 
@@ -1692,13 +1735,18 @@ impl Conversation {
                     .child(glyph("\u{e1bb}", 12.5, accent)),
             )
             .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(INK))
-                    .child(name),
+                self.match_text(
+                    n,
+                    0,
+                    name,
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK)),
+                    p.deck,
+                ),
             )
             .when_some(model, |h, m| {
                 h.child(
@@ -1752,19 +1800,14 @@ impl Conversation {
         };
         let detail = task.is_some() || stats.as_deref().is_some_and(|s| !s.is_empty());
         let body = (has_body && !collapsed).then(|| {
-            let mut col = column()
+            let col = column()
                 .gap(px(8.))
                 .pl(px(14.))
                 .pr_3()
                 .py(px(9.))
                 .border_t_1()
                 .border_color(mixc(rgb(LINE), accent, 0.22));
-            for c in self.snap.kids(n) {
-                if let Some(e) = self.node(c, p, flow) {
-                    col = col.child(e);
-                }
-            }
-            col
+            col.children(self.grouped_children(n, p, flow))
         });
         column()
             .id(("agent-card", n.ord as usize))
@@ -1798,11 +1841,18 @@ impl Conversation {
                         .pb(px(8.))
                         .when_some(task, |c, t| {
                             c.child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(rgb(MUTED))
-                                    .line_clamp(2)
-                                    .child(t),
+                                self.match_text(
+                                    n,
+                                    1,
+                                    t,
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(rgb(MUTED))
+                                        .when(!self.finder.borrow().painting(), |d| {
+                                            d.line_clamp(2)
+                                        }),
+                                    p.deck,
+                                ),
                             )
                         })
                         .when_some(stats.filter(|s| !s.is_empty()), |c, s| {

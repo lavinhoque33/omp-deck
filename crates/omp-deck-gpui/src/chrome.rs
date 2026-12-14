@@ -564,11 +564,24 @@ impl Render for Deck {
         let wide = window.viewport_size().width >= px(1080.);
         // Don't let the optional inspector squeeze the editor on laptop displays.
         // An explicit Details toggle always takes precedence over automatic layout.
-        let inspect = self.inspector.unwrap_or_else(|| {
-            self.active.is_some()
-                && self.desktop.split().is_none()
-                && window.viewport_size().width >= px(1440.)
-        });
+        let insights = self.insights.open.is_some()
+            && self.active.is_some()
+            && self.desktop.dashboard().is_none()
+            && self
+                .desktop
+                .split()
+                .is_none_or(|s| s.focused_uid().is_some());
+        let inspector_width = if insights {
+            px(if wide { 348. } else { 294. })
+        } else {
+            INSPECTOR_WIDTH
+        };
+        let inspect = insights
+            || self.inspector.unwrap_or_else(|| {
+                self.active.is_some()
+                    && self.desktop.split().is_none()
+                    && window.viewport_size().width >= px(1440.)
+            });
         let left = self.sidebar && (wide || !inspect || self.active.is_none());
         let right = inspect && (wide || self.active.is_some());
         self.live.drag_selection(window);
@@ -588,7 +601,7 @@ impl Render for Deck {
             tab_width -= sidebar_width + rem * 0.5;
         }
         if right {
-            tab_width -= INSPECTOR_WIDTH + rem * 0.5;
+            tab_width -= inspector_width + rem * 0.5;
         }
         let center = if self.desktop.dashboard().is_some() {
             column()
@@ -608,6 +621,7 @@ impl Render for Deck {
             && self.desktop.confirmation().is_none()
             && !self.questions.open
             && self.desktop.action_prompt().is_none()
+            && !p.provider_filter.read(cx).focused(window)
         {
             p.search.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -701,10 +715,16 @@ impl Render for Deck {
                         ))
                     })
                     .child(center)
-                    .when(right, |r| r.child(self.inspector(overlay, cx))),
+                    .when(right, |r| {
+                        r.child(if insights {
+                            self.insights_panel(cx).w(inspector_width)
+                        } else {
+                            self.inspector(overlay, cx)
+                        })
+                    }),
             )
             .when_some(self.picker.as_ref(), |d, p| {
-                d.child(self.model_picker(p, cx))
+                d.child(self.model_picker(p, window.viewport_size(), cx))
             })
             .when_some(self.live.zoom.clone(), |d, image| {
                 d.child(
@@ -730,9 +750,6 @@ impl Render for Deck {
             .when(self.desktop.changes().is_some(), |d| {
                 d.child(self.changes_panel(window, cx))
             })
-            .when_some(self.desktop.advanced_page(), |d, i| {
-                d.child(self.advanced_panel(i, window, cx))
-            })
             .when(self.desktop.inventory_open(), |d| {
                 d.child(self.inventory_panel(window, cx))
             })
@@ -745,8 +762,8 @@ impl Render for Deck {
             .when(self.commands.is_some(), |d| {
                 d.child(self.commands_panel(window.viewport_size(), cx))
             })
-            .when(self.preferences.is_some(), |d| {
-                d.child(self.preferences_panel(cx))
+            .when(self.configuration_open(), |d| {
+                d.child(self.configuration_panel(window, cx))
             })
             .when_some(self.menu.as_ref(), |d, m| {
                 d.child(self.context_menu(m, window, cx))
@@ -756,9 +773,6 @@ impl Render for Deck {
             })
             .when(self.desktop.backups_open(), |d| {
                 d.child(self.backups_panel(window, cx))
-            })
-            .when(self.desktop.extensions_open(), |d| {
-                d.child(self.extensions_panel(window, cx))
             })
             .when(self.updates.is_some(), |d| d.child(self.update_panel(cx)))
             .when(self.desktop.destination_open(), |d| {

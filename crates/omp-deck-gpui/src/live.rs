@@ -12,6 +12,8 @@ use std::{
 
 mod cards;
 pub(crate) use cards::tint;
+pub(crate) mod explorer;
+mod find_source;
 mod interaction;
 mod menu;
 pub(crate) use menu::{ChatMenu, action_glyph, action_label, offered_actions};
@@ -160,11 +162,15 @@ pub(super) struct Conversation {
     pub(super) zoom: Option<Arc<Image>>,
     selection: Option<Selection>,
     hovered_cards: HashSet<String>,
+    finder: RefCell<explorer::Finder>,
+    tool_runs: explorer::ToolRuns,
+    nested_tools: HashSet<String>,
     pub(super) dragging: bool,
 }
 impl Conversation {
     pub(super) fn deactivate(&mut self) {
         self.end_drag();
+        self.finder.get_mut().deactivate();
         self.hovered_cards.clear();
         self.zoom = None;
         self.preedit.clear();
@@ -352,6 +358,11 @@ impl Conversation {
                     .is_some_and(|page| page.blob(id).is_some())
         });
         let Some(main) = self.snap.region("main") else {
+            if !self.rows.is_empty() {
+                self.finder.get_mut().replace();
+                self.tool_runs = Default::default();
+                self.nested_tools.clear();
+            }
             self.rows.clear();
             self.state = None;
             return;
@@ -368,6 +379,9 @@ impl Conversation {
         });
         if reset != self.snap.resets {
             self.rows.clear();
+            self.finder.get_mut().replace();
+            self.tool_runs = Default::default();
+            self.nested_tools.clear();
             if resume.is_none() {
                 self.folds.clear();
                 self.phases.clear();
@@ -387,6 +401,7 @@ impl Conversation {
             {
                 if *stamp != n.sub {
                     *stamp = n.sub;
+                    self.finder.get_mut().invalidate(count..count + 1);
                     state.remeasure_items(count..count + 1);
                 }
             } else {
@@ -401,6 +416,17 @@ impl Conversation {
         stable = stable.min(count);
         if stable != old || stable != count {
             state.splice(stable..old, count - stable);
+            self.finder.get_mut().reshaped(stable, count);
+            let changed_group = self.tool_runs.rebuild(count, stable, |i| {
+                let tool = self
+                    .snap
+                    .get(&self.rows[i].0)
+                    .is_some_and(find_source::is_tool);
+                (tool, tool)
+            });
+            if let Some(from) = changed_group.filter(|&from| from < stable) {
+                state.remeasure_items(from..stable);
+            }
         }
         if let Some((_, Some((anchor, offset_in_item)))) = resume
             && let Some(item_ix) = self.rows.iter().position(|(id, _)| *id == anchor)
@@ -421,8 +447,17 @@ impl Conversation {
             true
         });
         self.phases.retain(|(id, _)| snap.get(id).is_some());
+        self.nested_tools.retain(|id| snap.get(id).is_some());
     }
     pub(super) fn view(&self, other: Option<u64>, cx: &Context<Deck>) -> Div {
+        self.view_inner(other, None, cx)
+    }
+
+    pub(super) fn view_active(&self, uid: u64, cx: &Context<Deck>) -> Div {
+        self.view_inner(None, Some(uid), cx)
+    }
+
+    fn view_inner(&self, other: Option<u64>, active: Option<u64>, cx: &Context<Deck>) -> Div {
         self.layouts.borrow_mut().clear();
         self.layout_bytes.set(0);
         let Some(state) = &self.state else {
@@ -436,6 +471,7 @@ impl Conversation {
             let d = deck.read(cx);
             let live = match other {
                 None => &d.live,
+                Some(id) if d.desktop.active() == Some(id) => &d.live,
                 Some(id) => {
                     let Some(v) = d.panes.others.get(&id) else {
                         return div().into_any();
@@ -446,11 +482,54 @@ impl Conversation {
             let Some(n) = live.rows.get(i).and_then(|(id, _)| live.snap.get(id)) else {
                 return div().into_any();
             };
-            crate::workspace::chat_row(live.row(n, i, &deck, cx)).into_any()
+            let body = |live: &Conversation| live.row(n, i, &deck, cx);
+            if let Some((range, closed)) = live.tool_runs.group(i) {
+                if i != range.start && closed {
+                    return div().h(px(0.)).into_any();
+                }
+                if i == range.start {
+                    let id = n.id.clone();
+                    let reset = live.snap.resets;
+                    let uid = active;
+                    let control = explorer::tool_group(
+                        ("live-tool-run", i),
+                        range.len(),
+                        closed,
+                        weak.clone(),
+                        move |d, cx| {
+                            if uid.is_some()
+                                && d.desktop.active() == uid
+                                && d.live.snap.resets == reset
+                                && d.live.rows.get(i).is_some_and(|(row, _)| *row == id)
+                                && let Some(list) = &d.live.state
+                                && d.live.tool_runs.toggle(i, list)
+                            {
+                                cx.notify();
+                            }
+                        },
+                    );
+                    return crate::workspace::chat_row(
+                        column()
+                            .gap_1()
+                            .py_1()
+                            .child(control)
+                            .when(!closed, |r| r.child(body(live))),
+                    )
+                    .into_any();
+                }
+            }
+            crate::workspace::chat_row(body(live)).into_any()
         })
-        .flex_1();
+        .flex_1()
+        .min_h_0();
         column()
             .flex_1()
+            .min_h_0()
+            .children(
+                active
+                    .filter(|_| !self.snap.ask_pending())
+                    .map(|uid| self.explorer_view(uid, cx)),
+            )
             .child(items)
             .when(other.is_none(), |d| {
                 let state = state.clone();

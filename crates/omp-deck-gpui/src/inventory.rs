@@ -5,6 +5,7 @@
 //! owns the view-local widgets (search boxes, scrolling, focus, menus) and the keys.
 
 mod dialogs;
+mod library;
 mod resume;
 mod running;
 mod sessions;
@@ -22,6 +23,7 @@ use desktop::inventory::{
     Badge, HubMode, HubView, Pick, RowKey, SessionsAction, Source, human_size,
 };
 use gpui::{prelude::*, *};
+use library::{Layout, LibraryMenu, Preview, Resize};
 
 /// Lucide glyphs of the hub.
 pub(super) mod ic {
@@ -29,6 +31,9 @@ pub(super) mod ic {
     pub const ARROW_UP: &str = "\u{e04a}";
     pub const BOOKMARK: &str = "\u{e060}";
     pub const CHECK: &str = "\u{e06c}";
+    pub const CHEVRON_DOWN: &str = "\u{e06d}";
+    pub const CHEVRON_LEFT: &str = "\u{e06e}";
+    pub const CHEVRON_RIGHT: &str = "\u{e06f}";
     pub const CIRCLE_STOP: &str = "\u{e083}";
     pub const COPY: &str = "\u{e09e}";
     pub const CORNER_DOWN_RIGHT: &str = "\u{e0a2}";
@@ -60,9 +65,7 @@ const PANE: u32 = 0x0f1a2a;
 pub(super) const ROW_H: f32 = 34.;
 pub(super) const HEAD_H: f32 = 30.;
 pub(super) const FOOT_H: f32 = 46.;
-const PROJECTS_W: f32 = 184.;
-const DETAIL_W: f32 = 318.;
-const GAP: f32 = 10.;
+const DETAIL_DRAWER_AT: f32 = 970.;
 
 /// "Copy to…" / "Move to…" menu that is open.
 pub(super) struct Menu {
@@ -90,8 +93,23 @@ pub(super) struct Inventory {
     /// The resume pick last scrolled to.
     pick: Option<Pick>,
     pub table: UniformListScrollHandle,
+    pub cards: UniformListScrollHandle,
+    pub table_x: ScrollHandle,
     pub running: UniformListScrollHandle,
     pub list: UniformListScrollHandle,
+    layout: Layout,
+    library_menu: Option<LibraryMenu>,
+    resize: Option<Resize>,
+    preview: Option<Preview>,
+    preview_task: Option<Task<()>>,
+    preview_scroll: ScrollHandle,
+}
+
+impl Inventory {
+    fn dismiss_menus(&mut self) -> bool {
+        let transfer = self.menu.take().is_some();
+        self.library_menu.take().is_some() || transfer
+    }
 }
 
 struct Tip(SharedString);
@@ -332,6 +350,22 @@ impl Deck {
         let mode = view.mode;
         let pick = view.resume.pick.clone();
         let focus_resume = view.resume.focus_filter;
+        let preview_row = if mode == HubMode::Sessions {
+            view.model
+                .detail
+                .as_deref()
+                .and_then(|path| view.model.row_by_path(path))
+        } else {
+            None
+        };
+        let refresh_preview = self.inventory.opened != Some(opened)
+            || match (preview_row, self.inventory.preview.as_ref()) {
+                (Some(row), Some(p)) => !p.matches(row.path(), row.entry.modified),
+                (None, None) => false,
+                _ => true,
+            };
+        let preview_key =
+            refresh_preview.then(|| preview_row.map(|r| (r.entry.path.clone(), r.entry.modified)));
         let rename_open = rename_text.is_some();
         let pick_pos = (mode == HubMode::Resume)
             .then(|| self.desktop.inventory_pick_pos())
@@ -339,9 +373,16 @@ impl Deck {
 
         if self.inventory.opened != Some(opened) {
             self.inventory.opened = Some(opened);
+            self.inventory.layout = Layout::read(self.desktop.library_layout());
             self.inventory.menu = None;
+            self.inventory.library_menu = None;
+            self.inventory.resize = None;
+            self.inventory.preview = None;
+            self.inventory.preview_task = None;
             self.inventory.pick = None;
             self.inventory.table = UniformListScrollHandle::default();
+            self.inventory.cards = UniformListScrollHandle::default();
+            self.inventory.table_x = ScrollHandle::new();
             self.inventory.running = UniformListScrollHandle::default();
             self.inventory.list = UniformListScrollHandle::default();
             for s in [&self.inventory.filter, &self.inventory.resume_filter]
@@ -351,6 +392,9 @@ impl Deck {
                 s.update(cx, |s, cx| s.clear(cx));
             }
             window.focus(&panel, cx);
+        }
+        if let Some(key) = preview_key {
+            self.sync_library_preview(key, cx);
         }
         // The rename dialog: prefilled and focused once when it opens.
         if rename_open != self.inventory.rename_up {
@@ -412,6 +456,7 @@ impl Deck {
         match &action {
             SessionsAction::Open(path) => {
                 if let Some(entry) = self.desktop.inventory_entry(path) {
+                    self.sync_library_preview(None, cx);
                     self.desktop.inventory_close();
                     self.open(&entry, cx);
                     return;
@@ -424,12 +469,17 @@ impl Deck {
         }
         self.desktop.inventory_action(action);
         if !self.desktop.inventory_open() {
+            self.inventory.preview = None;
+            self.inventory.preview_task = None;
             self.request_focus = true;
         }
         cx.notify();
     }
 
     pub(super) fn inventory_close(&mut self, cx: &mut Context<Self>) {
+        self.finish_library_resize(cx);
+        self.inventory.preview = None;
+        self.inventory.preview_task = None;
         self.desktop.inventory_close();
         self.request_focus = true;
         cx.notify();
@@ -466,9 +516,9 @@ impl Deck {
         };
         let size = window.viewport_size();
         let (vw, vh) = (f32::from(size.width), f32::from(size.height));
-        let w = (vw * 0.97).clamp(980., 1560.).min(vw - 24.);
+        let w = library_width(vw);
         let h = (vh * 0.9).clamp(520., 980.).min(vh - 24.);
-        let content_w = w - 36.;
+        let content_w = w - 38.;
         let body = match view.mode {
             HubMode::Sessions => self.sessions_mode(&view, content_w, cx),
             HubMode::Running => self.running_mode(&view, content_w, cx),
@@ -505,43 +555,37 @@ impl Deck {
                             if !std::mem::take(&mut d.inventory.input_click) {
                                 d.inventory_blur(window, cx);
                             }
-                            if d.inventory.menu.take().is_some() {
+                            if d.inventory.dismiss_menus() {
                                 cx.notify();
                             }
                         }),
                     )
-                    .child(self.inventory_header(&view, cx))
+                    .child(self.inventory_header(&view, content_w, cx))
                     .child(body)
                     .children(rename)
                     .children(dest),
             )
+            .when(self.inventory.resize.is_some(), |d| {
+                d.child(self.library_drag_surface(cx))
+            })
     }
 
-    fn inventory_header(&self, view: &HubView<'_>, cx: &Context<Self>) -> Div {
+    fn inventory_header(&self, view: &HubView<'_>, content_w: f32, cx: &Context<Self>) -> Div {
         let mode = view.mode;
         let run = view.run;
         let running = if run.loaded() {
-            format!(
-                "Running {} · {}",
-                run.rows().len(),
-                human_size(run.total_bytes())
-            )
+            format!("Running {}", run.rows().len())
         } else {
             "Running".to_owned()
         };
-        let mut stats = row().gap_2();
-        if mode == HubMode::Sessions {
+        let summary = (mode == HubMode::Sessions && content_w >= 790.).then(|| {
             let t = view.model.scope_totals();
-            let mut text = format!("{} sessions · {}", t.count, human_size(t.bytes));
+            let mut text = format!("{} sessions · {} on disk", t.count, human_size(t.bytes));
             if view.model.filter.is_active() || view.model.filter.bookmarked {
                 text.push_str(&format!(" · {} shown", view.model.visible().len()));
             }
-            stats = stats.child(label(text).text_size(px(13.)));
-            let pending = view.model.pending_stats();
-            if pending > 0 {
-                stats = stats.child(label(format!("· reading usage ({pending} left)")));
-            }
-        }
+            label(text).min_w_0().truncate()
+        });
         row()
             .h(px(36.))
             .flex_shrink_0()
@@ -552,6 +596,7 @@ impl Deck {
             .child(
                 div()
                     .size(px(30.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -562,10 +607,11 @@ impl Deck {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(INK))
-                    .child("Session manager"),
+                    .child("Session Library"),
             )
             .child(
                 row()
@@ -596,10 +642,15 @@ impl Deck {
                             })),
                     ),
             )
-            .child(stats)
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0().children(summary))
             .child(if view.input.scanning {
-                label("Scanning…").into_any_element()
+                div()
+                    .id("inv-scanning")
+                    .flex_shrink_0()
+                    .text_color(rgb(BLUE))
+                    .tooltip(tip("Scanning sessions…"))
+                    .child(icon(ic::REFRESH).text_size(px(17.)))
+                    .into_any_element()
             } else {
                 button("inv-refresh")
                     .size(px(30.))
@@ -639,6 +690,9 @@ impl Deck {
             .dest
             .as_ref()
             .map(|d| matches!(d.state, desktop::inventory::DestState::Valid(_)));
+        let drawer_open = mode == HubMode::Sessions
+            && view.model.detail.is_some()
+            && library_width(f32::from(window.viewport_size().width)) - 38. < DETAIL_DRAWER_AT;
         let filter_empty = match mode {
             HubMode::Sessions => view.model.filter.text.is_empty(),
             HubMode::Resume => view.resume.filter.is_empty(),
@@ -674,7 +728,7 @@ impl Deck {
                 _ => handled = false,
             }
         } else if key == "escape" {
-            if self.inventory.menu.take().is_some() {
+            if self.inventory.dismiss_menus() {
             } else if !filter_empty {
                 let search = match mode {
                     HubMode::Resume => self.inventory.resume_filter.clone(),
@@ -684,6 +738,8 @@ impl Deck {
                     s.update(cx, |s, cx| s.clear(cx));
                 }
                 self.inventory_blur(window, cx);
+            } else if drawer_open {
+                self.inventory_edit(cx, |e| e.model.detail = None);
             } else {
                 self.inventory_close(cx);
             }
@@ -745,6 +801,10 @@ impl Deck {
     }
 }
 
+fn library_width(viewport: f32) -> f32 {
+    (viewport * 0.97).clamp(980., 1560.).min(viewport - 24.)
+}
+
 /// Gives `search` the keyboard focus.
 fn focus_search(search: &Entity<Search>, window: &mut Window, cx: &mut Context<Deck>) {
     search.update(cx, |s, cx| s.focus(window, cx));
@@ -779,10 +839,18 @@ impl Deck {
             .menu
             .as_ref()
             .is_some_and(|m| m.kind == kind && m.footer == footer);
-        let mut button = action_button((id, usize::from(footer)), glyph, text, enabled, false)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let mut button = action_button((id, usize::from(footer)), glyph, text, enabled, false);
         if enabled {
-            let target = paths.clone();
+            button = button.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|d, _, w, cx| {
+                    d.inventory_blur(w, cx);
+                    if d.inventory.library_menu.take().is_some() {
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
+            );
             button = button.on_click(cx.listener(move |d, _, _, cx| {
                 let same = d
                     .inventory
@@ -791,7 +859,7 @@ impl Deck {
                     .is_some_and(|m| m.kind == kind && m.footer == footer);
                 d.inventory.menu = (!same).then(|| Menu {
                     kind,
-                    paths: target.clone(),
+                    paths: paths.clone(),
                     footer,
                 });
                 cx.notify();
@@ -801,7 +869,26 @@ impl Deck {
             .relative()
             .flex_shrink_0()
             .child(button)
-            .when(open, |d| d.child(self.transfer_menu(footer, cx)))
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .when(footer, |d| d.right_0())
+                        .when(!footer, |d| d.left_0())
+                        .child(deferred(
+                            anchored()
+                                .anchor(if footer {
+                                    Anchor::BottomRight
+                                } else {
+                                    Anchor::BottomLeft
+                                })
+                                .offset(point(px(0.), px(-6.)))
+                                .snap_to_window_with_margin(px(16.))
+                                .child(self.transfer_menu(footer, cx)),
+                        )),
+                )
+            })
     }
 
     fn transfer_menu(&self, footer: bool, cx: &Context<Self>) -> Div {
@@ -838,10 +925,6 @@ impl Deck {
             );
         }
         column()
-            .absolute()
-            .bottom(px(38.))
-            .when(footer, |d| d.right_0())
-            .when(!footer, |d| d.left_0())
             .w(px(280.))
             .p_1()
             .gap_1()

@@ -54,7 +54,7 @@ impl Deck {
 
     fn resume_toolbar(&self, view: &HubView<'_>, cx: &Context<Self>) -> Div {
         let r = view.resume;
-        let mut bar = row().gap_1p5().flex_shrink_0();
+        let mut bar = row().gap_1p5().flex_shrink_0().flex_wrap();
         for (i, src) in Source::ALL.into_iter().enumerate() {
             bar = bar.child(
                 chip(("inv-source", i), src.label(), r.source == src)
@@ -87,7 +87,8 @@ impl Deck {
                     })),
             );
             if !all {
-                bar = bar.child(label(format!("in {}", view.model.project_label(project))));
+                bar = bar
+                    .child(label(format!("in {}", view.model.project_label(project))).truncate());
             }
         }
         bar
@@ -480,7 +481,7 @@ fn origin_line(view: &HubView<'_>) -> Div {
                     .text_color(rgb(BLUE)),
             )
             .child(label("Resume here switches the tab"))
-            .child(heading(title.to_owned())),
+            .child(heading(title.to_owned()).min_w_0().truncate()),
         Err(why) => row()
             .flex_shrink_0()
             .child(icon(ic::INFO).text_size(px(14.)).text_color(rgb(GOLD)))
@@ -491,7 +492,7 @@ fn origin_line(view: &HubView<'_>) -> Div {
 
 /// Footer key hints: `(key, what)`.
 fn hints(items: &[(&str, &str)]) -> Div {
-    let mut r = row().gap_3();
+    let mut r = row().gap_2().flex_wrap();
     for (key, what) in items {
         r = r.child(
             row()

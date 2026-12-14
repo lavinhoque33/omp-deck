@@ -95,6 +95,7 @@ struct Deck {
     nav: sidebar::Navigation,
     reader: Option<Reader>,
     inspector: Option<bool>,
+    insights: controls::Insights,
     sidebar: bool,
     // Manual Details overrides expire when the agent starts or stops running.
     agent_folds: HashMap<String, bool>,
@@ -227,6 +228,7 @@ impl Deck {
             nav: sidebar::Navigation::new(cx),
             reader: None,
             inspector: None,
+            insights: Default::default(),
             sidebar: true,
             agent_folds: HashMap::new(),
             inspector_agents_folded: false,

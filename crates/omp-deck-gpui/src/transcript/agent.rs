@@ -1,10 +1,14 @@
 use super::{
     Entry, Item,
     document::{Document, Draw, Target},
-    images, rgb,
+    explorer as index, images, rgb,
     selection::{CopyText, Mark, SelectionState},
 };
-use crate::{Deck, chrome::*};
+use crate::{
+    Deck,
+    chrome::*,
+    live::explorer::{self, Action, Finder, Indexed, Place, Scope, ToolRuns},
+};
 use deck_core::agents::{AgentStatus, ImageRef};
 use desktop::fleet::{Anchor, PopupTab, status_label};
 use gpui::{prelude::*, *};
@@ -19,19 +23,19 @@ struct CachedRow {
 
 struct Report {
     list: ListState,
-    document: Document,
+    document: Arc<Document>,
 }
 
 impl Report {
     fn new() -> Self {
         Self {
             list: ListState::new(0, ListAlignment::Top, px(200.)),
-            document: Document::default(),
+            document: Arc::default(),
         }
     }
 
     fn show(&mut self, source: &str) {
-        self.document = Document::markdown(source);
+        self.document = Arc::new(Document::markdown(source));
         let old = self.list.item_count();
         let len = self.document.0.len();
         let common = old.min(len);
@@ -61,6 +65,9 @@ pub(crate) struct Detail {
     assignment: Option<Arc<str>>,
     tab: PopupTab,
     selection: SelectionState,
+    transcript_find: RefCell<Finder>,
+    output_find: RefCell<Finder>,
+    tool_runs: ToolRuns,
 }
 
 impl Detail {
@@ -92,7 +99,136 @@ impl Detail {
             assignment: None,
             tab: PopupTab::Transcript,
             selection: SelectionState::default(),
+            transcript_find: RefCell::new(Finder::new()),
+            output_find: RefCell::new(Finder::new()),
+            tool_runs: ToolRuns::default(),
         }
+    }
+
+    pub(crate) fn explorer_tab(&self) -> Option<PopupTab> {
+        (self.tab != PopupTab::Task).then_some(self.tab)
+    }
+
+    pub(crate) fn explorer_finder(&self, tab: PopupTab) -> Option<&RefCell<Finder>> {
+        match tab {
+            PopupTab::Transcript => Some(&self.transcript_find),
+            PopupTab::Output => Some(&self.output_find),
+            PopupTab::Task => None,
+        }
+    }
+
+    pub(crate) fn explorer_finder_mut(&mut self, tab: PopupTab) -> Option<&mut Finder> {
+        match tab {
+            PopupTab::Transcript => Some(self.transcript_find.get_mut()),
+            PopupTab::Output => Some(self.output_find.get_mut()),
+            PopupTab::Task => None,
+        }
+    }
+
+    pub(crate) fn explorer_action(
+        &mut self,
+        tab: PopupTab,
+        action: Action,
+        w: &mut Window,
+        cx: &mut Context<Deck>,
+    ) {
+        if self.tab != tab {
+            return;
+        }
+        let list = self.list().clone();
+        if let Some(at) = self
+            .explorer_finder_mut(tab)
+            .and_then(|finder| finder.action(Scope::Agent(tab), action, &list, w, cx))
+        {
+            self.explorer_jump(at);
+        }
+    }
+
+    pub(crate) fn explorer_refine(
+        &mut self,
+        tab: PopupTab,
+        stamp: u64,
+        row: usize,
+        point: Point<Pixels>,
+    ) -> bool {
+        let list = self.list().clone();
+        self.explorer_finder_mut(tab)
+            .is_some_and(|finder| finder.refine(stamp, row, point, &list))
+    }
+
+    pub(crate) fn explorer_accept(
+        &mut self,
+        tab: PopupTab,
+        stamp: u64,
+        rows: Vec<usize>,
+        indexed: Vec<Indexed>,
+        visible: bool,
+    ) -> bool {
+        if self.tab != tab {
+            return false;
+        }
+        let list = self.list().clone();
+        let Some(finder) = self.explorer_finder_mut(tab) else {
+            return false;
+        };
+        if !finder.accept(stamp, rows, indexed) {
+            return false;
+        }
+        if visible && let Some(at) = finder.automatic(&list) {
+            self.explorer_jump(at);
+        }
+        true
+    }
+
+    fn explorer_jump(&mut self, at: Place) {
+        let list = self.list().clone();
+        if self.tab == PopupTab::Transcript {
+            let Some(item) = self.items.get(at.row) else {
+                return;
+            };
+            self.tool_runs.open(at.row, &list);
+            if Entry::new(item).foldable() && self.expanded.insert(at.row) {
+                list.remeasure_items(at.row..at.row + 1);
+            }
+            // Do not let an older externally requested anchor steal the reader back.
+            self.anchor = None;
+            self.anchor_row = None;
+        }
+        if let Some(finder) = self.explorer_finder_mut(self.tab) {
+            finder.jump(&list, at);
+        }
+    }
+
+    fn explorer_view(&self, cx: &Context<Deck>) -> Option<Div> {
+        let tab = self.explorer_tab()?;
+        let scope = Scope::Agent(tab);
+        let mut finder = self.explorer_finder(tab)?.borrow_mut();
+        let len = self.list().item_count();
+        if let Some(plan) = finder.plan(len) {
+            match tab {
+                PopupTab::Transcript => {
+                    finder.spawn(plan, scope, Arc::clone(&self.items), index::transcript, cx)
+                }
+                PopupTab::Output => finder.spawn(
+                    plan,
+                    scope,
+                    Arc::clone(&self.output.document),
+                    index::output,
+                    cx,
+                ),
+                PopupTab::Task => unreachable!(),
+            }
+        }
+        Some(finder.render(
+            scope,
+            len,
+            |at, topic| match tab {
+                PopupTab::Transcript => index::transcript_excerpt(&self.items, at, topic),
+                PopupTab::Output => index::output_excerpt(&self.output.document, at),
+                PopupTab::Task => String::new(),
+            },
+            cx,
+        ))
     }
 
     fn list(&self) -> &ListState {
@@ -142,6 +278,17 @@ impl Detail {
                     self.anchor_row = None;
                 }
             }
+            self.transcript_find.get_mut().reshaped(common, items.len());
+            let changed_group = self
+                .tool_runs
+                .rebuild(items.len(), common, |i| match &items[i] {
+                    Item::ToolCall { .. } => (true, true),
+                    Item::ToolResult { .. } => (true, false),
+                    _ => (false, false),
+                });
+            if let Some(from) = changed_group.filter(|&from| from < common) {
+                self.list.remeasure_items(from..common);
+            }
             self.items = Arc::clone(items);
         }
         let requested = anchor.is_some();
@@ -159,6 +306,7 @@ impl Detail {
             })
         {
             self.anchor_row = Some(row);
+            self.tool_runs.open(row, &self.list);
             if Entry::new(&self.items[row]).foldable() && self.expanded.insert(row) {
                 self.list.remeasure_items(row..row + 1);
             }
@@ -408,6 +556,9 @@ impl Deck {
             *state = Detail::new(a.path.clone(), cx);
         }
         if state.tab != view.tab {
+            if let Some(finder) = state.explorer_finder_mut(state.tab) {
+                finder.deactivate();
+            }
             state.tab = view.tab;
             state.selection.clear();
         }
@@ -416,6 +567,7 @@ impl Deck {
             state.output_truncated = truncated;
             if generation != state.output_generation {
                 state.output_generation = generation;
+                state.output_find.get_mut().replace();
                 state
                     .output
                     .show(if generation.is_some() { text } else { "" });
@@ -518,7 +670,8 @@ impl Deck {
                             .border_color(rgb(BLUE))
                             .text_color(rgb(BLUE))
                     })
-                    .on_click(cx.listener(move |d, _, _, cx| {
+                    .on_click(cx.listener(move |d, _, w, cx| {
+                        d.workspace_focus.focus(w, cx);
                         d.desktop.detail_tab(tab);
                         cx.notify();
                     })),
@@ -573,8 +726,10 @@ impl Deck {
                 .unwrap_or_else(|| "No output text".into()),
             PopupTab::Task => "No task was recorded".into(),
         };
+        let explorer = state.explorer_view(cx);
         let body = column()
             .flex_1()
+            .min_h_0()
             .bg(rgb(0x09111d))
             .on_mouse_down(
                 MouseButton::Left,
@@ -705,6 +860,7 @@ impl Deck {
                     ])
                     .child(header)
                     .child(navigation)
+                    .children(explorer)
                     .child(body)
                     .child(footer),
             )
@@ -720,11 +876,13 @@ impl Deck {
             let Some(state) = deck.fleet.detail.as_ref().filter(|s| s.tab == tab) else {
                 return div().into_any();
             };
+            let finder = state.explorer_finder(tab).map(RefCell::borrow);
             let draw = Draw {
                 view: view.clone(),
                 target: Target::Agent(tab),
                 syntax_origin: None,
                 selection: state.selection.range,
+                finder: finder.as_deref(),
                 syntax: &state.syntax,
                 generation: if tab == PopupTab::Output {
                     state.output_generation.unwrap_or_default() as u64
@@ -753,19 +911,66 @@ impl Deck {
             let Some(item) = state.items.get(index) else {
                 return div().into_any();
             };
+            let group = state.tool_runs.group(index);
+            if group
+                .as_ref()
+                .is_some_and(|(range, closed)| *closed && range.start != index)
+            {
+                return div().h(px(0.)).into_any();
+            }
             let entry = Entry::new(item);
             let expanded = state.expanded.contains(&index);
             let mut pending = Vec::new();
-            let row = render_entry(&entry, state, expanded, &draw, at, &mut pending);
-            if !pending.is_empty() {
-                images::Request {
-                    path: state.path.clone(),
-                    cache: state.images.clone(),
-                    pending,
-                }
-                .load(view.clone(), window, cx);
+            let row = if group.as_ref().is_some_and(|(_, closed)| *closed) {
+                None
+            } else {
+                Some(render_entry(
+                    &entry,
+                    state,
+                    expanded,
+                    &draw,
+                    at,
+                    &mut pending,
+                ))
+            };
+            let request = (!pending.is_empty()).then(|| images::Request {
+                path: state.path.clone(),
+                cache: state.images.clone(),
+                pending,
+            });
+            let result =
+                if let Some((range, closed)) = group.filter(|(range, _)| range.start == index) {
+                    let stamp = state.transcript_find.borrow().ui();
+                    let generation = state.generation;
+                    let control = explorer::tool_group(
+                        ("agent-tool-run", index),
+                        range.len(),
+                        closed,
+                        view.clone(),
+                        move |d, cx| {
+                            if let Some(detail) = &mut d.fleet.detail
+                                && detail.tab == PopupTab::Transcript
+                                && detail.generation == generation
+                                && detail.transcript_find.get_mut().ui() == stamp
+                                && detail.tool_runs.toggle(index, &detail.list)
+                            {
+                                cx.notify();
+                            }
+                        },
+                    );
+                    column()
+                        .w_full()
+                        .child(paper(control).pt_2())
+                        .children(row)
+                        .into_any()
+                } else {
+                    row.map_or_else(|| div().into_any(), |row| row.into_any())
+                };
+            drop(finder);
+            if let Some(request) = request {
+                request.load(view.clone(), window, cx);
             }
-            row.into_any()
+            result
         })
         .flex_1()
         .min_h_0()
@@ -783,7 +988,35 @@ fn render_entry(
     let alert = entry.color == GOLD;
     let foldable = entry.foldable();
     let images = entry_images(entry.item);
-    let head = entry_heading(entry);
+    let head = if let Some(finder) = draw.finder.filter(|finder| finder.painting()) {
+        let at = Place::at(at.row, 0, 0);
+        let styled = StyledText::new(entry.title.clone()).with_highlights(finder.highlights(
+            at,
+            entry.title.len(),
+            None,
+        ));
+        let layout = styled.layout().clone();
+        let text = div()
+            .min_w_0()
+            .flex_1()
+            .truncate()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(rems(0.89))
+            .child(styled);
+        row()
+            .min_w_0()
+            .text_color(crate::live::tint(entry.tone))
+            .child(icon(entry.glyph).flex_none().text_size(rems(0.92)))
+            .child(explorer::reveal_layout(
+                text,
+                Some(Scope::Agent(PopupTab::Transcript)),
+                finder.pending(at),
+                layout,
+                draw.view.clone(),
+            ))
+    } else {
+        entry_heading(entry)
+    };
     let mut card = column()
         .gap_2()
         .min_w_0()

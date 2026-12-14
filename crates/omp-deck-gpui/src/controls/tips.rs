@@ -67,7 +67,9 @@ impl Render for DockTip {
             return div();
         };
         let deck = deck.read(cx);
-        let bar = deck.desktop.bar();
+        if deck.insights.open == Some(self.kind) && self.kind != "Usage" {
+            return div();
+        }
         let text = || (self.text)(deck);
         let (subtitle, width, content, shortcut) = match self.kind {
             "Usage" => (
@@ -89,38 +91,12 @@ impl Render for DockTip {
                 Some(("Ctrl+Shift+G", "Review changes")),
             ),
             "Working directory" => (None, 338., body().child(field("Path", text())), None),
-            "Context" => {
-                let tone = match bar.ctx_level {
-                    Some(deck_service::statusfmt::ContextLevel::Critical) => DANGER,
-                    Some(
-                        deck_service::statusfmt::ContextLevel::High
-                        | deck_service::statusfmt::ContextLevel::Warn,
-                    ) => GOLD,
-                    _ => BLUE,
-                };
-                (
-                    Some("Prompt window"),
-                    338.,
-                    context(&text(), bar.ctx_frac, tone),
-                    None,
-                )
-            }
-            "Tokens" => {
-                let t = &bar.tokens_tip;
-                (
-                    Some("Whole session"),
-                    256.,
-                    body().child(tone_box().children([
-                        kv("Input", t.input.clone()),
-                        kv("Output", t.output.clone()),
-                        kv("Cache read", t.cache_read.clone()),
-                        kv("Cache written", t.cache_write.clone()),
-                    ])),
-                    None,
-                )
-            }
-            "Cost" => (Some("Recorded session spend"), 358., cost(&text()), None),
-            "Progress" => (Some("Goals and tasks"), 366., progress(&text()), None),
+            "Context" | "Cost" | "Progress" | "Tokens" => (
+                Some("Click the status chip to pin this view"),
+                366.,
+                insight_content(deck, self.kind, None),
+                None,
+            ),
             _ => (None, 294., body().child(prose(text())), None),
         };
         card(window, self.kind, subtitle, width, content, shortcut)
@@ -463,152 +439,395 @@ fn git(deck: &Deck, fallback: impl FnOnce() -> String) -> Div {
     content
 }
 
-fn context(text: &str, fraction: Option<f32>, tone: u32) -> Div {
-    // The desktop host formats the live breakdown and the snapshot fallback differently.
-    let mut lines = text.lines();
-    let first = lines.next().unwrap_or_default();
-    let mut content = body();
-    if let Some((window, used)) = first.split_once("  ·  ") {
-        let mut breakdown = tone_box();
-        let mut tools = tone_box().child(note("Tool schemas"));
-        let mut has_tools = false;
-        let mut compaction = None;
-        for line in lines {
-            if let Some(threshold) = line.strip_prefix("Auto-compact at ") {
-                compaction = Some(threshold);
-            } else if let Some((name, value)) = line.rsplit_once("  ") {
-                if let Some((label, tokens)) =
-                    name.rsplit_once("  ").filter(|_| value.ends_with('%'))
-                {
-                    breakdown = breakdown.child(
-                        row()
-                            .gap_2()
-                            .child(note(label.to_owned()).flex_1())
-                            .child(prose(tokens.to_owned()))
-                            .child(badge(value.to_owned(), MUTED)),
-                    );
-                } else {
-                    has_tools = true;
-                    tools = tools.child(kv(name.to_owned(), value.to_owned()));
-                }
-            }
+#[derive(Default)]
+pub(crate) struct Insights {
+    pub open: Option<&'static str>,
+    folded: std::collections::HashSet<(&'static str, usize)>,
+    session: Option<u64>,
+}
+
+impl Deck {
+    pub(super) fn toggle_insights(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        self.insights.open = (self.insights.open != Some(kind)).then_some(kind);
+        cx.notify();
+    }
+
+    pub(crate) fn insights_panel(&mut self, cx: &Context<Self>) -> Div {
+        let uid = self.desktop.active();
+        if self.insights.session != uid {
+            self.insights.session = uid;
+            self.insights.folded.clear();
         }
-        content
-            .child(
-                tone_box()
-                    .child(kv(window.to_owned(), used.to_owned()))
-                    .when_some(fraction, |header, fraction| {
-                        header.child(meter(fraction, tone))
-                    })
-                    .when_some(compaction, |header, threshold| {
-                        header.child(kv("Auto-compact at", threshold.to_owned()))
-                    }),
-            )
-            .child(breakdown)
-            .when(has_tools, |content| content.child(tools))
-    } else {
-        content = content.child(
-            tone_box()
-                .child(prose(first.to_owned()))
-                .when_some(fraction, |header, fraction| {
-                    header.child(meter(fraction, tone))
+        let active = self.insights.open.unwrap_or("Context");
+        let tabs = row().flex_shrink_0().flex_wrap().gap_1().px_2().children(
+            ["Context", "Tokens", "Cost", "Progress", "Usage"]
+                .into_iter()
+                .map(|kind| {
+                    crate::chrome::button(kind)
+                        .text_size(px(12.))
+                        .px_2()
+                        .when(kind == active, |b| {
+                            b.bg(rgb(SELECT))
+                                .text_color(rgb(BLUE))
+                                .border_color(rgb(BLUE))
+                        })
+                        .child(kind)
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            d.insights.open = Some(kind);
+                            cx.notify();
+                        }))
                 }),
         );
-        content.children(lines.map(|line| note(line.to_owned())))
+        panel()
+            .flex_shrink_0()
+            .gap_2()
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .p_2()
+                    .bg(rgb(SELECT))
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(icon("\u{e06b}").text_color(rgb(BLUE)))
+                    .child(crate::chrome::heading("Session insights").flex_1())
+                    .child(
+                        crate::chrome::button("close-insights")
+                            .child(icon("\u{e1b2}"))
+                            .on_click(cx.listener(|d, _, _, cx| {
+                                d.insights.open = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(self.active.and_then(|i| self.tabs.get(i)), |b, t| {
+                b.child(label(t.label.clone()).px_3().truncate().flex_shrink_0())
+            })
+            .child(tabs)
+            .child(
+                column()
+                    .id((active, uid.unwrap_or_default()))
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(insight_content(self, active, Some(cx)).flex_shrink_0()),
+            )
     }
 }
 
-fn cost(text: &str) -> Div {
-    let mut lines = text.lines();
-    let mut content = body();
-    if let Some(total) = lines.next() {
-        content = content.child(tone_box().child(kv("Total", total.to_owned())));
-    }
-    let mut section = None;
-    for line in lines {
-        if let Some((title, metrics)) = line
-            .split_once(" · ")
-            .filter(|(title, _)| matches!(*title, "Assistant replies" | "Side-model calls"))
-        {
-            content = content.children(section.take());
-            let (count, total) = metrics.rsplit_once(" · ").unwrap_or((metrics, ""));
-            section = Some(
-                tone_box()
-                    .child(kv(title.to_owned(), total.to_owned()))
-                    .child(note(count.to_owned())),
-            );
-        } else {
-            let s = section.take().unwrap_or_else(tone_box);
-            section = Some(
-                if let Some((label_tokens, usd)) = line.rsplit_once("  ")
-                    && let Some((name, tokens)) = label_tokens.rsplit_once("  ")
-                {
-                    s.child(
-                        row()
-                            .gap_2()
-                            .child(note(name.to_owned()).flex_1())
-                            .child(note(tokens.to_owned()))
-                            .child(prose(usd.to_owned()).font_weight(FontWeight::SEMIBOLD)),
-                    )
-                } else {
-                    s.child(note(line.to_owned()))
-                },
-            );
-        }
-    }
-    content.children(section).child(note("All branches, before and after compaction. Does not include subagents or spend not yet recorded by omp."))
-}
-
-fn progress(text: &str) -> Div {
-    let mut content = body();
-    let mut phase = None;
-    for line in text.lines() {
-        if let Some((state, task)) = line.split_once(" · ")
-            && let Some((state, tone)) = match state {
-                "Pending" => Some(("Pending", MUTED)),
-                "InProgress" => Some(("In progress", BLUE)),
-                "Completed" => Some(("Completed", TEAL)),
-                "Abandoned" => Some(("Abandoned", MUTED)),
-                "Blocked" => Some(("Blocked", GOLD)),
-                "Unknown" => Some(("Unknown", MUTED)),
-                _ => None,
-            }
-        {
-            phase = Some(
-                phase.take().unwrap_or_else(tone_box).child(
-                    row()
-                        .items_start()
-                        .child(prose(task.to_owned()).flex_1())
-                        .child(badge(state, tone)),
-                ),
-            );
-        } else {
-            content = content.children(phase.take());
-            phase = Some(
-                if let Some((objective, state)) = line.rsplit_once(" · ")
-                    && let Some((state, tone)) = match state {
-                        "Active" => Some(("Active", BLUE)),
-                        "Paused" => Some(("Paused", GOLD)),
-                        "BudgetLimited" => Some(("Budget limit reached", GOLD)),
-                        "Complete" => Some(("Complete", TEAL)),
-                        "Dropped" => Some(("Dropped", MUTED)),
-                        "Unknown" => Some(("Unknown", MUTED)),
-                        _ => None,
+fn disclosure(
+    deck: &Deck,
+    cx: Option<&Context<Deck>>,
+    group: &'static str,
+    index: usize,
+    title: String,
+    build: impl FnOnce() -> Div,
+) -> Div {
+    let Some(cx) = cx else {
+        return tone_box()
+            .child(prose(title).font_weight(FontWeight::SEMIBOLD))
+            .child(build());
+    };
+    let key = (group, index);
+    let folded = deck.insights.folded.contains(&key);
+    tone_box()
+        .flex_shrink_0()
+        .child(
+            crate::chrome::button(key)
+                .w_full()
+                .gap_2()
+                .child(icon(if folded { "\u{e06f}" } else { "\u{e06d}" }))
+                .child(prose(title).flex_1().font_weight(FontWeight::SEMIBOLD))
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    if !d.insights.folded.remove(&key) {
+                        d.insights.folded.insert(key);
                     }
-                {
+                    cx.notify();
+                })),
+        )
+        .when(!folded, |b| b.child(build()))
+}
+
+fn segment(kind: desktop::SegKind) -> u32 {
+    use desktop::SegKind::*;
+    match kind {
+        SystemPrompt => 0x6cc8ff,
+        SystemTools => GOLD,
+        SystemContext => 0xb79cff,
+        Skills => 0x9bd36c,
+        Messages => BLUE,
+        Free => LINE,
+        Buffer => MUTED,
+        Other(i) => [0xff9cc8, TEAL, 0xffb885][usize::from(i) % 3],
+    }
+}
+
+fn insight_content(deck: &Deck, kind: &str, cx: Option<&Context<Deck>>) -> Div {
+    let bar = deck.desktop.bar();
+    let mut content = body();
+    match kind {
+        "Usage" => usage(deck, || {
+            "No provider quota available for this session.".into()
+        })
+        .when_some(cx, |d, cx| {
+            d.child(
+                crate::chrome::button("full-usage")
+                    .child("Usage and accounts")
+                    .on_click(cx.listener(|d, _, _, cx| d.command(crate::NativeAction::Usage, cx))),
+            )
+        }),
+        "Context" => {
+            let Some(tip) = bar.context_detail() else {
+                return content.child(
                     tone_box()
-                        .child(
-                            row()
-                                .justify_between()
-                                .child(note("Goal"))
-                                .child(badge(state, tone)),
-                        )
-                        .child(prose(objective.to_owned()).font_weight(FontWeight::SEMIBOLD))
-                } else {
-                    tone_box().child(prose(line.to_owned()).font_weight(FontWeight::SEMIBOLD))
-                },
+                        .child(prose(if bar.ctx_tip.is_empty() {
+                            "Context details are not available yet.".into()
+                        } else {
+                            bar.ctx_tip.clone()
+                        }))
+                        .when_some(bar.ctx_frac, |b, f| b.child(meter(f, BLUE))),
+                );
+            };
+            let segments = row()
+                .relative()
+                .gap_0()
+                .w_full()
+                .h(px(12.))
+                .rounded_md()
+                .overflow_hidden()
+                .bg(rgb(LINE))
+                .children(tip.rows.iter().filter(|r| r.frac > 0.).map(|r| {
+                    div()
+                        .h_full()
+                        .flex_shrink_0()
+                        .w(relative(r.frac))
+                        .bg(rgb(segment(r.kind)))
+                }))
+                .when_some(tip.threshold, |b, f| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .h_full()
+                            .top_0()
+                            .left(relative(f.clamp(0., 0.99)))
+                            .w(px(3.))
+                            .bg(rgb(INK)),
+                    )
+                });
+            content = content.child(
+                tone_box()
+                    .gap_2()
+                    .child(kv(
+                        tip.window_label.clone(),
+                        format!("{} {}", tip.used_text, tip.pct_paren),
+                    ))
+                    .child(segments)
+                    .when_some(tip.threshold, |b, f| {
+                        b.child(kv("Auto-compact at", format!("{:.0}%", 100. * f)))
+                    })
+                    .child(match &tip.compaction {
+                        desktop::Compaction::Off => note("Auto-compaction is off"),
+                        desktop::Compaction::Left { text } => note(text.clone()),
+                        desktop::Compaction::Past { text } => {
+                            note(text.clone()).text_color(rgb(GOLD))
+                        }
+                    })
+                    .children(tip.snapcompact.iter().cloned().map(note)),
             );
+            content = content.child(disclosure(
+                deck,
+                cx,
+                "categories",
+                0,
+                "Window allocation".into(),
+                || {
+                    column()
+                        .gap_1()
+                        .children(tip.rows.iter().map(|r| {
+                            row()
+                                .gap_2()
+                                .child(div().size(px(9.)).rounded_sm().bg(rgb(segment(r.kind))))
+                                .child(note(r.label.clone()).flex_1())
+                                .child(prose(r.tokens.clone()))
+                                .child(badge(r.pct.clone(), INK))
+                        }))
+                        .children(tip.skills.iter().cloned().map(note))
+                },
+            ));
+            if !tip.tools.is_empty() {
+                let shown = if cx.is_some() {
+                    tip.tools.len()
+                } else {
+                    tip.tools.len().min(5)
+                };
+                content =
+                    content.child(disclosure(
+                        deck,
+                        cx,
+                        "schemas",
+                        0,
+                        format!("Tool schemas · {}", tip.tools_label),
+                        || {
+                            column()
+                                .gap_1()
+                                .children(tip.tools.iter().take(shown).enumerate().map(
+                                    |(i, (name, n))| kv(format!("{}  {name}", i + 1), n.clone()),
+                                ))
+                                .when(shown < tip.tools.len(), |b| {
+                                    b.child(note(format!(
+                                        "{} more in Session insights",
+                                        tip.tools.len() - shown
+                                    )))
+                                })
+                        },
+                    ));
+            }
+            content
+        }
+        "Tokens" => {
+            let t = &bar.tokens_tip;
+            let total = bar.token_counts.iter().map(|&v| v as f64).sum::<f64>();
+            content.child(
+                tone_box()
+                    .child(note("Token traffic · whole session"))
+                    .children(
+                        [
+                            ("Input", &t.input, BLUE),
+                            ("Output", &t.output, TEAL),
+                            ("Cache read", &t.cache_read, 0xb79cff),
+                            ("Cache written", &t.cache_write, GOLD),
+                        ]
+                        .into_iter()
+                        .zip(bar.token_counts)
+                        .map(|((name, value, color), n)| {
+                            column()
+                                .py_1()
+                                .gap_1()
+                                .child(kv(name, value.clone()))
+                                .child(meter((n as f64 / total.max(1.)) as f32, color))
+                        }),
+                    ),
+            )
+        }
+        "Cost" => {
+            let cost = &bar.cost_tip;
+            content = content.child(
+                tone_box()
+                    .child(kv("Recorded total", cost.total.clone()))
+                    .when(cost.partial, |b| {
+                        b.child(note("Partial cost data").text_color(rgb(GOLD)))
+                    }),
+            );
+            if !bar.model_costs.is_empty() {
+                content =
+                    content.child(disclosure(deck, cx, "models", 0, "By model".into(), || {
+                        column().gap_2().children(bar.model_costs.iter().map(|m| {
+                            let label = match (m.provider.as_str(), m.model.as_str()) {
+                                ("", "") => "Other or unidentified".to_owned(),
+                                ("", id) => id.to_owned(),
+                                (p, "") => format!("{p} · unknown"),
+                                (p, id) => format!("{p}/{id}"),
+                            };
+                            let recorded = if m.priced == 0 {
+                                "Unpriced".into()
+                            } else {
+                                format!("${:.4}", m.assistant + m.side)
+                            };
+                            column()
+                                .gap_1()
+                                .child(kv(label, recorded))
+                                .when(m.side > 0., |b| {
+                                    b.child(note(format!(
+                                        "Replies ${:.4} · Side calls ${:.4}",
+                                        m.assistant, m.side
+                                    )))
+                                })
+                                .when(m.unpriced > 0, |b| {
+                                    b.child(
+                                        note(format!("{} without a recorded cost", m.unpriced))
+                                            .text_color(rgb(GOLD)),
+                                    )
+                                })
+                        }))
+                    }));
+            }
+            for (i, s) in cost.sources.iter().enumerate() {
+                content = content.child(disclosure(
+                    deck,
+                    cx,
+                    "cost-source",
+                    i,
+                    format!("{} · {}", s.title, s.total),
+                    || {
+                        column()
+                            .gap_1()
+                            .child(note(s.count.clone()))
+                            .children(s.caption.iter().cloned().map(note))
+                            .children(s.rows.iter().filter(|r| !r.zero).map(|r| {
+                                row()
+                                    .gap_1()
+                                    .child(note(r.label).flex_1())
+                                    .child(note(r.tokens.clone()))
+                                    .child(prose(r.usd.clone()))
+                            }))
+                            .children(s.notes.iter().cloned().map(note))
+                    },
+                ));
+            }
+            content.child(note("All branches, including before compaction. Excludes subagents and unrecorded spend."))
+        }
+        _ => {
+            use deck_core::ctl::TodoStatus;
+            let Some(progress) = bar.progress() else {
+                return content.child(note("No active goal or task list for this session."));
+            };
+            if let Some(g) = &progress.goal {
+                content = content.child(
+                    tone_box()
+                        .child(kv("Goal", format!("{:?}", g.status)))
+                        .child(prose(g.objective.clone()))
+                        .child(note(format!(
+                            "{} tokens · {}s elapsed",
+                            g.tokens_used, g.time_used_seconds
+                        )))
+                        .when_some(g.token_budget, |b, n| {
+                            b.child(kv("Token budget", n.to_string()))
+                                .child(meter(g.tokens_used as f32 / n.max(1) as f32, BLUE))
+                        }),
+                );
+            }
+            let (done, total) = progress.counts();
+            if total > 0 {
+                content = content.child(
+                    tone_box()
+                        .child(kv("Completed", format!("{done} / {total}")))
+                        .child(meter(done as f32 / total as f32, TEAL)),
+                );
+            }
+            for (i, phase) in progress.phases.iter().enumerate() {
+                let name = if phase.name.is_empty() {
+                    format!("Phase {}", i + 1)
+                } else {
+                    phase.name.clone()
+                };
+                content = content.child(disclosure(deck, cx, "phase", i, name, || {
+                    column().gap_2().children(phase.tasks.iter().map(|task| {
+                        let (state, color) = match task.status {
+                            TodoStatus::Pending => ("Pending", MUTED),
+                            TodoStatus::InProgress => ("In progress", BLUE),
+                            TodoStatus::Completed => ("Done", TEAL),
+                            TodoStatus::Blocked => ("Blocked", GOLD),
+                            TodoStatus::Abandoned => ("Abandoned", MUTED),
+                            TodoStatus::Unknown => ("Unknown", MUTED),
+                        };
+                        row()
+                            .items_start()
+                            .child(prose(task.content.clone()).flex_1())
+                            .child(badge(state, color))
+                    }))
+                }));
+            }
+            content.when(progress.truncated, |b| {
+                b.child(note("omp supplied a partial task list."))
+            })
         }
     }
-    content.children(phase)
 }

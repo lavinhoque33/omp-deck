@@ -101,6 +101,11 @@ impl Search {
         self.focus.focus(window, cx);
     }
 
+    pub(super) fn focus_and_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
+        self.set_selection(0, self.value.len(), window, cx);
+    }
+
     pub(super) fn bind(cx: &mut App) {
         use Command::*;
         let [all, copy, cut, paste] = if cfg!(target_os = "macos") {

@@ -253,6 +253,7 @@ impl History {
                         },
                         syntax_origin: Some((row.item, *block)),
                         selection: reader.selection.range,
+                        finder: None,
                         syntax: &reader.syntax,
                         generation: reader.source_revision,
                         desktop: &deck.desktop,

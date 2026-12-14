@@ -930,7 +930,10 @@ Ctrl+, opens preferences. In **Appearance**, choose Carbon or Ultraviolet for a 
 Blueprint for cool blue, Copper for warm dark colors, or Porcelain for light. New GPUI profiles
 start in Carbon. Existing styles are shown as their closest match; selecting a theme also updates
 the shared desktop preference. Ctrl+PageUp/PageDown switches sections while preferences are open.
-Alt+P opens the model picker; use the arrow keys and Enter to choose a result.
+Alt+P opens **Model Explorer**. Tab switches between model and provider search. Browse with the
+arrow keys or Page Up/Down, Enter selects, Ctrl+D toggles a favorite and Ctrl+T switches between
+the current session and task agents. Select a model to switch, or use the numbered Ctrl shortcuts
+shown on hover to change the current model’s effort. Prices and capabilities come from omp.
 
 Chat and the composer share a centered reading column. Use the double chevron in the composer to
 expand it for longer drafts. **Details** toggles the session inspector; on smaller screens it starts
@@ -955,6 +958,14 @@ inspect its work. The session tree (Ctrl+Shift+B) has a resizable reading pane. 
 copy it, or use line numbers to comment. **Checkpoints** previews what a rollback would change.
 Open **Settings → Updates → Software updates** to compare versions, track a download, or
 open **Health** for diagnostics.
+
+Click a context, token, cost or progress chip to pin **Session insights** beside the conversation.
+The panel follows the focused session. Model totals reflect recorded spend across branches;
+missing prices are not estimates. Use Ctrl+F to search the conversation or an agent’s transcript
+or output. Search navigation changes the reading position, not the conversation branch.
+Ctrl+Shift+S opens the **Session Library**. Choose cards or a table and adjust its columns on
+this device. Ctrl+, opens **Configuration Studio** to find preferences, omp settings and agent
+definitions. Check the scope before changing a setting.
 
 The preview is not part of the release build.
 

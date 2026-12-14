@@ -2,7 +2,11 @@ use super::{
     rgb,
     selection::{CopyText, Mark, Selection},
 };
-use crate::{Deck, chrome::*};
+use crate::{
+    Deck,
+    chrome::*,
+    live::explorer::{Finder, Place, Scope, reveal_layout},
+};
 use desktop::Tok;
 use gpui::{prelude::*, *};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -401,6 +405,44 @@ impl Block {
         }
     }
 
+    pub fn is_heading(&self) -> bool {
+        matches!(
+            self.0,
+            Kind::Prose {
+                heading: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub fn visit_text(&self, mut visit: impl FnMut(usize, &str)) {
+        match &self.0 {
+            Kind::Table { rows, .. } => {
+                for (piece, cell) in rows.iter().flatten().enumerate() {
+                    visit(piece, &cell.text);
+                }
+            }
+            _ => {
+                if let Some(text) = self.text_at(0) {
+                    visit(0, text);
+                }
+            }
+        }
+    }
+
+    pub fn text_at(&self, piece: usize) -> Option<&str> {
+        match &self.0 {
+            Kind::Prose { body, .. } if piece == 0 => Some(&body.text),
+            Kind::Code { text, .. } if piece == 0 => Some(text),
+            Kind::Table { rows, .. } => rows
+                .iter()
+                .flatten()
+                .nth(piece)
+                .map(|cell| cell.text.as_ref()),
+            _ => None,
+        }
+    }
+
     pub fn copy(&self, out: &mut CopyText, row: usize, block: usize) {
         self.copy_fragment(&Fragment::Whole, out, row, block);
     }
@@ -608,6 +650,7 @@ pub(super) struct Draw<'a> {
     /// The item and block holding this text, independent of the row of a mounted fragment.
     pub syntax_origin: Option<(usize, usize)>,
     pub selection: Option<Selection>,
+    pub finder: Option<&'a Finder>,
     pub syntax: &'a desktop::SyntaxCache,
     pub generation: u64,
     pub desktop: &'a desktop::Desktop,
@@ -666,6 +709,22 @@ impl Draw<'_> {
         if text.is_empty() {
             return el;
         }
+        let search = match (self.finder, self.target) {
+            (Some(finder), Target::Agent(tab)) if finder.painting() => {
+                let block = at.block + usize::from(tab == desktop::fleet::PopupTab::Transcript);
+                Some((
+                    finder,
+                    Scope::Agent(tab),
+                    Place::at(at.row, block, at.piece),
+                ))
+            }
+            _ => None,
+        };
+        let spans = if let Some((finder, _, part)) = search {
+            combine_highlights(spans, finder.highlights(part, text.len(), None)).collect()
+        } else {
+            spans
+        };
         let spans = if let Some(r) = self
             .selection
             .and_then(|s| s.range(at, &text))
@@ -692,6 +751,8 @@ impl Draw<'_> {
         let hit = styled.layout().clone();
         let motion = hit.clone();
         let click = hit.clone();
+        let search_layout = search
+            .and_then(|(finder, scope, part)| Some((scope, finder.pending(part)?, hit.clone())));
         let start = self.view.clone();
         let drag = self.view.clone();
         let target = self.target;
@@ -731,6 +792,11 @@ impl Draw<'_> {
                     });
                 }
             });
+        let el = if let Some((scope, pending, layout)) = search_layout {
+            reveal_layout(el, Some(scope), Some(pending), layout, self.view.clone())
+        } else {
+            el
+        };
         if links.is_empty() {
             return el;
         }

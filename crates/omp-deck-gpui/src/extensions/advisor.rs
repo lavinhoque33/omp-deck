@@ -14,12 +14,80 @@ fn key(uid: u64, what: &str) -> String {
     format!("advisor:{uid}:{what}")
 }
 
+fn text_fields<'a>(e: &EntryView<'a>) -> [(&'static str, Kind, Text, &'a str); 4] {
+    let a = e.draft;
+    [
+        ("name", Kind::Line("name"), Text::Name, &a.name),
+        (
+            "interval",
+            Kind::Line("omp's default"),
+            Text::Interval,
+            &a.review_interval,
+        ),
+        (
+            "notes",
+            Kind::Line("omp's default"),
+            Text::MaxNotes,
+            &a.max_notes,
+        ),
+        (
+            "instructions",
+            Kind::Block,
+            Text::Instructions,
+            &a.instructions,
+        ),
+    ]
+}
+
+pub(super) fn advisor_modified(view: &desktop::extensions::AdvisorView<'_>) -> bool {
+    view.dirty || (view.ready && !view.new_file)
+}
+
 impl Deck {
+    pub(super) fn flush_advisor_fields(&mut self, cx: &App) {
+        let v = self.desktop.advisor_view();
+        if !v.ready {
+            return;
+        }
+        let fields = &mut self.extensions.fields;
+        let instructions = fields.pending(SHARED_INSTRUCTIONS, cx);
+        let max_notes = fields.pending(SHARED_NOTES, cx);
+        let mut pushes: Vec<Push> = Vec::new();
+        for e in v.advisors.iter().filter(|e| e.open) {
+            let i = e.index;
+            for (what, _, field, _) in text_fields(e) {
+                if let Some(text) = fields.pending(&key(e.uid, what), cx) {
+                    pushes.push(Box::new(move |d| d.advisor_set_text(i, field, &text)));
+                }
+            }
+        }
+        if instructions.is_some() || max_notes.is_some() {
+            self.desktop
+                .advisor_set_shared(instructions.as_deref(), max_notes.as_deref());
+        }
+        self.extensions_push(pushes);
+    }
+
     pub(super) fn advisor_sync(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
         if !self.desktop.extensions_omp_found() {
             return;
         }
         self.desktop.advisor_pump();
+        if let Some((uid, title)) = &self.extensions.advisor_reveal {
+            let v = self.desktop.advisor_view();
+            if !v.loading {
+                let entry = v
+                    .advisors
+                    .iter()
+                    .find(|e| e.uid == *uid && e.title == *title)
+                    .or_else(|| v.advisors.iter().find(|e| e.title == *title));
+                self.extensions.advisor_focus = entry.map(|e| e.uid);
+                self.extensions.advisor_reveal = None;
+                if let Some(index) = entry.filter(|e| !e.open).map(|e| e.index) {
+                    self.desktop.advisor_toggle(index);
+                }
+            }
+        }
         let mut pushes: Vec<Push> = Vec::new();
         {
             let view = self.desktop.advisor_view();
@@ -43,29 +111,7 @@ impl Deck {
                 }
                 for e in view.advisors.iter().filter(|e| e.open) {
                     let i = e.index;
-                    let a = e.draft;
-                    let plan: [(&str, &str, Kind, Text); 4] = [
-                        ("name", a.name.as_str(), Kind::Line("name"), Text::Name),
-                        (
-                            "interval",
-                            a.review_interval.as_str(),
-                            Kind::Line("omp's default"),
-                            Text::Interval,
-                        ),
-                        (
-                            "notes",
-                            a.max_notes.as_str(),
-                            Kind::Line("omp's default"),
-                            Text::MaxNotes,
-                        ),
-                        (
-                            "instructions",
-                            a.instructions.as_str(),
-                            Kind::Block,
-                            Text::Instructions,
-                        ),
-                    ];
-                    for (what, stable, kind, field) in plan {
+                    for (what, kind, field, stable) in text_fields(e) {
                         if let Some(t) = fields.sync(&key(e.uid, what), Some(stable), kind, cx) {
                             pushes.push(Box::new(move |d| d.advisor_set_text(i, field, &t)));
                         }
@@ -76,8 +122,8 @@ impl Deck {
         self.extensions_push(pushes);
     }
 
-    pub(super) fn advisor_body(&self, cx: &Context<Self>) -> Div {
-        let mut root = column().relative().flex_1().gap_2();
+    pub(super) fn advisor_body(&self, modified: bool, cx: &Context<Self>) -> Div {
+        let mut root = column().relative().flex_1().min_h_0().gap_2();
         if !self.desktop.extensions_omp_found() {
             return root.child(banner(
                 "omp was not found: advisors are run by omp, install it to use this page.",
@@ -87,8 +133,12 @@ impl Deck {
         let v = self.desktop.advisor_view();
         root = root.child(
             row()
+                .flex_shrink_0()
                 .gap_2()
-                .child(heading("Advisor"))
+                .when(v.dirty, |r| r.child(tag("Unsaved", GOLD)))
+                .when(v.enabled == Some(false), |r| {
+                    r.child(tag("Disabled", MUTED))
+                })
                 .child(div().flex_1())
                 .child(
                     inactive_when(v.dirty, button("ext-advisor-reread").child("Reread")).on_click(
@@ -107,7 +157,9 @@ impl Deck {
                 )
                 .child(button("ext-advisor-setting").child("Open setting").on_click(
                     cx.listener(|d, _, _, cx| {
+                        d.flush_advisor_fields(cx);
                         d.desktop.advisor_open_setting();
+                        d.find_catalog_setting(desktop::extensions::ENABLE_KEY, cx);
                         cx.notify();
                     }),
                 )),
@@ -126,6 +178,7 @@ impl Deck {
                     button("ext-advisor-foreign-save")
                         .child("Save them")
                         .on_click(cx.listener(|d, _, _, cx| {
+                            d.flush_advisor_fields(cx);
                             d.desktop.advisor_save();
                             cx.notify();
                         })),
@@ -147,21 +200,25 @@ impl Deck {
                 (
                     SharedString::from(match s {
                         AdvisorScope::Project => "Project",
-                        AdvisorScope::User => "User",
+                        AdvisorScope::User => "Global",
                     }),
                     v.scope == s,
                     s,
                 )
             })
             .collect();
-        let mut scope_row = row().gap_2().child(label("Document"));
+        let mut scope_row = row().flex_wrap().gap_2().child(label("Document"));
         scope_row = scope_row.child(div().when(!can_switch, |d| d.opacity(0.5)).child(chips(
             "ext-advisor-scope",
             scopes,
             cx,
-            move |d, s, _| {
+            move |d, s, cx| {
                 if can_switch {
-                    d.desktop.advisor_set_scope(s);
+                    d.flush_advisor_fields(cx);
+                    if !d.desktop.advisor_view().dirty {
+                        d.extensions.advisor_focus = None;
+                        d.desktop.advisor_set_scope(s);
+                    }
                 }
             },
         )));
@@ -182,7 +239,7 @@ impl Deck {
         root = root.child(scope_row);
         if !v.has_project {
             root = root.child(label(
-                "Open a session tab to edit a project's advisors; only the user document is available.",
+                "Open a session tab to edit a project's advisors; only the global document is available.",
             ));
         } else if v.dirty {
             root = root.child(label("Save or revert before switching document."));
@@ -211,27 +268,51 @@ impl Deck {
         for (error, text) in &v.issues {
             root = root.child(banner(text.clone(), if *error { DANGER } else { GOLD }));
         }
+        if modified && !advisor_modified(&v) {
+            return root.child(label("No modified advisor document in this scope."));
+        }
         let fields = &self.extensions.fields;
+        let focus = self.extensions.advisor_focus;
         let mut list = column()
             .id("ext-advisor-list")
             .overflow_y_scroll()
             .flex_1()
+            .min_h_0()
             .gap_2()
-            .child(caption("Instructions shared by every advisor"))
-            .child(fields.element(SHARED_INSTRUCTIONS))
-            .child(caption("Notes kept per advisor (all advisors)"))
-            .child(fields.element(SHARED_NOTES));
-        if v.max_notes_invalid {
+            .when(focus.is_none(), |list| {
+                list.child(caption("Instructions shared by every advisor").flex_shrink_0())
+                    .child(self.instructions_field(SHARED_INSTRUCTIONS, v.instructions, cx))
+                    .child(caption("Notes kept per advisor (all advisors)").flex_shrink_0())
+                    .child(fields.element(SHARED_NOTES))
+            })
+            .when(focus.is_some(), |list| {
+                list.child(
+                    row().flex_shrink_0().child(
+                        button("ext-advisor-show-all")
+                            .child("Show all")
+                            .on_click(cx.listener(|d, _, _, cx| {
+                                d.extensions.advisor_focus = None;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            });
+        if v.max_notes_invalid && focus.is_none() {
             list = list.child(label("Whole number expected").text_color(rgb(DANGER)));
         }
-        list = list.child(caption(format!("Advisors ({})", v.advisors.len())));
+        if focus.is_none() {
+            list = list.child(caption(format!("Advisors ({})", v.advisors.len())).flex_shrink_0());
+        }
         for e in &v.advisors {
-            list = list.child(self.advisor_card(e, cx));
+            if focus.is_none_or(|uid| uid == e.uid) {
+                list = list.child(self.advisor_card(e, cx).flex_shrink_0());
+            }
         }
         list =
             list.child(
                 row().child(button("ext-advisor-add").child("+ Add advisor").on_click(
                     cx.listener(|d, _, _, cx| {
+                        d.extensions.advisor_focus = None;
                         d.desktop.advisor_add();
                         cx.notify();
                     }),
@@ -253,6 +334,7 @@ impl Deck {
                     )
                     .on_click(cx.listener(move |d, _, _, cx| {
                         if can {
+                            d.flush_advisor_fields(cx);
                             d.desktop.advisor_save();
                         }
                         cx.notify();
@@ -319,6 +401,7 @@ impl Deck {
         let a = e.draft;
         let fields = &self.extensions.fields;
         let mut head = row()
+            .flex_wrap()
             .gap_2()
             .child(
                 button(("ext-adv-toggle", i))
@@ -326,21 +409,28 @@ impl Deck {
                     .child(if e.open { "▾" } else { "▸" })
                     .child(div().truncate().child(e.title.clone()))
                     .on_click(cx.listener(move |d, _, _, cx| {
+                        d.flush_advisor_fields(cx);
                         d.desktop.advisor_toggle(i);
                         cx.notify();
                     })),
             )
-            .child(label(e.model.clone()));
+            .child(label(e.model.clone()))
+            .child(tag(
+                e.level.as_deref().unwrap_or("Inherited effort").to_owned(),
+                BLUE,
+            ));
         match a.enabled {
-            Some(false) => head = head.child(tag("off", MUTED)),
-            Some(true) => head = head.child(tag("on", TEAL)),
-            None => {}
+            Some(false) => head = head.child(tag("Disabled", MUTED)),
+            Some(true) => head = head.child(tag("Enabled", TEAL)),
+            None => head = head.child(tag("Inherited", BLUE)),
         }
         head = head.child(
             button(("ext-adv-remove", i))
                 .child("Remove")
                 .text_color(rgb(DANGER))
                 .on_click(cx.listener(move |d, _, _, cx| {
+                    d.flush_advisor_fields(cx);
+                    d.extensions.advisor_focus = None;
                     d.desktop.advisor_remove(i);
                     cx.notify();
                 })),
@@ -458,7 +548,7 @@ impl Deck {
             card = card.child(tools);
         }
         card.child(caption("Instructions"))
-            .child(fields.element(&key(uid, "instructions")))
+            .child(self.instructions_field(&key(uid, "instructions"), &a.instructions, cx))
     }
 
     fn advisor_flags(

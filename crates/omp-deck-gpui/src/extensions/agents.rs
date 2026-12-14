@@ -6,12 +6,36 @@ use desktop::extensions::{AgentDetail, CreateView, Tone};
 use gpui::{prelude::*, *};
 
 use super::{picker::Target, *};
-use crate::chrome::ink as rgb;
+use crate::{chrome::ink as rgb, inventory::tip};
+use std::path::PathBuf;
 
 #[derive(Default)]
 pub(super) struct Ui {
     /// The "Customize" menu of the shown agent is open.
     pub(super) customize: bool,
+    scope: AgentScope,
+    width: Option<Pixels>,
+    drag: Option<(Pixels, Pixels)>,
+    compact_editor: bool,
+    folded: HashSet<PathBuf>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AgentScope {
+    #[default]
+    All,
+    Global,
+    Project,
+}
+
+impl AgentScope {
+    fn includes(self, scope: Scope) -> bool {
+        match self {
+            Self::All => true,
+            Self::Global => scope != Scope::Project,
+            Self::Project => scope == Scope::Project,
+        }
+    }
 }
 
 const FILTER: &str = "agents-filter";
@@ -21,13 +45,45 @@ const NEW_BODY: &str = "agent-new-body";
 
 fn scope_tag(scope: Scope) -> (&'static str, u32) {
     match scope {
-        Scope::User => ("user", BLUE),
-        Scope::Project => ("project", TEAL),
-        Scope::Bundled => ("built-in", MUTED),
+        Scope::User => ("Global", BLUE),
+        Scope::Project => ("Project", TEAL),
+        Scope::Bundled => ("Built-in", MUTED),
     }
 }
 
 impl Deck {
+    pub(super) fn flush_agent_prompt(&mut self, cx: &App) {
+        let key = self
+            .desktop
+            .agents_view()
+            .detail
+            .as_ref()
+            .filter(|d| d.prompt.is_some())
+            .map(prompt_key);
+        if let Some(key) = key
+            && let Some(text) = self.extensions.fields.pending(&key, cx)
+        {
+            self.desktop.agents_draft(&text);
+        }
+    }
+
+    pub(super) fn reveal_agent(&mut self, path: &std::path::Path) {
+        self.desktop.agents_filter("");
+        if let Some(g) = self
+            .desktop
+            .agents_view()
+            .groups
+            .iter()
+            .find(|g| g.rows.iter().any(|r| r.path == path))
+        {
+            self.extensions.agents.folded.remove(g.dir);
+        }
+        self.desktop.agents_select(path);
+        self.extensions.agents.scope = AgentScope::All;
+        self.extensions.agents.compact_editor = true;
+        self.extensions.agents.customize = false;
+    }
+
     /// Per frame, before drawing: the page's reads, and the editors' typing into the models.
     pub(super) fn agents_sync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.desktop.agents_pump();
@@ -73,9 +129,16 @@ impl Deck {
         self.extensions_push(pushes);
     }
 
-    pub(super) fn agents_body(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn agents_body(&self, width: Pixels, modified: bool, cx: &Context<Self>) -> Div {
         let v = self.desktop.agents_view();
-        let mut root = column().relative().flex_1().gap_2();
+        let ui = &self.extensions.agents;
+        let compact = width < px(555.);
+        let max_list = (width - px(306.)).max(px(188.)).min(px(550.));
+        let list_width = ui
+            .width
+            .unwrap_or((width * 0.31).clamp(px(205.), px(320.)))
+            .clamp(px(188.), max_list);
+        let mut root = column().relative().flex_1().min_h_0().gap_2();
         if !v.ready {
             if v.loading {
                 root = root.child(label("Loading agents…"));
@@ -98,15 +161,38 @@ impl Deck {
             .id("ext-agent-list")
             .overflow_y_scroll()
             .flex_1()
-            .gap_1();
+            .min_h_0()
+            .gap_2();
         let mut n = 0usize;
+        let mut groups = 0;
         for (gi, g) in v.groups.iter().enumerate() {
+            if !ui.scope.includes(g.scope)
+                || (modified
+                    && g.error.is_none()
+                    && !g.rows.iter().any(|r| agent_modified(g.scope, r)))
+            {
+                continue;
+            }
+            groups += 1;
             let (scope, color) = scope_tag(g.scope);
-            let mut head = row()
-                .mt_2()
-                .gap_1()
-                .child(tag(scope, color))
-                .child(heading(g.title.clone()).flex_1());
+            let group_dir = g.dir.to_path_buf();
+            let folded = ui.folded.contains(g.dir);
+            let mut head = row().flex_wrap().gap_1().child(
+                button(("ext-agent-group", gi))
+                    .flex_1()
+                    .min_w_0()
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .child(icon(if folded { "\u{e06f}" } else { "\u{e06d}" }))
+                    .child(heading(g.title.clone()).truncate())
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        let state = &mut d.extensions.agents.folded;
+                        if !state.remove(&group_dir) {
+                            state.insert(group_dir.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
             if let Some(target) = g.create_target {
                 head = head.child(button(("ext-agent-new", gi)).child("+ New").on_click(
                     cx.listener(move |d, _, _, cx| {
@@ -124,24 +210,38 @@ impl Deck {
                     }),
                 ));
             }
-            list = list.child(head).child(label(g.caption.clone()));
+            let mut group = panel().flex_shrink_0().p_1().gap_1().child(head);
+            if folded {
+                list = list.child(group);
+                continue;
+            }
+            group = group.child(
+                row()
+                    .px_1()
+                    .gap_1()
+                    .child(tag(scope, color))
+                    .child(label(g.caption.clone()).min_w_0().truncate()),
+            );
             if let Some(e) = &g.error {
-                list = list.child(label(e.clone()).text_color(rgb(DANGER)));
+                group = group.child(label(e.clone()).text_color(rgb(DANGER)));
             }
             if g.empty && g.error.is_none() {
-                list = list.child(label("No agents here yet"));
+                group = group.child(label("No agents here yet").p_1());
             }
             for r in &g.rows {
+                if modified && !agent_modified(g.scope, r) {
+                    continue;
+                }
                 let path = r.path.to_path_buf();
-                let mut tags = row().gap_1().flex_shrink_0();
+                let mut tags = row().flex_wrap().gap_1();
                 if r.dirty {
-                    tags = tags.child(tag("unsaved", GOLD));
+                    tags = tags.child(tag("Unsaved", GOLD));
                 }
                 if r.disabled {
-                    tags = tags.child(tag("off", MUTED));
+                    tags = tags.child(tag("Disabled", MUTED));
                 }
                 if r.overridden {
-                    tags = tags.child(tag("override", BLUE));
+                    tags = tags.child(tag("Overridden", BLUE));
                 }
                 if r.replaced {
                     tags = tags.child(tag("replaced", MUTED));
@@ -149,35 +249,84 @@ impl Deck {
                 if r.issue {
                     tags = tags.child(tag("issue", DANGER));
                 }
-                list = list.child(
+                group = group.child(
                     button(("ext-agent", n))
                         .w_full()
                         .gap_2()
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .tooltip(tip(&r.tip))
                         .when(r.selected, |b| b.bg(rgb(SELECT)).text_color(rgb(TEAL)))
                         .when(r.muted && !r.selected, |b| b.opacity(0.6))
                         .child(
                             column()
                                 .flex_1()
+                                .min_w_0()
+                                .gap_1()
                                 .child(div().truncate().child(r.name.to_owned()))
-                                .child(label(r.sub.clone()).truncate()),
+                                .child(
+                                    label(if r.sub == "session model" {
+                                        "Session model · inherits thinking level".to_owned()
+                                    } else if !r.sub.contains(':') {
+                                        format!("{} · inherits thinking level", r.sub)
+                                    } else {
+                                        r.sub.clone()
+                                    })
+                                    .truncate(),
+                                )
+                                .child(tags),
                         )
-                        .child(tags)
                         .on_click(cx.listener(move |d, _, _, cx| {
+                            d.flush_agent_prompt(cx);
                             d.extensions.agents.customize = false;
+                            d.extensions.agents.compact_editor = true;
                             d.desktop.agents_select(&path);
                             cx.notify();
                         })),
                 );
                 n += 1;
             }
+            list = list.child(group);
         }
-        if v.groups.is_empty() {
-            list = list.child(label("No agents match"));
+        if groups == 0 {
+            list = list.child(label(if modified {
+                "No modified agents in this scope."
+            } else {
+                "No agents in this scope match."
+            }));
         }
+        let project = v.groups.iter().any(|g| g.scope == Scope::Project)
+            || self.desktop.extensions_project().is_some();
+        let scope_choices = [AgentScope::All, AgentScope::Global, AgentScope::Project]
+            .into_iter()
+            .filter(|s| *s != AgentScope::Project || project)
+            .map(|s| {
+                (
+                    SharedString::from(match s {
+                        AgentScope::All => "All",
+                        AgentScope::Global => "Global",
+                        AgentScope::Project => "Project",
+                    }),
+                    ui.scope == s,
+                    s,
+                )
+            })
+            .collect();
         let left = column()
-            .w(px(340.))
-            .flex_shrink_0()
+            .when(compact, |b| b.flex_1())
+            .when(!compact, |b| b.w(list_width).flex_shrink_0())
+            .min_h_0()
+            .min_w_0()
             .gap_2()
+            .child(chips(
+                "ext-agent-scope",
+                scope_choices,
+                cx,
+                |d, scope, _| {
+                    d.extensions.agents.scope = scope;
+                    d.extensions.agents.compact_editor = false;
+                },
+            ))
             .child(
                 row()
                     .child(div().flex_1().child(self.extensions.fields.element(FILTER)))
@@ -191,7 +340,8 @@ impl Deck {
                     ),
             )
             .child(list);
-        let right = match &v.detail {
+        let detail = v.detail.as_ref().filter(|d| ui.scope.includes(d.scope));
+        let right = match detail {
             Some(d) => self.agents_detail(d, cx),
             None => column()
                 .id("ext-no-agent")
@@ -200,19 +350,105 @@ impl Deck {
                 .justify_center()
                 .child(label("Select an agent")),
         };
-        root = root
-            .when_some(v.error, |r, e| {
-                r.child(banner(format!("Could not read the agents: {e}"), DANGER))
-            })
-            .child(
-                row()
+        root = root.when_some(v.error, |r, e| {
+            r.child(banner(format!("Could not read the agents: {e}"), DANGER))
+        });
+        if compact {
+            if ui.compact_editor && detail.is_some() {
+                root = root
+                    .child(
+                        row().flex_shrink_0().child(
+                            button("ext-agent-list-back")
+                                .child("‹ Agent list")
+                                .on_click(cx.listener(|d, _, _, cx| {
+                                    d.extensions.agents.compact_editor = false;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(right);
+            } else {
+                root = root.child(left);
+            }
+        } else {
+            let grip = div()
+                .id("ext-agent-split")
+                .relative()
+                .w(px(11.))
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .tab_index(0)
+                .hover(|s| s.bg(rgb(SELECT)))
+                .focus_visible(|s| s.bg(rgb(SELECT)))
+                .tooltip(tip("Resize agent list and editor · drag or use Left/Right"))
+                .child(div().w(px(1.)).h_full().bg(rgb(if ui.drag.is_some() {
+                    BLUE
+                } else {
+                    LINE
+                })))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |d, e: &MouseDownEvent, _, cx| {
+                        d.extensions.agents.drag = Some((e.position.x, list_width));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(move |d, e: &KeyDownEvent, _, cx| {
+                    let step = match e.keystroke.key.as_str() {
+                        "left" => -20.,
+                        "right" => 20.,
+                        _ => return,
+                    };
+                    d.extensions.agents.width =
+                        Some((list_width + px(step)).clamp(px(188.), max_list));
+                    cx.stop_propagation();
+                    cx.notify();
+                }));
+            root = root.child(
+                div()
+                    .flex()
                     .flex_1()
                     .min_h_0()
-                    .items_start()
-                    .gap_3()
+                    .gap_2()
+                    .on_mouse_move(cx.listener(move |d, e: &MouseMoveEvent, _, cx| {
+                        let Some((from, start)) = d.extensions.agents.drag else {
+                            return;
+                        };
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            let next = (start + e.position.x - from).clamp(px(188.), max_list);
+                            if d.extensions.agents.width == Some(next) {
+                                return;
+                            }
+                            d.extensions.agents.width = Some(next);
+                        } else {
+                            d.extensions.agents.drag = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|d, _, _, cx| {
+                            if d.extensions.agents.drag.take().is_some() {
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|d, _, _, cx| {
+                            if d.extensions.agents.drag.take().is_some() {
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .child(left)
+                    .child(grip)
                     .child(right),
             );
+        }
         if let Some(c) = &v.create {
             root = root.child(self.agents_create_dialog(c, cx));
         }
@@ -249,11 +485,15 @@ impl Deck {
         let (scope, color) = scope_tag(d.scope);
         let path = d.path.to_path_buf();
         let mut head = row()
+            .flex_wrap()
             .gap_2()
             .child(heading(d.name.clone()))
             .child(tag(scope, color));
         if d.disabled {
-            head = head.child(tag("disabled", MUTED));
+            head = head.child(tag("Disabled", MUTED));
+        }
+        if d.prompt.as_ref().is_some_and(|p| p.dirty) {
+            head = head.child(tag("Unsaved", GOLD));
         }
         if let Some(part) = d.busy {
             head = head.child(label(format!("Saving {part:?}…")));
@@ -280,12 +520,16 @@ impl Deck {
                 );
         }
         let mut body = column()
-            .id("ext-agent-detail")
+            .id(SharedString::from(format!(
+                "ext-agent-detail:{}",
+                d.path.display()
+            )))
             .overflow_y_scroll()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .gap_2()
-            .child(head)
+            .child(head.flex_shrink_0())
             .child(label(d.location.clone()).truncate());
         if let Some(text) = d.description {
             body = body.child(div().child(text.to_owned()));
@@ -339,7 +583,7 @@ impl Deck {
         }
         // Model.
         let chip = &d.model;
-        let mut model = row().gap_2().child(label("Model")).child(
+        let mut model = row().flex_wrap().gap_2().child(label("Model")).child(
             div()
                 .truncate()
                 .child(chip.name.clone())
@@ -347,6 +591,11 @@ impl Deck {
         );
         if let Some(l) = &chip.level {
             model = model.child(tag(l.clone(), BLUE));
+        } else {
+            model = model.child(tag("Inherited effort", BLUE));
+        }
+        if !chip.set {
+            model = model.child(tag("Inherited model", BLUE));
         }
         model = model.child(div().flex_1());
         if d.model_editable {
@@ -367,7 +616,7 @@ impl Deck {
             );
         }
         if let Some(o) = &d.overridden {
-            model = model.child(tag(format!("override: {o}"), BLUE)).child(
+            model = model.child(tag(format!("Overridden · {o}"), BLUE)).child(
                 button("ext-agent-unoverride")
                     .child("Remove override")
                     .on_click(cx.listener(|dk, _, _, cx| {
@@ -429,7 +678,7 @@ impl Deck {
             }
         }
         // Prompt.
-        body = body.child(caption("System prompt"));
+        body = body.child(caption("System instructions"));
         match &d.prompt {
             Some(p) => {
                 if p.disk_changed {
@@ -451,7 +700,7 @@ impl Deck {
                 }
                 let can_save = p.dirty && !p.saving && !p.disk_changed;
                 body = body
-                    .child(self.extensions.fields.element(&prompt_key(d)))
+                    .child(self.instructions_field(&prompt_key(d), p.text, cx))
                     .child(
                         row()
                             .child(
@@ -464,6 +713,7 @@ impl Deck {
                                 .on_click(cx.listener(
                                     move |dk, _, _, cx| {
                                         if can_save {
+                                            dk.flush_agent_prompt(cx);
                                             dk.desktop.agents_save_prompt();
                                         }
                                         cx.notify();
@@ -496,7 +746,7 @@ impl Deck {
                         .rounded_lg()
                         .border_1()
                         .border_color(rgb(LINE))
-                        .child(label(d.body.to_owned())),
+                        .child(markdown_preview(d.body)),
                 );
             }
         }
@@ -542,8 +792,8 @@ impl Deck {
             .child(label(c.note.clone()).text_color(rgb(color)))
             .child(caption("Description"))
             .child(fields.element(NEW_DESCRIPTION))
-            .child(caption("System prompt"))
-            .child(fields.element(NEW_BODY));
+            .child(caption("System instructions"))
+            .child(self.instructions_field(NEW_BODY, fields.get(NEW_BODY, cx), cx));
         if let Some(e) = c.error {
             d = d.child(banner(e.to_owned(), DANGER));
         }
@@ -567,6 +817,12 @@ impl Deck {
                         )
                         .on_click(cx.listener(move |d, _, _, cx| {
                             if can {
+                                let fields = &d.extensions.fields;
+                                d.desktop.agents_create_fields(
+                                    fields.get(NEW_NAME, cx),
+                                    fields.get(NEW_DESCRIPTION, cx),
+                                    fields.get(NEW_BODY, cx),
+                                );
                                 d.desktop.agents_create_submit();
                             }
                             cx.notify();
@@ -575,6 +831,10 @@ impl Deck {
             ),
         )
     }
+}
+
+pub(super) fn agent_modified(scope: Scope, row: &desktop::extensions::AgentRow<'_>) -> bool {
+    scope != Scope::Bundled || row.dirty || row.overridden || row.disabled || row.replaced
 }
 
 fn prompt_key(d: &AgentDetail) -> String {

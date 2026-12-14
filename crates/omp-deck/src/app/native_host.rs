@@ -408,11 +408,27 @@ impl Desktop {
         &self.app.cfg.favorite_models
     }
     pub fn provider(&self) -> Option<&str> {
-        self.app.cfg.model_provider_filter.as_deref()
+        self.app
+            .cfg
+            .model_provider_filter
+            .as_deref()
+            .filter(|wanted| {
+                self.catalog()
+                    .providers()
+                    .iter()
+                    .any(|(name, _)| name == wanted)
+            })
     }
     pub fn change_model(&mut self, action: crate::model_picker::PickerAction) {
         self.app
             .apply_bar_action(crate::statusbar::BarAction::Picker(action));
+    }
+    pub fn task_model_blocked(&self) -> Option<&'static str> {
+        crate::model_picker::task_unavailable(self.app.ctl_link())
+    }
+
+    pub fn effective_task_model(&self) -> Option<&str> {
+        self.app.picker.task_now(self.catalog(), self.active())
     }
     pub fn task_model(&mut self, model: Option<String>) {
         self.app.set_task_model(model);
@@ -826,6 +842,17 @@ impl Desktop {
         path.and_then(|p| index.of_path(p))
             .or_else(|| name.and_then(|n| index.of_name(n)))
             .and_then(crate::progress_view::counts_text)
+    }
+
+    pub fn library_layout(&self) -> &str {
+        &self.app.cfg.library_layout
+    }
+
+    pub fn save_library_layout(&mut self, value: String) {
+        if self.app.cfg.library_layout != value {
+            self.app.cfg.library_layout = value;
+            self.app.dirty = true;
+        }
     }
 
     pub fn set_sidebar_width(&mut self, width: f32) {

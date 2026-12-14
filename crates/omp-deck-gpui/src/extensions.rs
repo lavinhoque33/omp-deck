@@ -8,8 +8,9 @@ mod advisor;
 mod agents;
 mod picker;
 mod plugins;
+mod studio_search;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use desktop::{Desktop, extensions::Page};
 use gpui::{prelude::*, *};
@@ -29,10 +30,14 @@ type Push = Box<dyn FnOnce(&mut Desktop)>;
 /// Everything the pages keep between frames; the models keep the data.
 #[derive(Default)]
 pub(super) struct State {
-    focus: Option<FocusHandle>,
     fields: Fields,
     picker: Option<picker::Open>,
     agents: agents::Ui,
+    previews: HashSet<String>,
+    plugin_focus: Option<String>,
+    plugin_setting_focus: Option<String>,
+    advisor_focus: Option<u64>,
+    advisor_reveal: Option<(u64, String)>,
 }
 
 /// What a text editor is.
@@ -111,6 +116,18 @@ impl Fields {
         self.map.retain(|_, f| f.used == frame);
     }
 
+    fn pending(&mut self, key: &str, cx: &App) -> Option<String> {
+        let field = self.map.get_mut(key)?;
+        let current = field.input.value(cx);
+        if current == field.seen {
+            return None;
+        }
+        let typed = current.to_owned();
+        field.seen.clone_from(&typed);
+        field.model.clone_from(&typed);
+        Some(typed)
+    }
+
     /// Keeps the editor `key` in step with the model's `stable` text (`None`: the model has no
     /// text to read back, the editor only starts empty). Returns what the user typed since the
     /// last frame, to be pushed to the model.
@@ -122,17 +139,16 @@ impl Fields {
         cx: &mut Context<Deck>,
     ) -> Option<String> {
         let frame = self.frame;
+        // A write-only field is mounted but never mirrored into the draft strings.
+        let typed = if matches!(kind, Kind::Secret) {
+            None
+        } else {
+            self.pending(key, cx)
+        };
         if let Some(f) = self.map.get_mut(key) {
             f.used = frame;
-            let current = f.input.value(cx);
-            if current != f.seen {
-                let typed = current.to_owned();
-                f.seen.clone_from(&typed);
-                f.model.clone_from(&typed);
-                return Some(typed);
-            }
-            if stable.is_none_or(|s| s == f.model) {
-                return None;
+            if typed.is_some() || stable.is_none_or(|s| s == f.model) {
+                return typed;
             }
         }
         let stable = stable.unwrap_or("");
@@ -205,6 +221,26 @@ fn caption(text: impl Into<SharedString>) -> Div {
     label(text).text_color(rgb(BLUE)).mt_2()
 }
 
+fn markdown_preview(text: &str) -> Div {
+    let content = if text.trim().is_empty() {
+        label("No instructions.").into_any_element()
+    } else {
+        let (text, highlights) = crate::live::markdown(text);
+        div()
+            .whitespace_normal()
+            .child(StyledText::new(text).with_highlights(highlights))
+            .into_any_element()
+    };
+    column()
+        .gap_2()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(rgb(0x0b1523))
+        .child(content)
+}
+
 fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     button(id)
         .child(if on { "On" } else { "Off" })
@@ -260,6 +296,8 @@ fn chips<T: Clone + 'static>(
         let pick = pick.clone();
         r = r.child(
             button((id.clone(), i))
+                .role(Role::Button)
+                .tab_index(0)
                 .child(text)
                 .when(on, |b| b.bg(rgb(SELECT)).text_color(rgb(TEAL)))
                 .on_click(cx.listener(move |d, _, _, cx| {
@@ -272,21 +310,47 @@ fn chips<T: Clone + 'static>(
 }
 
 impl Deck {
-    /// The overlay of the page the legacy Settings state shows. `Desktop::extensions_open` says
-    /// when to draw it.
-    pub(super) fn extensions_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn extension_modal_open(&self) -> bool {
+        self.extensions.picker.is_some()
+            || match self.desktop.extensions_page() {
+                Some(Page::Agents) => {
+                    self.desktop.agents_creating() || self.desktop.agents_view().delete.is_some()
+                }
+                Some(Page::Plugins) => self.desktop.plugins_modal_open(),
+                Some(Page::Advisor) => self.desktop.advisor_view().confirm_delete.is_some(),
+                None => false,
+            }
+    }
+
+    pub(super) fn extension_page_left(&mut self, cx: &mut Context<Self>) {
+        self.flush_extension_draft(cx);
+        self.extensions.picker = None;
+        self.extensions.agents.customize = false;
+        self.extensions.plugin_focus = None;
+        self.extensions.plugin_setting_focus = None;
+        self.extensions.advisor_focus = None;
+        self.extensions.advisor_reveal = None;
+    }
+
+    pub(super) fn flush_extension_draft(&mut self, cx: &App) {
+        match self.desktop.extensions_page() {
+            Some(Page::Agents) => self.flush_agent_prompt(cx),
+            Some(Page::Plugins) => self.flush_plugin_fields(cx),
+            Some(Page::Advisor) => self.flush_advisor_fields(cx),
+            None => {}
+        }
+    }
+
+    pub(super) fn extension_studio_body(
+        &mut self,
+        width: Pixels,
+        modified: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, Option<Div>) {
         let Some(page) = self.desktop.extensions_page() else {
-            return div();
+            return (div(), None);
         };
-        let focus = self
-            .extensions
-            .focus
-            .get_or_insert_with(|| {
-                let f = cx.focus_handle();
-                f.focus(w, cx);
-                f
-            })
-            .clone();
         self.extensions.fields.begin();
         match page {
             Page::Agents => self.agents_sync(w, cx),
@@ -295,67 +359,50 @@ impl Deck {
         }
         self.extensions.fields.sweep();
         let body = match page {
-            Page::Agents => self.agents_body(cx),
-            Page::Plugins => self.plugins_body(cx),
-            Page::Advisor => self.advisor_body(cx),
+            Page::Agents => self.agents_body(width, modified, cx),
+            Page::Plugins => self.plugins_body(modified, cx),
+            Page::Advisor => self.advisor_body(modified, cx),
         };
-        let modal = self.extensions.picker.is_some()
-            || match page {
-                Page::Agents => {
-                    self.desktop.agents_creating() || self.desktop.agents_view().delete.is_some()
-                }
-                Page::Plugins => self.desktop.plugins_modal_open(),
-                Page::Advisor => self.desktop.advisor_view().confirm_delete.is_some(),
-            };
-        let tab = |id: &'static str, text: &'static str, target: Page| {
-            button(id)
-                .child(text)
-                .when(target == page, |b| b.bg(rgb(SELECT)).text_color(rgb(TEAL)))
-                .on_click(cx.listener(move |d, _, _, cx| {
-                    if modal {
-                        return;
-                    }
-                    d.extensions.picker = None;
-                    d.extensions.agents = Default::default();
-                    d.desktop.show_extensions(target);
-                    cx.notify();
-                }))
-        };
-        let shell = panel()
-            .track_focus(&focus)
-            .relative()
-            .w(relative(0.92))
-            .h(relative(0.9))
-            .p_4()
-            .gap_3()
-            .child(
-                row()
-                    .child(tab("ext-agents", "Agents", Page::Agents))
-                    .child(tab("ext-plugins", "Plugins", Page::Plugins))
-                    .child(tab("ext-advisor", "Advisor", Page::Advisor))
-                    .child(div().flex_1())
-                    .child(
-                        button("ext-close")
-                            .child("Close")
-                            .on_click(cx.listener(|d, _, _, cx| d.extensions_escape(cx))),
-                    ),
-            )
-            .child(body)
-            .when_some(self.extensions.picker.as_ref(), |d, p| {
-                d.child(self.extensions_picker(p, cx))
-            });
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x030714bb))
-            .child(shell)
+        (
+            body,
+            self.extensions
+                .picker
+                .as_ref()
+                .map(|p| self.extensions_picker(p, cx)),
+        )
     }
 
-    pub(super) fn save_extension(&mut self) {
+    fn instructions_field(&self, key: &str, text: &str, cx: &Context<Self>) -> Div {
+        let preview = self.extensions.previews.contains(key);
+        let field = if preview {
+            markdown_preview(text).into_any_element()
+        } else {
+            self.extensions.fields.element(key)
+        };
+        let key = key.to_owned();
+        column()
+            .gap_2()
+            .flex_shrink_0()
+            .child(chips(
+                SharedString::from(format!("instructions-mode-{key}")),
+                vec![
+                    ("Edit Markdown".into(), !preview, false),
+                    ("Preview".into(), preview, true),
+                ],
+                cx,
+                move |d, show, _| {
+                    if show {
+                        d.extensions.previews.insert(key.clone());
+                    } else {
+                        d.extensions.previews.remove(&key);
+                    }
+                },
+            ))
+            .child(field)
+    }
+
+    pub(super) fn save_extension(&mut self, cx: &App) {
+        self.flush_extension_draft(cx);
         if self.extensions.picker.is_some() {
             return;
         }
@@ -380,18 +427,12 @@ impl Deck {
             _ => {}
         }
     }
-    fn extensions_close(&mut self, cx: &mut Context<Self>) {
-        self.desktop.close_extensions();
-        self.extensions = Default::default();
-        self.request_focus = true;
-        cx.notify();
-    }
 
-    /// Escape: the topmost dialog or menu goes first, then the page itself.
-    pub(super) fn extensions_escape(&mut self, cx: &mut Context<Self>) {
+    /// The topmost extension dialog or menu gets the first Escape or Close.
+    pub(super) fn dismiss_extension(&mut self, cx: &mut Context<Self>) -> bool {
         if self.extensions.picker.take().is_some() {
             cx.notify();
-            return;
+            return true;
         }
         let closed = match self.desktop.extensions_page() {
             Some(Page::Agents) => {
@@ -415,20 +456,16 @@ impl Deck {
                     false
                 }
             }
-            Some(Page::Advisor) => {
-                if self.desktop.advisor_view().confirm_delete.is_some() {
-                    self.desktop.advisor_cancel_delete();
-                    true
-                } else {
-                    false
-                }
+            Some(Page::Advisor) if self.desktop.advisor_view().confirm_delete.is_some() => {
+                self.desktop.advisor_cancel_delete();
+                true
             }
-            None => return,
+            Some(Page::Advisor) | None => false,
         };
-        if !closed {
-            self.extensions_close(cx);
+        if closed {
+            cx.notify();
         }
-        cx.notify();
+        closed
     }
 
     /// Applies what the editors changed, once the page's views are no longer borrowed.

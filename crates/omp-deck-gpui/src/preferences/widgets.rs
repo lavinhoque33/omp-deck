@@ -23,6 +23,10 @@ pub(super) fn switch(id: impl Into<ElementId>, on: bool, enabled: bool) -> State
         .border_1()
         .border_color(rgb(if on { BLUE } else { LINE }))
         .bg(rgb(if on { SELECT } else { PANEL }))
+        .role(Role::Switch)
+        .when(enabled, |d| {
+            d.tab_index(0).focus_visible(|s| s.border_color(rgb(BLUE)))
+        })
         .when(on, |d| d.justify_end())
         .child(
             div()
@@ -58,6 +62,9 @@ pub(super) fn chip(
             .child(text.into());
     }
     button(id)
+        .role(Role::Button)
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(BLUE)))
         .px_3()
         .shadow_sm()
         .border_color(rgb(if selected { BLUE } else { LINE }))
@@ -80,6 +87,9 @@ pub(super) fn step(id: impl Into<ElementId>, glyph: &'static str, enabled: bool)
             .child(icon(glyph));
     }
     button(id)
+        .role(Role::Button)
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(BLUE)))
         .size(px(28.))
         .justify_center()
         .shadow_sm()
@@ -111,6 +121,9 @@ pub(super) fn action(
             .child(body);
     }
     button(id)
+        .role(Role::Button)
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(BLUE)))
         .px_3()
         .shadow_sm()
         .border_color(rgb(LINE))
@@ -176,17 +189,23 @@ pub(super) fn setting(
     title: &'static str,
     tag_text: Option<&'static str>,
     detail: &'static str,
+    modified: bool,
     extra: Option<AnyElement>,
     control: AnyElement,
     stacked: bool,
 ) -> Div {
     let text = column()
         .flex_1()
+        .min_w(px(185.))
         .gap_1()
         .child(
             row()
                 .flex_wrap()
+                .gap_2()
                 .child(div().text_color(rgb(INK)).child(title))
+                .when(modified, |r| {
+                    r.child(label("Modified").text_color(rgb(GOLD)))
+                })
                 .when_some(tag_text, |d, t| d.child(tag(t))),
         )
         .when(!detail.is_empty(), |d| d.child(label(detail)))
@@ -201,9 +220,10 @@ pub(super) fn setting(
         line.flex_col().gap_2().child(text).child(control)
     } else {
         line.items_center()
-            .gap_4()
+            .flex_wrap()
+            .gap_2()
             .child(text)
-            .child(div().flex_shrink_0().child(control))
+            .child(div().max_w_full().child(control))
     }
 }
 

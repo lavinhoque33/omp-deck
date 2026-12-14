@@ -182,6 +182,10 @@ pub struct BarView {
     pub tokens_in: String,
     pub tokens_out: String,
     pub tokens_tip: TokensTip,
+    #[cfg(feature = "gpui-host")]
+    pub token_counts: [u64; 4],
+    #[cfg(feature = "gpui-host")]
+    pub model_costs: Vec<deck_core::status::ModelCost>,
     pub show_tokens: bool,
     pub cost: String,
     pub cost_tip: CostTip,
@@ -263,55 +267,15 @@ impl BarView {
         self.login_hint.nothing_logged_in || !self.login_hint.problems.is_empty()
     }
     #[cfg(feature = "gpui-host")]
-    pub fn hover_text(&self, kind: &str) -> String {
-        use std::fmt::Write;
-        let mut out = String::new();
-        match kind {
-            "Context" => {
-                if let Some((_, tip)) = &self.ctx_detail {
-                    let _ = writeln!(
-                        out,
-                        "{}  ·  {} {}",
-                        tip.window_label, tip.used_text, tip.pct_paren
-                    );
-                    for row in &tip.rows {
-                        let _ = writeln!(out, "{}  {}  {}", row.label, row.tokens, row.pct);
-                    }
-                    if let Some(threshold) = tip.threshold {
-                        let _ = writeln!(out, "Auto-compact at {:.0}%", threshold * 100.);
-                    }
-                    for (name, n) in &tip.tools {
-                        let _ = writeln!(out, "{name}  {n}");
-                    }
-                } else {
-                    out.push_str(&self.ctx_tip);
-                }
-            }
-            "Cost" => return self.cost_tip.native_text(),
-            "Progress" => {
-                if let Some(p) = &self.progress {
-                    if let Some(g) = &p.goal {
-                        let _ = writeln!(out, "{} · {:?}", g.objective, g.status);
-                    }
-                    for phase in &p.phases {
-                        let _ = writeln!(out, "{}", phase.name);
-                        for task in &phase.tasks {
-                            let _ = writeln!(out, "{:?} · {}", task.status, task.content);
-                        }
-                    }
-                }
-            }
-            _ => {
-                let t = &self.tokens_tip;
-                let _ = write!(
-                    out,
-                    "Input {} · Output {}\nCache read {} · written {}",
-                    t.input, t.output, t.cache_read, t.cache_write
-                );
-            }
-        }
-        out
+    pub fn context_detail(&self) -> Option<&CtxTip> {
+        self.ctx_detail.as_ref().map(|(_, tip)| tip.as_ref())
     }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn progress(&self) -> Option<&Progress> {
+        self.progress.as_ref()
+    }
+
     pub fn set_progress(&mut self, progress: Option<&Progress>) {
         let progress = progress.filter(|p| !p.is_empty());
         if self.progress.as_ref() != progress {
@@ -490,6 +454,16 @@ impl BarView {
         self.last_turn_failed = st.last_turn_failed;
         self.has_reply = st.last_assistant_text.is_some();
         self.cost_tip = CostTip::build(st.cost, &st.cost_detail);
+        #[cfg(feature = "gpui-host")]
+        {
+            self.token_counts = [
+                st.input_tokens,
+                st.output_tokens,
+                st.cache_read,
+                st.cache_write,
+            ];
+            self.model_costs.clone_from(&st.model_costs);
+        }
     }
 
     /// Selector + level the dropdown highlights.

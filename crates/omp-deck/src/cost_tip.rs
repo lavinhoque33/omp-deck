@@ -19,52 +19,37 @@ const WIDTH: f32 = 340.0;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CostTip {
     /// `$1.5625`.
-    total: String,
+    pub total: String,
     /// Some dollars cannot be split by token type, or some tokens have no cost.
-    partial: bool,
-    sources: Vec<SourceTip>,
+    pub partial: bool,
+    pub sources: Vec<SourceTip>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct SourceTip {
-    title: &'static str,
+pub struct SourceTip {
+    pub title: &'static str,
     hue: Hue,
     /// `2 replies`.
-    count: String,
-    total: String,
+    pub count: String,
+    pub total: String,
     /// `By token type (1 of 2 replies)` when only some records carry a breakdown.
-    caption: Option<String>,
-    rows: Vec<RowTip>,
+    pub caption: Option<String>,
+    pub rows: Vec<RowTip>,
     /// Gaps in the data: unsplit dollars, records without a breakdown or a cost.
-    notes: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct RowTip {
-    label: &'static str,
+pub struct RowTip {
+    pub label: &'static str,
     hue: Hue,
-    tokens: String,
-    usd: String,
+    pub tokens: String,
+    pub usd: String,
     /// No tokens and no dollars recorded for this type.
-    zero: bool,
+    pub zero: bool,
 }
 
 impl CostTip {
-    #[cfg(feature = "gpui-host")]
-    pub(crate) fn native_text(&self) -> String {
-        use std::fmt::Write;
-        let mut text = self.total.clone();
-        for s in &self.sources {
-            let _ = write!(text, "\n{} · {} · {}", s.title, s.count, s.total);
-            for r in s.rows.iter().filter(|r| !r.zero) {
-                let _ = write!(text, "\n{}  {}  {}", r.label, r.tokens, r.usd);
-            }
-            for note in &s.notes {
-                let _ = write!(text, "\n{note}");
-            }
-        }
-        text
-    }
     pub fn build(total: f64, d: &CostDetail) -> CostTip {
         let sources = [
             (

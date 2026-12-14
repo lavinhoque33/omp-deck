@@ -13,6 +13,10 @@ use deck_core::omp::SettingKind as K;
 use desktop::advanced::{self as model, summarize};
 use gpui::{prelude::*, *};
 use serde_json::Value;
+use std::{
+    collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 const FIELD: u32 = 0x0b1523;
 const HEAD: u32 = 0x1b3049;
@@ -97,9 +101,26 @@ fn evaluate(r: &model::Row, text: &str) -> Result<Outcome, String> {
     }
 }
 
+fn matches_scope(row: &model::Row, project: bool, modified: bool) -> bool {
+    let overridden = row.overridden_by.is_some();
+    if project {
+        !modified || overridden
+    } else {
+        !row.hidden() && (!modified || row.setting.is_modified())
+    }
+}
+
 /// The rows of the view: the category's sections, or every tab's matches for `terms`.
-fn collect(m: &model::Model, tab: usize, terms: &[String], out: &mut Vec<Item>) {
-    fn close(out: &mut Vec<Item>, start: usize) {
+fn collect(
+    m: &model::Model,
+    tab: usize,
+    terms: &[String],
+    project: bool,
+    modified: bool,
+    folded: &HashSet<(usize, Option<usize>)>,
+    out: &mut Vec<Item>,
+) {
+    fn close(out: &mut Vec<Item>, start: usize, folded: bool) {
         let n = out.len() - start - 1;
         if n == 0 {
             out.truncate(start);
@@ -108,7 +129,9 @@ fn collect(m: &model::Model, tab: usize, terms: &[String], out: &mut Vec<Item>) 
         if let Item::Title { count, .. } = &mut out[start] {
             *count = n;
         }
-        if let Some(Item::Row { last, .. }) = out.last_mut() {
+        if folded {
+            out.truncate(start + 1);
+        } else if let Some(Item::Row { last, .. }) = out.last_mut() {
             *last = true;
         }
     }
@@ -122,7 +145,7 @@ fn collect(m: &model::Model, tab: usize, terms: &[String], out: &mut Vec<Item>) 
                 count: 0,
             });
             for &row in &s.rows {
-                if !t.rows[row].hidden() {
+                if matches_scope(&t.rows[row], project, modified) {
                     out.push(Item::Row {
                         tab,
                         row,
@@ -130,7 +153,7 @@ fn collect(m: &model::Model, tab: usize, terms: &[String], out: &mut Vec<Item>) 
                     });
                 }
             }
-            close(out, start);
+            close(out, start, folded.contains(&(tab, Some(si))));
         }
     } else {
         for (tab, t) in m.tabs.iter().enumerate() {
@@ -141,7 +164,7 @@ fn collect(m: &model::Model, tab: usize, terms: &[String], out: &mut Vec<Item>) 
                 count: 0,
             });
             for (row, r) in t.rows.iter().enumerate() {
-                if !r.hidden() && r.matches(terms) {
+                if matches_scope(r, project, modified) && r.matches(terms) {
                     out.push(Item::Row {
                         tab,
                         row,
@@ -149,7 +172,7 @@ fn collect(m: &model::Model, tab: usize, terms: &[String], out: &mut Vec<Item>) 
                     });
                 }
             }
-            close(out, start);
+            close(out, start, folded.contains(&(tab, None)));
         }
     }
 }
@@ -160,21 +183,45 @@ fn sync_items(
     tab: usize,
     query: &str,
     revision: u64,
+    modified: bool,
 ) -> ListState {
     let list = adv
         .list
         .get_or_insert_with(|| ListState::new(0, ListAlignment::Top, px(480.)))
         .clone();
-    if adv.index_key != Some((revision, tab)) {
-        adv.index_key = Some((revision, tab));
+    // The model revision tracks loads/project layers, not individual write completions.
+    // Include the modified membership so an asynchronous reset can remove the row.
+    let project = adv.project_scope;
+    let modified_key = modified.then(|| {
+        let mut state = DefaultHasher::new();
+        for (t, group) in m.tabs.iter().enumerate() {
+            for (i, row) in group.rows.iter().enumerate() {
+                if matches_scope(row, project, true) {
+                    (t, i).hash(&mut state);
+                }
+            }
+        }
+        state.finish()
+    });
+    let key = (revision, tab, modified_key, project);
+    if adv.index_key != Some(key) {
+        adv.index_key = Some(key);
         adv.items.clear();
-        collect(m, tab, &model::query_terms(query), &mut adv.items);
+        collect(
+            m,
+            tab,
+            &model::query_terms(query),
+            project,
+            modified,
+            &adv.folded_settings,
+            &mut adv.items,
+        );
         adv.hits.clear();
         if !query.is_empty() {
             adv.hits.resize(m.tabs.len(), 0);
             for item in &adv.items {
-                if let Item::Row { tab, .. } = item {
-                    adv.hits[*tab] += 1;
+                if let Item::Title { tab, count, .. } = item {
+                    adv.hits[*tab] += *count;
                 }
             }
         }
@@ -235,7 +282,10 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Deck {
-    pub(super) fn select_category(&mut self, i: usize, cx: &mut Context<Self>) {
+    fn select_category(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.advanced_editor_open() {
+            return;
+        }
         let Some(id) = self
             .desktop
             .settings_catalog()
@@ -246,7 +296,6 @@ impl Deck {
             return;
         };
         self.desktop.settings_tab(&id);
-        self.advanced.edit = None;
         self.advanced.copied = None;
         if let Some(f) = &self.advanced.search {
             f.update(cx, |f, cx| f.clear(cx));
@@ -276,7 +325,7 @@ impl Deck {
         let Some(r) = self.desktop.settings_catalog().0.and_then(|m| m.find(key)) else {
             return;
         };
-        if r.pending || r.hidden() {
+        if self.advanced.project_scope || self.advanced_editor_open() || r.pending || r.hidden() {
             return;
         }
         let field = if r.setting.secret {
@@ -319,7 +368,7 @@ impl Deck {
         cx.notify();
     }
 
-    pub(super) fn save_editor(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_editor(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = &mut self.advanced.edit else {
             return;
         };
@@ -366,7 +415,8 @@ impl Deck {
         &mut self,
         index: usize,
         compact: bool,
-        w: &mut Window,
+        modified: bool,
+        _w: &mut Window,
         cx: &mut Context<Self>,
     ) -> (String, AnyElement) {
         if self.desktop.needs_install() {
@@ -392,14 +442,14 @@ impl Deck {
         }
         self.desktop.load_settings(false);
         let (catalog, initial, error) = self.desktop.settings_catalog();
+        let requested = self.advanced.requested.take();
         let search = self
             .advanced
             .search
             .get_or_insert_with(|| {
-                let e = cx.new(|cx| Search::new("Filter all omp settings", cx));
+                let e = cx.new(|cx| Search::new("Filter omp catalog…", cx));
                 e.update(cx, |f, cx| {
-                    f.populate(initial, cx);
-                    f.focus(w, cx);
+                    f.populate(requested.as_deref().unwrap_or(initial), cx)
                 });
                 cx.subscribe(&e, |d, _, _: &Changed, cx| {
                     d.advanced.copied = None;
@@ -427,12 +477,19 @@ impl Deck {
         let query = search.read(cx).value().trim();
         let searching = !query.is_empty();
         let tab = index.min(m.tabs.len().saturating_sub(1));
+        let project = self.desktop.extensions_project();
+        let editing = self.advanced_editor_open();
+        if project.is_none() {
+            self.advanced.project_scope = false;
+        }
+        let project_scope = self.advanced.project_scope;
         let state = sync_items(
             m,
             &mut self.advanced,
             tab,
             query,
             self.desktop.catalog_state().0,
+            modified,
         );
         let hits = searching.then_some(self.advanced.hits.as_slice());
         let total: usize = self.advanced.hits.iter().sum();
@@ -441,12 +498,52 @@ impl Deck {
             (None, Some(t)) => format!(
                 "{} · {}",
                 t.label,
-                plural(t.visible(), "setting", "settings")
+                plural(
+                    t.rows
+                        .iter()
+                        .filter(|r| matches_scope(r, project_scope, modified))
+                        .count(),
+                    "setting",
+                    "settings"
+                )
             ),
             (None, None) => "No categories".to_owned(),
         };
 
-        let mut top = column().flex_shrink_0().gap_2().child(search.clone());
+        let mut top = column().flex_shrink_0().gap_2().child(
+            row()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    focusable(chip("omp-global-scope", "Global", !project_scope))
+                        .when(editing, |b| b.opacity(0.5).cursor_default())
+                        .on_click(cx.listener(|d, _, _, cx| {
+                            if !d.advanced_editor_open() {
+                                d.advanced.project_scope = false;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .when_some(project.as_ref(), |r, (name, _)| {
+                    r.child(
+                        focusable(chip(
+                            "omp-project-scope",
+                            format!("Project · {name}"),
+                            project_scope,
+                        ))
+                        .when(editing, |b| b.opacity(0.5).cursor_default())
+                        .on_click(cx.listener(|d, _, _, cx| {
+                            if !d.advanced_editor_open() {
+                                d.advanced.project_scope = true;
+                                cx.notify();
+                            }
+                        })),
+                    )
+                })
+                .when(!editing, |r| {
+                    r.child(div().flex_1().min_w(px(180.)).child(search.clone()))
+                }),
+        );
         if let Some(hits) = &hits {
             let groups = hits.iter().filter(|n| **n > 0).count();
             top = top.child(
@@ -462,10 +559,12 @@ impl Deck {
                         plural(groups, "category", "categories")
                     )))
                     .child(div().flex_1())
-                    .child(focusable(link("clear-filter", "Clear filter")).on_click({
-                        let search = search.clone();
-                        move |_, _, cx| search.update(cx, |s, cx| s.clear(cx))
-                    })),
+                    .when(!editing, |r| {
+                        r.child(focusable(link("clear-filter", "Clear filter")).on_click({
+                            let search = search.clone();
+                            move |_, _, cx| search.update(cx, |s, cx| s.clear(cx))
+                        }))
+                    }),
             );
         }
         if let Some(e) = error {
@@ -479,14 +578,16 @@ impl Deck {
                 .text_color(rgb(MUTED))
                 .child(icon(g::INFO).text_size(px(13.)).text_color(rgb(BLUE)))
                 .child(
-                    div().flex_1().whitespace_normal().child(format!(
-                        "Changes are written to {}/config.yml via `omp config`; running omp sessions reload them automatically.",
-                        m.config_dir
-                    )),
+                    div().flex_1().whitespace_normal().child(if project_scope {
+                        "This view shows which settings the project supplies in .omp/settings.json. Inherited values come from Global.".to_owned()
+                    } else {
+                        format!("Global changes are written to {}/config.yml via omp config. Project overrides keep taking precedence.", m.config_dir)
+                    }),
                 ),
         );
 
-        let categories = self.categories(m, (!searching).then_some(tab), hits, compact, cx);
+        let categories =
+            self.categories(m, (!searching).then_some(tab), hits, modified, compact, cx);
         let rows = if self.advanced.items.is_empty() {
             if searching {
                 empty(
@@ -495,6 +596,8 @@ impl Deck {
                     "Try other words — every word must match the key, name or description.",
                 )
                 .into_any_element()
+            } else if modified {
+                empty(g::INFO, "No modified settings in this category", "").into_any_element()
             } else {
                 empty(g::INFO, "Nothing to show in this category", "").into_any_element()
             }
@@ -518,23 +621,12 @@ impl Deck {
             .flex_col()
             .child(rows);
         let main = if compact {
-            column().flex_1().gap_2()
+            column().flex_1().min_h_0().gap_2()
         } else {
             div().flex().flex_1().min_h_0().gap_3()
         };
         let main = main.child(categories).child(rows);
-        let body = column()
-            .flex_1()
-            .gap_2()
-            .child(top)
-            .child(main)
-            .when(!compact, |b| {
-                b.child(
-                    label("Ctrl+F filter · Ctrl+PgUp/PgDn category · Enter saves a field · Ctrl+S saves JSON · Esc cancels, then closes")
-                        .flex_shrink_0()
-                        .text_size(px(11.)),
-                )
-            });
+        let body = column().flex_1().min_h_0().gap_2().child(top).child(main);
         (subtitle, body.into_any_element())
     }
 
@@ -585,6 +677,7 @@ impl Deck {
         m: &model::Model,
         selected: Option<usize>,
         hits: Option<&[usize]>,
+        modified: bool,
         compact: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -592,7 +685,15 @@ impl Deck {
         let mut stack = column().gap_1();
         for (i, t) in m.tabs.iter().enumerate() {
             let on = selected == Some(i);
-            let count = hits.map_or_else(|| t.visible(), |h| h[i]);
+            let count = hits.map_or_else(
+                || {
+                    t.rows
+                        .iter()
+                        .filter(|r| matches_scope(r, self.advanced.project_scope, modified))
+                        .count()
+                },
+                |h| h[i],
+            );
             let quiet = hits.is_some() && count == 0;
             let go = cx.listener(move |d, _: &ClickEvent, _, cx| d.select_category(i, cx));
             if compact {
@@ -674,14 +775,22 @@ impl Deck {
                     .w_full()
                     .px_1()
                     .child(
-                        row()
+                        focusable(button("omp-setting-group"))
+                            .w_full()
                             .gap_2()
                             .px_3()
                             .py_2()
+                            .rounded_none()
                             .rounded_t_lg()
-                            .border_1()
                             .border_color(rgb(LINE))
                             .bg(rgb(HEAD))
+                            .child(icon(
+                                if self.advanced.folded_settings.contains(&(tab, section)) {
+                                    "\u{e06f}"
+                                } else {
+                                    "\u{e06d}"
+                                },
+                            ))
                             .when(section.is_none(), |r| {
                                 r.child(
                                     icon(tab_glyph(&t.id))
@@ -690,7 +799,18 @@ impl Deck {
                                 )
                             })
                             .child(heading(title).flex_1().text_color(rgb(INK)))
-                            .child(pill(count.to_string(), MUTED)),
+                            .child(pill(count.to_string(), MUTED))
+                            .on_click(cx.listener(move |d, _, _, cx| {
+                                if d.advanced_editor_open() {
+                                    return;
+                                }
+                                let group = (tab, section);
+                                if !d.advanced.folded_settings.remove(&group) {
+                                    d.advanced.folded_settings.insert(group);
+                                }
+                                d.advanced.index_key = None;
+                                cx.notify();
+                            })),
                     )
                     .into_any_element()
             }
@@ -709,24 +829,25 @@ impl Deck {
         let s = &r.setting;
         let key = s.key.clone();
         let current = r.effective();
+        let project = self.advanced.project_scope;
         let editor = self.advanced.edit.as_ref().filter(|e| e.key == s.key);
+        let editing = self.advanced_editor_open();
         let copied = self.advanced.copied.as_deref() == Some(s.key.as_str());
 
         let mut title = row()
             .flex_wrap()
             .gap_2()
             .child(heading(r.label.clone()).text_color(rgb(INK)));
-        if s.is_modified() {
-            title = title.child(
-                div()
-                    .id(("modified", ix))
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(rgb(GOLD))
-                    .tooltip(tip("Modified from the default")),
-            );
+        if s.is_modified() && !project {
+            title = title.child(pill("Modified", GOLD));
         }
-        if let Some(by) = &r.overridden_by {
+        if project {
+            title = title.child(if r.overridden_by.is_some() {
+                pill("Project override", GOLD)
+            } else {
+                pill("Inherited from Global", BLUE)
+            });
+        } else if let Some(by) = &r.overridden_by {
             title = title.child(
                 div()
                     .id(("overridden", ix))
@@ -776,9 +897,21 @@ impl Deck {
             .justify_end()
             .max_w(px(480.))
             .gap_2();
-        if r.pending {
+        if project {
+            ctrl = ctrl.child(label(if r.overridden_by.is_some() {
+                "Defined in .omp/settings.json".to_owned()
+            } else if s.secret {
+                if s.value.is_some() {
+                    "Global secret set".into()
+                } else {
+                    "Not set".into()
+                }
+            } else {
+                shown(current, 48)
+            }));
+        } else if r.pending {
             ctrl = ctrl.child(busy_ring()).child(label("Saving…"));
-        } else {
+        } else if !editing {
             if s.secret {
                 let set = s.value.is_some();
                 ctrl = ctrl.child(pill(
@@ -885,9 +1018,6 @@ impl Deck {
                         .child(icon(if s.secret { g::TRASH } else { g::RESET }).text_size(px(13.)))
                         .child(if s.secret { "Clear" } else { "Reset" })
                         .on_click(cx.listener(move |d, _, _, cx| {
-                            if d.advanced.edit.as_ref().is_some_and(|e| e.key == k) {
-                                d.advanced.edit = None;
-                            }
                             d.desktop.save_setting(&k, None);
                             cx.notify();
                         })),
@@ -1060,5 +1190,57 @@ impl Deck {
                     .child(cancel)
                     .child(label(hint).text_size(px(11.))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, collect, model};
+    use deck_core::omp::{Setting, SettingKind, SettingsCatalog, SettingsTab};
+    use serde_json::json;
+    use std::collections::HashSet;
+
+    #[test]
+    fn modified_catalog_separates_global_changes_from_project_overrides() {
+        let setting = |key: &str, value| Setting {
+            key: key.to_owned(),
+            kind: SettingKind::String,
+            value,
+            default: Some(json!("default")),
+            description: String::new(),
+            secret: false,
+        };
+        let mut m = model::Model::from_catalog(
+            SettingsCatalog {
+                tabs: vec![SettingsTab {
+                    id: "context".to_owned(),
+                    label: "Context".to_owned(),
+                    settings: vec![
+                        setting("contextFiles.extra", None),
+                        setting("contextFiles.other", Some(json!("global"))),
+                        setting("contextFiles.default", Some(json!("default"))),
+                    ],
+                }],
+            },
+            String::new(),
+        );
+        m.set_project_layer(Some(&json!({"contextFiles": {"extra": ["local.md"]}})));
+
+        let mut items = Vec::new();
+        let row = |i| Item::Row {
+            tab: 0,
+            row: i,
+            last: true,
+        };
+        let title = Item::Title {
+            tab: 0,
+            section: Some(0),
+            count: 1,
+        };
+        collect(&m, 0, &[], false, true, &HashSet::new(), &mut items);
+        assert!(items.as_slice() == &[title, row(1)]);
+        items.clear();
+        collect(&m, 0, &[], true, true, &HashSet::new(), &mut items);
+        assert!(items.as_slice() == &[title, row(0)]);
     }
 }

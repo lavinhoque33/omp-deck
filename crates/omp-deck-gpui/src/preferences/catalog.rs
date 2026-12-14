@@ -13,11 +13,10 @@ pub(super) enum Section {
     Memory,
     Mobile,
     Updates,
-    FullSettings,
 }
 
 impl Section {
-    pub(super) const ALL: [Section; 8] = [
+    pub(super) const ALL: [Section; 7] = [
         Section::General,
         Section::Appearance,
         Section::Notifications,
@@ -25,7 +24,6 @@ impl Section {
         Section::Memory,
         Section::Mobile,
         Section::Updates,
-        Section::FullSettings,
     ];
 
     pub(super) fn title(self) -> &'static str {
@@ -37,7 +35,6 @@ impl Section {
             Section::Memory => "Device memory",
             Section::Mobile => "Mobile access",
             Section::Updates => "Updates",
-            Section::FullSettings => "Full settings",
         }
     }
 
@@ -52,7 +49,6 @@ impl Section {
             Section::Memory => "How much memory this device spends on idle sessions and agents",
             Section::Mobile => "Keep the gateway running so the phone app reaches your sessions",
             Section::Updates => "Keep OmpDeck and omp up to date",
-            Section::FullSettings => "Health, backups, project sync, agents and omp configuration",
         }
     }
 
@@ -66,7 +62,6 @@ impl Section {
             Section::Memory => "\u{e0a9}",
             Section::Mobile => "\u{e088}",
             Section::Updates => "\u{e07b}",
-            Section::FullSettings => "\u{e154}",
         }
     }
 }
@@ -76,13 +71,6 @@ impl Section {
 pub(super) enum Link {
     Pairing,
     UpdateDetails,
-    Health,
-    Backup,
-    Sync,
-    Agents,
-    Plugins,
-    Advisor,
-    OmpSettings,
 }
 
 impl Link {
@@ -90,27 +78,13 @@ impl Link {
         match self {
             Link::Pairing => PreferencePage::General,
             Link::UpdateDetails => PreferencePage::Updates,
-            Link::Health => PreferencePage::Health,
-            Link::Backup => PreferencePage::Backup,
-            Link::Sync => PreferencePage::Sync,
-            Link::Agents => PreferencePage::Agents,
-            Link::Plugins => PreferencePage::Plugins,
-            Link::Advisor => PreferencePage::Advisor,
-            Link::OmpSettings => PreferencePage::OmpSettings,
         }
     }
 
     pub(super) fn target(self) -> &'static str {
         match self {
-            Link::Pairing => "Full settings · General",
+            Link::Pairing => "Mobile access",
             Link::UpdateDetails => "Software updates",
-            Link::Health => "Full settings · Health",
-            Link::Backup => "Full settings · Backup",
-            Link::Sync => "Full settings · Sync",
-            Link::Agents => "Full settings · Agents",
-            Link::Plugins => "Full settings · Plugins",
-            Link::Advisor => "Full settings · Advisor",
-            Link::OmpSettings => "Full settings · omp",
         }
     }
 }
@@ -637,62 +611,6 @@ pub(super) static ITEMS: &[Item] = &[
         "Compare versions, follow install progress and manage the relay.",
         "relay manual"
     ),
-    item!(
-        Id::Link(Link::Health),
-        FullSettings,
-        "Opens in the full settings",
-        "Health",
-        "Version compatibility, session controls and mobile connectivity checks.",
-        "compatibility diagnose"
-    ),
-    item!(
-        Id::Link(Link::Backup),
-        FullSettings,
-        "Opens in the full settings",
-        "Backup",
-        "Back up your omp configuration to Google Drive or your own server, with a schedule.",
-        "google drive server restore"
-    ),
-    item!(
-        Id::Link(Link::Sync),
-        FullSettings,
-        "Opens in the full settings",
-        "Project sync",
-        "Keep project folders on your backup destination.",
-        "projects folders"
-    ),
-    item!(
-        Id::Link(Link::Agents),
-        FullSettings,
-        "Opens in the full settings",
-        "Agents",
-        "Create and edit the custom agents of your user folder and projects.",
-        "subagents definitions"
-    ),
-    item!(
-        Id::Link(Link::Plugins),
-        FullSettings,
-        "Opens in the full settings",
-        "Plugins",
-        "The plugins omp reports as installed, their features and configuration.",
-        "installed extensions"
-    ),
-    item!(
-        Id::Link(Link::Advisor),
-        FullSettings,
-        "Opens in the full settings",
-        "Advisor",
-        "Configure the watchdog file of an advisor session.",
-        "watchdog"
-    ),
-    item!(
-        Id::Link(Link::OmpSettings),
-        FullSettings,
-        "Opens in the full settings",
-        "omp settings",
-        "omp's own settings catalog (model, interaction, context, tools, providers and more).",
-        "catalog model provider interaction"
-    ),
 ];
 
 /// Whether `id` applies with the current settings (rows of another memory profile or of a
@@ -712,8 +630,11 @@ pub(super) fn applies(id: Id, cfg: &AppConfig, gateway_on: bool) -> bool {
     }
 }
 
-/// `hay` contains the lowercase, non-empty `needle`, ignoring ASCII case.
-fn contains_fold(hay: &str, needle: &str) -> bool {
+/// `hay` contains the lowercase, non-empty `needle`, ignoring case.
+pub(super) fn contains_fold(hay: &str, needle: &str) -> bool {
+    if !hay.is_ascii() {
+        return hay.to_lowercase().contains(needle);
+    }
     let n = needle.as_bytes();
     hay.as_bytes()
         .windows(n.len())

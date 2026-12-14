@@ -38,6 +38,10 @@ pub enum Page {
 }
 
 impl Desktop {
+    pub fn plugin_setting_index(&self) -> Vec<(&str, &str, Option<&str>)> {
+        self.app.settings.plugins.setting_index()
+    }
+
     // ------------------------------------------------------------------ shell
 
     /// The page the legacy Settings state shows, when it is one of these three.

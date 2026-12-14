@@ -85,6 +85,9 @@ pub fn parse_config(bytes: &[u8]) -> Result<AppConfig, serde_json::Error> {
 pub struct AppConfig {
     pub window: Option<WindowGeometry>,
     pub sidebar_width: f32,
+    /// Device-local geometry, column visibility and mode for the session library.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub library_layout: String,
     pub font_size: f32,
     pub theme: Theme,
     pub open_tabs: Vec<TabState>,
@@ -359,6 +362,7 @@ impl Default for AppConfig {
         AppConfig {
             window: None,
             sidebar_width: 300.0,
+            library_layout: String::new(),
             font_size: 14.0,
             theme: Theme::Dark,
             open_tabs: Vec::new(),

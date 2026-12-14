@@ -592,6 +592,21 @@ pub(super) fn edit_diff_limit(n: &SNode) -> Option<usize> {
     }
 }
 
+/// The same text as an expanded node, without retaining syntax or link styling.
+pub(super) fn full_text(n: &SNode) -> Cow<'_, str> {
+    if let Some(text) = structured_text(n) {
+        return Cow::Owned(text);
+    }
+    match n.kind.as_str() {
+        "md" => Cow::Owned(markdown_links(n.text()).0),
+        "diff" => Cow::Owned(DiffInput::of(n).shown(None, false).0.text),
+        "ansi" | "rows" => Cow::Owned(ansi(&ansi_source(n)).0),
+        kind if line_kind(kind) => Cow::Borrowed(n.text()),
+        _ if n.arr("spans").is_empty() => clean(n.text()),
+        _ => Cow::Owned(spans_text(n).0),
+    }
+}
+
 impl Conversation {
     /// Count diff rows before `before`, stopping once a caller's budget is exhausted.
     pub(super) fn edit_diff_rows(&self, n: &SNode, before: u32, max: usize) -> usize {

@@ -1,11 +1,9 @@
-//! Native preferences panel: the app's own settings (theme, fonts, scale, notifications, agent
-//! tools, device memory, updates, mobile access) as searchable, grouped, collapsible cards.
-//! Every change goes through [`Desktop::change_preference`], the same guarded handlers as the
-//! stable desktop. Health, backup, project sync, extensions and omp's own catalog each
-//! have a dedicated GPUI panel backed by the shared settings state.
+//! The Configuration Studio owns one navigation, search and keyboard shell. The existing app,
+//! omp catalog, diagnostics and extensions models still own their respective writes and drafts.
 
 mod catalog;
 mod memory;
+mod reset;
 mod rows;
 mod widgets;
 
@@ -14,51 +12,110 @@ use super::{
     chrome::*,
     search::{Changed, Search},
 };
-use crate::chrome::ink as rgb;
+use crate::{chrome::ink as rgb, inventory::tip};
 use catalog::{ITEMS, Section, applies};
-use desktop::{PreferenceChange, PreferencePage, PreferenceStatus};
+use deck_core::config::AppConfig;
+use desktop::{PreferenceChange, PreferencePage, PreferenceStatus, extensions::Page};
 use gpui::{prelude::*, *};
-use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
+use std::{collections::HashSet, time::Duration};
 use widgets::{action, card_header};
 
-/// How long the app scale waits for a further click before it is applied: it re-lays out the
-/// whole app, which would move the control from under the pointer on every step.
+/// App scale re-lays out the app and would move the control during repeated clicks.
 const SCALE_DEBOUNCE: Duration = Duration::from_millis(350);
 
 pub(super) struct Preferences {
     search: Entity<Search>,
     section: Section,
-    /// Cards folded to their header, by group title.
     collapsed: HashSet<&'static str>,
-    /// The app scale shown while its change waits out [`SCALE_DEBOUNCE`].
     scale: Option<f32>,
-    /// Dropping the task cancels the pending application.
     _commit: Option<Task<()>>,
-    /// The search field takes the keyboard on the next paint.
-    focus: Rc<Cell<bool>>,
+    focus: FocusHandle,
+    focus_search: bool,
     scroll: ScrollHandle,
+    drawer: bool,
+    modified: bool,
 }
 
-/// What every row of one frame reads.
 struct Env<'a> {
-    cfg: &'a deck_core::config::AppConfig,
+    cfg: &'a AppConfig,
     status: PreferenceStatus<'a>,
     scale: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Desktop(Section),
+    Omp,
+    Agents,
+    Plugins,
+    Advisor,
+    Health,
+    Backup,
+    Sync,
+}
+
+impl Destination {
+    const RUNTIME: [Self; 4] = [Self::Omp, Self::Agents, Self::Plugins, Self::Advisor];
+    const MAINTENANCE: [Self; 3] = [Self::Health, Self::Backup, Self::Sync];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Desktop(s) => s.title(),
+            Self::Omp => "omp catalog",
+            Self::Agents => "Agents",
+            Self::Plugins => "Plugins",
+            Self::Advisor => "Advisor",
+            Self::Health => "Health",
+            Self::Backup => "Backup",
+            Self::Sync => "Project sync",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Desktop(s) => s.blurb(),
+            Self::Omp => "Models, context, providers, tools and the settings omp exposes",
+            Self::Agents => "Global and project agent definitions, models and system instructions",
+            Self::Plugins => "Installed extensions, features and configuration",
+            Self::Advisor => "Global and project watchdog documents",
+            Self::Health => {
+                "Runtime compatibility, session host and controls, relay and device diagnostics"
+            }
+            Self::Backup => "Back up and restore your configuration and sessions",
+            Self::Sync => "Manage project folders on your backup destination",
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Desktop(s) => s.glyph(),
+            Self::Omp => "\u{e154}",
+            Self::Agents => "\u{e425}",
+            Self::Plugins => "\u{e128}",
+            Self::Advisor => "\u{e3c6}",
+            Self::Health => "\u{e038}",
+            Self::Backup => "\u{e0a9}",
+            Self::Sync => "\u{e145}",
+        }
+    }
+}
+
 impl Deck {
-    pub(super) fn open_preferences(&mut self, cx: &mut Context<Self>) {
-        self.tools = false;
-        self.picker = None;
-        if let Some(p) = &self.preferences {
-            p.focus.set(true);
-            cx.notify();
+    pub(super) fn configuration_open(&self) -> bool {
+        self.preferences.is_some()
+            || self.desktop.advanced_page().is_some()
+            || self.desktop.extensions_open()
+    }
+
+    fn ensure_studio(&mut self, cx: &mut Context<Self>) {
+        if self.preferences.is_some() {
             return;
         }
-        let search = cx.new(|cx| Search::new("Search settings", cx));
+        let search = cx.new(|cx| Search::new("Search all configuration…", cx));
         cx.subscribe(&search, |d, _, _: &Changed, cx| {
-            if let Some(p) = &d.preferences {
+            if let Some(p) = &mut d.preferences {
                 p.scroll.set_offset(point(px(0.), px(0.)));
+                p.drawer = false;
             }
             cx.notify();
         })
@@ -69,85 +126,140 @@ impl Deck {
             collapsed: HashSet::new(),
             scale: None,
             _commit: None,
-            focus: Rc::new(Cell::new(true)),
+            focus: cx.focus_handle(),
+            focus_search: true,
             scroll: ScrollHandle::new(),
+            drawer: false,
+            modified: false,
         });
+    }
+
+    pub(super) fn open_preferences(&mut self, cx: &mut Context<Self>) {
+        self.tools = false;
+        self.picker = None;
+        self.ensure_studio(cx);
+        if let Some(p) = &mut self.preferences {
+            p.focus_search = true;
+        }
         cx.notify();
     }
 
-    /// Closes the panel, first applying an app scale that is still waiting for its debounce.
     pub(super) fn close_preferences(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = self.preferences.take() {
-            if let Some(scale) = p.scale {
-                self.desktop
-                    .change_preference(PreferenceChange::AppScale(scale));
-            }
-            self.request_focus = true;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn mobile_preferences(&mut self, cx: &mut Context<Self>) {
-        self.phone = Default::default();
-        self.open_preferences(cx);
-        self.select_section(Section::Mobile, cx);
-    }
-
-    pub(super) fn preferences_page(&mut self, page: PreferencePage, cx: &mut Context<Self>) {
-        if page == PreferencePage::Updates {
-            self.open_full(Some(page), cx);
-            return;
-        }
-        self.open_preferences(cx);
-        self.select_section(
-            match page {
-                PreferencePage::Notifications => Section::Notifications,
-                PreferencePage::Appearance => Section::Appearance,
-                PreferencePage::AgentTools => Section::AgentTools,
-                _ => Section::General,
-            },
-            cx,
-        );
-    }
-    fn open_full(&mut self, page: Option<PreferencePage>, cx: &mut Context<Self>) {
-        self.close_preferences(cx);
-        if page == Some(PreferencePage::General) {
-            self.phone.open = true;
-            cx.notify();
-            return;
-        }
-        match page {
-            Some(PreferencePage::Updates) => {
-                self.updates = Some(crate::updates::Center::new(cx));
-            }
-            Some(page) => self.desktop.open_full_settings(page),
-            None => {
-                self.open_preferences(cx);
-                self.select_section(Section::FullSettings, cx);
-            }
+        self.flush_extension_draft(cx);
+        self.commit_scale(cx);
+        self.preferences = None;
+        self.advanced = Default::default();
+        self.extensions = Default::default();
+        if self.desktop.advanced_page().is_some() || self.desktop.extensions_open() {
+            self.desktop.close_advanced();
         }
         self.request_focus = true;
         cx.notify();
     }
 
-    fn pref(&mut self, change: PreferenceChange, cx: &mut Context<Self>) {
-        if let PreferenceChange::AppScale(scale) = change {
-            self.schedule_scale(scale, cx);
+    pub(super) fn mobile_preferences(&mut self, cx: &mut Context<Self>) {
+        self.phone = Default::default();
+        self.open_preferences(cx);
+        self.select_destination(Destination::Desktop(Section::Mobile), cx);
+    }
+
+    pub(super) fn preferences_page(&mut self, page: PreferencePage, cx: &mut Context<Self>) {
+        match page {
+            PreferencePage::General => {
+                self.select_destination(Destination::Desktop(Section::General), cx)
+            }
+            PreferencePage::Notifications => {
+                self.select_destination(Destination::Desktop(Section::Notifications), cx)
+            }
+            PreferencePage::Appearance => {
+                self.select_destination(Destination::Desktop(Section::Appearance), cx)
+            }
+            PreferencePage::AgentTools => {
+                self.select_destination(Destination::Desktop(Section::AgentTools), cx)
+            }
+            page => self.open_full(page, cx),
+        }
+    }
+
+    fn open_full(&mut self, page: PreferencePage, cx: &mut Context<Self>) {
+        let into_studio = match page {
+            PreferencePage::Health => Some(Destination::Health),
+            PreferencePage::Agents => Some(Destination::Agents),
+            PreferencePage::Plugins => Some(Destination::Plugins),
+            PreferencePage::Advisor => Some(Destination::Advisor),
+            PreferencePage::OmpSettings => Some(Destination::Omp),
+            _ => None,
+        };
+        if let Some(destination) = into_studio {
+            self.select_destination(destination, cx);
             return;
         }
-        self.desktop.change_preference(change);
+        self.close_preferences(cx);
+        match page {
+            PreferencePage::General => self.phone.open = true,
+            PreferencePage::Updates => self.updates = Some(crate::updates::Center::new(cx)),
+            page => self.desktop.open_full_settings(page),
+        }
         cx.notify();
     }
 
-    fn schedule_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
-        let Some(p) = &mut self.preferences else {
-            return;
-        };
-        p.scale = Some(scale);
-        p._commit = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SCALE_DEBOUNCE).await;
-            let _ = this.update(cx, |deck, cx| deck.commit_scale(cx));
-        }));
+    fn destination(&self, p: &Preferences) -> Destination {
+        match self.desktop.extensions_page() {
+            Some(Page::Agents) => Destination::Agents,
+            Some(Page::Plugins) => Destination::Plugins,
+            Some(Page::Advisor) => Destination::Advisor,
+            None => match self.desktop.advanced_page() {
+                Some(usize::MAX) => Destination::Health,
+                Some(_) => Destination::Omp,
+                None => Destination::Desktop(p.section),
+            },
+        }
+    }
+
+    fn select_destination(&mut self, target: Destination, cx: &mut Context<Self>) {
+        self.ensure_studio(cx);
+        let current = self.destination(self.preferences.as_ref().unwrap());
+        if current != target {
+            self.commit_scale(cx);
+            self.extension_page_left(cx);
+            if current == Destination::Omp {
+                self.catalog_page_left();
+            }
+            match target {
+                Destination::Desktop(section) => {
+                    if self.desktop.advanced_page().is_some() || self.desktop.extensions_open() {
+                        self.desktop.close_advanced();
+                    }
+                    self.preferences.as_mut().unwrap().section = section;
+                }
+                Destination::Omp => self.desktop.open_full_settings(PreferencePage::OmpSettings),
+                Destination::Agents => self.desktop.open_full_settings(PreferencePage::Agents),
+                Destination::Plugins => self.desktop.open_full_settings(PreferencePage::Plugins),
+                Destination::Advisor => self.desktop.open_full_settings(PreferencePage::Advisor),
+                Destination::Health => self.desktop.open_full_settings(PreferencePage::Health),
+                Destination::Backup => return self.open_full(PreferencePage::Backup, cx),
+                Destination::Sync => return self.open_full(PreferencePage::Sync, cx),
+            }
+        }
+        let p = self.preferences.as_mut().unwrap();
+        p.drawer = false;
+        p.scroll.set_offset(point(px(0.), px(0.)));
+        p.search.update(cx, |s, cx| s.clear(cx));
+        cx.notify();
+    }
+
+    fn pref(&mut self, change: PreferenceChange, cx: &mut Context<Self>) {
+        if let PreferenceChange::AppScale(scale) = change {
+            if let Some(p) = &mut self.preferences {
+                p.scale = Some(scale);
+                p._commit = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SCALE_DEBOUNCE).await;
+                    let _ = this.update(cx, |deck, cx| deck.commit_scale(cx));
+                }));
+            }
+        } else {
+            self.desktop.change_preference(change);
+        }
         cx.notify();
     }
 
@@ -161,266 +273,650 @@ impl Deck {
         }
     }
 
-    pub(super) fn preference_key(
+    pub(super) fn configuration_key(
         &mut self,
-        k: &Keystroke,
-        window: &mut Window,
+        ev: &KeyDownEvent,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(p) = &self.preferences else { return };
+        let k = &ev.keystroke;
         let m = k.modifiers;
-        let ctrl = m.control && !m.shift && !m.alt && !m.platform;
+        let primary = (m.control || m.platform) && !m.shift && !m.alt;
+        let search = p.search.clone();
+        let searching = !search.read(cx).value().trim().is_empty();
+        let drawer = p.drawer;
+        let section = p.section;
+        let extensions = self.desktop.extensions_open();
+        let advanced = self.desktop.advanced_page().is_some();
+        let locked = self.configuration_locked();
         match k.key.as_str() {
-            "escape" if !p.search.read(cx).value().is_empty() => {
-                p.search.update(cx, |s, cx| {
+            "escape" if extensions && !searching && self.dismiss_extension(cx) => {}
+            "escape" if self.advanced_editor_open() => {
+                self.dismiss_advanced_editor(cx);
+            }
+            "escape" if drawer => {
+                self.preferences.as_mut().unwrap().drawer = false;
+                cx.notify();
+            }
+            "escape" if searching => {
+                search.update(cx, |s, cx| {
                     s.clear(cx);
-                    s.focus(window, cx);
+                    s.focus(w, cx);
                 });
             }
+            "escape" if advanced && self.clear_catalog_search(cx) => {}
             "escape" => self.close_preferences(cx),
-            "," if ctrl => self.close_preferences(cx),
-            "f" if ctrl => p.search.update(cx, |s, cx| s.focus(window, cx)),
-            "pageup" | "pagedown" if ctrl => {
+            "," if primary && !locked => self.close_preferences(cx),
+            "s" if primary && extensions && !searching => {
+                self.save_extension(cx);
+                cx.notify();
+            }
+            "s" if primary && self.advanced_editor_open() => self.save_editor(cx),
+            "f" if primary && !locked => search.update(cx, |s, cx| s.focus(w, cx)),
+            "tab" if !m.control && !m.alt && !m.platform && !ev.prefer_character_input => {
+                if m.shift {
+                    w.focus_prev(cx);
+                } else {
+                    w.focus_next(cx);
+                }
+            }
+            "pageup" | "pagedown" if primary && !locked && !advanced && !extensions => {
                 let sections = Section::ALL;
-                let pos = sections
-                    .iter()
-                    .position(|s| *s == p.section)
-                    .unwrap_or_default();
+                let at = sections.iter().position(|s| *s == section).unwrap_or(0);
                 let delta = if k.key == "pageup" {
                     sections.len() - 1
                 } else {
                     1
                 };
-                self.select_section(sections[(pos + delta) % sections.len()], cx);
+                self.select_destination(
+                    Destination::Desktop(sections[(at + delta) % sections.len()]),
+                    cx,
+                );
             }
+            _ if advanced && !searching => return self.advanced_studio_key(ev, w, cx),
             _ => return,
         }
         cx.stop_propagation();
     }
 
-    fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.preferences {
-            p.section = section;
-            p.scroll.set_offset(point(px(0.), px(0.)));
-            let search = p.search.clone();
-            search.update(cx, |s, cx| s.clear(cx));
-            cx.notify();
-        }
+    fn configuration_locked(&self) -> bool {
+        self.advanced_editor_open() || self.extension_modal_open()
     }
 
-    /// The full-window overlay; empty while the panel is closed.
-    pub(super) fn preferences_panel(&self, cx: &Context<Self>) -> Div {
-        let Some(p) = &self.preferences else {
-            return div();
-        };
-        let cfg = self.desktop.preferences();
-        let env = Env {
-            cfg,
-            status: self.desktop.preference_status(),
-            scale: p.scale.unwrap_or(cfg.ui_scale),
-        };
-        let query = p.search.read(cx).value().to_lowercase();
-        let terms = query.split_whitespace().collect::<Vec<_>>();
-        let body = if terms.is_empty() {
-            self.section_view(p, &env, cx)
-        } else {
-            self.search_view(&terms, p.search.read(cx).value(), &env, cx)
-        };
+    pub(super) fn configuration_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.ensure_studio(cx);
+        let p = self.preferences.as_ref().unwrap();
+        let destination = self.destination(p);
+        let width = (w.viewport_size().width - px(28.)).min(px(1340.));
+        let compact = width < px(900.);
+        let drawer = compact && p.drawer;
+        let modified = p.modified;
         let focus = p.focus.clone();
         let search = p.search.clone();
-        // Focus needs the window, which only paint callbacks see.
-        let focuser = canvas(
-            |_, _, _| (),
-            move |_, _, window, cx| {
-                if focus.take() {
-                    let search = search.clone();
-                    window.defer(cx, move |window, cx| {
-                        search.update(cx, |s, cx| s.focus(window, cx));
-                    });
-                }
-            },
-        )
-        .absolute()
-        .w(px(0.))
-        .h(px(0.));
+        if self.preferences.as_mut().unwrap().focus_search {
+            self.preferences.as_mut().unwrap().focus_search = false;
+            search.update(cx, |s, cx| s.focus(w, cx));
+        }
+        let query = search.read(cx).value().trim().to_owned();
+        let searching = !query.is_empty();
+        let mut picker = None;
+        let body = if searching {
+            self.flush_extension_draft(cx);
+            self.desktop.load_settings(false);
+            self.pump_configuration_search();
+            self.studio_search(&query, modified, cx).into_any_element()
+        } else if let Some(index) = self.desktop.advanced_page() {
+            self.advanced_studio_body(
+                index,
+                width - px(if compact { 26. } else { 218. }),
+                modified,
+                w,
+                cx,
+            )
+        } else if self.desktop.extensions_open() {
+            let (body, overlay) = self.extension_studio_body(
+                width - px(if compact { 26. } else { 218. }),
+                modified,
+                w,
+                cx,
+            );
+            picker = overlay;
+            body.into_any_element()
+        } else {
+            let p = self.preferences.as_ref().unwrap();
+            let env = self.preference_env(p);
+            self.preference_scroll(self.section_view(p, &env, modified, cx))
+                .into_any_element()
+        };
+        let locked = self.configuration_locked();
+        let show_modified = searching
+            || matches!(
+                destination,
+                Destination::Desktop(_)
+                    | Destination::Omp
+                    | Destination::Agents
+                    | Destination::Plugins
+                    | Destination::Advisor
+            );
         let header = row()
-            .h(px(54.))
             .flex_shrink_0()
-            .px_4()
-            .gap_3()
+            .gap_2()
+            .px_3()
+            .py_2()
             .border_b_1()
             .border_color(rgb(LINE))
-            .bg(rgb(0x192a3f))
-            .child(icon("\u{e154}").text_color(rgb(BLUE)))
-            .child(heading("Preferences").flex_1())
-            .child(div().w(px(300.)).child(p.search.clone()))
+            .bg(rgb(PANEL))
+            .when(compact, |r| {
+                r.child(
+                    action(
+                        "studio-drawer",
+                        Some("\u{e0a0}"),
+                        if drawer { "Hide sections" } else { "Sections" },
+                        !locked,
+                    )
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        if !locked && let Some(p) = &mut d.preferences {
+                            p.drawer = !p.drawer;
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
+            .when(!compact, |r| {
+                r.child(
+                    row()
+                        .w(px(185.))
+                        .flex_shrink_0()
+                        .gap_2()
+                        .child(icon("\u{e154}").text_color(rgb(BLUE)))
+                        .child(heading("Configuration Studio")),
+                )
+            })
+            .child(div().flex_1().min_w_0().when_else(
+                locked,
+                |r| {
+                    r.child(label(if self.advanced_editor_open() {
+                        "Save or cancel the setting to navigate"
+                    } else {
+                        "Finish or dismiss the dialog to navigate"
+                    }))
+                },
+                |r| r.child(search),
+            ))
+            .when(show_modified, |r| {
+                r.child(
+                    widgets::chip(
+                        "studio-modified",
+                        if compact { "Modified" } else { "Modified only" },
+                        modified,
+                        !locked,
+                    )
+                    .tooltip(tip("Show only modified settings and definitions"))
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        if !locked && let Some(p) = &mut d.preferences {
+                            p.modified = !p.modified;
+                            p.scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
             .child(
-                action("prefs-full", Some("\u{e0b9}"), "Full settings", true)
-                    .on_click(cx.listener(|d, _, _, cx| d.open_full(None, cx))),
+                widgets::step("studio-close", "\u{e1b2}", true)
+                    .tooltip(tip("Close (Esc)"))
+                    .on_click(cx.listener(|d, _, _, cx| d.studio_close_click(cx))),
+            );
+        let title = column()
+            .flex_shrink_0()
+            .gap_1()
+            .pb_2()
+            .child(
+                label(if searching {
+                    "CONFIGURATION STUDIO"
+                } else {
+                    match destination {
+                        Destination::Desktop(_) => "OMPDECK SETTINGS",
+                        Destination::Health => "MAINTENANCE",
+                        _ => "OMP WORKSPACE",
+                    }
+                })
+                .text_size(px(10.))
+                .text_color(rgb(BLUE))
+                .font_weight(FontWeight::SEMIBOLD),
             )
             .child(
-                widgets::step("prefs-close", "\u{e1b2}", true)
-                    .on_click(cx.listener(|d, _, _, cx| d.close_preferences(cx))),
-            );
-        let mut nav = column()
-            .w(px(200.))
-            .flex_shrink_0()
-            .p_2()
-            .gap_1()
-            .border_r_1()
-            .border_color(rgb(LINE));
-        for (i, section) in Section::ALL.into_iter().enumerate() {
-            let current = terms.is_empty() && p.section == section;
-            nav = nav.child(
-                button(("prefs-nav", i))
-                    .px_3()
-                    .py_2()
-                    .when(current, |b| {
-                        b.bg(rgb(SELECT))
-                            .border_color(rgb(BLUE))
-                            .text_color(rgb(INK))
-                    })
-                    .child(icon(section.glyph()).text_size(px(15.)))
-                    .child(section.title())
-                    .on_click(cx.listener(move |d, _, _, cx| d.select_section(section, cx))),
-            );
-        }
-        let content = column()
-            .id("prefs-body")
-            .track_scroll(&p.scroll)
-            .overflow_y_scroll()
-            .flex_1()
-            .p_4()
-            .gap_3()
-            .child(body.flex_shrink_0());
-        let panel = panel()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                heading(if searching {
+                    "Search results"
+                } else {
+                    destination.title()
+                })
+                .text_size(rems(1.3)),
+            )
+            .child(label(if searching {
+                format!("All sections · “{query}”")
+            } else {
+                destination.subtitle().to_owned()
+            }));
+        let body = column()
             .relative()
-            .occlude()
-            .shadow_lg()
-            .w(px(1000.))
-            .max_w_full()
-            .h(px(680.))
-            .max_h_full()
-            .child(focuser)
-            .child(header)
-            .child(div().flex().flex_1().min_h_0().child(nav).child(content));
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .p_3()
+            .child(title)
+            .child(body);
+        let area = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .when(!compact, |r| {
+                r.child(self.studio_nav(destination, searching, locked, cx))
+            })
+            .child(body)
+            .when(drawer, |r| {
+                r.child(
+                    div().absolute().inset_0().occlude().flex().children([
+                        self.studio_nav(destination, searching, locked, cx)
+                            .into_any_element(),
+                        div()
+                            .id("studio-drawer-scrim")
+                            .flex_1()
+                            .bg(rgba(0x03081388))
+                            .on_click(cx.listener(|d, _, _, cx| {
+                                d.preferences.as_mut().unwrap().drawer = false;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    ]),
+                )
+            });
         div()
             .absolute()
             .inset_0()
             .occlude()
             .flex()
-            .justify_center()
             .items_center()
-            .p_4()
+            .justify_center()
             .bg(rgba(0x030813bb))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|d, _, _, cx| d.close_preferences(cx)),
+            .child(
+                panel()
+                    .id("configuration-studio")
+                    .w(width)
+                    .h(relative(0.94))
+                    .max_h(px(860.))
+                    .relative()
+                    .overflow_hidden()
+                    .occlude()
+                    .shadow_lg()
+                    .track_focus(&focus)
+                    .tab_group()
+                    .tab_stop(false)
+                    .child(header)
+                    .child(area)
+                    .when_some(picker, |p, picker| p.child(picker)),
             )
-            .child(panel)
     }
 
-    /// The selected section: its settings as collapsible cards by group.
-    fn section_view(&self, p: &Preferences, env: &Env<'_>, cx: &Context<Self>) -> Div {
-        let section = p.section;
-        let gateway_on = env.status.gateway_mode.enabled();
-        let mut groups: Vec<(&'static str, Vec<(usize, &'static catalog::Item)>)> = Vec::new();
-        for (i, item) in ITEMS.iter().enumerate() {
-            if item.section != section || !applies(item.id, env.cfg, gateway_on) {
-                continue;
-            }
-            if let Some((group, items)) = groups.last_mut()
-                && *group == item.group
-            {
-                items.push((i, item));
-                continue;
-            }
-            groups.push((item.group, vec![(i, item)]));
+    fn studio_close_click(&mut self, cx: &mut Context<Self>) {
+        if !self.dismiss_extension(cx) && !self.dismiss_advanced_editor(cx) {
+            self.close_preferences(cx);
         }
-        let mut view = column()
-            .gap_3()
-            .child(heading(section.title()).text_size(px(20.)))
-            .child(label(section.blurb()));
-        for (n, (group, items)) in groups.into_iter().enumerate() {
-            let open = !p.collapsed.contains(group);
-            let mut card = panel().flex_shrink_0().child(
-                card_header(("prefs-card", n), group, open).on_click(cx.listener(
-                    move |d, _, _, cx| {
-                        if let Some(p) = &mut d.preferences
-                            && !p.collapsed.remove(group)
-                        {
-                            p.collapsed.insert(group);
+    }
+
+    fn studio_nav(
+        &self,
+        current: Destination,
+        searching: bool,
+        locked: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        column()
+            .id("studio-nav")
+            .w(px(192.))
+            .flex_shrink_0()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .p_2()
+            .gap_2()
+            .child(self.nav_group(
+                "OmpDeck",
+                Section::ALL.map(Destination::Desktop),
+                current,
+                searching,
+                locked,
+                cx,
+            ))
+            .child(self.nav_group(
+                "omp workspace",
+                Destination::RUNTIME,
+                current,
+                searching,
+                locked,
+                cx,
+            ))
+            .child(self.nav_group(
+                "Maintenance",
+                Destination::MAINTENANCE,
+                current,
+                searching,
+                locked,
+                cx,
+            ))
+    }
+
+    fn nav_group(
+        &self,
+        title: &'static str,
+        destinations: impl IntoIterator<Item = Destination>,
+        current: Destination,
+        searching: bool,
+        locked: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut stack = column().flex_shrink_0().gap_1().child(
+            label(title)
+                .px_2()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD),
+        );
+        for (i, target) in destinations.into_iter().enumerate() {
+            let on = target == current && !searching;
+            stack = stack.child(
+                button((title, i))
+                    .w_full()
+                    .gap_2()
+                    .px_2()
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .when(on, |b| {
+                        b.bg(rgb(SELECT))
+                            .border_color(rgb(BLUE))
+                            .text_color(rgb(INK))
+                    })
+                    .when(locked, |b| b.opacity(0.5).cursor_default())
+                    .child(
+                        icon(target.glyph())
+                            .text_size(px(14.))
+                            .text_color(rgb(if on { BLUE } else { MUTED })),
+                    )
+                    .child(target.title())
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        if !locked {
+                            d.select_destination(target, cx);
                         }
-                        cx.notify();
-                    },
-                )),
+                    })),
             );
-            if open {
-                for (i, item) in items {
-                    card = card.child(self.pref_row(i, item, env, cx));
+        }
+        stack
+    }
+
+    fn preference_env(&self, p: &Preferences) -> Env<'_> {
+        let cfg = self.desktop.preferences();
+        Env {
+            cfg,
+            status: self.desktop.preference_status(),
+            scale: p.scale.unwrap_or(cfg.ui_scale),
+        }
+    }
+
+    fn preference_scroll(&self, body: Div) -> Stateful<Div> {
+        column()
+            .id("studio-scroll")
+            .track_scroll(&self.preferences.as_ref().unwrap().scroll)
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(body.flex_shrink_0())
+    }
+
+    fn section_view(
+        &self,
+        p: &Preferences,
+        env: &Env<'_>,
+        modified: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut view = column().gap_2();
+        let mut group = None;
+        let mut card = None;
+        for (i, item) in ITEMS.iter().enumerate() {
+            if item.section != p.section
+                || !applies(item.id, env.cfg, env.status.gateway_mode.enabled())
+                || (modified && reset::change(item.id, env).is_none())
+            {
+                continue;
+            }
+            if group != Some(item.group) {
+                if let Some(c) = card.take() {
+                    view = view.child(c);
+                }
+                group = Some(item.group);
+                card = Some(self.studio_card("studio-pref-group", item.group, i, cx));
+            }
+            if !p.collapsed.contains(item.group) {
+                card = card.map(|c| c.child(self.pref_row(i, item, env, cx)));
+            }
+        }
+        match card {
+            Some(c) => view.child(c),
+            None => view.child(label("No modified settings in this section.")),
+        }
+    }
+
+    fn studio_card(
+        &self,
+        namespace: &'static str,
+        title: &'static str,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        let open = !self.preferences.as_ref().unwrap().collapsed.contains(title);
+        panel().flex_shrink_0().child(
+            card_header((namespace, index), title, open)
+                .role(Role::Button)
+                .tab_index(0)
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    if let Some(p) = &mut d.preferences
+                        && !p.collapsed.remove(title)
+                    {
+                        p.collapsed.insert(title);
+                    }
+                    cx.notify();
+                })),
+        )
+    }
+
+    fn studio_search(&mut self, raw: &str, modified: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let terms = desktop::advanced::query_terms(raw);
+        let agents = self.search_agents(&terms, modified);
+        let p = self.preferences.as_ref().unwrap();
+        let env = self.preference_env(p);
+        let words: Vec<_> = terms.iter().map(String::as_str).collect();
+        let mut view = column().gap_2();
+        let mut found = false;
+        if !modified {
+            let mut links = row().flex_wrap().gap_2().p_2();
+            for (i, target) in Section::ALL
+                .into_iter()
+                .map(Destination::Desktop)
+                .chain(Destination::RUNTIME)
+                .chain(Destination::MAINTENANCE)
+                .enumerate()
+            {
+                if !matches_text(&terms, &[target.title(), target.subtitle()]) {
+                    continue;
+                }
+                found = true;
+                links = links.child(
+                    action(
+                        ("studio-search-dest", i),
+                        Some(target.glyph()),
+                        target.title(),
+                        true,
+                    )
+                    .on_click(cx.listener(move |d, _, _, cx| d.select_destination(target, cx))),
+                );
+            }
+            if found {
+                let card = self.studio_card("studio-search-sections", "Sections", 0, cx);
+                view = view.child(if p.collapsed.contains("Sections") {
+                    card
+                } else {
+                    card.child(links)
+                });
+            }
+        }
+        for (n, section) in Section::ALL.into_iter().enumerate() {
+            let mut card = None;
+            let title = section.title();
+            for (i, item) in ITEMS.iter().enumerate() {
+                if item.section != section
+                    || !applies(item.id, env.cfg, env.status.gateway_mode.enabled())
+                    || !item.matches(&words)
+                    || (modified && reset::change(item.id, &env).is_none())
+                {
+                    continue;
+                }
+                let c = card
+                    .take()
+                    .unwrap_or_else(|| self.studio_card("studio-search-desktop", title, n, cx));
+                card = Some(if p.collapsed.contains(title) {
+                    c
+                } else {
+                    c.child(self.pref_row(i, item, &env, cx))
+                });
+            }
+            if let Some(c) = card {
+                found = true;
+                view = view.child(c);
+            }
+        }
+        let (catalog, _, error) = self.desktop.settings_catalog();
+        if let Some(model) = catalog {
+            let mut card = None;
+            let mut count = 0usize;
+            for tab in &model.tabs {
+                for r in &tab.rows {
+                    if !r.matches(&terms)
+                        || (modified && !r.setting.is_modified() && r.overridden_by.is_none())
+                    {
+                        continue;
+                    }
+                    let c = card.take().unwrap_or_else(|| {
+                        self.studio_card("studio-search-omp", "omp catalog", 0, cx)
+                    });
+                    card = Some(if p.collapsed.contains("omp catalog") {
+                        c
+                    } else {
+                        let key = r.setting.key.clone();
+                        c.child(self.search_result(
+                            ("studio-omp-hit", count),
+                            r.label.clone(),
+                            key.clone(),
+                            cx.listener(move |d, _, _, cx| {
+                                d.select_destination(Destination::Omp, cx);
+                                d.find_catalog_setting(&key, cx);
+                            }),
+                        ))
+                    });
+                    count += 1;
+                }
+            }
+            if let Some(c) = card {
+                found = true;
+                view = view.child(c);
+            }
+        } else if self.desktop.catalog_state().1 {
+            view = view.child(label("Searching the omp catalog…"));
+        } else if error.is_some() {
+            view = view.child(
+                action(
+                    "studio-search-omp-retry",
+                    Some("\u{e145}"),
+                    "Retry loading the omp catalog",
+                    true,
+                )
+                .on_click(cx.listener(|d, _, _, cx| {
+                    d.desktop.load_settings(true);
+                    cx.notify();
+                })),
+            );
+        }
+        for (group, (destination, hits)) in [
+            (Destination::Agents, agents),
+            (Destination::Plugins, self.search_plugins(&terms, modified)),
+            (Destination::Advisor, self.search_advisors(&terms, modified)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if hits.is_empty() {
+                continue;
+            }
+            found = true;
+            let title = destination.title();
+            let mut card = self.studio_card("studio-search-extensions", title, group, cx);
+            if !p.collapsed.contains(title) {
+                for (i, hit) in hits.into_iter().enumerate() {
+                    card = card.child(self.search_result(
+                        (title, i),
+                        hit.title,
+                        hit.description,
+                        cx.listener(move |d, _, _, cx| {
+                            d.select_destination(destination, cx);
+                            d.reveal_extension_hit(&hit.target, cx);
+                        }),
+                    ));
                 }
             }
             view = view.child(card);
         }
-        view
+        if !found && !self.desktop.catalog_state().1 {
+            view = view.child(label(if modified {
+                "No modified configuration matches. Turn off Modified only to broaden the results."
+            } else {
+                "No configuration matches. Try the name, description, or a setting key."
+            }));
+        }
+        self.preference_scroll(view)
     }
 
-    /// Settings of every section that match the search, then the way on into omp's own catalog.
-    fn search_view(&self, terms: &[&str], raw: &str, env: &Env<'_>, cx: &Context<Self>) -> Div {
-        let gateway_on = env.status.gateway_mode.enabled();
-        let mut view = column().gap_3();
-        let mut found = 0;
-        for section in Section::ALL {
-            let hits = ITEMS
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| {
-                    item.section == section
-                        && applies(item.id, env.cfg, gateway_on)
-                        && item.matches(terms)
-                })
-                .collect::<Vec<_>>();
-            if hits.is_empty() {
-                continue;
-            }
-            found += hits.len();
-            let mut card = panel().flex_shrink_0().child(
-                row()
-                    .px_3()
-                    .py_2()
-                    .bg(rgb(0x192a3f))
-                    .child(icon(section.glyph()).text_color(rgb(BLUE)))
-                    .child(heading(section.title()).flex_1()),
-            );
-            for (i, item) in hits {
-                card = card.child(self.pref_row(i, item, env, cx));
-            }
-            view = view.child(card);
-        }
-        if found == 0 {
-            view = view.child(label(format!("No setting here matches “{}”.", raw.trim())));
-        }
-        let query = raw.trim().to_owned();
-        view.child(
-            panel().flex_shrink_0().p_3().gap_2().child(
-                row()
-                    .gap_3()
-                    .child(
-                        column()
-                            .flex_1()
-                            .child(div().child("Search omp's own settings"))
-                            .child(label(format!(
-                                "omp's catalog (models, interaction, context, tools, providers…) opens in the full settings, searched for “{query}”."
-                            ))),
-                    )
-                    .child(
-                        action("prefs-omp-search", Some("\u{e0b9}"), "Search in full settings", true)
-                            .on_click(cx.listener(move |d, _, _, cx| {
-                                d.open_full(Some(PreferencePage::OmpSearch(query.clone())), cx);
-                            })),
-                    ),
-            ),
-        )
+    fn search_result(
+        &self,
+        id: impl Into<ElementId>,
+        title: String,
+        description: String,
+        clicked: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        button(id)
+            .w_full()
+            .rounded_none()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .px_3()
+            .py_2()
+            .role(Role::Button)
+            .tab_index(0)
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().truncate().child(title))
+                    .child(label(description).truncate()),
+            )
+            .child(icon("\u{e06f}").text_color(rgb(BLUE)))
+            .on_click(clicked)
     }
+}
+
+pub(super) fn matches_text(terms: &[String], fields: &[&str]) -> bool {
+    terms
+        .iter()
+        .all(|word| fields.iter().any(|s| catalog::contains_fold(s, word)))
 }

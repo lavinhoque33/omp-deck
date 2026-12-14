@@ -273,6 +273,7 @@ pub fn adopt(local: &mut AppConfig, source: &AppConfig, fields: &[Field]) {
 settings! {
     Window(window: Option<WindowGeometry>) = Device,
     SidebarWidth(sidebar_width: f32) = Device,
+    LibraryLayout(library_layout: String) = Device,
     FontSize(font_size: f32) = Device,
     Theme(theme: Theme) = Shared,
     Style(style: UiStyle) = Shared,

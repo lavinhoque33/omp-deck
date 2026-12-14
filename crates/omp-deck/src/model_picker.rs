@@ -38,6 +38,8 @@ pub enum LoadState {
 pub struct ModelsCache {
     pub state: LoadState,
     list: Vec<ModelInfo>,
+    #[cfg(feature = "gpui-host")]
+    providers: Vec<(String, usize)>,
     index: HashMap<String, usize>,
     /// The quick roles of omp's `modelRoles` config (see [`roles_from_config`]).
     roles: Vec<RoleEntry>,
@@ -52,6 +54,8 @@ impl Default for ModelsCache {
         ModelsCache {
             state: LoadState::NotLoaded,
             list: Vec::new(),
+            #[cfg(feature = "gpui-host")]
+            providers: Vec::new(),
             index: HashMap::new(),
             roles: Vec::new(),
             task_model: None,
@@ -73,6 +77,10 @@ impl ModelsCache {
                     .enumerate()
                     .map(|(i, m)| (m.selector.clone(), i))
                     .collect();
+                #[cfg(feature = "gpui-host")]
+                {
+                    self.providers = provider_counts(&list);
+                }
                 self.list = list;
                 self.state = LoadState::Ready;
                 self.generation += 1;
@@ -83,6 +91,11 @@ impl ModelsCache {
 
     pub fn get(&self, selector: &str) -> Option<&ModelInfo> {
         self.index.get(selector).and_then(|&i| self.list.get(i))
+    }
+
+    #[cfg(feature = "gpui-host")]
+    pub fn providers(&self) -> &[(String, usize)] {
+        &self.providers
     }
 
     pub fn all(&self) -> &[ModelInfo] {
@@ -179,7 +192,7 @@ impl RoleEntry {
     }
 
     /// The configured model and its thinking level, the suffix split off.
-    fn target(&self) -> Option<(&str, Option<&str>)> {
+    pub fn target(&self) -> Option<(&str, Option<&str>)> {
         self.model.as_deref().map(crate::omp_settings::split_level)
     }
 
@@ -469,9 +482,8 @@ fn price_label(m: &ModelInfo) -> Option<String> {
     Some(format!("${} / ${}", fmt_price(i), fmt_price(o)))
 }
 
-/// A row's tooltip: name, `/switch` target, then the facts omp's model browser details (only
-/// those omp reports).
-fn model_details(m: &ModelInfo) -> String {
+/// Only facts reported by omp, with the same units and precision in both pickers.
+pub fn model_facts(m: &ModelInfo) -> Vec<(&'static str, String)> {
     let mut facts: Vec<(&str, String)> = Vec::new();
     if let Some(w) = m.context_window {
         facts.push(("Context", format!("{} tokens", fmt_tokens(w))));
@@ -523,6 +535,11 @@ fn model_details(m: &ModelInfo) -> String {
     if let Some(r) = m.reasoning {
         facts.push(("Reasoning", if r { "yes" } else { "no" }.to_owned()));
     }
+    facts
+}
+
+fn model_details(m: &ModelInfo) -> String {
+    let facts = model_facts(m);
     let mut out = format!("{}\n/switch {}", m.name, m.selector);
     if !facts.is_empty() {
         out.push('\n');
@@ -588,9 +605,14 @@ impl PickerState {
 
     /// The model task agents of `tab` run on: what omp last answered for the tab, else the
     /// configured one; `None` = they inherit the session's.
-    fn task_now(&self, catalog: &ModelsCache, tab: Option<u64>) -> Option<String> {
-        tab.and_then(|t| self.task_overrides.get(&t).cloned())
-            .unwrap_or_else(|| catalog.task_model.clone())
+    pub(crate) fn task_now<'a>(
+        &'a self,
+        catalog: &'a ModelsCache,
+        tab: Option<u64>,
+    ) -> Option<&'a str> {
+        tab.and_then(|t| self.task_overrides.get(&t))
+            .unwrap_or(&catalog.task_model)
+            .as_deref()
     }
 
     fn refresh_providers(&mut self, catalog: &ModelsCache) {
@@ -1336,7 +1358,9 @@ fn body(
     provider_dropdown(ui, ink, state, input);
     let catalog = input.catalog;
     // The model task agents run on now: what omp last answered for this tab, else its config.
-    let task_now = state.task_now(catalog, extras.map(|e| e.tab));
+    let task_now = state
+        .task_now(catalog, extras.map(|e| e.tab))
+        .map(str::to_owned);
     let task_mode = state.task_mode;
     if task_mode {
         task_summary(ui, ink, catalog, task_now.as_deref());
@@ -2637,14 +2661,14 @@ mod roles_and_task_tests {
             json!({"task": "cfg/m"}),
         )]));
         let mut state = PickerState::default();
-        assert_eq!(state.task_now(&cache, Some(1)).as_deref(), Some("cfg/m"));
+        assert_eq!(state.task_now(&cache, Some(1)), Some("cfg/m"));
         state.record_task_override(1, Some("set/m".to_owned()));
-        assert_eq!(state.task_now(&cache, Some(1)).as_deref(), Some("set/m"));
+        assert_eq!(state.task_now(&cache, Some(1)), Some("set/m"));
         // Another tab is unaffected; an answer of "nothing" is remembered too.
-        assert_eq!(state.task_now(&cache, Some(2)).as_deref(), Some("cfg/m"));
+        assert_eq!(state.task_now(&cache, Some(2)), Some("cfg/m"));
         state.record_task_override(2, None);
         assert_eq!(state.task_now(&cache, Some(2)), None);
-        assert_eq!(state.task_now(&cache, None).as_deref(), Some("cfg/m"));
+        assert_eq!(state.task_now(&cache, None), Some("cfg/m"));
     }
 
     /// Runs the session picker `frames` frames with `state`; returns the actions it produced.

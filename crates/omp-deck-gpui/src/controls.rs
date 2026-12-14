@@ -9,7 +9,9 @@ use desktop::{LoadState, ModelRow, PickerAction};
 use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+mod models;
 mod tips;
+pub(super) use tips::Insights;
 use tips::{StatusTip, dock_tip};
 
 fn dock_glyph(glyph: &'static str, color: u32) -> Div {
@@ -1026,6 +1028,11 @@ fn catalog_heading(
 
 pub(super) struct Picker {
     pub search: Entity<Search>,
+    pub provider_filter: Entity<Search>,
+    provider_index: usize,
+    provider_scroll: UniformListScrollHandle,
+    cache: std::cell::RefCell<Option<models::CatalogRows>>,
+    preview: Option<usize>,
     tasks: bool,
     highlighted: Option<usize>,
     scroll: UniformListScrollHandle,
@@ -1082,13 +1089,7 @@ impl Deck {
             cx.stop_propagation();
             return;
         }
-        if self.desktop.extensions_open() || self.desktop.backups_open() {
-            if k.modifiers.control && k.key == "s" && self.desktop.extensions_open() {
-                self.save_extension();
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
+        if self.desktop.backups_open() {
             if k.key == "enter"
                 && let Some(path) = self.desktop.sync_path()
                 && !path.checking
@@ -1101,11 +1102,7 @@ impl Deck {
                 return;
             }
             if k.key == "escape" {
-                if self.desktop.extensions_open() {
-                    self.extensions_escape(cx);
-                } else {
-                    self.backups_escape(cx);
-                }
+                self.backups_escape(cx);
                 cx.stop_propagation();
             }
             return;
@@ -1127,8 +1124,8 @@ impl Deck {
             cx.stop_propagation();
             return;
         }
-        if self.preferences.is_some() {
-            self.preference_key(k, window, cx);
+        if self.configuration_open() {
+            self.configuration_key(ev, window, cx);
             return;
         }
         // Non-modal workspace panels can open the palette or switcher without
@@ -1169,12 +1166,15 @@ impl Deck {
             self.inventory_key(ev, window, cx);
             return;
         }
-        if self.desktop.advanced_page().is_some() {
-            self.advanced_key(ev, window, cx);
-            return;
-        }
         if self.desktop.changes().is_some() {
             self.review_key(k, window, cx);
+            return;
+        }
+        if self.explorer_key(k, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.explorer_field_focused(window, cx) {
             return;
         }
         if self.desktop.detail_open() {
@@ -1191,7 +1191,7 @@ impl Deck {
             return;
         }
         if self.picker.is_some() {
-            self.model_key(k, cx);
+            self.model_key(k, window, cx);
             return;
         }
         if self.desktop.dashboard().is_some() {
@@ -1404,11 +1404,13 @@ impl Deck {
             (!value.is_empty()).then(|| {
                 dock_tip(
                     readout(id)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |d, _, _, cx| d.toggle_insights(kind, cx)))
                         .child(dock_glyph(glyph, color))
                         .child(dock_text(value.to_owned())),
                     kind,
                     cx,
-                    move |d| d.desktop.bar().hover_text(kind),
+                    |_| String::new(),
                 )
             })
         };
@@ -1421,6 +1423,8 @@ impl Deck {
             };
             details = details.child(dock_tip(
                 readout("context")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|d, _, _, cx| d.toggle_insights("Context", cx)))
                     .relative()
                     .overflow_hidden()
                     .child(dock_glyph("\u{e06b}", tone))
@@ -1438,7 +1442,7 @@ impl Deck {
                     }),
                 "Context",
                 cx,
-                |d| d.desktop.bar().hover_text("Context"),
+                |_| String::new(),
             ));
         }
         if !b.tokens_in.is_empty() || !b.tokens_out.is_empty() {
@@ -1454,9 +1458,14 @@ impl Deck {
                     );
                 }
             }
-            details = details.child(dock_tip(tokens, "Tokens", cx, |d| {
-                d.desktop.bar().hover_text("Tokens")
-            }));
+            details = details.child(dock_tip(
+                tokens
+                    .cursor_pointer()
+                    .on_click(cx.listener(|d, _, _, cx| d.toggle_insights("Tokens", cx))),
+                "Tokens",
+                cx,
+                |_| String::new(),
+            ));
         }
         details = details
             .children(metric("cost", "Cost", "\u{e097}", GOLD, &b.cost))
@@ -1471,6 +1480,18 @@ impl Deck {
                 BLUE,
                 b.progress_label().unwrap_or_default(),
             ))
+            .child(
+                dock_chip("insights", "\u{e06b}", BLUE)
+                    .w(px(26.))
+                    .px_0()
+                    .justify_center()
+                    .tooltip(crate::inventory::tip(
+                        "Session insights · Context, cost, tokens, progress and usage",
+                    ))
+                    .on_click(cx.listener(|d, _, _, cx| {
+                        d.toggle_insights(d.insights.open.unwrap_or("Context"), cx)
+                    })),
+            )
             .child(agents);
 
         let status = column()
@@ -1497,17 +1518,30 @@ impl Deck {
         column().flex_shrink_0().child(status)
     }
     pub(super) fn open_models(&mut self, cx: &mut Context<Self>) {
-        let search = cx.new(|cx| Search::new("Search models or @roles", cx));
+        let search = cx.new(|cx| Search::new("Find a model or @role", cx));
+        let provider_filter = cx.new(|cx| Search::new("Providers", cx));
+        cx.subscribe(&provider_filter, |d, _, _: &Changed, cx| {
+            if let Some(p) = &mut d.picker {
+                p.provider_index = 0;
+                p.provider_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&search, |d, _, _: &Changed, cx| {
             if let Some(p) = &mut d.picker {
-                p.highlighted = None;
-                p.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                p.reset_results();
             }
             cx.notify();
         })
         .detach();
         self.picker = Some(Picker {
             search,
+            provider_filter,
+            provider_index: 0,
+            provider_scroll: Default::default(),
+            cache: Default::default(),
+            preview: None,
             tasks: false,
             highlighted: None,
             scroll: Default::default(),
@@ -1520,23 +1554,6 @@ impl Deck {
         self.request_focus = true;
         cx.notify();
     }
-    fn model_rows(&self, p: &Picker, cx: &Context<Self>) -> Vec<ModelRow> {
-        let catalog = self.desktop.catalog();
-        let roles = if p.tasks { &[][..] } else { catalog.roles() };
-        let query = p.search.read(cx).value();
-        let mut rows = desktop::build_rows_with_roles(
-            catalog.all(),
-            roles,
-            query,
-            self.desktop.provider(),
-            self.desktop.favorites(),
-        );
-        if p.tasks && query.trim().is_empty() {
-            rows.insert(0, ModelRow::ClearOverride);
-        }
-        rows
-    }
-
     fn choose_model(&mut self, tasks: bool, selector: String, cx: &mut Context<Self>) {
         if tasks {
             self.desktop
@@ -1550,91 +1567,19 @@ impl Deck {
         self.dismiss_models(cx);
     }
 
-    fn model_key(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
-        let Some(picker) = &self.picker else { return };
-        let k = key.key.as_str();
-        if k == "escape" || (k == "p" && key.modifiers.alt) {
-            self.dismiss_models(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if key.modifiers.modified() || !matches!(k, "up" | "down" | "enter") {
-            return;
-        }
-        cx.stop_propagation();
-        let rows = self.model_rows(picker, cx);
+    pub(super) fn model_picker(
+        &self,
+        p: &Picker,
+        viewport: Size<Pixels>,
+        cx: &Context<Self>,
+    ) -> Div {
         let catalog = self.desktop.catalog();
-        let enabled = |i: &usize| match rows[*i] {
-            ModelRow::Role(j) => catalog.roles()[j].model.is_some(),
-            ModelRow::Model(_) | ModelRow::Favorite(_) | ModelRow::ClearOverride => true,
-            _ => false,
-        };
-        let current = picker.highlighted.filter(|i| *i < rows.len() && enabled(i));
-        let index = match k {
-            "up" => (0..current.unwrap_or(rows.len()))
-                .rev()
-                .find(enabled)
-                .or(current),
-            "down" => (current.map_or(0, |i| i + 1)..rows.len())
-                .find(enabled)
-                .or(current),
-            _ => current.or_else(|| (0..rows.len()).find(enabled)),
-        };
-        let Some(i) = index else { return };
-        if k == "enter" {
-            let selector = match rows[i] {
-                ModelRow::Model(j) | ModelRow::Favorite(j) => catalog.all()[j].selector.clone(),
-                ModelRow::Role(j) => catalog.roles()[j].selector(),
-                ModelRow::ClearOverride if current.is_some() => String::new(),
-                _ => return,
-            };
-            self.choose_model(picker.tasks, selector, cx);
-        } else if let Some(picker) = &mut self.picker {
-            picker.highlighted = Some(i);
-            picker.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn model_picker(&self, p: &Picker, cx: &Context<Self>) -> Div {
-        let catalog = self.desktop.catalog();
-        let models = catalog.all();
-        let provider = self.desktop.provider();
         let rows = self.model_rows(p, cx);
         let empty = rows.is_empty();
         let tasks = p.tasks;
-        let mut providers = row()
-            .id("providers")
-            .min_w_0()
-            .overflow_x_scroll()
-            .flex_shrink_0()
-            .gap(px(5.));
-        let names = models
-            .iter()
-            .map(|m| m.provider.as_str())
-            .collect::<std::collections::BTreeSet<_>>();
-        for (i, name) in std::iter::once(None)
-            .chain(names.into_iter().map(Some))
-            .enumerate()
-        {
-            let name = name.map(str::to_owned);
-            providers = providers.child(
-                picker_option(("provider", i), provider == name.as_deref())
-                    .when(provider == name.as_deref(), |b| {
-                        b.child(dock_glyph("\u{e06c}", BLUE))
-                    })
-                    .child(name.clone().unwrap_or_else(|| "All".into()))
-                    .on_click(cx.listener(move |d, _, _, cx| {
-                        d.desktop
-                            .change_model(PickerAction::SetProvider(name.clone()));
-                        if let Some(p) = &mut d.picker {
-                            p.highlighted = None;
-                            p.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
+        let wide = viewport.width >= px(980.);
+        let providers = self.provider_panel(p, wide, cx);
+        let preview = self.model_preview(p, &rows, wide);
         let bar = self.desktop.bar();
         let effort = if tasks {
             Vec::new()
@@ -1650,10 +1595,14 @@ impl Deck {
                         .pr_1()
                         .gap_1()
                         .child(dock_glyph("\u{e3c6}", BLUE))
-                        .child(label("Effort")),
+                        .child(label("Current effort")),
                 )
                 .children(effort.into_iter().enumerate().map(|(i, l)| {
                     picker_option(("level", i), bar.current_level() == Some(l.as_str()))
+                        .tooltip(crate::inventory::tip(&format!(
+                            "Set current effort · Ctrl+{}",
+                            i + 1
+                        )))
                         .child(l.clone())
                         .on_click(cx.listener(move |d, _, _, cx| {
                             d.desktop.change_model(PickerAction::Effort(l.clone()));
@@ -1680,8 +1629,7 @@ impl Deck {
                             && p.tasks != target
                         {
                             p.tasks = target;
-                            p.highlighted = None;
-                            p.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            p.reset_results();
                             cx.notify();
                         }
                     }))
@@ -1703,9 +1651,9 @@ impl Deck {
         let content = panel()
             .shadow_lg()
             .border_color(rgb(0x405f80))
-            .w(px(590.))
+            .w(px(if wide { 1120. } else { 780. }))
             .max_w_full()
-            .h(px(535.))
+            .h(px(664.))
             .max_h_full()
             .child(
                 row()
@@ -1729,15 +1677,17 @@ impl Deck {
                     .child(
                         column()
                             .flex_1()
-                            .child(heading("Model & effort").text_size(px(15.)))
-                            .child(
-                                label(if tasks {
-                                    "Set the model used by task agents"
-                                } else {
-                                    "Choose a model and thinking effort"
+                            .child(heading("Model Explorer").text_size(px(16.)))
+                            .child(label(if tasks {
+                                self.desktop.task_model_blocked().map(str::to_owned).unwrap_or_else(|| {
+                                    self.desktop.effective_task_model().map_or_else(
+                                        || "Task agents inherit this session’s model".to_owned(),
+                                        |s| format!("Task agents run on {s} · changes apply to this tab")
+                                    )
                                 })
-                                .truncate(),
-                            ),
+                            } else {
+                                format!("This session · {}",bar.model_selector.as_deref().unwrap_or("No model selected"))
+                            }).truncate()),
                     )
                     .child(
                         button("close-models")
@@ -1765,58 +1715,63 @@ impl Deck {
                         ),
                     )
                     .child(p.search.clone())
-                    .child(
-                        row()
-                            .min_w_0()
-                            .child(label("Provider").flex_shrink_0())
-                            .child(providers.flex_1()),
-                    )
                     .when_some(levels, |d, levels| d.child(levels)),
-            )
-            .child(
-                column()
-                    .flex_1()
-                    .mx_3()
-                    .mb_3()
-                    .px_1()
-                    .py_1()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(0x0b1523))
-                    .when(catalog.is_loading(), |d| {
-                        d.child(
-                            row()
-                                .p_2()
-                                .child(dock_glyph("\u{e145}", BLUE))
-                                .child(label("Refreshing models…")),
-                        )
-                    })
-                    .when_some(
-                        if let LoadState::Failed(msg) = &catalog.state {
-                            Some(msg)
-                        } else {
-                            None
-                        },
-                        |d, msg| {
-                            d.child(
-                                row()
-                                    .p_2()
-                                    .child(dock_glyph("\u{e077}", GOLD))
-                                    .child(label(msg.clone()).min_w_0().text_color(rgb(GOLD))),
-                            )
-                        },
-                    )
-                    .when(empty && !catalog.is_loading(), |d| {
-                        d.child(
-                            row()
-                                .p_2()
-                                .child(dock_glyph("\u{e4ad}", MUTED))
-                                .child(label("No matching models")),
-                        )
-                    })
-                    .child(list),
             );
+        let results = column()
+            .flex_1()
+            .px_1()
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(0x0b1523))
+            .when(catalog.is_loading(), |d| {
+                d.child(
+                    row()
+                        .p_2()
+                        .child(dock_glyph("\u{e145}", BLUE))
+                        .child(label("Refreshing models…")),
+                )
+            })
+            .when_some(
+                if let LoadState::Failed(msg) = &catalog.state {
+                    Some(msg)
+                } else {
+                    None
+                },
+                |d, msg| {
+                    d.child(
+                        row()
+                            .p_2()
+                            .child(dock_glyph("\u{e077}", GOLD))
+                            .child(label(msg.clone()).min_w_0().text_color(rgb(GOLD))),
+                    )
+                },
+            )
+            .when(empty && !catalog.is_loading(), |d| {
+                d.child(
+                    row()
+                        .p_2()
+                        .child(dock_glyph("\u{e4ad}", MUTED))
+                        .child(label("No matching models")),
+                )
+            })
+            .child(list);
+        let layout = row()
+            .items_stretch()
+            .flex_1()
+            .min_h_0()
+            .mx_3()
+            .gap_2()
+            .child(providers);
+        let content = content.child(if wide {
+            layout.child(results).child(preview)
+        } else {
+            layout.child(column().flex_1().gap_2().child(results).child(preview))
+        })
+            .child(row().flex_shrink_0().px_3().py_2().justify_between()
+                .child(label("Tab · providers    ↑↓ · browse    Enter · select    Ctrl+D · favorite    Ctrl+T · target").min_w_0().truncate())
+                .child(label("Esc · close")));
         div()
             .absolute()
             .inset_0()
@@ -1885,7 +1840,15 @@ impl Deck {
                 )
             }
         };
-        let current = self.desktop.bar().model_selector.as_deref() == Some(selector.as_str());
+        let session = self.desktop.bar().model_selector.as_deref();
+        let effective = if tasks {
+            self.desktop.effective_task_model().or(session)
+        } else {
+            session
+        };
+        let current = effective == Some(selector.as_str());
+        let enabled = enabled && (!tasks || self.desktop.task_model_blocked().is_none());
+        let capacity = cat.get(&selector).and_then(|m| m.context_window);
         let details = row()
             .min_w_0()
             .flex_1()
@@ -1908,6 +1871,13 @@ impl Deck {
                     })))
                     .child(label(detail).truncate()),
             )
+            .when_some(capacity, |d, w| {
+                d.child(
+                    label(deck_service::statusfmt::fmt_tokens(w))
+                        .text_color(rgb(BLUE))
+                        .flex_shrink_0(),
+                )
+            })
             .when(current, |details| {
                 details.child(
                     row()
@@ -1918,7 +1888,7 @@ impl Deck {
                         .bg(rgb(PANEL))
                         .child(dock_glyph("\u{e06c}", TEAL))
                         .child(
-                            label(if tasks { "Session model" } else { "Current" })
+                            label(if tasks { "Effective" } else { "Current" })
                                 .text_color(rgb(TEAL)),
                         ),
                 )
@@ -1946,12 +1916,20 @@ impl Deck {
                     d.desktop
                         .change_model(PickerAction::ToggleFavorite(key.clone()));
                     if let Some(p) = &mut d.picker {
-                        p.highlighted = None;
+                        p.reset_results();
                     }
                     cx.notify();
                 }))
         });
-        line.child(if enabled {
+        line.on_mouse_move(cx.listener(move |d, _, _, cx| {
+            if let Some(p) = &mut d.picker
+                && p.preview != Some(i)
+            {
+                p.preview = Some(i);
+                cx.notify();
+            }
+        }))
+        .child(if enabled {
             button(("pick", i))
                 .h_full()
                 .min_w_0()

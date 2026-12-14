@@ -407,7 +407,7 @@ impl Deck {
         }
         let mut body = column().flex_1().w_full();
         if self.live.ready() {
-            body = body.child(self.live.view(None, cx));
+            body = body.child(self.live.view_active(tab.uid, cx));
         } else if self.reader.is_some() {
             body = body.child(self.transcript(cx));
         } else {

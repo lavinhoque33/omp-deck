@@ -153,6 +153,9 @@ pub struct SessionStats {
     pub cost: f64,
     /// [`Self::cost`] split by source and by recorded `usage.cost` component.
     pub cost_detail: CostDetail,
+    /// Recorded totals only. Older gateways send no per-model breakdown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_costs: Vec<ModelCost>,
     /// Prompt tokens of the last completed assistant message after the last compaction
     /// (`contextSnapshot.promptTokens`, else `contextTokens`, else input+cacheRead+cacheWrite).
     /// Right after a compaction: its `tokensAfter` estimate, or None when absent.
@@ -161,6 +164,65 @@ pub struct SessionStats {
     pub last_turn_failed: bool,
     /// Text parts of the most recent assistant message that has any (≤ 256 KiB).
     pub last_assistant_text: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelCost {
+    pub provider: String,
+    pub model: String,
+    pub assistant: f64,
+    pub side: f64,
+    pub priced: u64,
+    pub unpriced: u64,
+}
+
+impl SessionStats {
+    fn record_model_cost(
+        &mut self,
+        provider: Option<&str>,
+        model: Option<&str>,
+        side: bool,
+        cost: Option<f64>,
+    ) {
+        // Session files can be arbitrarily large. Bound both the number and size of
+        // distinct labels, and never charge an unknown record to the current model.
+        let mut provider = provider.unwrap_or_default();
+        let mut model = model.unwrap_or_default();
+        if provider.len() > 256 || model.len() > 512 {
+            provider = "";
+            model = "";
+        }
+        let index = self
+            .model_costs
+            .iter()
+            .position(|m| m.provider == provider && m.model == model);
+        let index = index.unwrap_or_else(|| {
+            if self.model_costs.len() >= 64 {
+                provider = "";
+                model = "";
+                if let Some(i) = self
+                    .model_costs
+                    .iter()
+                    .position(|m| m.provider.is_empty() && m.model.is_empty())
+                {
+                    return i;
+                }
+            }
+            self.model_costs.push(ModelCost {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                ..Default::default()
+            });
+            self.model_costs.len() - 1
+        });
+        let bucket = &mut self.model_costs[index];
+        bucket.priced += u64::from(cost.is_some());
+        match cost {
+            Some(total) if side => bucket.side += total,
+            Some(total) => bucket.assistant += total,
+            None => bucket.unpriced += 1,
+        }
+    }
 }
 
 /// Recorded session cost per source; `assistant.total + side.total == SessionStats::cost`.
@@ -427,9 +489,14 @@ impl SessionStatsReader {
                     return false;
                 }
             }
-            b"model_usage" => {
-                parse::<UsageEntry>(line).map(|e| self.add_usage(e.usage.as_ref(), true))
-            }
+            b"model_usage" => parse::<UsageEntry>(line).map(|e| {
+                self.add_usage(
+                    e.usage.as_ref(),
+                    true,
+                    e.provider.as_str(),
+                    e.model.as_str(),
+                )
+            }),
             b"model_change" => parse::<ModelChange>(line).map(|e| {
                 let model = e.model.filter(|m| !m.is_empty());
                 // The newest change is the session's model, whatever a later assistant record says (a switch mid-turn
@@ -493,7 +560,13 @@ impl SessionStatsReader {
     }
 
     /// Adds one `usage` record; `side` = a `model_usage` entry rather than an assistant reply.
-    fn add_usage(&mut self, usage: Option<&Usage>, side: bool) -> bool {
+    fn add_usage(
+        &mut self,
+        usage: Option<&Usage>,
+        side: bool,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> bool {
         let Some(u) = usage else { return false };
         let s = &mut self.stats;
         let (i, o, cr, cw) = (u.input(), u.output(), u.cache_read(), u.cache_write());
@@ -505,6 +578,12 @@ impl SessionStatsReader {
         };
         source.add(u, [i, o, cr, cw]);
         s.cost = detail.assistant.total + detail.side.total;
+        s.record_model_cost(
+            provider,
+            model,
+            side,
+            usd(u.cost.as_ref().and_then(|c| c.total)),
+        );
         s.input_tokens += i;
         s.output_tokens += o;
         s.cache_read += cr;
@@ -522,7 +601,12 @@ impl SessionStatsReader {
             return false;
         };
         let msg = entry.message;
-        let mut changed = self.add_usage(msg.usage.as_ref(), false);
+        let mut changed = self.add_usage(
+            msg.usage.as_ref(),
+            false,
+            msg.provider.as_deref(),
+            msg.model.as_deref(),
+        );
         if let (Some(p), Some(m)) = (&msg.provider, &msg.model)
             && !p.is_empty()
             && !m.is_empty()
@@ -651,6 +735,11 @@ struct Compaction {
 #[derive(Deserialize)]
 struct UsageEntry {
     usage: Option<Usage>,
+    // Missing or differently shaped labels must not invalidate a usage record.
+    #[serde(default)]
+    provider: serde_json::Value,
+    #[serde(default)]
+    model: serde_json::Value,
 }
 
 /// Numbers are read as `f64` so `4.0`-style values never invalidate a line.
@@ -2211,6 +2300,33 @@ mod tests {
                 r#"{{"type":"message","id":"a","message":{{"role":"assistant","content":[],"usage":{usage},"stopReason":"stop"}}}}"#
             ),
         }
+    }
+
+    #[test]
+    fn spend_follows_recorded_model_not_current_selection() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s.jsonl");
+        fs::write(&path, concat!(
+            "{\"type\":\"model_change\",\"model\":\"p/new\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"provider\":\"p\",\"model\":\"old\",\"usage\":{\"cost\":{\"total\":0.5}}}}\n",
+            "{\"type\":\"model_usage\",\"provider\":\"p\",\"model\":\"old\",\"usage\":{\"cost\":{\"total\":0.25}}}\n",
+            "{\"type\":\"model_usage\",\"provider\":\"q\",\"model\":\"old\",\"usage\":{\"input\":4}}\n",
+            "{\"type\":\"model_usage\",\"model\":{},\"usage\":{\"cost\":{\"total\":0.125}}}\n",
+        )).unwrap();
+        let mut reader = SessionStatsReader::new(path);
+        reader.refresh().unwrap();
+        let st = reader.stats();
+        assert_eq!(st.model.as_deref(), Some("p/new"));
+        assert_eq!(st.cost, 0.875);
+        let [old, other, unknown] = st.model_costs.as_slice() else {
+            panic!("{:?}", st.model_costs)
+        };
+        assert_eq!(
+            (old.model.as_str(), old.assistant, old.side),
+            ("old", 0.5, 0.25)
+        );
+        assert_eq!((other.provider.as_str(), other.unpriced), ("q", 1));
+        assert_eq!((unknown.model.as_str(), unknown.side), ("", 0.125));
     }
 
     #[test]

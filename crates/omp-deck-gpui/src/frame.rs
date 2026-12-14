@@ -181,6 +181,7 @@ impl Deck {
                         d.sidebar = !left;
                         d.nav.dismiss();
                         if !wide {
+                            d.insights.open = None;
                             d.inspector = Some(false);
                         }
                         cx.notify();
@@ -227,7 +228,7 @@ impl Deck {
                     .child(icon("\u{e1bb}"))
                     .when(roomy, |b| b.child("Details"))
                     .on_navigate(cx.listener(move |d, _, _, cx| {
-                        d.inspector = Some(!right);
+                        d.inspector = Some(d.insights.open.take().is_some() || !right);
                         cx.notify();
                     })),
             );

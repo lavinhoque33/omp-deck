@@ -49,11 +49,19 @@ impl Deck {
         report: model::Diagnostics,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let mut list = column().id("health").overflow_y_scroll().gap_3().child(
-            label("Refresh checks installed versions and running sessions without changing them.")
+        let mut list = column()
+            .id("health")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_3()
+            .child(
+                label(
+                    "Refresh checks installed versions and running sessions without changing them.",
+                )
                 .flex_shrink_0()
                 .whitespace_normal(),
-        );
+            );
         for (i, (title, entries)) in [
             ("Runtime", report.runtime),
             ("Session controls", report.sessions),

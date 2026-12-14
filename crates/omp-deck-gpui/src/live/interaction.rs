@@ -257,6 +257,12 @@ impl Conversation {
             links,
             ..
         } = shown;
+        let finder = self.finder.borrow();
+        let part = finder.painting().then(|| self.place_of(n, 0)).flatten();
+        if let Some(at) = part {
+            let clipped = self.clamp_of(n).is_some().then_some(text.as_str());
+            spans = combine_highlights(spans, finder.highlights(at, text.len(), clipped)).collect();
+        }
         if let Some(r) = self
             .selection
             .as_ref()
@@ -364,6 +370,11 @@ impl Conversation {
                     cx.open_url(url);
                 }
             })
+        };
+        let line = if let Some(at) = part {
+            self.match_position(line, &finder, at, layout.clone(), deck)
+        } else {
+            line
         };
         (line, layout)
     }

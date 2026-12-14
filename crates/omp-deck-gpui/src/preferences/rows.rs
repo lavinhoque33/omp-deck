@@ -46,6 +46,34 @@ impl Deck {
         cx: &Context<Self>,
     ) -> Div {
         let (control, extra) = self.pref_control(index, item, env, cx);
+        let modified = super::reset::change(item.id, env).is_some();
+        let control = if modified {
+            let enabled = super::reset::enabled(item.id, env);
+            let reset = action(eid(index, 63), None, "Reset", enabled).tooltip(
+                crate::inventory::tip("Restore the default for this setting"),
+            );
+            let reset = if enabled {
+                reset.on_click(cx.listener(move |d, _, _, cx| {
+                    let Some(p) = &d.preferences else { return };
+                    let env = d.preference_env(p);
+                    if super::reset::enabled(item.id, &env)
+                        && let Some(change) = super::reset::change(item.id, &env)
+                    {
+                        d.pref(change, cx);
+                    }
+                }))
+            } else {
+                reset
+            };
+            row()
+                .flex_wrap()
+                .gap_2()
+                .child(control)
+                .child(reset)
+                .into_any_element()
+        } else {
+            control
+        };
         let tag = match item.id {
             Id::Tool(n) => Some(TOOLS[n].name),
             Id::FollowWorktree => Some(FOLLOW_TOOL),
@@ -55,6 +83,7 @@ impl Deck {
             item.title,
             tag,
             item.detail,
+            modified,
             extra,
             control,
             item.id.stacked(),
@@ -157,13 +186,12 @@ impl Deck {
                     format!("{:.0} %", scale * 100.0),
                     (scale > MIN_UI_SCALE + 0.001).then(|| next(-5.0)),
                     (scale < MAX_UI_SCALE - 0.001).then(|| next(5.0)),
-                    Some(((scale - 1.0).abs() > 0.001).then_some(Change::AppScale(1.0))),
                     cx,
                 )
                 .into_any_element()
             }
             Id::TerminalFont => {
-                let (lo, hi, default) = st.terminal_font;
+                let (lo, hi, _) = st.terminal_font;
                 let size = cfg.font_size;
                 self.stepper(
                     i,
@@ -174,7 +202,6 @@ impl Deck {
                     },
                     (size - lo > 0.001).then(|| Change::TerminalFont((size - 1.0).max(lo))),
                     (hi - size > 0.001).then(|| Change::TerminalFont((size + 1.0).min(hi))),
-                    Some(((size - default).abs() > 0.001).then_some(Change::TerminalFont(default))),
                     cx,
                 )
                 .into_any_element()
@@ -400,7 +427,6 @@ impl Deck {
                     memory::secs(now),
                     (now > 15).then(|| at(now.saturating_sub(15).max(15))),
                     (now < 3600).then(|| at((now + 15).min(3600))),
-                    None,
                     cx,
                 )
                 .into_any_element()
@@ -557,7 +583,7 @@ impl Deck {
                         .into_any_element(),
                 );
                 action(eid(i, 0), Some("\u{e0b9}"), "Open", true)
-                    .on_click(cx.listener(move |d, _, _, cx| d.open_full(Some(link.page()), cx)))
+                    .on_click(cx.listener(move |d, _, _, cx| d.open_full(link.page(), cx)))
                     .into_any_element()
             }
         };
@@ -638,21 +664,17 @@ impl Deck {
         }
     }
 
-    /// `[reset] [−] value [+]`. `reset`: `None` has no reset button, `Some(None)` a disabled one.
+    /// `[−] value [+]`; row-level resets are handled independently.
     fn stepper(
         &self,
         i: usize,
         text: String,
         dec: Option<Change>,
         inc: Option<Change>,
-        reset: Option<Option<Change>>,
         cx: &Context<Self>,
     ) -> Div {
         row()
             .gap_1()
-            .when_some(reset, |d, change| {
-                d.child(self.glyph_button(eid(i, 0), "\u{e148}", change, cx))
-            })
             .child(self.glyph_button(eid(i, 1), "\u{e11c}", dec, cx))
             .child(
                 div()
@@ -695,7 +717,6 @@ impl Deck {
                     text(value),
                     (value > lo).then(|| at(value.saturating_sub(by).max(lo))),
                     (value < hi).then(|| at((value + by).min(hi))),
-                    None,
                     cx,
                 ))
             })

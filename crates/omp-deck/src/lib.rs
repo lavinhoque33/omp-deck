@@ -71,6 +71,8 @@ mod col_alloc;
 mod confirm;
 mod cost_tip;
 mod ctx_tip;
+#[cfg(feature = "gpui-host")]
+pub use ctx_tip::{Compaction, SegKind};
 mod dashboard;
 mod dashboard_model;
 mod deco;
@@ -83,7 +85,7 @@ mod mobile_view;
 mod model_picker;
 #[cfg(feature = "gpui-host")]
 pub use model_picker::{
-    LoadState, PickerAction, Row as ModelRow, build_rows_with_roles, level_options,
+    LoadState, PickerAction, Row as ModelRow, build_rows_with_roles, level_options, model_facts,
 };
 mod needs_you;
 pub mod needs_you_model;

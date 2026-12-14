@@ -21,6 +21,28 @@ fn field_key(pkg: &str, key: &str) -> String {
 }
 
 impl Deck {
+    pub(super) fn flush_plugin_fields(&mut self, cx: &App) {
+        let v = self.desktop.plugins_view();
+        let mut pushes: Vec<Push> = Vec::new();
+        for p in &v.npm {
+            let Some(SettingsPane::Ready { rows, .. }) = &p.settings else {
+                continue;
+            };
+            for s in rows {
+                if matches!(s.editor, Editor::Text | Editor::Number { .. })
+                    && let Some(text) = self
+                        .extensions
+                        .fields
+                        .pending(&field_key(p.name, s.key), cx)
+                {
+                    let (pkg, key) = (p.name.to_owned(), s.key.to_owned());
+                    pushes.push(Box::new(move |d| d.plugins_field_edit(&pkg, &key, &text)));
+                }
+            }
+        }
+        self.extensions_push(pushes);
+    }
+
     pub(super) fn plugins_sync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.desktop.extensions_omp_found() {
             return;
@@ -61,8 +83,8 @@ impl Deck {
         self.extensions_push(pushes);
     }
 
-    pub(super) fn plugins_body(&self, cx: &Context<Self>) -> Div {
-        let mut root = column().relative().flex_1().gap_2();
+    pub(super) fn plugins_body(&self, modified: bool, cx: &Context<Self>) -> Div {
+        let mut root = column().relative().flex_1().min_h_0().gap_2();
         if !self.desktop.extensions_omp_found() {
             return root.child(banner(
                 "omp was not found: plugins are managed by omp, install it to use this page.",
@@ -72,8 +94,8 @@ impl Deck {
         let v = self.desktop.plugins_view();
         let project = self.desktop.extensions_project().is_some();
         let mut head = row()
+            .flex_shrink_0()
             .gap_2()
-            .child(heading("Plugins"))
             .child(label(if v.ready {
                 format!("{} installed", v.installed)
             } else {
@@ -92,6 +114,22 @@ impl Deck {
                 })),
         );
         root = root.child(head);
+        let focus = self.extensions.plugin_focus.as_deref();
+        if let Some(target) = focus {
+            root =
+                root.child(
+                    row()
+                        .gap_2()
+                        .child(label(format!("Showing {target}")))
+                        .child(button("ext-plugins-show-all").child("Show all").on_click(
+                            cx.listener(|d, _, _, cx| {
+                                d.extensions.plugin_focus = None;
+                                d.extensions.plugin_setting_focus = None;
+                                cx.notify();
+                            }),
+                        )),
+                );
+        }
         if self.desktop.plugins_live() {
             root = root.child(label(
                 "Changes apply to the open omp session once it is idle.",
@@ -104,21 +142,35 @@ impl Deck {
             .id("ext-plugins-list")
             .overflow_y_scroll()
             .flex_1()
+            .min_h_0()
             .gap_2();
         if v.ready && v.npm.is_empty() && v.marketplace.is_empty() {
             list = list.child(label("No plugins are installed."));
         }
-        if !v.npm.is_empty() {
+        let mut npm = v
+            .npm
+            .iter()
+            .filter(|p| focus.is_none_or(|name| p.name == name) && (!modified || npm_modified(p)))
+            .peekable();
+        let mut market = v
+            .marketplace
+            .iter()
+            .filter(|p| focus.is_none_or(|name| p.id == name) && (!modified || market_modified(p)))
+            .peekable();
+        if modified && v.ready && npm.peek().is_none() && market.peek().is_none() {
+            list = list.child(label("No known modifications. Open npm plugin details with Modified off to load their stored settings."));
+        }
+        if npm.peek().is_some() {
             list = list.child(caption("npm plugins"));
         }
-        for p in &v.npm {
-            list = list.child(self.plugin_npm_card(p, cx));
+        for p in npm {
+            list = list.child(self.plugin_npm_card(p, modified, cx).flex_shrink_0());
         }
-        if !v.marketplace.is_empty() {
+        if market.peek().is_some() {
             list = list.child(caption("Marketplace plugins"));
         }
-        for p in &v.marketplace {
-            list = list.child(plugin_market_card(p, project, cx));
+        for p in market {
+            list = list.child(plugin_market_card(p, project, cx).flex_shrink_0());
         }
         root = root.child(list);
         match &v.modal {
@@ -188,12 +240,14 @@ impl Deck {
         root
     }
 
-    fn plugin_npm_card(&self, p: &NpmView, cx: &Context<Self>) -> Div {
+    fn plugin_npm_card(&self, p: &NpmView, modified: bool, cx: &Context<Self>) -> Div {
         let name = p.name.to_owned();
         let on = p.enabled;
         let mut head = row()
+            .flex_wrap()
             .gap_2()
             .child(heading(p.name.to_owned()))
+            .when(!p.enabled, |r| r.child(tag("Disabled", MUTED)))
             .child(label(p.version.to_owned()))
             .child(div().flex_1());
         if p.busy {
@@ -279,7 +333,15 @@ impl Deck {
                         "Settings"
                     }));
                     for s in rows {
-                        card = card.child(self.plugin_setting(p.name, s, cx));
+                        if (!modified || plugin_setting_modified(s))
+                            && self
+                                .extensions
+                                .plugin_setting_focus
+                                .as_deref()
+                                .is_none_or(|key| key == s.key)
+                        {
+                            card = card.child(self.plugin_setting(p.name, s, cx));
+                        }
                     }
                 }
             }
@@ -288,7 +350,19 @@ impl Deck {
     }
 
     fn plugin_setting(&self, pkg: &str, s: &SettingView, cx: &Context<Self>) -> Div {
-        let mut head = row().gap_2().child(div().child(s.key.to_owned()));
+        let mut head = row()
+            .flex_wrap()
+            .gap_2()
+            .child(div().child(s.key.to_owned()));
+        if s.buf.is_some() {
+            head = head.child(tag("Unsaved", GOLD));
+        } else {
+            head = head.child(if s.has_value {
+                tag("Overridden", BLUE)
+            } else {
+                tag("Inherited", MUTED)
+            });
+        }
         if let Some(env) = s.env {
             head = head.child(tag(format!("${env}"), MUTED));
         }
@@ -332,6 +406,7 @@ impl Deck {
                                 .on_click(cx.listener(
                                     move |d, _, _, cx| {
                                         if can {
+                                            d.flush_plugin_fields(cx);
                                             d.desktop.plugins_field_commit(&p1, &k1);
                                         }
                                         cx.notify();
@@ -446,9 +521,25 @@ impl Deck {
     }
 }
 
+pub(super) fn plugin_setting_modified(s: &SettingView<'_>) -> bool {
+    s.has_value || s.buf.is_some() || s.pending
+}
+
+pub(super) fn npm_modified(p: &NpmView<'_>) -> bool {
+    !p.enabled
+        || matches!(&p.settings, Some(SettingsPane::Ready { rows, .. }) if rows.iter().any(plugin_setting_modified))
+}
+
+pub(super) fn market_modified(p: &MarketView<'_>) -> bool {
+    !p.enabled
+        || p.scope == PluginScope::Project
+        || p.badges.iter().any(|s| s.starts_with("shadowed by "))
+}
+
 fn plugin_market_card(p: &MarketView, project: bool, cx: &Context<Deck>) -> Div {
     let (index, on, busy) = (p.index, p.enabled, p.busy);
     let mut head = row()
+        .flex_wrap()
         .gap_2()
         .child(heading(p.id.to_owned()))
         .when_some(p.version, |r, v| r.child(label(v.to_owned())));
@@ -462,7 +553,16 @@ fn plugin_market_card(p: &MarketView, project: bool, cx: &Context<Deck>) -> Div 
     if project {
         let items = [PluginScope::User, PluginScope::Project]
             .into_iter()
-            .map(|s| (SharedString::from(s.as_str()), p.scope == s, s))
+            .map(|s| {
+                (
+                    SharedString::from(match s {
+                        PluginScope::User => "Global",
+                        PluginScope::Project => "Project",
+                    }),
+                    p.scope == s,
+                    s,
+                )
+            })
             .collect();
         head = head.child(chips(
             format!("ext-pm-scope-{index}"),

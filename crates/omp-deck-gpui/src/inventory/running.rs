@@ -69,7 +69,14 @@ fn columns() -> [Col; 6] {
             true,
             4,
         ),
-        c(RunCol::Status, "Status", "Badges", 210., false, 3),
+        c(
+            RunCol::Status,
+            "Status",
+            "Current activity and whether the session is open in a tab",
+            156.,
+            false,
+            0,
+        ),
     ]
 }
 
@@ -138,12 +145,16 @@ impl Deck {
                     }),
                 )
                 .track_scroll(&self.inventory.running)
+                .w_full()
                 .flex_1(),
             )
         };
         column()
             .flex_1()
             .gap(px(8.))
+            .when(run.loaded() && !run.rows().is_empty(), |d| {
+                d.child(running_overview(view))
+            })
             .child(pane().flex_1().child(body))
             .child(self.running_footer(view, cx))
     }
@@ -252,8 +263,9 @@ impl Deck {
         killing: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let name = r.name().to_owned();
         let mut line = row_base(("inv-run-row", pos), selected, false)
+            .w_full()
+            .h(px(43.))
             .tooltip(tip(&row_tip(r)))
             .child(
                 div()
@@ -282,11 +294,24 @@ impl Deck {
             };
             line = line.child(match col {
                 RunCol::Title => base.child(
-                    div()
-                        .truncate()
-                        .text_size(px(13.5))
-                        .text_color(rgb(INK))
-                        .child(session_title(&r.title)),
+                    column()
+                        .flex_1()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.5))
+                                .text_color(rgb(INK))
+                                .child(session_title(&r.title)),
+                        )
+                        .child(
+                            label(r.raw.pid.map_or_else(
+                                || backend_label(r).to_owned(),
+                                |pid| format!("{} · PID {pid}", backend_label(r)),
+                            ))
+                            .text_size(px(11.))
+                            .truncate(),
+                        ),
                 ),
                 RunCol::Project => base.child(text(
                     desktop::inventory::split_project_label(&r.project).0,
@@ -301,24 +326,22 @@ impl Deck {
                 )),
                 RunCol::Uptime => base.child(text(&r.uptime, 12.5, INK)),
                 RunCol::Status => {
-                    let mut pills = row().gap_1().overflow_hidden();
-                    if killing {
-                        pills = pills.child(pill("Killing…", DANGER));
-                    }
-                    if r.flags.in_tab {
-                        pills = pills.child(pill("Open in tab", BLUE));
-                    }
-                    if r.flags.busy {
-                        pills = pills.child(pill("Busy", GOLD));
-                    }
-                    if r.flags.attention {
-                        pills = pills.child(pill("Attention", GOLD));
-                    }
-                    base.child(pills)
+                    let (status, tone) = match (killing, r.flags.attention, r.flags.busy) {
+                        (true, _, _) => ("Stopping", DANGER),
+                        (_, true, _) => ("Needs input", GOLD),
+                        (_, _, true) => ("Working", TEAL),
+                        _ => ("Live", MUTED),
+                    };
+                    base.child(
+                        row()
+                            .gap_1()
+                            .child(pill(status, tone))
+                            .when(r.flags.in_tab, |p| p.child(pill("In tab", BLUE))),
+                    )
                 }
             });
         }
-        let kill_name = name.clone();
+        let kill_name = r.name().to_owned();
         line = line.child(
             div()
                 .w(px(KILL_W + 8.))
@@ -329,15 +352,17 @@ impl Deck {
                 .justify_end()
                 .pr(px(8.))
                 .child(
-                    small_wide(("inv-run-kill", pos), "Kill", can_kill).when(can_kill, |b| {
-                        b.on_click(cx.listener(move |d, _, _, cx| {
-                            cx.stop_propagation();
-                            d.inventory_do(
-                                SessionsAction::KillRunning(vec![kill_name.clone()]),
-                                cx,
-                            );
-                        }))
-                    }),
+                    small_wide(("inv-run-kill", pos), "Kill", can_kill)
+                        .tooltip(tip("Kill only this process; the saved session stays"))
+                        .when(can_kill, |b| {
+                            b.on_click(cx.listener(move |d, _, _, cx| {
+                                cx.stop_propagation();
+                                d.inventory_do(
+                                    SessionsAction::KillRunning(vec![kill_name.clone()]),
+                                    cx,
+                                );
+                            }))
+                        }),
                 ),
         );
         line.on_click(cx.listener(move |d, e: &ClickEvent, _, cx| {
@@ -355,12 +380,10 @@ impl Deck {
             row().child(heading("Killing…"))
         } else if plan.count > 0 {
             row()
-                .gap_3()
-                .child(heading(format!(
-                    "{} selected · frees {}",
-                    plan.count,
-                    human_size(plan.bytes)
-                )))
+                .gap_2()
+                .flex_wrap()
+                .child(heading(format!("{} selected", plan.count)))
+                .child(label(ram_summary(plan.count, plan.unread, plan.bytes)))
                 .when(plan.busy > 0, |r| {
                     r.child(label(format!("{} working", plan.busy)).text_color(rgb(GOLD)))
                 })
@@ -371,11 +394,7 @@ impl Deck {
                     cx.listener(|d, _, _, cx| d.inventory_edit(cx, |e| e.run.clear_selection())),
                 ))
         } else {
-            row().child(heading(format!(
-                "{} · {} in total",
-                plural(run.rows().len(), "running session", "running sessions"),
-                human_size(run.total_bytes())
-            )))
+            row().child(label("Select process trees to stop them together"))
         };
         let tmux = run.tmux().then(|| {
             let text = run.tmux_server().map_or_else(
@@ -388,12 +407,22 @@ impl Deck {
         });
         let on = view.input.can_stop && !killing && plan.count > 0;
         row()
-            .h(px(FOOT_H))
+            .min_h(px(FOOT_H))
             .flex_shrink_0()
-            .gap_3()
+            .flex_wrap()
+            .gap_2()
+            .p_2()
+            .border_1()
+            .border_color(rgb(LINE))
+            .rounded_lg()
+            .bg(rgb(if plan.count > 0 || killing {
+                SELECT
+            } else {
+                PANE
+            }))
             .child(left)
             .children(tmux)
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .child(
                 action_button("inv-run-kill-all", ic::CIRCLE_STOP, "Kill…", on, true)
                     .tooltip(tip("Kill the selected sessions' processes"))
@@ -406,15 +435,70 @@ impl Deck {
     }
 }
 
+fn running_overview(view: &HubView<'_>) -> Div {
+    let rows = view.run.rows();
+    let (bytes, unread, working, attention) =
+        rows.iter()
+            .fold((0, 0, 0, 0), |(bytes, unread, working, attention), r| {
+                (
+                    bytes + r.bytes().unwrap_or(0),
+                    unread + usize::from(r.raw.memory.is_none()),
+                    working + usize::from(r.flags.busy && !r.flags.attention),
+                    attention + usize::from(r.flags.attention),
+                )
+            });
+    row()
+        .flex_shrink_0()
+        .flex_wrap()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .child(
+            icon(ic::CPU)
+                .text_size(px(16.))
+                .text_color(rgb(BLUE))
+                .flex_shrink_0(),
+        )
+        .child(heading(plural(rows.len(), "live session", "live sessions")))
+        .child(
+            label(ram_summary(rows.len(), unread, bytes))
+                .id("inv-run-ram-summary")
+                .tooltip(tip("Estimated memory of these process trees. Shared pages are counted proportionally.")),
+        )
+        .child(div().flex_1())
+        .child(pill(format!("{working} working"), TEAL))
+        .when(attention > 0, |r| r.child(pill(format!("{attention} need input"), GOLD)))
+}
+
+fn ram_summary(count: usize, unread: usize, bytes: u64) -> String {
+    if count == unread {
+        "RAM unavailable".to_owned()
+    } else {
+        let suffix = if unread > 0 { " (partial)" } else { "" };
+        format!("≈{} RAM{suffix}", human_size(bytes))
+    }
+}
+
 /// Hover text of a running row.
 fn row_tip(r: &RunRow) -> String {
-    let mut t = format!("{}\nSession: {}\nUptime: {}", r.title, r.name(), r.uptime);
+    let mut t = format!(
+        "{}\nSession: {}\nBackend: {}\nUptime: {}",
+        r.title,
+        r.name(),
+        backend_label(r),
+        r.uptime
+    );
+    if let Some(pid) = r.raw.pid {
+        t.push_str(&format!("\nPID: {pid}"));
+    }
     if let Some(m) = r.raw.memory {
         t.push_str(&format!(
             "\nMemory: {} · {}",
             human_size(m.bytes),
             plural(m.processes as usize, "process", "processes")
         ));
+    } else {
+        t.push_str("\nMemory reading unavailable");
     }
     if let Some(cwd) = &r.raw.cwd {
         t.push_str(&format!("\nFolder: {}", cwd.display()));
