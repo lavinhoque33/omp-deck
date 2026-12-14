@@ -27,29 +27,28 @@ pub(crate) use text::{ansi, ansi_source, diff_rows, markdown, spans};
 pub(super) const DANGER: u32 = 0xff8f8f;
 pub(super) const VIOLET: u32 = 0xb79cff;
 pub(super) const SKY: u32 = 0x6cc8ff;
-pub(super) const ROSE: u32 = 0xff9cc8;
 
 /// Lucide glyph and accent token of a tool, shared by every surface that shows tool calls.
 pub(crate) fn tool_style(name: &str) -> (&'static str, u32) {
     match name.trim() {
-        "read" | "cat" | "view" => ("\u{e0cc}", BLUE),
-        "write" | "create" => ("\u{e0c9}", TEAL),
-        "edit" | "ast_edit" | "patch" | "apply_patch" | "multiedit" => ("\u{e320}", GOLD),
+        "read" | "cat" | "view" => ("\u{e0cc}", MUTED),
+        "write" | "create" => ("\u{e0c9}", MUTED),
+        "edit" | "ast_edit" | "patch" | "apply_patch" | "multiedit" => ("\u{e320}", MUTED),
         "bash" | "shell" | "eval" | "python" | "js" | "ssh" | "exec" | "notebook" | "debug" => {
-            ("\u{e181}", VIOLET)
+            ("\u{e181}", MUTED)
         }
         "search" | "grep" | "find" | "glob" | "ast_grep" | "ls" | "lsp" | "tree" => {
-            ("\u{e151}", SKY)
+            ("\u{e151}", MUTED)
         }
-        "todo" | "todo_write" | "checklist" | "plan" | "exit_plan_mode" => ("\u{e1d0}", TEAL),
-        "task" | "agent" | "subagent" => ("\u{e1bb}", ROSE),
-        "web_search" | "fetch" | "browser" | "web" | "web_fetch" => ("\u{e0e8}", SKY),
+        "todo" | "todo_write" | "checklist" | "plan" | "exit_plan_mode" => ("\u{e1d0}", MUTED),
+        "task" | "agent" | "subagent" => ("\u{e1bb}", MUTED),
+        "web_search" | "fetch" | "browser" | "web" | "web_fetch" => ("\u{e0e8}", MUTED),
         "ask" | "question" => ("\u{e568}", GOLD),
         "irc" | "message" | "send_message" => ("\u{e40d}", GOLD),
         "wait" | "await" | "job" | "jobs" | "sleep" => ("\u{e296}", MUTED),
-        "resolve" | "review" | "approve" => ("\u{e1ff}", TEAL),
-        n if n.starts_with("todo") => ("\u{e1d0}", TEAL),
-        n if n.starts_with("mcp") => ("\u{e129}", VIOLET),
+        "resolve" | "review" | "approve" => ("\u{e1ff}", MUTED),
+        n if n.starts_with("todo") => ("\u{e1d0}", MUTED),
+        n if n.starts_with("mcp") => ("\u{e129}", MUTED),
         _ => ("\u{e1b1}", MUTED),
     }
 }
@@ -119,6 +118,13 @@ pub(super) fn blank(snap: &Snap, n: &SNode) -> bool {
         "image" => n.str("blob").is_none(),
         _ => false,
     }
+}
+
+// omp sends the task twice: a header preview and a Markdown assignment in the body.
+// Other children (e.g. tool output) don't replace the task.
+fn has_assignment(snap: &Snap, agent: &SNode) -> bool {
+    snap.kids(agent)
+        .any(|n| n.role() == "omp.task.assignment" && !blank(snap, n))
 }
 
 /// An omp-governed fold: a tool or agent, a thinking block, a section or anything that toggles.
@@ -643,6 +649,7 @@ impl Conversation {
         .flex_1()
         .min_h_0();
         column()
+            .relative()
             .flex_1()
             .min_h_0()
             .children(
@@ -677,14 +684,31 @@ impl Conversation {
                 )
             })
             .when(other.is_none() && !state.is_following_tail(), |d| {
-                d.child(button("jump-end").child("Latest ↓").on_click(cx.listener(
-                    |d, _, _, cx| {
-                        if let Some(state) = &d.live.state {
-                            state.scroll_to_end();
-                            cx.notify();
-                        }
-                    },
-                )))
+                d.child(
+                    button("jump-end")
+                        .absolute()
+                        .self_center()
+                        .bottom(px(10.))
+                        .occlude()
+                        .rounded_full()
+                        .bg(rgb(PANEL))
+                        .border_color(rgb(0x527fab))
+                        .shadow_lg()
+                        .gap(px(6.))
+                        .px_3()
+                        .py(px(6.))
+                        .text_size(rems(0.86))
+                        .text_color(rgb(INK))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(icon("\u{e042}").text_size(rems(0.94)).text_color(rgb(BLUE)))
+                        .child("Jump to latest")
+                        .on_click(cx.listener(|d, _, _, cx| {
+                            if let Some(state) = &d.live.state {
+                                state.set_follow_mode(FollowMode::Tail);
+                                cx.notify();
+                            }
+                        })),
+                )
             })
     }
     /// The model chip of omp's composer, the byline of the answers started under it.

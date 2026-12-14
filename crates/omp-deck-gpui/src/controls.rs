@@ -1342,11 +1342,41 @@ impl Deck {
                     .unwrap_or_else(|| "Open provider usage and accounts".into())
             },
         );
+        let counts = self
+            .active
+            .and_then(|i| self.tabs[i].path.as_deref())
+            .and_then(|path| self.desktop.inspector_agents(path))
+            .map(|view| view.counts)
+            .unwrap_or_default();
+        let mut agents = dock_chip("agents", "\u{e125}", BLUE);
+        if counts.total() == counts.parked {
+            agents = if width >= px(510.) {
+                agents.child("Agents")
+            } else {
+                agents.w(px(26.)).px_0().justify_center()
+            };
+        } else {
+            let mut first = true;
+            for (count, glyph, color) in [
+                (counts.running, None, BLUE),
+                (counts.done, Some("\u{e226}"), TEAL),
+                (counts.failed, Some("\u{e077}"), 0xff8e9e),
+                (counts.aborted + counts.interrupted, Some("\u{e083}"), GOLD),
+            ] {
+                if count == 0 {
+                    continue;
+                }
+                if !first {
+                    agents = agents.child(div().text_color(rgb(MUTED)).child("·"));
+                }
+                first = false;
+                agents = agents
+                    .child(glyph.map_or_else(busy_ring, |g| dock_glyph(g, color)))
+                    .child(count.to_string());
+            }
+        }
         let agents = dock_tip(
-            dock_chip("agents", "\u{e1bb}", BLUE)
-                .when(width >= px(510.), |b| b.child("Agents"))
-                .when(width < px(510.), |b| b.w(px(26.)).px_0().justify_center())
-                .on_click(cx.listener(|d, _, _, cx| d.command(NativeAction::Agents, cx))),
+            agents.on_click(cx.listener(|d, _, _, cx| d.command(NativeAction::Agents, cx))),
             "Agents",
             cx,
             |_| "Open the agents dashboard (Ctrl+Shift+A).".into(),
@@ -1511,6 +1541,8 @@ impl Deck {
         let tools = row()
             .child(quota)
             .flex_shrink_0()
+            .max_w_full()
+            .flex_wrap()
             .gap(px(5.))
             .children(metric(
                 "progress",

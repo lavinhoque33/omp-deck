@@ -18,6 +18,7 @@ struct SourceNode {
     node: SNode,
     shell: Option<Arc<snap::Props>>,
     argument: Option<bool>,
+    has_assignment: bool,
 }
 
 fn clip_node(n: &SNode) -> bool {
@@ -141,6 +142,7 @@ fn index(sources: Vec<Source>, rows: &[usize], needle: Option<&Needle>) -> Vec<I
                 node,
                 shell,
                 argument,
+                has_assignment,
             } in source.tree
             {
                 let at = Place::at(row, block, TITLE);
@@ -149,7 +151,7 @@ fn index(sources: Vec<Source>, rows: &[usize], needle: Option<&Needle>) -> Vec<I
                 }
                 if needle.is_some() {
                     out.search(at, &node_text(&node, shell.as_deref(), TITLE), needle);
-                    if is_tool(&node) {
+                    if is_tool(&node) && !has_assignment {
                         out.search(
                             Place {
                                 piece: INTENT,
@@ -229,6 +231,7 @@ impl Conversation {
                         None
                     },
                     argument,
+                    has_assignment: node.kind == "agent" && has_assignment(&self.snap, node),
                 });
             }
             for child in node

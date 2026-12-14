@@ -385,12 +385,16 @@ impl Deck {
             let project = s.path.as_deref().and_then(|p| self.nav.lookup(p));
             let uid = s.uid;
             let tone = rgb(mood.tone());
+            // A response is required vs. a completed turn not yet read. Neither
+            // should look like the theme's running dot or selected tab.
+            let alert = matches!(mood, Mood::Attention | Mood::Unread);
             let (fill, edge) = if active {
                 (rgb(SELECT), rgb(BLUE))
             } else {
                 match mood {
-                    Mood::Attention => (rgb(0x2a2414), tone.alpha(0.75)),
-                    Mood::Working | Mood::Unread => (rgb(PANEL), tone.alpha(0.5)),
+                    Mood::Attention => (rgb(0x3a2029), tone),
+                    Mood::Unread => (rgb(0x2a2414), tone),
+                    Mood::Working => (rgb(PANEL), tone.alpha(0.5)),
                     Mood::Idle | Mood::Exited => (rgb(PANEL), rgb(LINE)),
                 }
             };
@@ -414,7 +418,14 @@ impl Deck {
                 .shadow_sm()
                 .when(active, |t| t.shadow_md())
                 .when(mood == Mood::Exited, |t| t.opacity(0.62))
-                .hover(|s| crate::chrome::lift(s).bg(rgb(0x213a55)))
+                .hover(move |s| {
+                    let hover = crate::chrome::lift(s).bg(rgb(0x213a55));
+                    if alert && !active {
+                        hover.border_color(edge)
+                    } else {
+                        hover
+                    }
+                })
                 .tooltip({
                     let owner = owner.clone();
                     move |_, cx| {
@@ -472,11 +483,21 @@ impl Deck {
             }
             let mark = match mood {
                 Mood::Working => busy_ring(),
-                Mood::Attention | Mood::Unread => row()
-                    .size(px(14.))
-                    .flex_none()
-                    .justify_center()
-                    .child(icon("\u{e077}").text_size(px(13.)).text_color(tone)),
+                Mood::Attention | Mood::Unread => {
+                    let glyph = if mood == Mood::Unread {
+                        "\u{e059}"
+                    } else {
+                        "\u{e077}"
+                    };
+                    row()
+                        .size(px(21.))
+                        .flex_none()
+                        .justify_center()
+                        .rounded_md()
+                        .bg(tone)
+                        .text_color(rgb(0x241508))
+                        .child(icon(glyph).text_size(px(15.)))
+                }
                 Mood::Idle => row()
                     .size(px(14.))
                     .flex_none()
@@ -508,14 +529,48 @@ impl Deck {
                     b.child(label("Review").text_color(rgb(GOLD)))
                 })
                 .child(
-                    div()
+                    column()
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(rems(0.93))
-                        .when(active, |t| t.font_weight(FontWeight::SEMIBOLD))
-                        .text_color(rgb(if active { INK } else { 0xb8c9de }))
-                        .child(session_title(&s.label)),
+                        .justify_center()
+                        .when(active, |c| {
+                            let name = project.map_or_else(
+                                || {
+                                    s.cwd
+                                        .file_name()
+                                        .unwrap_or(s.cwd.as_os_str())
+                                        .to_string_lossy()
+                                        .into_owned()
+                                },
+                                |(p, _)| self.nav.groups[p].name.clone(),
+                            );
+                            c.child(
+                                label(name)
+                                    .truncate()
+                                    .text_size(rems(0.76))
+                                    .line_height(rems(0.85))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(BLUE)),
+                            )
+                        })
+                        .when(!active && alert, |c| {
+                            c.child(
+                                label(mood.name())
+                                    .truncate()
+                                    .text_size(rems(0.76))
+                                    .line_height(rems(0.85))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(INK)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(rems(0.93))
+                                .line_height(rems(1.06))
+                                .when(active, |t| t.font_weight(FontWeight::SEMIBOLD))
+                                .text_color(rgb(if active { INK } else { 0xb8c9de }))
+                                .child(session_title(&s.label)),
+                        ),
                 );
             if let Some((_, e)) = project {
                 let (id, pinned) = (e.session.id.clone(), !e.bookmarked);
@@ -672,9 +727,10 @@ impl Mood {
     fn tone(self) -> u32 {
         match self {
             Self::Exited => MUTED,
-            Self::Attention => GOLD,
+            Self::Attention => 0xff766b,
             Self::Working => BLUE,
-            Self::Idle | Self::Unread => TEAL,
+            Self::Unread => 0xffc04a,
+            Self::Idle => TEAL,
         }
     }
     fn name(self) -> &'static str {
@@ -682,7 +738,7 @@ impl Mood {
             Self::Exited => "Exited",
             Self::Attention => "Needs you",
             Self::Working => "Working",
-            Self::Unread => "Unread",
+            Self::Unread => "Finished",
             Self::Idle => "Idle",
         }
     }

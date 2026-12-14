@@ -31,7 +31,7 @@ fn light() -> bool {
 /// A token as an accent: the raw hues darken on a light theme.
 pub(crate) fn tint(token: u32) -> Rgba {
     let c = rgb(token);
-    if light() && matches!(token, VIOLET | SKY | ROSE) {
+    if light() && matches!(token, VIOLET | SKY) {
         Rgba {
             r: c.r * 0.6,
             g: c.g * 0.6,
@@ -639,8 +639,9 @@ impl Conversation {
                     let mut tile = column()
                         .id(("job-tile", n.ord as usize))
                         .w_full()
-                        .gap_1()
-                        .p_2()
+                        .gap(px(2.))
+                        .px_2()
+                        .py_1()
                         .border_1()
                         .border_color(rgb(LINE))
                         .rounded_md()
@@ -662,24 +663,37 @@ impl Conversation {
                     }
                     for child in self.snap.kids(n) {
                         if let Some(content) = self.node(child, p, f) {
-                            tile = tile.child(content);
                             if child.role() == "omp.job.tile.head"
                                 && let Some(meta) = meta
                             {
+                                let identity = row()
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .when_some(meta.agent.as_deref(), |r, s| {
+                                        r.child(pill(s.to_owned(), MUTED).max_w_full().truncate())
+                                    })
+                                    .when_some(meta.model.as_deref(), |r, s| {
+                                        r.child(label(s.to_owned()).min_w_0().truncate())
+                                    })
+                                    .when_some(
+                                        meta.thinking
+                                            .as_deref()
+                                            .map(desktop::thinking_level)
+                                            .filter(|s| !s.is_empty()),
+                                        |r, s| r.child(pill(s.to_owned(), MUTED)),
+                                    );
                                 tile = tile.child(
                                     row()
                                         .flex_wrap()
-                                        .gap_1()
-                                        .when_some(meta.agent.as_deref(), |r, s| {
-                                            r.child(pill(s.to_owned(), VIOLET))
-                                        })
-                                        .when_some(meta.model.as_deref(), |r, s| {
-                                            r.child(label(s.to_owned()).truncate())
-                                        })
-                                        .when_some(meta.thinking.as_deref(), |r, s| {
-                                            r.child(pill(s.to_owned(), BLUE))
-                                        }),
+                                        .gap_y(px(2.))
+                                        .justify_between()
+                                        .child(content)
+                                        .child(identity),
                                 );
+                            } else {
+                                tile = tile.child(content);
                             }
                         }
                     }
@@ -1561,7 +1575,11 @@ impl Conversation {
             }
             col
         });
-        let panel = rgb(PANEL);
+        let fill = if errored || token == GOLD {
+            mixc(rgb(PANEL), accent, if compact { 0.04 } else { 0.07 })
+        } else {
+            rgb(0x09111d)
+        };
         column()
             .id(("tool-card", n.ord as usize))
             .relative()
@@ -1575,7 +1593,7 @@ impl Conversation {
             } else {
                 mixc(rgb(LINE), accent, 0.28)
             })
-            .bg(mixc(panel, accent, if compact { 0.04 } else { 0.07 }))
+            .bg(fill)
             .hover(|s| s.border_color(mixc(rgb(LINE), accent, 0.8)))
             .when_some(p.uid, |c, uid| menu::wire_card(c, p.deck, uid, n, can_fold))
             .child(stripe)
@@ -1735,7 +1753,7 @@ impl Conversation {
             "idle" => ("\u{e076}", MUTED, "idle"),
             _ => ("\u{e076}", GOLD, "pending"),
         };
-        let accent = tint(if status == "failed" { DANGER } else { ROSE });
+        let accent = tint(if status == "failed" { DANGER } else { MUTED });
         let sc = tint(token);
         let foldable = n.flag("collapsible");
         let collapsed = foldable && self.collapsed(n);
@@ -1749,8 +1767,7 @@ impl Conversation {
         let deck = p.deck.read(p.cx);
         let meta = p
             .uid
-            .and(deck.active)
-            .and_then(|i| deck.tabs[i].path.as_deref())
+            .and_then(|uid| deck.tabs.iter().find(|tab| tab.uid == uid)?.path.as_deref())
             .and_then(|path| deck.desktop.chat_agent(path, &self.snap, n));
         let model = n
             .str("model")
@@ -1759,10 +1776,11 @@ impl Conversation {
         let thinking = n
             .str("thinking")
             .or_else(|| meta.and_then(|a| a.thinking.as_deref()))
-            .filter(|t| !t.is_empty() && *t != "off")
-            .map(str::to_owned);
+            .map(desktop::thinking_level)
+            .filter(|t| !t.is_empty());
         let task = n
             .get("task")
+            .filter(|_| collapsed || !has_assignment(&self.snap, n))
             .map(prop_value)
             .filter(|s| !s.trim().is_empty());
         let stats = n.obj("stats").map(|s| {
@@ -1842,17 +1860,7 @@ impl Conversation {
                         .child(m),
                 )
             })
-            .when_some(thinking, |h, t| {
-                h.child(
-                    row()
-                        .flex_none()
-                        .gap(px(3.))
-                        .text_size(px(11.))
-                        .text_color(rgb(MUTED))
-                        .child(glyph("\u{e3c6}", 11., rgb(MUTED)))
-                        .child(t),
-                )
-            })
+            .when_some(thinking, |h, level| h.child(pill(level.to_owned(), BLUE)))
             .child(div().flex_1())
             .children(menu::hover_actions(self, n, p))
             .children(n.arr("badges").iter().filter_map(|b| {
@@ -1903,7 +1911,7 @@ impl Conversation {
             .rounded_lg()
             .border_1()
             .border_color(mixc(rgb(LINE), accent, if running { 0.5 } else { 0.28 }))
-            .bg(mixc(rgb(PANEL), accent, 0.05))
+            .bg(rgb(PANEL))
             .hover(|s| s.border_color(mixc(rgb(LINE), accent, 0.8)))
             .when_some(p.uid, |c, uid| menu::wire_card(c, p.deck, uid, n, can_fold))
             .child(
@@ -1932,7 +1940,7 @@ impl Conversation {
                                     div()
                                         .text_size(px(12.5))
                                         .text_color(rgb(MUTED))
-                                        .when(!self.finder.borrow().painting(), |d| {
+                                        .when(collapsed && !self.finder.borrow().painting(), |d| {
                                             d.line_clamp(2)
                                         }),
                                     p.deck,

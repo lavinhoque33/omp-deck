@@ -240,6 +240,8 @@ impl Deck {
         self.active = active;
         if changed {
             self.picker = None;
+            // A fresh session can take focus before it has an indexed path to follow.
+            self.nav.dismiss();
             self.request_focus = true;
             self.live = active
                 .and_then(|i| self.panes.others.remove(&self.tabs[i].uid))

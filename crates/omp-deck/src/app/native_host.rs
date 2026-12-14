@@ -283,6 +283,11 @@ impl Desktop {
         self.app.new_session(cwd);
     }
 
+    /// Start in a chosen directory without replacing the user's folder scope.
+    pub fn new_session_in_folder(&mut self, text: Option<String>) {
+        self.app.choose_folder(text, App::new_session);
+    }
+
     pub fn activate(&mut self, uid: u64) {
         if let Some(i) = self.app.tab_index(uid) {
             self.app.activate(i);

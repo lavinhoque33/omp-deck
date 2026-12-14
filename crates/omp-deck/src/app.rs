@@ -1620,8 +1620,19 @@ impl App {
         self.dirty = true;
     }
 
-    /// Ask the desktop's folder dialog for the scope (native worker; the UI never waits).
-    fn browse_scope(&mut self) {
+    /// Resolve a typed path or ask the desktop's picker, without blocking the UI.
+    fn choose_folder(&mut self, text: Option<String>, accept: fn(&mut Self, PathBuf)) {
+        if let Some(text) = text {
+            self.scope_gen += 1;
+            let generation = self.scope_gen;
+            let home = self.home.clone();
+            let base = self.start_dir.clone();
+            self.gw.native(
+                move || Some(folder_scope::resolve(&text, home.as_deref(), &base)),
+                move |app, result| app.on_scope_chosen(generation, true, result, accept),
+            );
+            return;
+        }
         if self.picking_scope {
             return;
         }
@@ -1639,20 +1650,7 @@ impl App {
                 transfer::pick_folder(&start)
                     .map(|p| folder_scope::resolve(&p.to_string_lossy(), home.as_deref(), &base))
             },
-            move |app, result| app.on_scope_chosen(generation, false, result),
-        );
-    }
-
-    /// Check a typed scope path (existence, symlinks) on a native worker. Relative paths are
-    /// relative to the folder OmpDeck was started in.
-    fn resolve_scope(&mut self, text: String) {
-        self.scope_gen += 1;
-        let generation = self.scope_gen;
-        let home = self.home.clone();
-        let base = self.start_dir.clone();
-        self.gw.native(
-            move || Some(folder_scope::resolve(&text, home.as_deref(), &base)),
-            move |app, result| app.on_scope_chosen(generation, true, result),
+            move |app, result| app.on_scope_chosen(generation, false, result, accept),
         );
     }
 
@@ -1661,6 +1659,7 @@ impl App {
         generation: u64,
         typed: bool,
         result: Option<Result<PathBuf, String>>,
+        accept: fn(&mut Self, PathBuf),
     ) {
         if !typed {
             self.picking_scope = false;
@@ -1675,7 +1674,7 @@ impl App {
                 if typed {
                     self.sidebar_cache.scope_ui.clear_typed();
                 }
-                self.set_scope(Some(dir));
+                accept(self, dir);
                 self.focus_pending = true;
             }
             Some(Err(e)) if typed => self.sidebar_cache.scope_ui.error = Some(e),
@@ -2251,8 +2250,12 @@ impl App {
                 self.start_transfer(kind, entry, dest);
             }
             SidebarAction::SetScope(dir) => self.set_scope(dir),
-            SidebarAction::BrowseScope => self.browse_scope(),
-            SidebarAction::TypedScope(text) => self.resolve_scope(text),
+            SidebarAction::BrowseScope => {
+                self.choose_folder(None, |app, dir| app.set_scope(Some(dir)))
+            }
+            SidebarAction::TypedScope(text) => {
+                self.choose_folder(Some(text), |app, dir| app.set_scope(Some(dir)))
+            }
             SidebarAction::ActivateTab(i) => self.activate(i),
             SidebarAction::CloseTab(i) => self.request_close(i),
             SidebarAction::KillTab(i) => self.kill_tab(i),

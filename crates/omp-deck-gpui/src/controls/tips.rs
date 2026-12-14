@@ -113,7 +113,7 @@ fn card(
 ) -> Div {
     let (glyph, tone) = match title {
         "Usage" | "Usage…" => ("\u{e1bf}", BLUE),
-        "Agents" => ("\u{e1bb}", BLUE),
+        "Agents" => ("\u{e125}", BLUE),
         "Git changes" => ("\u{e0e2}", BLUE),
         "Working directory" => ("\u{e0d7}", BLUE),
         "Context" | "Tokens" => ("\u{e06b}", BLUE),

@@ -231,6 +231,35 @@ impl Deck {
         }
         rail = rail.child(top);
         if !picker {
+            rail = rail.child(
+                row().flex_none().h(px(44.)).px(px(8.)).child(
+                    button("new-session-folder")
+                        .tab_index(0)
+                        .focus_visible(lift)
+                        .w_full()
+                        .h(px(32.))
+                        .px(px(5.))
+                        .py_0()
+                        .justify_center()
+                        .border_color(rgb(0x527fab))
+                        .bg(rgb(SELECT))
+                        .text_color(rgb(BLUE))
+                        .child(icon("\u{e13d}").text_size(px(17.)).flex_none())
+                        .when(expanded, |b| {
+                            b.child(heading("New session in folder…").text_size(rems(0.88)))
+                        })
+                        .tooltip(tip("Choose a folder and start a new session"))
+                        .on_click(cx.listener(|d, _, w, cx| {
+                            if d.desktop.picker_available() {
+                                d.nav.dismiss();
+                                d.desktop.new_session_in_folder(None);
+                                cx.notify();
+                            } else {
+                                d.show_picker(w, cx);
+                            }
+                        })),
+                ),
+            );
             // Compact and hover share a scroll anchor. Keep the same row pitch
             // so expanding under the pointer never changes the project hit.
             return rail.child(
@@ -285,7 +314,18 @@ impl Deck {
                             }),
                     )
                     .when(!path.is_empty(), |r| {
+                        let session_path = path.clone();
                         r.child(
+                            button("new-session-path")
+                                .tab_index(0)
+                                .focus_visible(lift)
+                                .child(icon("\u{e13d}"))
+                                .child("New session here")
+                                .on_click(cx.listener(move |d, _, _, cx| {
+                                    d.desktop.new_session_in_folder(Some(session_path.clone()));
+                                    cx.notify();
+                                })),
+                        ).child(
                             button("typed-folder")
                                 .tab_index(0)
                                 .focus_visible(lift)
