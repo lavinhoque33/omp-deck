@@ -12,8 +12,6 @@ use desktop::phone::{self, Action};
 use gpui::{prelude::*, *};
 use model::Hue;
 
-const CARD: u32 = 0x0b1523;
-
 fn color(hue: Hue) -> u32 {
     match hue {
         Hue::Rose => DANGER,
@@ -74,7 +72,7 @@ impl Deck {
             }
             let collapsed = self.advanced.collapsed[i];
             let (roll, roll_color) = summary(&entries);
-            let mut section = panel().flex_shrink_0().bg(rgb(CARD)).child(
+            let mut section = panel().flex_shrink_0().child(
                 focusable(crate::chrome::section_header(("health-section", i)))
                     .w_full()
                     .flex_wrap()

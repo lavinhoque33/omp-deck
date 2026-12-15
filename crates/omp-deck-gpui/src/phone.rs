@@ -552,7 +552,7 @@ impl Deck {
                 column()
                     .id(panel_state_key(self.phone.form.as_ref()))
                     .overflow_y_scroll()
-                    .bg(rgb(0x09111d))
+                    .bg(rgb(PANEL))
                     .child(list.flex_shrink_0().p_4()),
             )
             .when_some(footer, |b, f| {

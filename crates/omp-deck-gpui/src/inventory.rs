@@ -136,7 +136,7 @@ pub(super) fn tip(text: &str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'st
     move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }
 
-/// A tab chip (mode switch, filter chip).
+/// A filter or choice chip; page switches use `chrome::page_tab`.
 pub(super) fn chip(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
@@ -620,16 +620,18 @@ impl Deck {
             )
             .child(
                 row()
-                    .gap_1p5()
+                    .id("inv-modes")
+                    .role(Role::TabList)
+                    .gap_1()
                     .child(
-                        chip("inv-mode-sessions", "Sessions", mode == HubMode::Sessions)
+                        page_tab("inv-mode-sessions", mode == HubMode::Sessions, "Sessions")
                             .tooltip(tip("Every saved omp session"))
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.inventory_do(SessionsAction::SetMode(HubMode::Sessions), cx)
                             })),
                     )
                     .child(
-                        chip("inv-mode-running", running, mode == HubMode::Running)
+                        page_tab("inv-mode-running", mode == HubMode::Running, running)
                             .tooltip(tip(
                                 "Live omp sessions with the memory they use — kill them here",
                             ))
@@ -638,7 +640,7 @@ impl Deck {
                             })),
                     )
                     .child(
-                        chip("inv-mode-resume", "Resume…", mode == HubMode::Resume)
+                        page_tab("inv-mode-resume", mode == HubMode::Resume, "Resume…")
                             .tooltip(tip(
                                 "Pick a session to resume — omp's /resume, with Claude Code and Codex",
                             ))

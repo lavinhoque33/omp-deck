@@ -25,7 +25,10 @@ pub(super) fn ink(token: u32) -> gpui::Rgba {
         BLUE | 0xa6cdff | 0xa6d0ff => p.accent,
         LINE => p.stroke,
         CONTROL_LINE => theme::mix(p.stroke, p.accent, 0.36),
-        PANEL | 0x0e1929 | 0x0d1929 | 0x0f1a2a => p.panel,
+        // Card bodies stay achromatic. Structural rails keep the theme's panel tint.
+        PANEL if p.bg.r > 128 => return gpui::rgb(0xffffff),
+        PANEL => return gpui::rgb(0),
+        0x0e1929 | 0x0d1929 | 0x0f1a2a => p.panel,
         SELECT | 0x182f4a | 0x10223a => p.raised,
         CHOSEN_LINE => theme::mix(p.stroke, p.accent, 0.65),
         0x1a304a | 0x1b3049 | 0x0b1523 | 0x192a3f | 0x16263a | 0x091221 | 0x142238 | 0x1a2b42
@@ -364,6 +367,34 @@ pub(super) fn toned(style: Stateful<Div>, tone: u32) -> Stateful<Div> {
 
 pub(super) fn toned_button(id: impl Into<ElementId>, tone: u32) -> Stateful<Div> {
     toned(button_base(id), tone)
+}
+
+/// Page switches sit on the navigation baseline, distinct from raised actions.
+pub(crate) fn page_tab(
+    id: impl Into<ElementId>,
+    selected: bool,
+    content: impl IntoElement,
+) -> Stateful<Div> {
+    column()
+        .id(id)
+        .role(Role::Tab)
+        .aria_selected(selected)
+        .tab_index(0)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .text_size(rems(0.9))
+        .text_color(rgb(MUTED))
+        .when(selected, |s| {
+            s.bg(rgb(BLUE).alpha(0.12))
+                .text_color(rgb(BLUE))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!selected, |s| {
+            s.hover(|s| s.bg(rgb(SELECT)).text_color(rgb(INK)))
+        })
+        .focus_visible(|s| s.bg(rgb(SELECT)).text_color(rgb(INK)))
+        .child(div().px(px(10.)).py(px(6.)).child(content))
+        .child(div().h(px(3.)).w_full().when(selected, |s| s.bg(rgb(BLUE))))
 }
 
 pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
@@ -1108,7 +1139,7 @@ impl Render for Deck {
                                                             .id("draft-preview")
                                                             .max_h(px(140.))
                                                             .overflow_y_scroll()
-                                                            .bg(rgb(0x0b1523))
+                                                            .bg(rgb(PANEL))
                                                             .border_1()
                                                             .border_color(rgb(LINE))
                                                             .p_3()

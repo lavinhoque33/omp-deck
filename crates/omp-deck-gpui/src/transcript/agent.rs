@@ -1043,7 +1043,11 @@ impl Deck {
             cx,
         );
         let editor = reader_composer(state, &view, cx);
-        let mut tabs = row().gap_1().flex_shrink_0();
+        let mut tabs = row()
+            .id("reader-page-tabs")
+            .role(Role::TabList)
+            .gap_1()
+            .flex_shrink_0();
         for (label, glyph, tab) in [
             ("Transcript", "\u{e412}", PopupTab::Transcript),
             ("Output", "\u{e09e}", PopupTab::Output),
@@ -1051,7 +1055,14 @@ impl Deck {
         ] {
             let active = state.tab == tab;
             tabs = tabs.child(detail_command(
-                reader_button(label, glyph, label).when(active, chosen),
+                page_tab(
+                    ("reader-tab", tab as usize),
+                    active,
+                    row()
+                        .gap_1()
+                        .child(icon(glyph).flex_shrink_0())
+                        .child(div().min_w_0().truncate().child(label)),
+                ),
                 &state.path,
                 move || DetailAction::Tab(tab),
                 cx,

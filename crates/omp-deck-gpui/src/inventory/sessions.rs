@@ -1730,7 +1730,7 @@ fn detail_card() -> Div {
         .border_1()
         .border_color(rgb(LINE))
         .rounded_lg()
-        .bg(rgb(FIELD))
+        .bg(rgb(PANEL))
 }
 
 fn preview_metric(key: &str, value: impl Into<SharedString>) -> Div {

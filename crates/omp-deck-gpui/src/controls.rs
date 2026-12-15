@@ -1727,20 +1727,24 @@ impl Deck {
                         }))
                 }))
         });
-        let targets = row().flex_wrap().gap(px(5.)).children(
-            [
-                (false, "This session", "\u{e40d}"),
-                (true, "Task agents", "\u{e1bb}"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (target, name, glyph))| {
-                picker_option(("model-target", i), tasks == target)
-                    .child(dock_glyph(
-                        glyph,
-                        if tasks == target { BLUE } else { MUTED },
-                    ))
-                    .child(name)
+        let targets = row()
+            .id("model-targets")
+            .role(Role::TabList)
+            .flex_wrap()
+            .gap(px(5.))
+            .children(
+                [
+                    (false, "This session", "\u{e40d}"),
+                    (true, "Task agents", "\u{e1bb}"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (target, name, glyph))| {
+                    page_tab(
+                        ("model-target", i),
+                        tasks == target,
+                        row().gap_1().child(icon(glyph)).child(name),
+                    )
                     .on_click(cx.listener(move |d, _, _, cx| {
                         if let Some(p) = &mut d.picker
                             && p.tasks != target
@@ -1750,8 +1754,8 @@ impl Deck {
                             cx.notify();
                         }
                     }))
-            }),
-        );
+                }),
+            );
         let list = uniform_list(
             "catalog",
             rows.len(),
@@ -1841,7 +1845,7 @@ impl Deck {
             .rounded_lg()
             .border_1()
             .border_color(rgb(LINE))
-            .bg(rgb(0x0b1523))
+            .bg(rgb(PANEL))
             .when(catalog.is_loading(), |d| {
                 d.child(
                     row()

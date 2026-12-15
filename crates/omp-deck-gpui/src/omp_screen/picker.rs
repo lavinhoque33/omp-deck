@@ -251,7 +251,18 @@ impl Surface<'_> {
         } else {
             &[("tabs", "tab"), ("scopes", "scope")][..]
         } {
-            let mut chips = row().flex_wrap();
+            // The tab strip and a picker's own tab row switch pages; scopes only narrow the list.
+            let pages = tabs || *key == "tabs";
+            let mut chips = row()
+                .id(if pages {
+                    ("picker-pages", n.ord as usize)
+                } else {
+                    ("picker-scopes", n.ord as usize)
+                })
+                .flex_wrap();
+            if pages {
+                chips = chips.role(Role::TabList).gap_1();
+            }
             for (i, it) in n.arr(key).iter().enumerate() {
                 let Some(id) = it.as_str().or_else(|| it.get("id")?.as_str()) else {
                     continue;
@@ -265,19 +276,23 @@ impl Surface<'_> {
                 } else {
                     chat_events::action_value(&s.sf, &n.id, action, Some(id))
                 };
-                chips = chips.child(
+                let current = n.str(action) == Some(id);
+                let control = if pages {
+                    crate::chrome::page_tab((*key, i), current, name)
+                } else {
                     crate::chrome::raised_button((*key, i))
                         .child(name)
-                        .when(n.str(action) == Some(id), crate::chrome::chosen)
-                        .map(|b| {
-                            if n.flag("disabled") || it.get("disabled") == Some(&Value::Bool(true))
-                            {
-                                b.opacity(0.5).cursor_not_allowed()
-                            } else {
-                                action::focusable(b).on_click(self.choice(s, n, event, cx))
-                            }
-                        }),
-                );
+                        .when(current, crate::chrome::chosen)
+                };
+                chips = chips.child(control.map(|b| {
+                    if n.flag("disabled") || it.get("disabled") == Some(&Value::Bool(true)) {
+                        b.opacity(0.5).cursor_not_allowed()
+                    } else if pages {
+                        b.on_click(self.choice(s, n, event, cx))
+                    } else {
+                        action::focusable(b).on_click(self.choice(s, n, event, cx))
+                    }
+                }));
             }
             if !n.arr(key).is_empty() {
                 body = body.child(chips);

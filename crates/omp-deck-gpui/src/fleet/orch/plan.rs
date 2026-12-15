@@ -343,7 +343,7 @@ fn task_row(
         } else {
             blend(LINE, INK, 0.16)
         })
-        .bg(rgb(SURFACE))
+        .bg(rgb(PANEL))
         .hover(|s| s.border_color(rgb(HOVER_LINE)))
         .child(head);
     let badges = t.node.as_ref().map(|n| chips(n, true)).unwrap_or_default();

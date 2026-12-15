@@ -160,7 +160,7 @@ fn copy_button(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
 }
 
-/// The raised surface every card of the tab shares; `tint` colours its outline.
+/// The raised neutral surface every card of the tab shares; `tint` colours its outline.
 fn card(id: impl Into<ElementId>, tint: u32) -> Stateful<Div> {
     column()
         .id(id)
@@ -170,7 +170,7 @@ fn card(id: impl Into<ElementId>, tint: u32) -> Stateful<Div> {
         .rounded_lg()
         .border_1()
         .border_color(blend(LINE, tint, 0.42))
-        .bg(blend(PANEL, SELECT, 0.3))
+        .bg(rgb(PANEL))
         .shadow_md()
         .text_size(rems(0.81))
         .text_color(rgb(INK))

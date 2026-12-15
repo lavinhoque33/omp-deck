@@ -129,7 +129,7 @@ impl Deck {
                                         .p_3()
                                         .border_1()
                                         .border_color(rgb(LINE))
-                                        .bg(rgb(0x0b1523))
+                                        .bg(rgb(PANEL))
                                         .rounded_lg()
                                         .child(
                                             row()

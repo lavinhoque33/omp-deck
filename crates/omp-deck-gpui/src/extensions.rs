@@ -237,7 +237,7 @@ fn markdown_preview(text: &str) -> Div {
         .rounded_lg()
         .border_1()
         .border_color(rgb(LINE))
-        .bg(rgb(0x0b1523))
+        .bg(rgb(PANEL))
         .child(content)
 }
 

@@ -62,7 +62,7 @@ fn pill(text: impl Into<SharedString>, color: u32) -> Div {
 }
 
 fn card_surface() -> Div {
-    panel().rounded_lg().bg(rgb(SURFACE)).shadow_sm()
+    panel().rounded_lg().shadow_sm()
 }
 
 fn control(id: impl Into<ElementId>) -> Stateful<Div> {

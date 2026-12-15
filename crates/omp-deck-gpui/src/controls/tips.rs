@@ -5,7 +5,6 @@ use crate::chrome::family;
 use gpui::{prelude::*, *};
 use std::rc::Rc;
 
-const SURFACE: u32 = 0x0b1523;
 const OUTLINE: u32 = 0x405f80;
 const DANGER: u32 = 0xff8e9e;
 
@@ -187,7 +186,7 @@ fn card(
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(PANEL))
                     .child(
                         row()
                             .gap(px(3.))
@@ -208,7 +207,7 @@ fn tone_box() -> Div {
         .py(px(6.))
         .gap(px(4.))
         .rounded_md()
-        .bg(rgb(SURFACE))
+        .bg(rgb(PANEL))
         .border_1()
         .border_color(rgb(LINE))
 }
@@ -459,21 +458,25 @@ impl Deck {
             self.insights.folded.clear();
         }
         let active = self.insights.open.unwrap_or("Context");
-        let tabs = row().flex_shrink_0().flex_wrap().gap_1().px_2().children(
-            ["Context", "Tokens", "Cost", "Progress", "Usage"]
-                .into_iter()
-                .map(|kind| {
-                    crate::chrome::raised_button(kind)
-                        .text_size(px(12.))
-                        .px_2()
-                        .when(kind == active, crate::chrome::chosen)
-                        .child(kind)
-                        .on_click(cx.listener(move |d, _, _, cx| {
-                            d.insights.open = Some(kind);
-                            cx.notify();
-                        }))
-                }),
-        );
+        let tabs = row()
+            .id("insights-tabs")
+            .role(Role::TabList)
+            .flex_shrink_0()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .children(
+                ["Context", "Tokens", "Cost", "Progress", "Usage"]
+                    .into_iter()
+                    .map(|kind| {
+                        crate::chrome::page_tab(kind, kind == active, kind).on_click(cx.listener(
+                            move |d, _, _, cx| {
+                                d.insights.open = Some(kind);
+                                cx.notify();
+                            },
+                        ))
+                    }),
+            );
         panel()
             .flex_shrink_0()
             .gap_2()

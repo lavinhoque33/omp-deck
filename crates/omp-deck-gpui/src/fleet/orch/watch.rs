@@ -54,7 +54,7 @@ pub(super) fn interrupted(
                 .rounded_md()
                 .border_1()
                 .border_color(blend(LINE, GOLD, 0.35))
-                .bg(rgb(SURFACE))
+                .bg(rgb(PANEL))
                 .hover(|s| s.border_color(rgb(HOVER_LINE)))
                 .child(
                     row()
@@ -135,7 +135,7 @@ fn watch_row(i: usize, w: &WatchRow, now: SystemTime, cx: &Context<Deck>) -> Sta
         .rounded_md()
         .border_1()
         .border_color(blend(LINE, INK, 0.16))
-        .bg(rgb(SURFACE))
+        .bg(rgb(PANEL))
         .hover(|s| s.border_color(rgb(HOVER_LINE)))
         .child(
             row()

@@ -60,22 +60,24 @@ fn action(name: &'static str, a: A, cx: &Context<Deck>) -> Stateful<Div> {
 }
 
 fn page_link(name: &'static str, page: Page, cx: &Context<Deck>) -> Stateful<Div> {
-    button(name)
-        .child(name)
-        .on_click(cx.listener(move |d, _, w, cx| {
-            d.desktop.usage_page(page);
-            if let Some(focus) = &d.usage.focus {
-                focus.focus(w, cx);
-            }
-            cx.notify();
-        }))
+    page_target(button(name).child(name), page, cx)
+}
+
+fn page_target(control: Stateful<Div>, page: Page, cx: &Context<Deck>) -> Stateful<Div> {
+    control.on_click(cx.listener(move |d, _, w, cx| {
+        d.desktop.usage_page(page);
+        if let Some(focus) = &d.usage.focus {
+            focus.focus(w, cx);
+        }
+        cx.notify();
+    }))
 }
 
 fn group() -> Div {
     column()
         .p_3()
         .rounded_xl()
-        .bg(rgb(0x0b1523))
+        .bg(rgb(PANEL))
         .border_1()
         .border_color(rgb(LINE))
         .gap_2()
@@ -211,23 +213,31 @@ impl Deck {
             column()
                 .flex_shrink_0()
                 .gap_2()
-                .pb_2()
                 .border_b_1()
                 .border_color(rgb(LINE))
                 .child(top)
                 .child(
-                    row().flex_wrap().gap_1().children(
-                        [
-                            ("Overview", Page::Overview),
-                            ("Details", Page::Details),
-                            ("Accounts", Page::Accounts),
-                            ("Saved resets", Page::Resets),
-                        ]
-                        .into_iter()
-                        .map(|(name, tab)| {
-                            page_link(name, tab, cx).px_3().when(tab == page, chosen)
-                        }),
-                    ),
+                    row()
+                        .id("usage-tabs")
+                        .role(Role::TabList)
+                        .flex_wrap()
+                        .gap_1()
+                        .children(
+                            [
+                                ("Overview", Page::Overview),
+                                ("Details", Page::Details),
+                                ("Accounts", Page::Accounts),
+                                ("Saved resets", Page::Resets),
+                            ]
+                            .into_iter()
+                            .map(|(name, tab)| {
+                                page_target(
+                                    page_tab(("usage-tab", tab as usize), tab == page, name),
+                                    tab,
+                                    cx,
+                                )
+                            }),
+                        ),
                 ),
         );
         let session = self.desktop.account();

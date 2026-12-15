@@ -34,12 +34,13 @@ pub(super) const DANGER: u32 = 0xff8f8f;
 pub(super) const VIOLET: u32 = 0xb79cff;
 pub(super) const SKY: u32 = 0x6cc8ff;
 pub(super) const TASK_ROSE: u32 = 0xf8a9d4;
+pub(super) const FILE_ACCENT: u32 = 0xadaede;
 
 /// Lucide glyph and accent token of a tool, shared by every surface that shows tool calls.
 pub(crate) fn tool_style(name: &str) -> (&'static str, u32) {
     match name.trim() {
-        "read" | "cat" | "view" => ("\u{e0cc}", MUTED),
-        "write" | "create" => ("\u{e0c9}", MUTED),
+        "read" | "cat" | "view" => ("\u{e0cc}", FILE_ACCENT),
+        "write" | "create" => ("\u{e0c9}", FILE_ACCENT),
         "edit" | "ast_edit" | "patch" | "apply_patch" | "multiedit" => ("\u{e320}", MUTED),
         "bash" | "shell" | "eval" | "python" | "js" | "ssh" | "exec" | "notebook" | "debug" => {
             ("\u{e181}", MUTED)
@@ -47,7 +48,8 @@ pub(crate) fn tool_style(name: &str) -> (&'static str, u32) {
         "search" | "grep" | "find" | "glob" | "ast_grep" | "ls" | "lsp" | "tree" => {
             ("\u{e151}", MUTED)
         }
-        "todo" | "todo_write" | "checklist" | "plan" | "exit_plan_mode" => ("\u{e1d0}", MUTED),
+        "todo" | "todo_write" | "checklist" => ("\u{e1d0}", BLUE),
+        "plan" | "exit_plan_mode" => ("\u{e1d0}", MUTED),
         "task" | "agent" | "subagent" => ("\u{e1bb}", TASK_ROSE),
         "web_search" | "fetch" | "browser" | "web" | "web_fetch" => ("\u{e0e8}", MUTED),
         "ask" | "question" => ("\u{e568}", GOLD),

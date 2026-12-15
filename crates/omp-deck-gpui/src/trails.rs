@@ -849,7 +849,7 @@ impl Deck {
             .items_stretch()
             .overflow_hidden()
             .p_2()
-            .bg(rgb(0x09111d))
+            .bg(rgb(PANEL))
             .child(graph::list(open, &input, &view, cx))
             .when(open.preview_visible, |b| {
                 b.child(divider(open, wide, cx)).child(

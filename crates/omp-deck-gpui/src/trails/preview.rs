@@ -81,7 +81,7 @@ pub(super) fn pane(
         .rounded_lg()
         .border_1()
         .border_color(rgb(if focused { BLUE } else { 0x527fab }))
-        .bg(rgb(0x0e1724))
+        .bg(rgb(PANEL))
         .track_focus(&focus)
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
             if !w.default_prevented() {
@@ -211,7 +211,7 @@ pub(super) fn pane(
         .flex_1()
         .min_h_0()
         .overflow_hidden()
-        .bg(rgb(0x09111d))
+        .bg(rgb(PANEL))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|d, event: &MouseDownEvent, _, cx| {

@@ -410,7 +410,7 @@ impl Deck {
             .rounded_lg()
             .border_1()
             .border_color(rgb(LINE))
-            .bg(rgb(0x0b1523))
+            .bg(rgb(PANEL))
             .when(wide, |d| d.w(px(286.)).flex_shrink_0())
             .when(!wide, |d| d.h(px(112.)).flex_shrink_1())
             .child(

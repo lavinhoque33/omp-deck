@@ -616,35 +616,36 @@ impl Deck {
         searching: bool,
         locked: bool,
         cx: &Context<Self>,
-    ) -> Div {
-        let mut stack = column().flex_shrink_0().gap_1().child(
-            label(title)
-                .px_2()
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD),
-        );
+    ) -> Stateful<Div> {
+        let mut stack = column()
+            .id(SharedString::from(format!("studio-nav-{title}")))
+            .role(Role::TabList)
+            .flex_shrink_0()
+            .gap_1()
+            .child(
+                label(title)
+                    .px_2()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD),
+            );
         for (i, target) in destinations.into_iter().enumerate() {
             let on = target == current && !searching;
             stack = stack.child(
-                button((title, i))
-                    .w_full()
-                    .gap_2()
-                    .px_2()
-                    .role(Role::Button)
-                    .tab_index(0)
-                    .when(on, chosen)
-                    .when(locked, |b| b.opacity(0.5).cursor_default())
-                    .child(
-                        icon(target.glyph())
-                            .text_size(px(14.))
-                            .text_color(rgb(if on { BLUE } else { MUTED })),
-                    )
-                    .child(target.title())
-                    .on_click(cx.listener(move |d, _, _, cx| {
-                        if !locked {
-                            d.select_destination(target, cx);
-                        }
-                    })),
+                page_tab(
+                    (title, i),
+                    on,
+                    row()
+                        .gap_2()
+                        .child(icon(target.glyph()).text_size(px(14.)))
+                        .child(target.title()),
+                )
+                .w_full()
+                .when(locked, |b| b.opacity(0.5).cursor_default())
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    if !locked {
+                        d.select_destination(target, cx);
+                    }
+                })),
             );
         }
         stack

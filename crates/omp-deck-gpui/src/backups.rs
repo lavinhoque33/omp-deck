@@ -17,7 +17,7 @@ use crate::{
 };
 use desktop::backups::{BackupsPage, PathAnswer};
 use gpui::{prelude::*, *};
-use widgets::{CANVAS, action, g, on, title_tile, tool};
+use widgets::{action, g, on, title_tile, tool};
 
 /// The inputs of the backup server form; mirrored with the app's form both ways.
 #[derive(Clone)]
@@ -344,7 +344,7 @@ impl Deck {
             BackupsPage::Sync => self.sync_page(cx),
         };
         let tab = |id: &'static str, text: &'static str, mine: BackupsPage| {
-            widgets::chip(id, text, page == mine, true).on_click(cx.listener(move |d, _, _, cx| {
+            page_tab(id, page == mine, text).on_click(cx.listener(move |d, _, _, cx| {
                 if page != mine {
                     d.desktop.open_full_settings(match mine {
                         BackupsPage::Backup => desktop::PreferencePage::Backup,
@@ -358,7 +358,7 @@ impl Deck {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(rgb(CANVAS))
+            .bg(rgb(PANEL))
             .flex()
             .flex_col()
             .child(
@@ -386,6 +386,8 @@ impl Deck {
                             )
                             .child(
                                 row()
+                                    .id("backups-tabs")
+                                    .role(Role::TabList)
                                     .gap_2()
                                     .flex_wrap()
                                     .justify_end()

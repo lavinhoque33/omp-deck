@@ -261,7 +261,7 @@ pub(super) fn root_card(
                 .rounded_md()
                 .border_1()
                 .border_color(blend(LINE, BLUE, 0.4))
-                .bg(rgb(SURFACE))
+                .bg(rgb(PANEL))
                 .child(detail(id, root, true, cx)),
         );
     }

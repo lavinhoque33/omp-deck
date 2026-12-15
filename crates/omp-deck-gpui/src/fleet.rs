@@ -300,7 +300,7 @@ fn act(id: impl Into<ElementId>, glyph: &'static str, text: &str, danger: bool) 
     .when(!text.is_empty(), |b| b.child(text.to_owned()))
 }
 
-/// A filter or tab chip.
+/// A filter or choice chip.
 fn seg(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     button(id)
         .h(px(26.))
@@ -431,12 +431,13 @@ impl Deck {
             .gap_2()
             .child(icon(g::BOT).text_size(px(17.)).text_color(rgb(BLUE)))
             .child(heading("Agents").text_size(px(15.)).mr_2());
+        let mut pages = row().id("fleet-tabs").role(Role::TabList).gap_1();
         for (name, t) in [
             ("Sessions", Tab::Agents),
             ("Activity", Tab::Activity),
             ("Orchestration", Tab::Orchestration),
         ] {
-            head = head.child(seg(name, name, tab == t).on_click(cx.listener(
+            pages = pages.child(page_tab(name, tab == t, name).on_click(cx.listener(
                 move |d, _, w, cx| {
                     let dash = d.desktop.dashboard_mut();
                     dash.tab = t;
@@ -455,6 +456,7 @@ impl Deck {
             )));
         }
         head = head
+            .child(pages)
             .child(div().flex_1())
             .when(attention > 0, |h| {
                 h.child(tag(format!("{attention} need you"), GOLD))

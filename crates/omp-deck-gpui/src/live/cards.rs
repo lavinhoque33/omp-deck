@@ -28,10 +28,14 @@ fn light() -> bool {
     p.r + p.g + p.b > 1.9
 }
 
+fn output_fill() -> Rgba {
+    mixc(rgb(0x09111d), gpui::rgb(0x808080), 0.10)
+}
+
 /// A token as an accent: the raw hues darken on a light theme.
 pub(crate) fn tint(token: u32) -> Rgba {
     let c = rgb(token);
-    if light() && matches!(token, VIOLET | SKY) {
+    if light() && matches!(token, VIOLET | SKY | FILE_ACCENT) {
         Rgba {
             r: c.r * 0.6,
             g: c.g * 0.6,
@@ -736,6 +740,15 @@ impl Conversation {
                     }
                     Some(tile.into_any_element())
                 }
+                "row"
+                    if n.role() == "omp.tool.eval.status"
+                        && self
+                            .snap
+                            .kids(n)
+                            .any(|c| c.kind == "icon" && c.str("name") == Some("cmd.globe")) =>
+                {
+                    Some(self.browser_call(n, p, f))
+                }
                 "row" if n.role() == "omp.recap" => self.recap(n, p),
                 "row" if n.role_under("omp.notice") => {
                     let tone = n.role().strip_prefix("omp.notice.").or(n.tone());
@@ -1032,6 +1045,45 @@ impl Conversation {
         )
     }
 
+    fn browser_call(&self, n: &SNode, p: &Pass, f: Flow) -> AnyElement {
+        let mut badge = row()
+            .flex_shrink_0()
+            .gap_1()
+            .px_2()
+            .py(px(2.))
+            .rounded_md()
+            .bg(rgb(BLUE).alpha(0.09))
+            .text_color(rgb(BLUE))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(glyph(tool_style("browser").0, 13., rgb(BLUE)));
+        let mut details = row().flex_1().min_w_0().flex_wrap().gap_1();
+        for child in self.snap.kids(n) {
+            match child.role() {
+                "omp.tool.eval.status.icon" => {}
+                "omp.tool.eval.status.verb" => badge = badge.children(self.node(child, p, f)),
+                "omp.tool.eval.status.target" => {
+                    let line = div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(12.5))
+                        .line_height(px(19.));
+                    details = details.child(self.selectable(child, line, p).0);
+                }
+                _ => details = details.children(self.node(child, p, f)),
+            }
+        }
+        row()
+            .pl_3()
+            .pr_2()
+            .gap_2()
+            .items_start()
+            .child(badge)
+            .child(details)
+            .into_any_element()
+    }
+
     fn generic(&self, n: &SNode, p: &Pass, f: Flow) -> Option<AnyElement> {
         let mut parts: Vec<AnyElement> = Vec::new();
         let question = matches!(
@@ -1185,7 +1237,20 @@ impl Conversation {
             _ => {}
         }
         if n.kind == "md" {
-            return self.semantic_markdown(n, line, p).into_any_element();
+            let body = self.semantic_markdown(n, line, p);
+            if f.tool
+                && self
+                    .tool_of(n)
+                    .is_some_and(|tool| tool.str("name") == Some("read"))
+            {
+                return column()
+                    .rounded_md()
+                    .bg(output_fill())
+                    .p_2()
+                    .child(body)
+                    .into_any_element();
+            }
+            return body.into_any_element();
         }
         if !mono {
             return self.selectable(n, line, p).0.into_any_element();
@@ -1292,18 +1357,34 @@ impl Conversation {
         } else {
             body.child(line)
         };
-        let background = rgb(0x09111d);
-        let bash_output = matches!(n.kind.as_str(), "ansi" | "rows")
-            && owner.is_some_and(|tool| tool.str("name") == Some("bash"));
+        let shaded = match n.kind.as_str() {
+            "ansi" | "rows" => matches!(
+                owner.and_then(|t| t.str("name")),
+                Some("bash" | "shell" | "cmd")
+            ),
+            "code" | "pre" | "json" => {
+                n.str("path").is_some()
+                    || matches!(
+                        owner.and_then(|t| t.str("name")),
+                        Some(
+                            "read"
+                                | "cat"
+                                | "view"
+                                | "grep"
+                                | "ast_grep"
+                                | "search"
+                                | "write"
+                                | "create"
+                        )
+                    )
+            }
+            _ => false,
+        };
         let frame = column()
             .w_full()
             .rounded_md()
             .overflow_hidden()
-            .bg(if bash_output {
-                mixc(background, gpui::rgb(0x808080), 0.10)
-            } else {
-                background
-            })
+            .bg(if shaded { output_fill() } else { rgb(0x09111d) })
             .border_1()
             .border_color(wash(rgb(LINE), 0.8));
         if eval {
@@ -1586,7 +1667,7 @@ impl Conversation {
             tool_style(name)
         };
         let accent = tint(if errored && !irc { DANGER } else { token });
-        let highlighted = irc || token == BLUE;
+        let highlighted = irc || matches!(token, BLUE | FILE_ACCENT);
         let compact = f.depth > 0 || n.str("frame") == Some("inline");
         let foldable = n.flag("collapsible");
         let collapsed = foldable && self.collapsed(n);

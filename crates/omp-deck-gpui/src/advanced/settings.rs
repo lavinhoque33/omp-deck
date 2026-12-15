@@ -676,8 +676,15 @@ impl Deck {
         compact: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let mut chips = row().flex_wrap().gap_1();
-        let mut stack = column().gap_1();
+        let mut chips = row()
+            .id("settings-category-tabs")
+            .role(Role::TabList)
+            .flex_wrap()
+            .gap_1();
+        let mut stack = column()
+            .id("settings-category-list")
+            .role(Role::TabList)
+            .gap_1();
         for (i, t) in m.tabs.iter().enumerate() {
             let on = selected == Some(i);
             let count = hits.map_or_else(
@@ -693,33 +700,32 @@ impl Deck {
             let go = cx.listener(move |d, _: &ClickEvent, _, cx| d.select_category(i, cx));
             if compact {
                 chips = chips.child(
-                    focusable(chip(("category", i), format!("{} · {count}", t.label), on))
+                    page_tab(("category", i), on, format!("{} · {count}", t.label))
                         .when(quiet, |c| c.opacity(0.5))
                         .on_click(go),
                 );
             } else {
                 stack = stack.child(
-                    focusable(button(("category", i)))
-                        .flex_shrink_0()
-                        .gap_2()
-                        .border_color(rgb(LINE))
-                        .when(on, chosen)
-                        .when(quiet, |b| b.opacity(0.5))
-                        .child(
-                            icon(tab_glyph(&t.id))
-                                .text_size(px(14.))
-                                .text_color(rgb(if on { BLUE } else { MUTED })),
-                        )
-                        .child(div().flex_1().truncate().child(t.label.clone()))
-                        .child(pill(
-                            count.to_string(),
-                            if hits.is_some() && count > 0 {
-                                BLUE
-                            } else {
-                                MUTED
-                            },
-                        ))
-                        .on_click(go),
+                    page_tab(
+                        ("category", i),
+                        on,
+                        row()
+                            .w_full()
+                            .gap_2()
+                            .child(icon(tab_glyph(&t.id)).text_size(px(14.)))
+                            .child(div().flex_1().truncate().child(t.label.clone()))
+                            .child(pill(
+                                count.to_string(),
+                                if hits.is_some() && count > 0 {
+                                    BLUE
+                                } else {
+                                    MUTED
+                                },
+                            )),
+                    )
+                    .flex_shrink_0()
+                    .when(quiet, |b| b.opacity(0.5))
+                    .on_click(go),
                 );
             }
         }

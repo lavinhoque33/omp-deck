@@ -289,7 +289,7 @@ impl Deck {
             .px_3()
             .py_2()
             .gap_1()
-            .bg(rgb(CANVAS));
+            .bg(rgb(PANEL));
         if let Some((ids, review)) = ids.zip(view.reviews.of(root)) {
             let first = *ids.first()?;
             let collapsed = self.review.diff.folded_threads.contains(&first) && !inline;

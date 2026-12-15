@@ -328,7 +328,7 @@ impl Deck {
                     })),
             );
         }
-        let mut editor = card_surface().flex_1().bg(rgb(CANVAS)).child(header);
+        let mut editor = card_surface().flex_1().child(header);
         if !shown.binary && !model.rows().is_empty() {
             let hint = if compact {
                 "Gutter: comment · Shift: extend"

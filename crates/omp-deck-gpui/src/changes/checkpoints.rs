@@ -225,7 +225,7 @@ impl Deck {
         let preview_title = selected.map_or("Rollback preview".to_owned(), |seq| {
             format!("Rollback preview · #{seq}")
         });
-        let mut preview = frame().bg(rgb(CANVAS)).child(
+        let mut preview = frame().child(
             row()
                 .px_3()
                 .py_2()

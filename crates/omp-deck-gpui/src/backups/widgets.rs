@@ -45,7 +45,7 @@ pub(super) fn modal(
             .max_w(relative(0.94))
             .max_h(relative(0.92))
             .shadow_lg()
-            .bg(rgb(CANVAS))
+            .bg(rgb(PANEL))
             .border_color(rgb(tone).alpha(0.52))
             .child(
                 title_tile(glyph, title, subtitle, tone)

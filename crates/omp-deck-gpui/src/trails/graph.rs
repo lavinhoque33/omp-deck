@@ -274,7 +274,7 @@ pub(super) fn list(
         .rounded_lg()
         .border_1()
         .border_color(rgb(0x527fab))
-        .bg(rgb(0x0e1724));
+        .bg(rgb(PANEL));
     let (Some(tree), Some(layout)) = (input.tree.as_deref(), open.state.layout()) else {
         return frame
             .items_center()

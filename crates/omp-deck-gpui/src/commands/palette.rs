@@ -10,7 +10,6 @@ use gpui::{prelude::*, *};
 const ROW: f32 = 33.;
 const SECTION: f32 = 25.;
 const MAX_RESULTS_HEIGHT: f32 = 240.;
-const SURFACE: u32 = 0x0b1523;
 const OUTLINE: u32 = 0x5282b8;
 const PREVIEW_DELAY: Duration = Duration::from_millis(140);
 
@@ -215,7 +214,7 @@ impl Deck {
         .rounded_lg()
         .border_1()
         .border_color(rgb(LINE))
-        .bg(rgb(SURFACE))
+        .bg(rgb(PANEL))
         .overflow_hidden();
 
         let content = if wide {
@@ -507,7 +506,7 @@ impl Deck {
             );
         }
         card.rounded_lg()
-            .bg(rgb(SURFACE))
+            .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(LINE))
             .child(

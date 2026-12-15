@@ -89,7 +89,7 @@ impl Deck {
                 .overflow_y_scroll()
                 .p_3()
                 .gap_2()
-                .bg(rgb(0x09111d));
+                .bg(rgb(PANEL));
             if let Some(p) = pairing {
                 list = list.child(
                     panel()

@@ -90,7 +90,7 @@ fn card() -> Div {
         .rounded_lg()
         .border_1()
         .border_color(rgb(LINE))
-        .bg(rgb(SURFACE))
+        .bg(rgb(PANEL))
 }
 
 fn title(text: impl Into<SharedString>) -> Div {
@@ -436,7 +436,7 @@ fn queue(
         );
     }
     column()
-        .bg(rgb(SURFACE))
+        .bg(rgb(PANEL))
         .p_2()
         .gap_1()
         .flex_shrink_0()
@@ -906,7 +906,7 @@ impl Deck {
         }
         let active = column()
             .flex_1()
-            .bg(rgb(0x09111d))
+            .bg(rgb(PANEL))
             .child(active_header(controller, p))
             .child(body)
             .child(footer(p, &ui, &review, state, cx));

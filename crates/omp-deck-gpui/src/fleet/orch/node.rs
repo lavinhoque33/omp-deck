@@ -452,7 +452,7 @@ pub(super) fn detail_panel(id: SharedString, body: Div) -> Stateful<Div> {
         .rounded_md()
         .border_1()
         .border_color(blend(LINE, BLUE, 0.4))
-        .bg(blend(SURFACE, SELECT, 0.35))
+        .bg(rgb(PANEL))
         .child(body)
 }
 
@@ -512,7 +512,7 @@ pub(super) fn ledger(
         } else {
             blend(LINE, INK, 0.16)
         })
-        .bg(rgb(SURFACE))
+        .bg(rgb(PANEL))
         .hover(|s| s.border_color(rgb(HOVER_LINE)))
         .child(head);
     let badges = chips(n, false);

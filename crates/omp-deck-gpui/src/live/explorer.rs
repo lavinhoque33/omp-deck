@@ -639,17 +639,17 @@ impl Finder {
         let ui = self.ui;
         let button =
             |id: &'static str, text: &'static str, action, enabled: bool, selected: bool| {
-                crate::chrome::raised_button(id)
-                    .text_size(px(12.))
-                    .px_2()
-                    .py_1()
-                    .flex_shrink_0()
-                    .child(text)
-                    .when(selected, |b| {
-                        b.bg(ink(SELECT))
-                            .border_color(ink(BLUE))
-                            .text_color(ink(BLUE))
-                    })
+                let control = if matches!(action, Action::Open(_)) {
+                    page_tab(id, selected, text)
+                } else {
+                    crate::chrome::raised_button(id)
+                        .text_size(px(12.))
+                        .px_2()
+                        .py_1()
+                        .flex_shrink_0()
+                        .child(text)
+                };
+                control
                     .when(!enabled, |b| b.opacity(0.46).cursor_not_allowed())
                     .when(enabled, |b| {
                         b.on_click(cx.listener(move |d, _, w, cx| {
