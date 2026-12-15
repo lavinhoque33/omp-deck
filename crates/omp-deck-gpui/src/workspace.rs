@@ -384,6 +384,7 @@ impl Deck {
             Open(NativeAction),
             Command(&'static str),
             Reopen,
+            Backups,
             Updates,
             Theme(NativeTheme),
             Fullscreen,
@@ -412,6 +413,7 @@ impl Deck {
             Item::new(Tool::Open(Notifications), "Activity", "bell"),
             Item::new(Tool::Open(NeedsYou), "Needs you", "message").keys("Ctrl+Shift+I"),
             Item::new(Tool::Open(MobileAccess), "Mobile access", "phone"),
+            Item::new(Tool::Backups, "Backup & sync", "upload"),
             Item::new(Tool::Updates, "Software updates", "download"),
             Item::new(Tool::Open(Settings), "Configuration studio", "settings")
                 .keys("Ctrl+,")
@@ -456,6 +458,7 @@ impl Deck {
                 Some(Tool::Open(a)) => d.command(a, cx),
                 Some(Tool::Command(id)) => d.desktop.run_command_id(id),
                 Some(Tool::Reopen) => d.desktop.reopen(),
+                Some(Tool::Backups) => d.preferences_page(desktop::PreferencePage::Backup, cx),
                 Some(Tool::Updates) => d.open_updates(w, cx),
                 Some(Tool::Theme(theme)) => d
                     .desktop

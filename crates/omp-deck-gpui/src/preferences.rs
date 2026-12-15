@@ -26,6 +26,7 @@ const SCALE_DEBOUNCE: Duration = Duration::from_millis(350);
 pub(super) struct Preferences {
     search: Entity<Search>,
     section: Section,
+    backup_return: Option<PreferencePage>,
     collapsed: HashSet<&'static str>,
     scale: Option<f32>,
     _commit: Option<Task<()>>,
@@ -55,6 +56,19 @@ enum Destination {
 }
 
 impl Destination {
+    fn host_page(self) -> Option<PreferencePage> {
+        Some(match self {
+            Self::Desktop(_) => return None,
+            Self::Omp => PreferencePage::OmpSettings,
+            Self::Agents => PreferencePage::Agents,
+            Self::Plugins => PreferencePage::Plugins,
+            Self::Advisor => PreferencePage::Advisor,
+            Self::Health => PreferencePage::Health,
+            Self::Backup => PreferencePage::Backup,
+            Self::Sync => PreferencePage::Sync,
+        })
+    }
+
     const RUNTIME: [Self; 4] = [Self::Omp, Self::Agents, Self::Plugins, Self::Advisor];
     const MAINTENANCE: [Self; 3] = [Self::Health, Self::Backup, Self::Sync];
 
@@ -102,9 +116,10 @@ impl Destination {
 
 impl Deck {
     pub(super) fn configuration_open(&self) -> bool {
-        self.preferences.is_some()
+        (self.preferences.is_some()
             || self.desktop.advanced_page().is_some()
-            || self.desktop.extensions_open()
+            || self.desktop.extensions_open())
+            && self.desktop.backups_page().is_none()
     }
 
     fn ensure_studio(&mut self, cx: &mut Context<Self>) {
@@ -123,6 +138,7 @@ impl Deck {
         self.preferences = Some(Preferences {
             search,
             section: Section::General,
+            backup_return: None,
             collapsed: HashSet::new(),
             scale: None,
             _commit: None,
@@ -225,20 +241,24 @@ impl Deck {
             if current == Destination::Omp {
                 self.catalog_page_left();
             }
-            match target {
-                Destination::Desktop(section) => {
-                    if self.desktop.advanced_page().is_some() || self.desktop.extensions_open() {
-                        self.desktop.close_advanced();
-                    }
-                    self.preferences.as_mut().unwrap().section = section;
+            if let Some(page) = target.host_page() {
+                if matches!(target, Destination::Backup | Destination::Sync) {
+                    // Backup borrows the host's Settings slot. Keep Studio's own
+                    // section, search and scroll position until the modal closes.
+                    let p = self.preferences.as_mut().unwrap();
+                    p.backup_return = current.host_page();
+                    p.drawer = false;
+                    p.focus_search = true;
+                    self.desktop.open_full_settings(page);
+                    cx.notify();
+                    return;
                 }
-                Destination::Omp => self.desktop.open_full_settings(PreferencePage::OmpSettings),
-                Destination::Agents => self.desktop.open_full_settings(PreferencePage::Agents),
-                Destination::Plugins => self.desktop.open_full_settings(PreferencePage::Plugins),
-                Destination::Advisor => self.desktop.open_full_settings(PreferencePage::Advisor),
-                Destination::Health => self.desktop.open_full_settings(PreferencePage::Health),
-                Destination::Backup => return self.open_full(PreferencePage::Backup, cx),
-                Destination::Sync => return self.open_full(PreferencePage::Sync, cx),
+                self.desktop.open_full_settings(page);
+            } else if let Destination::Desktop(section) = target {
+                if self.desktop.advanced_page().is_some() || self.desktop.extensions_open() {
+                    self.desktop.close_advanced();
+                }
+                self.preferences.as_mut().unwrap().section = section;
             }
         }
         let p = self.preferences.as_mut().unwrap();
@@ -346,6 +366,9 @@ impl Deck {
 
     pub(super) fn configuration_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         self.ensure_studio(cx);
+        if let Some(previous) = self.preferences.as_mut().unwrap().backup_return.take() {
+            self.desktop.open_full_settings(previous);
+        }
         let p = self.preferences.as_ref().unwrap();
         let destination = self.destination(p);
         let width = (w.viewport_size().width - px(28.)).min(px(1340.));
