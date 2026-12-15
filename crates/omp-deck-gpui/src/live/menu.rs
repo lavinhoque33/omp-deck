@@ -3,7 +3,10 @@ use crate::context_menu::{Item, Menu, Popup};
 use crate::omp_screen::{secret as masked, select_field};
 use desktop::chat_events;
 use serde_json::Value;
-use std::ops::Range;
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone)]
 struct Node {
@@ -51,6 +54,45 @@ enum Pick {
     Task,
     Open,
     Send(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyKind {
+    Command,
+    Output,
+    Task,
+}
+
+impl Pick {
+    fn copy_kind(&self) -> Option<CopyKind> {
+        match self {
+            Self::Command => Some(CopyKind::Command),
+            Self::Output => Some(CopyKind::Output),
+            Self::Task => Some(CopyKind::Task),
+            _ => None,
+        }
+    }
+}
+
+const COPY_FLASH: Duration = Duration::from_millis(1200);
+
+pub(super) struct CopyFlash {
+    when: Instant,
+    uid: u64,
+    reset: u64,
+    node: Node,
+    kind: CopyKind,
+}
+
+impl CopyFlash {
+    fn applies(&self, snap: &Snap, uid: u64, n: &SNode, pick: &Pick) -> bool {
+        self.uid == uid
+            && self.reset == snap.resets
+            && self.node.id == n.id
+            && self.node.generation == n.gen_
+            && pick.copy_kind() == Some(self.kind)
+            && self.when.elapsed() < COPY_FLASH
+    }
 }
 
 pub(crate) struct Offered<'a> {
@@ -168,16 +210,20 @@ fn output_kind(n: &SNode) -> bool {
     !n.hidden()
         && match n.kind.as_str() {
             "code" => !n.role().ends_with(".command") && !n.role().ends_with(".input"),
-            "ansi" | "rows" | "diff" | "json" | "md" => true,
-            _ => false,
+            "diff" => true,
+            _ => text::eval_result(n),
         }
 }
 
 fn output(snap: &Snap, n: &SNode) -> String {
-    fn walk(snap: &Snap, n: &SNode, out: &mut String) {
+    fn walk(snap: &Snap, n: &SNode, out: &mut String, eval: bool) {
+        let cell = eval && n.role() == "omp.run";
         for child in snap.kids(n).filter(|child| !child.hidden()) {
+            if cell && !text::eval_result(child) {
+                continue;
+            }
             if !output_kind(child) {
-                walk(snap, child, out);
+                walk(snap, child, out, eval);
                 continue;
             }
             let plain = crate::omp_screen::copy_text(snap, child);
@@ -190,13 +236,17 @@ fn output(snap: &Snap, n: &SNode) -> String {
         }
     }
     let mut out = String::new();
-    walk(snap, n, &mut out);
+    walk(snap, n, &mut out, text::eval_tool(n));
     out
 }
 
 fn href(n: &SNode) -> Option<&str> {
     n.str("href")
         .filter(|_| n.kind == "image" || n.str("targetKind") == Some("path"))
+}
+
+pub(super) fn target_link(n: &SNode) -> Option<&str> {
+    href(n).filter(|url| openable(url))
 }
 
 fn openable(url: &str) -> bool {
@@ -653,6 +703,7 @@ impl Deck {
     fn perform_card_menu(&mut self, uid: u64, node: &Node, pick: Pick, cx: &mut Context<Self>) {
         let snap = &self.live.snap;
         let Some(n) = node.get(snap) else { return };
+        let kind = pick.copy_kind();
         let value = match pick {
             Pick::Command => command(n)
                 .map(|text| text::clean(text).into_owned())
@@ -660,7 +711,7 @@ impl Deck {
             Pick::Task => task(n),
             Pick::Output => Some(output(snap, n)),
             Pick::Open => {
-                if let Some(url) = href(n).filter(|url| openable(url)) {
+                if let Some(url) = target_link(n) {
                     cx.open_url(url);
                 }
                 return;
@@ -673,8 +724,31 @@ impl Deck {
             }
             _ => return,
         };
-        if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+        if let Some((value, kind)) = value.filter(|value| !value.trim().is_empty()).zip(kind) {
             cx.write_to_clipboard(ClipboardItem::new_string(value));
+            let when = Instant::now();
+            self.live.card_copy = Some(CopyFlash {
+                when,
+                uid,
+                reset: snap.resets,
+                node: node.clone(),
+                kind,
+            });
+            cx.notify();
+            cx.spawn(async move |deck, cx| {
+                cx.background_executor().timer(COPY_FLASH).await;
+                let _ = deck.update(cx, |d, cx| {
+                    if d.live
+                        .card_copy
+                        .as_ref()
+                        .is_some_and(|flash| flash.when == when)
+                    {
+                        d.live.card_copy = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
     }
 }
@@ -691,6 +765,7 @@ pub(super) fn wire_card(
     let node = Node::new(n);
     let id = n.id.clone();
     card.on_mouse_down(MouseButton::Right, move |e, window, cx| {
+        cx.stop_propagation();
         let _ = mouse.update(cx, |d, cx| {
             window.prevent_default();
             d.open_chat_menu(
@@ -728,58 +803,99 @@ pub(super) fn hover_actions(
     n: &SNode,
     pass: &super::cards::Pass<'_>,
 ) -> Option<AnyElement> {
+    const MAX_SLOTS: usize = 4;
     let uid = pass.uid?;
-    if !live.hovered_cards.contains(&n.id) {
-        return None;
-    }
+    let hovered = live.hovered_cards.contains(&n.id);
     let deck = pass.deck.read(pass.cx);
     let connected = deck.desktop.connected() && deck.active.is_some_and(|i| !deck.tabs[i].exited);
     let actions = card_items(&live.snap, n, connected);
     if actions.is_empty() {
         return None;
     }
+    let slots = actions.len().min(MAX_SLOTS);
+    let controls = row()
+        .id(("chat-card-controls", n.ord as usize))
+        .flex_none()
+        .flex_wrap()
+        .overflow_hidden()
+        .max_w(relative(0.35))
+        .w(px((25 * slots - 2) as f32))
+        .h(px(23.))
+        .items_start()
+        .gap(px(2.));
+    if !hovered {
+        return Some(controls.into_any_element());
+    }
     let view = pass.deck.downgrade();
     let node = Node::new(n);
+    let reset = live.snap.resets;
     Some(
-        row()
-            .id(("chat-card-controls", n.ord as usize))
-            .flex_none()
-            .gap(px(2.))
-            .children(actions.into_iter().enumerate().map(move |(i, item)| {
-                let view = view.clone();
-                let node = node.clone();
-                let enabled = item.enabled;
-                button(("chat-card-action", i))
-                    .size(px(23.))
-                    .p_0()
-                    .justify_center()
-                    .text_color(rgb(if item.danger { DANGER } else { MUTED }))
-                    .child(icon(item.glyph).text_size(px(13.)))
-                    .tooltip(crate::inventory::tip(item.label.as_ref()))
-                    .when(!enabled, |b| b.cursor_not_allowed().opacity(0.56))
-                    .when(enabled, |b| {
-                        b.on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let _ = view.update(cx, |d, cx| {
-                                if d.desktop.active() == Some(uid)
-                                    && d.live
-                                        .snap
-                                        .get(&node.id)
-                                        .filter(|n| n.gen_ == node.generation)
-                                        .is_some_and(|n| {
-                                            let connected = d.desktop.connected()
-                                                && d.active.is_some_and(|i| !d.tabs[i].exited);
-                                            card_items(&d.live.snap, n, connected)
-                                                .iter()
-                                                .any(|a| a.action == item.action && a.enabled)
-                                        })
-                                {
-                                    d.perform_card_menu(uid, &node, item.action.clone(), cx);
-                                }
-                            });
-                        })
-                    })
-            }))
+        controls
+            .children(
+                actions
+                    .into_iter()
+                    .take(slots)
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let view = view.clone();
+                        let node = node.clone();
+                        let enabled = item.enabled;
+                        let copied = live
+                            .card_copy
+                            .as_ref()
+                            .is_some_and(|flash| flash.applies(&live.snap, uid, n, &item.action));
+                        button(("chat-card-action", i))
+                            // The enclosing header toggles on press, before this action's click.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .size(px(23.))
+                            .p_0()
+                            .justify_center()
+                            .text_color(rgb(if copied {
+                                TEAL
+                            } else if item.danger {
+                                DANGER
+                            } else {
+                                MUTED
+                            }))
+                            .child(
+                                icon(if copied { "\u{e06c}" } else { item.glyph })
+                                    .text_size(px(13.)),
+                            )
+                            .tooltip(crate::inventory::tip(item.label.as_ref()))
+                            .when(!enabled, |b| b.cursor_not_allowed().opacity(0.56))
+                            .when(enabled, |b| {
+                                b.on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = view.update(cx, |d, cx| {
+                                        if d.desktop.active() == Some(uid)
+                                            && d.live.snap.resets == reset
+                                            && d.live
+                                                .snap
+                                                .get(&node.id)
+                                                .filter(|n| n.gen_ == node.generation)
+                                                .is_some_and(|n| {
+                                                    let connected = d.desktop.connected()
+                                                        && d.active
+                                                            .is_some_and(|i| !d.tabs[i].exited);
+                                                    card_items(&d.live.snap, n, connected)
+                                                        .iter()
+                                                        .any(|a| {
+                                                            a.action == item.action && a.enabled
+                                                        })
+                                                })
+                                        {
+                                            d.perform_card_menu(
+                                                uid,
+                                                &node,
+                                                item.action.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                })
+                            })
+                    }),
+            )
             .into_any_element(),
     )
 }

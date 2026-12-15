@@ -181,20 +181,6 @@ pub(crate) fn spans(values: &[Value]) -> (String, Highlights) {
 
 // ---- ANSI ------------------------------------------------------------------------------------
 
-fn sgr_color(code: u32) -> Option<u32> {
-    Some(match code {
-        30 | 90 => MUTED,
-        31 | 91 => 0xff8f8f,
-        32 | 92 => TEAL,
-        33 | 93 => GOLD,
-        34 | 94 => BLUE,
-        35 | 95 => 0xd7a6ff,
-        36 | 96 => 0x7fe3ff,
-        37 | 97 => INK,
-        _ => return None,
-    })
-}
-
 pub(crate) fn ansi_source(n: &SNode) -> Cow<'_, str> {
     let lines = n.arr("lines");
     if lines.is_empty() {
@@ -210,106 +196,75 @@ pub(crate) fn ansi_source(n: &SNode) -> Cow<'_, str> {
     Cow::Owned(source)
 }
 
-/// Output text with its escape sequences removed; foreground colours and bold become highlights.
 pub(crate) fn ansi(src: &str) -> (String, Highlights) {
-    let mut out = String::with_capacity(src.len());
-    let mut hl: Highlights = Vec::new();
-    let mut fg: Option<u32> = None;
-    let mut bold = false;
-    let mut run = 0usize;
-    let flush =
-        |out: &String, hl: &mut Highlights, run: &mut usize, fg: Option<u32>, bold: bool| {
-            if out.len() > *run && (fg.is_some() || bold) {
-                hl.push((
-                    *run..out.len(),
-                    HighlightStyle {
-                        color: fg.map(|c| rgb(c).into()),
-                        font_weight: bold.then_some(FontWeight::BOLD),
-                        ..Default::default()
-                    },
-                ));
-            }
-            *run = out.len();
-        };
-    let mut it = src.char_indices().peekable();
-    while let Some((_, c)) = it.next() {
-        match c {
-            '\u{1b}' => match it.peek().map(|(_, c)| *c) {
-                Some('[') => {
-                    it.next();
-                    let start = it.peek().map_or(src.len(), |(j, _)| *j);
-                    let mut end = start;
-                    let mut fin = None;
-                    for (j, c) in it.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            fin = Some(c);
-                            end = j;
-                            break;
-                        }
-                    }
-                    if fin == Some('m') {
-                        flush(&out, &mut hl, &mut run, fg, bold);
-                        let mut params = src[start..end]
-                            .split(';')
-                            .map(|p| p.parse::<u32>().unwrap_or(0));
-                        if src[start..end].is_empty() {
-                            fg = None;
-                            bold = false;
-                        }
-                        while let Some(p) = params.next() {
-                            match p {
-                                0 => {
-                                    fg = None;
-                                    bold = false;
-                                }
-                                1 => bold = true,
-                                2 => fg = Some(MUTED),
-                                22 => bold = false,
-                                39 => fg = None,
-                                38 => match params.next() {
-                                    Some(5) => {
-                                        params.next();
-                                    }
-                                    Some(2) => {
-                                        let (r, g, b) = (
-                                            params.next().unwrap_or(0).min(255),
-                                            params.next().unwrap_or(0).min(255),
-                                            params.next().unwrap_or(0).min(255),
-                                        );
-                                        fg = Some(r << 16 | g << 8 | b);
-                                    }
-                                    _ => {}
-                                },
-                                c => {
-                                    if let Some(color) = sgr_color(c) {
-                                        fg = Some(color);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(']') => {
-                    // Operating system command: up to BEL or ST.
-                    for (_, c) in it.by_ref() {
-                        if c == '\u{7}' {
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            },
-            '\r' => {
-                if !matches!(it.peek(), Some((_, '\n'))) {
-                    out.push('\n');
-                }
-            }
-            c if is_pua(c) || (c.is_control() && c != '\n' && c != '\t') => {}
-            c => out.push(c),
-        }
+    let shown = terminal_output(src, true);
+    (shown.text, shown.spans)
+}
+
+fn terminal_output(src: &str, paint: bool) -> Shown {
+    terminal_window("", src, paint)
+}
+
+fn terminal_window(prefix: &str, src: &str, paint: bool) -> Shown {
+    let mut shown = Shown {
+        text: String::with_capacity(src.len()),
+        spans: Vec::new(),
+        links: Vec::new(),
+        hidden: 0,
+    };
+    if !prefix.contains('\x1b')
+        && !src
+            .chars()
+            .any(|c| (c.is_control() && c != '\n') || is_pua(c))
+    {
+        shown.text.push_str(src.strip_suffix('\n').unwrap_or(src));
+        return shown;
     }
-    flush(&out, &mut hl, &mut run, fg, bold);
-    (out, hl)
+    let palette = [
+        PANEL, DANGER, TEAL, GOLD, BLUE, VIOLET, SKY, INK, MUTED, 0xff9cc8, 0x9bd36c, 0xffb885,
+        0xa6cdff, 0xd7a6ff, 0x7fe3ff, INK,
+    ]
+    .map(|token| {
+        let c = rgb(token);
+        [c.r, c.g, c.b].map(|v| (v * 255.).round() as u8)
+    });
+    let color = |[r, g, b]: [u8; 3]| Hsla::from(gpui::rgb(u32::from_be_bytes([0, r, g, b])));
+    desktop::ansi_runs(prefix, src, palette, |run| {
+        let Some(run) = run else {
+            shown.text.push('\n');
+            return;
+        };
+        let start = shown.text.len();
+        shown.text.push_str(run.text);
+        if !paint {
+            return;
+        }
+        let range = start..shown.text.len();
+        let href = run.href.filter(|u| rich_markdown::web_link(u));
+        if let Some(url) = href {
+            shown.links.push((range.clone(), url.to_owned()));
+        }
+        let style = HighlightStyle {
+            color: run.fg.map(color),
+            background_color: run.bg.map(color),
+            font_weight: run.bold.then_some(FontWeight::BOLD),
+            font_style: run.italic.then_some(FontStyle::Italic),
+            underline: (run.underline || href.is_some()).then_some(UnderlineStyle {
+                thickness: px(1.),
+                color: None,
+                wavy: false,
+            }),
+            strikethrough: run.strike.then_some(StrikethroughStyle {
+                thickness: px(1.),
+                color: None,
+            }),
+            ..Default::default()
+        };
+        if style != HighlightStyle::default() {
+            shown.spans.push((range, style));
+        }
+    });
+    shown
 }
 
 // ---- line windows ------------------------------------------------------------------------------
@@ -644,6 +599,35 @@ pub(super) fn eval_tool(n: &SNode) -> bool {
     n.str("name") == Some("eval") || matches!(n.role(), "omp.eval" | "omp.tool.eval")
 }
 
+/// The direct output children of an Eval cell, in print order. Status events,
+/// agent rows and the source are separate from the result.
+pub(super) fn eval_result(n: &SNode) -> bool {
+    matches!(
+        n.kind.as_str(),
+        "ansi" | "rows" | "pre" | "json" | "table" | "md"
+    )
+}
+
+/// Bound the preview without pretty-printing a potentially huge folded value.
+pub(super) const INLINE_JSON_BYTES: usize = 96;
+
+pub(super) fn inline_json<'a>(
+    value: &Value,
+    buf: &'a mut [u8; INLINE_JSON_BYTES],
+) -> Option<&'a str> {
+    let mut rest = &mut buf[..];
+    serde_json::to_writer(&mut rest, value).ok()?;
+    let remaining = rest.len();
+    std::str::from_utf8(&buf[..buf.len() - remaining]).ok()
+}
+
+pub(super) fn large_json(n: &SNode) -> bool {
+    n.kind == "json"
+        && n.get("preview").is_none()
+        && n.get("value")
+            .is_some_and(|value| inline_json(value, &mut [0; INLINE_JSON_BYTES]).is_none())
+}
+
 pub(super) fn edit_tool(n: &SNode) -> bool {
     matches!(n.str("name"), Some("edit" | "ast_edit" | "apply_patch"))
 }
@@ -667,7 +651,7 @@ pub(super) fn full_text(n: &SNode) -> Cow<'_, str> {
     match n.kind.as_str() {
         "md" => Cow::Owned(markdown_links(n.text()).0),
         "diff" => Cow::Owned(DiffInput::of(n).shown(None, false).0.text),
-        "ansi" | "rows" => Cow::Owned(ansi(&ansi_source(n)).0),
+        "ansi" | "rows" => Cow::Owned(terminal_output(&ansi_source(n), false).text),
         kind if line_kind(kind) => Cow::Borrowed(n.text()),
         _ if n.arr("spans").is_empty() => clean(n.text()),
         _ => Cow::Owned(spans_text(n).0),
@@ -694,11 +678,9 @@ impl Conversation {
         rows
     }
 
-    /// omp emits JSON views without the preview carried by terminal output.
-    /// Keep the payload off the folded card without serializing it just to count lines.
+    /// Large JSON views fold independently of neighboring terminal previews.
     pub(super) fn compact_json(&self, n: &SNode) -> bool {
-        n.kind == "json"
-            && n.get("preview").is_none()
+        large_json(n)
             && self.tool_of(n).is_some_and(|tool| {
                 eval_tool(tool)
                     && tool.flag("collapsible")
@@ -791,15 +773,12 @@ impl Conversation {
             Cow::Borrowed(n.text())
         };
         let (range, first, hidden) = window(&raw, self.clamp_of(n));
+        let prefix = &raw[..range.start];
         let slice = &raw[range];
         if terminal {
-            let (text, spans) = ansi(slice);
-            return Shown {
-                text,
-                spans,
-                links: Vec::new(),
-                hidden,
-            };
+            let mut result = terminal_window(prefix, slice, syn.is_some());
+            result.hidden = hidden;
+            return result;
         }
         let mut spans: Highlights = Vec::new();
         let hl = syn.and_then(|(deck, cx)| {
@@ -812,29 +791,8 @@ impl Conversation {
                     resets: vec![],
                 })
         });
-        if syn.is_some() {
-            let mut pos = 0;
-            for (k, s) in slice.split_inclusive('\n').enumerate() {
-                let raw_line = s.trim_end_matches(['\r', '\n']);
-                if let Some(tokens) = hl.as_ref().and_then(|h| h.line(first + k, raw_line)) {
-                    let mut start = pos;
-                    for token in tokens {
-                        let end = pos + token.end as usize;
-                        if end > start && end <= pos + raw_line.len() && slice.is_char_boundary(end)
-                        {
-                            spans.push((
-                                start..end,
-                                HighlightStyle {
-                                    color: Some(rgb(color(token.tok)).into()),
-                                    ..Default::default()
-                                },
-                            ));
-                            start = end;
-                        }
-                    }
-                }
-                pos += s.len();
-            }
+        if let Some(hl) = hl {
+            syntax_spans(&hl, slice, first, 0, &mut spans);
         }
         Shown {
             text: slice.to_owned(),
@@ -846,6 +804,37 @@ impl Conversation {
 }
 
 // ---- markdown ----------------------------------------------------------------------------------
+
+pub(super) fn syntax_spans(
+    hl: &desktop::Hl,
+    slice: &str,
+    first: usize,
+    offset: usize,
+    spans: &mut Highlights,
+) {
+    let mut pos = offset;
+    for (k, s) in slice.split_inclusive('\n').enumerate() {
+        let raw = s.trim_end_matches(['\r', '\n']);
+        if let Some(tokens) = hl.line(first + k, raw) {
+            let mut start = pos;
+            for token in tokens {
+                let len = token.end as usize;
+                let end = pos + len;
+                if end > start && raw.is_char_boundary(len) {
+                    spans.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(rgb(color(token.tok)).into()),
+                            ..Default::default()
+                        },
+                    ));
+                    start = end;
+                }
+            }
+        }
+        pos += s.len();
+    }
+}
 
 pub(crate) fn markdown(source: &str) -> (String, Highlights) {
     let (text, spans, _) = markdown_links(source);
@@ -908,6 +897,7 @@ pub(super) fn append_markdown(
     let mut quote = 0usize;
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut link: Option<(usize, String)> = None;
+    let mut bare = Vec::new();
     // Only unresolved shortcut references qualify. Real links and literal
     // examples inside code never reach this callback.
     let mut inference = None;
@@ -1092,6 +1082,25 @@ pub(super) fn append_markdown(
                 out.push_str(&s);
                 inline_code = true;
             }
+            Event::Text(s) if !code_block && link.is_none() && inference.is_none() => {
+                for (a, b) in desktop::url_ranges(&s) {
+                    let range = start + a..start + b;
+                    links.push((range.clone(), s[a..b].to_owned()));
+                    bare.push((
+                        range,
+                        HighlightStyle {
+                            color: Some(rgb(BLUE).into()),
+                            underline: Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: None,
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                out.push_str(&s);
+            }
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => out.push_str(&s),
             _ => {}
         }
@@ -1139,14 +1148,61 @@ pub(super) fn append_markdown(
             range.end = range.end.min(end);
         }
     }
+    if !bare.is_empty() {
+        let at = spans.partition_point(|(r, _)| r.end <= base);
+        let merged: Highlights = combine_highlights(spans.drain(at..), bare).collect();
+        spans.extend(merged);
+    }
     trim(spans, end);
     trim(links, end);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Clamp, DiffInput, DiffKind};
+    use super::{Clamp, DiffInput, DiffKind, terminal_window};
+    use gpui::FontWeight;
     use serde_json::json;
+
+    #[test]
+    fn progress_overwrites_and_osc_links_do_not_swallow_the_next_line() {
+        let tail = terminal_window(
+            "\x1b[1m\x1b]8;;https://example.org\x07earlier\n",
+            "visible",
+            true,
+        );
+        assert_eq!(tail.text, "visible");
+        assert_eq!(tail.links[0].0, 0..7);
+        assert_eq!(tail.spans[0].1.font_weight, Some(FontWeight::BOLD));
+        let s = super::terminal_output(
+            "Downloading 10%\rDone\x1b[K\nα \x1b]8;;https://example.org\x1b\\docs\x1b]8;;\x07 \x1b[38;5;196;3;9mred\x1b[0m!",
+            true,
+        );
+        assert_eq!(s.text, "Done\nα docs red!");
+        assert_eq!(&s.text[s.links[0].0.clone()], "docs");
+        assert_eq!(s.links[0].1, "https://example.org");
+        let (_, style) = s
+            .spans
+            .iter()
+            .find(|(r, _)| &s.text[r.clone()] == "red")
+            .unwrap();
+        assert_eq!(style.color, Some(gpui::rgb(0xff0000).into()));
+        assert!(style.font_style.is_some() && style.strikethrough.is_some());
+        assert!(
+            super::terminal_output("\x1b]8;;javascript:bad\x07no", true)
+                .links
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn prose_urls_exclude_punctuation_code_and_existing_links() {
+        let (text, _, links) = super::markdown_links(
+            "See https://a.test/a(b), `https://ignored.test` [https://label.test](https://b.test)",
+        );
+        assert_eq!(links.len(), 2);
+        assert_eq!(&text[links[0].0.clone()], "https://a.test/a(b)");
+        assert_eq!(links[1].1, "https://b.test");
+    }
 
     #[test]
     fn inference_badges_leave_links_and_code_alone() {

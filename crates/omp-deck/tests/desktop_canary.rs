@@ -1,4 +1,4 @@
-//! Daily Linux gate: XTest → winit → native chat → gateway → host → real omp → loopback model.
+//! Daily Linux gate: XTest → classic or GPUI chat → gateway → host → real omp → loopback model.
 //! Xvfb allocates its own display. Never connect to the developer's display, even on setup failure.
 #![cfg(target_os = "linux")]
 
@@ -77,7 +77,11 @@ fn native_window_edits_and_submits_a_multiline_prompt() {
     let ns = deck_host::Namespace::new(&namespace).unwrap();
     let name = deck_core::mux::session_name_for(id);
     let _strays = support::strays::Guard(home.to_owned());
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_omp-deck"));
+    let gpui = std::env::var_os("OMPDECK_TEST_GPUI");
+    let bin = gpui.as_ref().map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_omp-deck")),
+        PathBuf::from,
+    );
     let mut command = Command::new(&bin);
     command.env_clear();
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -159,23 +163,81 @@ fn native_window_edits_and_submits_a_multiline_prompt() {
         event(sym, KEY_PRESS_EVENT);
         event(sym, KEY_RELEASE_EVENT);
     };
-    // Host publication precedes the desktop's first paint. Send a harmless probe key until the
-    // focused composer echoes it, then remove the probe before typing the assertion text.
-    let mut sent = 0;
-    let probe = wait_for("the attached desktop editor", TURN, || {
-        if let Some(text) = editor().filter(|s| !s.is_empty()) {
-            return Some(text);
+    if gpui.is_some() {
+        // The GPUI launcher can fall back to classic after graphics initialization
+        // fails. That must never satisfy the GPUI gate.
+        let args = fs::read(format!("/proc/{}/cmdline", app.0.id())).unwrap();
+        assert!(!args.split(|&b| b == 0).any(|arg| arg == b"--egui"));
+        // Host readiness does not imply first paint. Only proceed when the
+        // focused local field actually handled a selection and clipboard copy.
+        let clipboard = intern_atom(&x, false, b"CLIPBOARD")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let ctrl = |ch: char| {
+            event(0xffe3, KEY_PRESS_EVENT);
+            key(ch as u32);
+            event(0xffe3, KEY_RELEASE_EVENT);
+        };
+        wait_for("GPUI composer owns the clipboard", TURN, || {
+            if get_selection_owner(&x, clipboard).ok()?.reply().ok()?.owner != 0 {
+                return Some(());
+            }
+            key('x' as u32);
+            ctrl('a');
+            ctrl('c');
+            None
+        });
+        ctrl('a');
+        // An ordinary local draft is not mirrored to omp until Insert. Exercise
+        // a multiline paste-free handoff and replace the selected remote draft.
+        for ch in "local".chars() {
+            key(ch as u32);
         }
-        key('x' as u32);
-        sent += 1;
-        None
-    });
-    assert!(probe.chars().all(|c| c == 'x'));
-    // Count key presses, not just what was echoed so far: a slow frame can still have queued keys.
-    for _ in 0..sent {
-        key(0xff08); // BackSpace
+        event(0xffe1, KEY_PRESS_EVENT);
+        key(0xff0d);
+        event(0xffe1, KEY_RELEASE_EVENT);
+        for ch in "draft".chars() {
+            key(ch as u32);
+        }
+        event(0xffe3, KEY_PRESS_EVENT);
+        event(0xffe1, KEY_PRESS_EVENT);
+        key(0xff0d);
+        event(0xffe1, KEY_RELEASE_EVENT);
+        event(0xffe3, KEY_RELEASE_EVENT);
+        wait_for("local draft inserted into omp", TURN, || {
+            editor().filter(|s| s == "local\ndraft")
+        });
+        // The host publishes the text before the gateway releases Insert's
+        // input hold. Wait for the remote editor to accept input, not a timer.
+        wait_for("remote editor accepts input after Insert", TURN, || {
+            if editor().is_some_and(|s| s.starts_with("local\ndraftx")) {
+                return Some(());
+            }
+            key('x' as u32);
+            None
+        });
+        ctrl('a');
+    } else {
+        // Host publication precedes the desktop's first paint. Send a harmless probe key until the
+        // focused composer echoes it, then remove the probe before typing the assertion text.
+        let mut sent = 0;
+        let probe = wait_for("the attached desktop editor", TURN, || {
+            if let Some(text) = editor().filter(|s| !s.is_empty()) {
+                return Some(text);
+            }
+            key('x' as u32);
+            sent += 1;
+            None
+        });
+        assert!(probe.chars().all(|c| c == 'x'));
+        // Count key presses, not just what was echoed so far: a slow frame can still have queued keys.
+        for _ in 0..sent {
+            key(0xff08); // BackSpace
+        }
+        wait_for("cleared editor", TURN, || editor().filter(String::is_empty));
     }
-    wait_for("cleared editor", TURN, || editor().filter(String::is_empty));
     for ch in "native".chars() {
         key(ch as u32);
     }

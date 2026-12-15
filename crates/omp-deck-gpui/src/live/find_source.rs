@@ -41,7 +41,7 @@ fn body(n: &SNode) -> bool {
     !n.text().is_empty()
         || !n.arr("spans").is_empty()
         || !n.arr("lines").is_empty()
-        || matches!(n.kind.as_str(), "diff" | "json" | "item")
+        || matches!(n.kind.as_str(), "diff" | "json" | "item" | "table")
 }
 
 pub(super) fn tool_title(n: &SNode) -> String {
@@ -326,6 +326,8 @@ impl Conversation {
         {
             self.remeasure(&n.id);
         }
+        let json = self.compact_json(n).then(|| n.id.clone());
+        let mut thought = None;
         let mut node = Some(n);
         let mut unfold = Vec::new();
         let mut recap = None;
@@ -344,6 +346,17 @@ impl Conversation {
                 );
             }
             node = self.snap.parent_of(&n.id);
+            if let Some(parent) = node
+                && parent.role() == "omp.thinking.live"
+                && !self.is_head(parent, n)
+            {
+                thought = Some(parent.id.clone());
+            }
+        }
+        for id in [thought, json].into_iter().flatten() {
+            if self.expanded_blocks.insert(id.clone()) {
+                self.remeasure(&id);
+            }
         }
         if let Some(id) = recap {
             self.folded_recaps.remove(&id);

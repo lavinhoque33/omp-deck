@@ -942,6 +942,10 @@ and their parking status. Closing a tab detaches it.
 Drag tabs to reorder them, or drop a tab on a split pane to move it there. Dropping on another
 visible session swaps their panes. Ctrl+Alt+Arrow moves pane focus. Drop files on a conversation
 to insert quoted paths into its draft, or on the composer to attach the files.
+Local drafts and attachment paths are saved per session on this device. Reopening a tab restores
+the draft without sending it. If omp already has text or attachments, its editor takes priority.
+Use Ctrl+Shift+Enter to insert a local draft into omp without submitting it. Backspace in an empty
+composer cancels a pending model-switch compaction.
 
 Ctrl+, opens preferences. In **Appearance**, choose Carbon or Ultraviolet for a true-black canvas,
 Blueprint for cool blue, Copper for warm dark colors, or Porcelain for light. New GPUI profiles
@@ -962,10 +966,13 @@ and More open a horizontal row to the left. Use ↑/↓ on the bar and ←/→ i
 for the same actions with labels. Right-click the conversation or composer for selection and editing
 commands. Up on the first line recalls recent prompts from the current omp profile. Down on the last
 line moves forward to your draft. Drag past the conversation edge to select across screens.
-Compact eval cards show the first lines of code and the last lines of output. Click **more lines**
-or **earlier lines** to expand just that block. **Show JSON** reveals one structured result without
-opening the other outputs. **Copy** takes the whole block, including hidden lines. Use
-**Split** or **Unified** on an edit preview to compare changes side by side or in one column.
+Compact Eval cards show the first lines of source and the last lines of output. Click **more lines**
+or **earlier lines** to expand just that block. Each cell keeps prints, tables, Markdown and JSON
+together in order. Small JSON values appear inline; click an array or object summary to unfold it.
+Hover the Eval header for **Copy output**, including folded values and hidden lines but not source.
+Use **Split** or **Unified** on an edit preview to compare changes side by side or in one column.
+Split wraps long lines and keeps old and new rows aligned. Live thinking shows its latest lines;
+expand it to see earlier reasoning.
 Click an agent's job tile to read its **Agents → Transcript** without unfolding the original
 Task card or leaving your place in chat. **Details → Agents** lists running agents first,
 keeping their existing order.

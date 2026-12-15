@@ -45,9 +45,14 @@ jobs:
           sudo apt-get --error-on=any update
           sudo apt-get install -y --no-install-recommends \
             tmux xvfb libgl1-mesa-dri pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev \
-            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev mesa-vulkan-drivers
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/omp-deck-gpui
 
       - name: Install the latest omp
         run: |
@@ -71,7 +76,7 @@ jobs:
         run: |
           export OMPDECK_TEST_OMP="$HOME/.local/bin/omp"
           export OMPDECK_CANARY_DIR="$RUNNER_TEMP"
-          cargo test --locked -p omp-deck --bin omp-deck native_canary -- --show-output --test-threads=1 2>&1 | tee -a "$RUNNER_TEMP/canary.log"
+          cargo test --locked -p omp-deck --lib native_canary -- --show-output --test-threads=1 2>&1 | tee -a "$RUNNER_TEMP/canary.log"
           # Do not let a renamed test or a skipped capture silently turn this gate green.
           test -s "$RUNNER_TEMP/native-canary/report.txt"
           for screen in idle slash reply tools ask; do
@@ -95,6 +100,12 @@ jobs:
       - name: Desktop keyboard through the native chat window (latest omp)
         run: |
           cargo build --locked -p deck-service -p omp-deck
+          OMPDECK_TEST_OMP="$HOME/.local/bin/omp" cargo test --locked -p omp-deck --test desktop_canary -- --ignored 2>&1 | tee -a "$RUNNER_TEMP/canary.log"
+
+      - name: GPUI composer handoff and remote editing (latest omp)
+        run: |
+          cargo build --locked --bins --manifest-path crates/omp-deck-gpui/Cargo.toml
+          export OMPDECK_TEST_GPUI="$PWD/crates/omp-deck-gpui/target/debug/omp-deck"
           OMPDECK_TEST_OMP="$HOME/.local/bin/omp" cargo test --locked -p omp-deck --test desktop_canary -- --ignored 2>&1 | tee -a "$RUNNER_TEMP/canary.log"
 
       # The live tests skip themselves without omp (OMPDECK_TEST_OMP, or omp on PATH) and need

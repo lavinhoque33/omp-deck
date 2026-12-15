@@ -85,37 +85,35 @@ impl Surface<'_> {
         event: Event,
         cx: &Context<Deck>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<> {
-        Deck::choice_action(Some(self.uid), cx.weak_entity(), s, n, event)
+        Deck::choice_action(Some(self.uid), cx.weak_entity(), s, n, move |_, _, _| {
+            Some(event.clone())
+        })
     }
 }
 impl Deck {
-    fn choice_action(
+    fn choice_action<F: Fn(&Snap, &SNode, bool) -> Option<Event> + 'static>(
         uid: Option<u64>,
         deck: WeakEntity<Deck>,
         s: &Snap,
         n: &SNode,
-        event: Event,
-    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<> {
-        let id = n.id.clone();
+        event: F,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<F> {
         let stamp = n.sub;
-        let resets = s.resets;
-        let surface = s.sf.clone();
+        let fence = NodeFence::new(s, n);
         move |e, w, cx| {
             let _ = deck.update(cx, |d, cx| {
-                let Some(uid) = uid.filter(|u| {
-                    Some(*u) == d.desktop.active() && !d.was_modal && !d.questions.open
-                }) else {
+                let Some(uid) = uid.filter(|&u| d.hosted_input(u)) else {
                     return;
                 };
-                let doc = d.live.page.as_ref().unwrap_or(&d.live.snap);
-                if doc.sf == surface
-                    && doc.resets == resets
-                    && doc
-                        .get(&id)
-                        .is_some_and(|v| v.sub == stamp && !v.hidden() && !v.flag("disabled"))
+                let doc = d.remote_doc();
+                if let Some(n) = fence
+                    .get(doc)
+                    .filter(|v| v.sub == stamp && !d.live.hosted.hides_branch(doc, v))
+                    && let Some(event) = event(doc, n, e.click_count() >= 2)
                 {
+                    cx.stop_propagation();
                     d.return_to_omp(e, w, cx);
-                    d.desktop.chat_event(uid, event.clone());
+                    d.desktop.chat_event(uid, event);
                     cx.notify();
                 }
             });
@@ -149,27 +147,47 @@ impl Deck {
         n: &SNode,
         deck: WeakEntity<Deck>,
     ) -> Div {
+        self.choice_list(live, uid, s, n, deck, |_| div())
+    }
+
+    fn choice_list(
+        &self,
+        live: &crate::live::Conversation,
+        uid: Option<u64>,
+        s: &Snap,
+        n: &SNode,
+        deck: WeakEntity<Deck>,
+        render_other: impl Fn(&SNode) -> Div,
+    ) -> Div {
         let mut list = column()
             .id(("choices", n.ord as usize))
+            .min_w_0()
             .gap_1()
             .max_h(px(185.))
             .overflow_y_scroll();
         let selected = n.str("selected");
         let mut count = 0;
         let mut selected_index = None;
+        let jobs = data::in_jobs_sheet(s, n);
         for item in s.kids(n).filter(|i| !i.hidden()) {
+            let index = count;
+            count += 1;
+            if item.kind != "item" {
+                list = list.child(render_other(item));
+                continue;
+            }
             let active = selected == Some(&item.id);
             if active {
-                selected_index = Some(count);
+                selected_index = Some(index);
             }
             let name = prop(item, "label")
                 .unwrap_or_else(|| item.id.rsplit('/').next().unwrap_or_default().to_owned());
             let ask = matches!(item.role(), "omp.ask.option" | "omp.ask.check");
             let marked = item.tone() == Some("accent");
-            let mut b = crate::chrome::raised_button(("choice", item.ord as usize))
-                .flex_shrink_0()
+            let mut content = row()
+                .min_w_0()
                 .w_full()
-                .when(active, crate::chrome::chosen)
+                .gap_1()
                 .when(ask, |b| {
                     b.items_start().child(
                         glyph(match (item.role(), marked) {
@@ -185,6 +203,9 @@ impl Deck {
                         })),
                     )
                 })
+                .when_some(item.str("icon").filter(|_| !ask), |b, icon| {
+                    b.child(glyph(icon).text_color(rgb(action::tone(item))))
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -192,34 +213,63 @@ impl Deck {
                         .when(!ask, |d| d.flex_shrink_0().max_w(relative(0.55)).truncate())
                         .child(name),
                 );
-            for key in ["detail", "description", "value", "hint"] {
+            for key in ["detail", "description", "value"] {
                 if let Some(t) = prop(item, key) {
-                    b = b.child(label(t).min_w_0().truncate());
+                    content = content.child(label(t).min_w_0().truncate());
                 }
             }
+            if !item.arr("hint").is_empty() {
+                content = content.child(data::keycaps(item.arr("hint")));
+            } else if let Some(t) = prop(item, "hint") {
+                content = content.child(label(t));
+            }
+            let identity = jobs
+                .then(|| data::task_job_id(n, item))
+                .flatten()
+                .and_then(|id| {
+                    self.job_identity(uid?, id).or_else(|| {
+                        let label = item.arr("label").first()?.get("t")?.as_str()?.trim();
+                        self.job_identity(uid?, label)
+                    })
+                });
+            let mut b = crate::chrome::raised_button(("choice", item.ord as usize))
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .when(active, crate::chrome::chosen)
+                .when_some(item.str("aria"), |b, aria| b.aria_label(aria.to_owned()))
+                .when_some(item.str("title"), |b, tip| {
+                    b.tooltip(crate::inventory::tip(&data::clean(tip)))
+                })
+                .child(
+                    column()
+                        .w_full()
+                        .gap_1()
+                        .child(content)
+                        .when_some(identity, |d, a| d.child(a.badges())),
+                );
             if n.flag("disabled") || item.flag("disabled") {
                 b = b.opacity(0.5);
             } else {
-                let event = match item.click() {
-                    Some(a) => match chat_events::resolve_click(s, item, a, false) {
-                        Click::Send(e) | Click::Toggle(e) => Some(e),
-                        _ => None,
+                let row_id = item.id.clone();
+                b = action::focusable(b).on_click(Self::choice_action(
+                    uid,
+                    deck.clone(),
+                    s,
+                    n,
+                    move |doc, list, double| {
+                        let item = doc.get(&row_id)?;
+                        list_event(
+                            doc,
+                            list,
+                            item,
+                            list.str("selected") == Some(&row_id),
+                            double,
+                        )
                     },
-                    None if active && !ask => Some(chat_events::activate(&s.sf, &n.id, &item.id)),
-                    None => Some(chat_events::select(&s.sf, &n.id, &item.id)),
-                };
-                if let Some(event) = event {
-                    b = action::focusable(b).on_click(Self::choice_action(
-                        uid,
-                        deck.clone(),
-                        s,
-                        n,
-                        event,
-                    ));
-                }
+                ));
             }
             list = list.child(b);
-            count += 1;
         }
         if let Some(state) = picker_state(n, count == 0) {
             return state;
@@ -227,7 +277,52 @@ impl Deck {
         column().child(list.track_scroll(&Self::choice_scroll(live, n, selected_index)))
     }
 }
+fn list_event(s: &Snap, list: &SNode, item: &SNode, selected: bool, double: bool) -> Option<Event> {
+    let explicit = double
+        .then(|| item.dblclick())
+        .flatten()
+        .or_else(|| item.click());
+    if let Some(act) = explicit {
+        return match chat_events::resolve_click(s, item, act, false) {
+            Click::Send(event) | Click::Toggle(event) => Some(event),
+            _ => None,
+        };
+    }
+    let ask = matches!(item.role(), "omp.ask.option" | "omp.ask.check");
+    let activate = !ask && (double || (selected && list.click() != Some("select")));
+    Some(if activate {
+        chat_events::activate(&s.sf, &list.id, &item.id)
+    } else {
+        chat_events::select(&s.sf, &list.id, &item.id)
+    })
+}
+
+fn picker_event(s: &Snap, picker: &SNode, id: &str, selected: bool, double: bool) -> Event {
+    if selected || double {
+        chat_events::activate(&s.sf, &picker.id, id)
+    } else {
+        chat_events::select(&s.sf, &picker.id, id)
+    }
+}
+
 impl Surface<'_> {
+    pub(super) fn grouped_list(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Div {
+        self.deck
+            .choice_list(self.live, Some(self.uid), s, n, cx.weak_entity(), |child| {
+                if child.role() == "omp.jobs.group" {
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_color(rgb(MUTED))
+                        .text_size(rems(0.8))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .children(data::node_text(child))
+                } else {
+                    self.omp_node(s, child, cx)
+                }
+            })
+    }
+
     pub(super) fn remote_picker(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Div {
         let mut body = column().gap_1().flex_shrink_0();
         let tabs = n.kind == "tabs";
@@ -371,12 +466,22 @@ impl Surface<'_> {
                         if n.flag("disabled") || it.get("disabled") == Some(&Value::Bool(true)) {
                             item = item.opacity(0.5);
                         } else {
-                            let event = if active {
-                                chat_events::activate(&s.sf, &n.id, id)
-                            } else {
-                                chat_events::select(&s.sf, &n.id, id)
-                            };
-                            item = action::focusable(item).on_click(self.choice(s, n, event, cx));
+                            let id = id.to_owned();
+                            item = action::focusable(item).on_click(Deck::choice_action(
+                                Some(self.uid),
+                                cx.weak_entity(),
+                                s,
+                                n,
+                                move |doc, picker, double| {
+                                    Some(picker_event(
+                                        doc,
+                                        picker,
+                                        &id,
+                                        picker.str("selected") == Some(&id),
+                                        double,
+                                    ))
+                                },
+                            ));
                         }
                         list = list.child(item);
                     }
@@ -455,5 +560,59 @@ impl Surface<'_> {
             body = body.child(self.omp_node(s, child, cx));
         }
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn recorded_jobs_group_does_not_steal_the_list_target_from_unselected_jobs() {
+        let ops = serde_json::from_str(include_str!(
+            "../../../omp-deck/src/chat_view/jobs-overlay-task.json"
+        ))
+        .expect("recorded /jobs frame");
+        let (_, s) = super::super::hosted_fixture(ops);
+        let list = s.get("w.split/master/jobs").unwrap();
+        let mut rows = s.kids(list);
+        let heading = rows.next().unwrap();
+        let selected = rows.next().unwrap();
+        let unselected = rows.next().unwrap();
+        let bash = rows.next().unwrap();
+        assert_eq!(heading.role(), "omp.jobs.group");
+        assert!(data::in_jobs_sheet(&s, list));
+        assert_eq!(data::task_job_id(list, selected), Some("Probe"));
+        assert_eq!(data::task_job_id(list, bash), None);
+        assert_eq!(
+            list_event(&s, list, selected, true, false),
+            Some(Event::Select {
+                sf: s.sf.clone(),
+                id: list.id.clone(),
+                item: selected.id.clone(),
+            })
+        );
+        assert_eq!(
+            list_event(&s, list, unselected, false, true),
+            Some(Event::Activate {
+                sf: s.sf.clone(),
+                id: list.id.clone(),
+                item: unselected.id.clone(),
+            })
+        );
+    }
+
+    #[test]
+    fn double_click_activates_picker_result_before_selection_echo() {
+        let (_, s) = super::super::hosted_fixture(json!([
+            ["add","picker","layer",null,{"id":"picker","k":"picker","p":{"selected":"other"}}]
+        ]));
+        let picker = s.get("picker").unwrap();
+        assert!(matches!(picker_event(&s, picker, "result", false, false),
+            Event::Select { id, item, .. } if id == "picker" && item == "result"));
+        assert!(matches!(picker_event(&s, picker, "result", false, true),
+            Event::Activate { id, item, .. } if id == "picker" && item == "result"));
     }
 }

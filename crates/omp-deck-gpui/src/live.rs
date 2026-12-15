@@ -67,7 +67,15 @@ pub(crate) fn tool_style(name: &str) -> (&'static str, u32) {
 /// for rendering and selection, even across virtualized rows.
 pub(super) fn structured_text(n: &SNode) -> Option<String> {
     match n.kind.as_str() {
-        "json" => serde_json::to_string_pretty(n.get("value")?).ok(),
+        "json" => {
+            let value = n.get("value")?;
+            if n.get("preview").is_none()
+                && let Some(line) = text::inline_json(value, &mut [0; text::INLINE_JSON_BYTES])
+            {
+                return Some(line.to_owned());
+            }
+            serde_json::to_string_pretty(value).ok()
+        }
         "table" => table::plain(n),
         "item" => {
             let mut out = String::new();
@@ -135,6 +143,7 @@ type RemoteCaret = Rc<RefCell<Option<(String, String, Point<Pixels>)>>>;
 #[derive(Default)]
 pub(super) struct Conversation {
     pub(super) notices: Vec<desktop::ChatToast>,
+    card_copy: Option<menu::CopyFlash>,
     pub(super) snap: Snap,
     rows: Vec<(String, u64)>,
     state: Option<ListState>,
@@ -160,6 +169,7 @@ pub(super) struct Conversation {
     images: RefCell<HashMap<String, CachedImage>>,
     pub(super) page: Option<Snap>,
     pub(super) redirects: desktop::Latch,
+    pub(super) hosted: crate::omp_screen::HostedState,
     pub(super) remote_focus: Option<FocusHandle>,
     pub(super) remote_caret: RemoteCaret,
     side_bounds: RefCell<HashMap<String, Bounds<Pixels>>>,
@@ -169,7 +179,6 @@ pub(super) struct Conversation {
     pub(super) preedit: String,
     pub(super) pickers: RefCell<HashMap<String, desktop::PickerItems>>,
     pub(super) choice_scroll: RefCell<HashMap<String, (ScrollHandle, Option<usize>)>>,
-    pub(super) completion: Option<(SharedString, std::time::Instant)>,
     pub(super) keys: deck_term::native::Keyboard,
     syntax: desktop::SyntaxCache,
     pub(super) zoom: Option<Arc<Image>>,
@@ -223,7 +232,6 @@ impl Conversation {
         self.zoom = None;
         self.preedit.clear();
         self.field_selection = None;
-        self.completion = None;
         self.remote_focus = None;
         self.remote_caret.borrow_mut().take();
         self.side_bounds.get_mut().clear();
@@ -232,6 +240,7 @@ impl Conversation {
         }
         self.keys = Default::default();
         self.redirects = Default::default();
+        self.hosted = Default::default();
         self.last_visible = Some(std::time::Instant::now());
     }
 
@@ -285,13 +294,19 @@ impl Conversation {
     }
 
     pub(super) fn interactive_with(&self, replaced: Option<&str>) -> bool {
-        self.page.is_some()
+        self.hosted_page().is_some()
             || ["main", "dock", "layer"].into_iter().any(|region| {
                 self.snap.region(region).is_some_and(|root| {
                     let is_ask = |n: &SNode| {
-                        Some(n.id.as_str()) != replaced
-                            && !n.hidden()
-                            && matches!(n.role(), "omp.ask.card" | "omp.editor.ask")
+                        (matches!(
+                            n.role(),
+                            "omp.ask.card"
+                                | "omp.editor.ask"
+                                | "omp.editor.ask.hidden"
+                                | "omp.editor.ask.approval"
+                        ) || (region == "dock" && n.role() == "omp.composer.chip"))
+                            && Some(n.id.as_str()) != replaced
+                            && !self.hosted.hides_branch(&self.snap, n)
                     };
                     if region == "main" {
                         self.snap.kids(root).any(is_ask)
@@ -309,6 +324,7 @@ impl Conversation {
             || self.snap.region("layer").is_some_and(|n| {
                 self.snap.kids(n).any(|c| {
                     Some(c.id.as_str()) != replaced
+                        && !self.hosted.hides(c)
                         && !c.hidden()
                         && !matches!(c.kind.as_str(), "toast" | "spacer")
                 })
@@ -426,6 +442,8 @@ impl Conversation {
                 .is_some_and(|n| !n.hidden() && side::outside(n).is_some())
         });
         if reset != self.snap.resets {
+            self.hosted = Default::default();
+            self.card_copy = None;
             self.remote_caret.borrow_mut().take();
             self.pickers.get_mut().clear();
             self.choice_scroll.get_mut().clear();
@@ -673,7 +691,11 @@ impl Conversation {
                     .filter(|_| !self.snap.ask_pending())
                     .map(|uid| self.explorer_view(uid, cx)),
             )
-            .child(items)
+            .child(crate::scrollbar::scrollable(
+                ("chat-scroll", uid.unwrap_or_default()),
+                state,
+                items,
+            ))
             .when_some(uid, |d, uid| {
                 let finish = move |d: &mut Deck,
                                    e: &MouseUpEvent,

@@ -446,7 +446,10 @@ impl Deck {
                         reader.sync(&handle);
                         reader
                     };
-                    if live.page.is_none() {
+                    if live
+                        .hosted_page()
+                        .is_none_or(|page| desktop::catch_page(page).is_some())
+                    {
                         lane = lane.child(if live.ready() {
                             live.view(Some(uid), cx)
                         } else {

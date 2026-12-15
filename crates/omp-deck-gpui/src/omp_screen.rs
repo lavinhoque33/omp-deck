@@ -15,7 +15,42 @@ mod editor;
 mod layers;
 mod picker;
 
-use action::{Gesture, glyph};
+use action::{Dismissal, Gesture, NodeFence, glyph};
+
+#[derive(Default)]
+pub(crate) struct HostedState {
+    hidden: Option<desktop::RedirectSurface>,
+    dismissal: Option<Dismissal>,
+    hud: Option<NodeFence>,
+    hud_phases: std::collections::HashMap<usize, bool>,
+    rewind: layers::Rewind,
+    clock_wake: std::cell::RefCell<Option<(std::time::Instant, Task<()>)>>,
+}
+
+impl HostedState {
+    pub(crate) fn hides(&self, n: &SNode) -> bool {
+        matches!(&self.hidden, Some(desktop::RedirectSurface::Node(id)) if id == &n.id)
+    }
+
+    pub(crate) fn hides_branch<'s>(&self, s: &'s Snap, mut n: &'s SNode) -> bool {
+        while !n.hidden() && !self.hides(n) {
+            let Some(parent) = s.parent_of(&n.id) else {
+                return false;
+            };
+            n = parent;
+        }
+        true
+    }
+}
+
+impl crate::live::Conversation {
+    pub(crate) fn hosted_page(&self) -> Option<&Snap> {
+        self.page.as_ref().filter(|page| {
+            !matches!(&self.hosted.hidden,
+                Some(desktop::RedirectSurface::Page(sf)) if sf == &page.sf)
+        })
+    }
+}
 
 /// Rendering a split never changes the active session. Each callback captures
 /// the displayed pane's uid and revalidates it after capture-phase activation.
@@ -25,7 +60,7 @@ struct Surface<'a> {
     uid: u64,
 }
 pub(crate) use data::copy_text;
-pub(crate) use editor::{secret, select_field};
+pub(crate) use editor::{drop_edit, secret, select_field};
 
 impl Deck {
     pub(super) fn needs_omp_controls(&self) -> bool {
@@ -46,12 +81,17 @@ impl Deck {
                 tab.uid == uid && !tab.terminal && !tab.exited
             })
             && self.live.ready()
+            && self.live.page.is_none()
             && !self.was_modal
             && !self.questions.open
             && self.menu.is_none()
             && !self.needs_omp_controls()
         {
-            self.omp_key(uid, key, None, mods, false);
+            if key == "escape" {
+                self.dismiss_omp(uid);
+            } else {
+                self.omp_key(uid, key, None, mods, false);
+            }
             cx.notify();
         }
     }
@@ -64,6 +104,13 @@ impl Deck {
         mods: Mods,
         repeat: bool,
     ) {
+        if self.live.hosted.hidden.is_some() {
+            return;
+        }
+        self.send_omp_key(uid, name, text, mods, repeat);
+    }
+
+    fn send_omp_key(&mut self, uid: u64, name: &str, text: Option<&str>, mods: Mods, repeat: bool) {
         let Some(term) = self.desktop.terminal_mut(uid) else {
             return;
         };
@@ -93,11 +140,6 @@ impl Deck {
             mods,
         );
     }
-    pub(super) fn omp_escape(&mut self) {
-        if let Some(uid) = self.desktop.active() {
-            self.omp_key(uid, "escape", None, Mods::default(), false);
-        }
-    }
     pub(super) fn omp_dock(&self, cx: &Context<Self>) -> Div {
         let snap = &self.live.snap;
         let mut body = column().gap_1();
@@ -116,7 +158,9 @@ impl Deck {
                     if n.role_under("omp.working")
                         || n.role_under("omp.queue")
                         || n.role_under("omp.jobs")
+                        || n.role_under("omp.hud.job")
                         || n.kind == "jobs"
+                        || (n.kind == "checklist" && n.str("mode") == Some("hud"))
                     {
                         body = body.child(deck.omp_node(snap, n, cx));
                     } else if !n.role_under("omp.editor") {
@@ -166,14 +210,16 @@ impl Deck {
             live: &self.live,
             uid,
         };
-        let page = self.live.page.is_some();
-        let snap = self.live.page.as_ref().unwrap_or(&self.live.snap);
-        let main = snap.region("main").filter(|_| page);
+        let page = self.live.hosted_page();
+        let snap = page.unwrap_or(&self.live.snap);
+        let page_open = page.is_some();
+        let main = page.and_then(|s| s.region("main"));
+        let rewind = self.live.hosted.rewind.update(page);
         let git = main.and_then(|root| {
             snap.kids(root)
                 .find(|n| n.role() == "omp.app.git" && n.kind == "row")
         });
-        let shown = |n: &&SNode| !n.hidden() && !matches!(n.kind.as_str(), "spacer" | "toast");
+        let shown = |n: &&SNode| surface.shows(n);
         let layer = snap.region("layer");
         let content = column()
             .id(("omp-controls", uid))
@@ -181,8 +227,11 @@ impl Deck {
             .px_3()
             .py_2()
             .min_h_0()
-            .when(page, |d| d.flex_1())
+            .when(page_open, |d| d.flex_1())
             .when(git.is_none(), |d| d.overflow_y_scroll())
+            .when_some(rewind.filter(|_| git.is_none()), |d, handle| {
+                d.track_scroll(&handle)
+            })
             .when_some(git, |d, root| {
                 d.child(surface.git_page(snap, root, width >= w.rem_size() * 44., cx))
             })
@@ -201,7 +250,7 @@ impl Deck {
                     .filter(|n| layers::caret_field(n).is_none() && !layers::modal(n))
                     .map(|n| surface.omp_node(snap, n, cx)),
             )
-            .when(!page, |d| {
+            .when(!page_open, |d| {
                 d.children(
                     snap.region("dock")
                         .into_iter()
@@ -218,7 +267,7 @@ impl Deck {
             .filter(|n| layers::caret_field(n).is_some() || layers::modal(n))
             .filter(|_| !self.was_modal && !self.questions.open)
             .map(|n| surface.omp_layer(snap, n, viewport, cx));
-        let name = if page {
+        let name = if page_open {
             if snap.title.trim().is_empty() {
                 snap.region("main")
                     .and_then(|m| {
@@ -259,8 +308,8 @@ impl Deck {
             .border_color(rgb(LINE))
             .bg(rgb(PANEL))
             .min_h_0()
-            .when(page, |d| d.flex_1().border_t_1())
-            .when(!page, |d| {
+            .when(page_open, |d| d.flex_1().border_t_1())
+            .when(!page_open, |d| {
                 d.max_h(relative(0.58))
                     .mt_2()
                     .rounded_xl()
@@ -270,16 +319,13 @@ impl Deck {
             })
             .on_mouse_down(MouseButton::Left, move |_, w, cx| take.focus(w, cx))
             .on_key_down(cx.listener(move |d, e: &KeyDownEvent, w, cx| {
-                if d.was_modal
-                    || d.questions.open
+                if !d.hosted_input(uid)
                     || d.preferences.is_some()
                     || d.commands.is_some()
                     || d.picker.is_some()
                 {
                     return;
                 }
-                // A later keystroke supersedes a pending synthetic Tab.
-                d.live.completion = None;
                 let k = &e.keystroke;
                 let m = &k.modifiers;
                 let at_omp = keys.is_focused(w);
@@ -332,6 +378,20 @@ impl Deck {
                     cx.notify();
                     return;
                 }
+                if k.key == "escape"
+                    && !m.control
+                    && !m.alt
+                    && !m.platform
+                    && !m.shift
+                    && !m.function
+                {
+                    if !e.is_held {
+                        d.dismiss_omp(uid);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if e.prefer_character_input && k.key_char.is_some() {
                     return;
                 }
@@ -360,24 +420,25 @@ impl Deck {
                     .bg(rgb(SELECT))
                     .border_b_1()
                     .border_color(rgb(LINE))
-                    .child(icon(if page { "\u{e181}" } else { "\u{e1f9}" }).text_color(rgb(BLUE)))
+                    .child(
+                        icon(if page_open { "\u{e181}" } else { "\u{e1f9}" }).text_color(rgb(BLUE)),
+                    )
                     .child(heading(name).text_size(rems(0.93)).flex_1().truncate())
                     .child(
                         action::focusable(crate::chrome::raised_button("omp-back"))
-                            .child(if page { "Back to chat · Esc" } else { "Esc" })
+                            .child(if page_open {
+                                "Back to chat · Esc"
+                            } else {
+                                "Esc"
+                            })
                             .tooltip(crate::inventory::tip(
                                 "Close this screen (Esc) · Focus controls (F6)",
                             ))
-                            .on_click(cx.listener(move |d, _, _, cx| {
-                                if d.desktop.active() == Some(uid) && !d.was_modal {
-                                    d.omp_key(uid, "escape", None, Mods::default(), false);
-                                    cx.notify();
-                                }
-                            })),
+                            .on_click(surface.back_action(snap, cx)),
                     ),
             )
             .child(content)
-            .when_some(snap.region("dock").filter(|_| page), |d, dock| {
+            .when_some(snap.region("dock").filter(|_| page_open), |d, dock| {
                 d.child(
                     column()
                         .id(("omp-page-dock", uid))
@@ -407,15 +468,24 @@ impl Deck {
             live,
             uid,
         };
-        let page = live.page.is_some();
-        let snap = live.page.as_ref().unwrap_or(&live.snap);
+        let shown_page = live
+            .hosted_page()
+            .filter(|s| desktop::catch_page(s).is_none());
+        let page = shown_page.is_some();
+        let snap = shown_page.unwrap_or(&live.snap);
+        // An inactive split does not run the active redirect latch, but still must not
+        // paint its redirected screen. Actual Esc and native routing wait for activation.
+        let caught_layer = (!page).then(|| desktop::catch_layer(snap)).flatten();
         let mut body = column()
             .id(("pane-controls", uid))
             .gap_1()
             .min_h_0()
             .when(page, |p| p.flex_1())
             .when(!page, |p| p.max_h(relative(0.55)))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .when_some(live.hosted.rewind.update(shown_page), |p, scroll| {
+                p.track_scroll(&scroll)
+            });
         let interactive = live.interactive();
         if !page && !interactive && !snap.busy() && snap.region("dock").is_none() {
             return div();
@@ -425,10 +495,11 @@ impl Deck {
                 continue;
             }
             if let Some(root) = snap.region(region) {
-                for node in snap
-                    .kids(root)
-                    .filter(|n| !n.hidden() && !matches!(n.kind.as_str(), "spacer" | "toast"))
-                {
+                for node in snap.kids(root).filter(|n| surface.shows(n)).filter(|n| {
+                    !caught_layer.as_ref().is_some_and(|caught| {
+                        matches!(&caught.surface, desktop::RedirectSurface::Node(id) if id == &n.id)
+                    })
+                }) {
                     if !page && !interactive && node.role_under("omp.editor") {
                         continue;
                     }
@@ -445,11 +516,14 @@ impl Deck {
     }
 }
 impl Surface<'_> {
+    fn shows(&self, n: &SNode) -> bool {
+        !n.hidden() && !self.live.hosted.hides(n) && !matches!(n.kind.as_str(), "spacer" | "toast")
+    }
+
     fn omp_node(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Div {
-        if n.hidden()
-            || matches!(n.kind.as_str(), "spacer" | "toast")
+        if !self.shows(n)
             || (matches!(n.role(), "omp.ask.card" | "omp.editor.ask")
-                && self.live.page.is_none()
+                && self.live.hosted_page().is_none()
                 && self.deck.desktop.active() == Some(self.uid)
                 && self.deck.questions.replacement(s) == Some(n.id.as_str()))
         {
@@ -457,8 +531,26 @@ impl Surface<'_> {
         }
         // In a restored draft omp sends a second copy of the status strip.
         // Keep the editor actions here; the session dock already owns the facts.
-        if self.live.page.is_none() {
+        if self.live.hosted_page().is_none() {
             match n.role() {
+                "omp.composer.line" if s.kids(n).any(data::pending_compaction) => {
+                    return column()
+                        .w_full()
+                        .gap_1()
+                        .children(
+                            s.kids(n)
+                                .filter(|c| data::pending_compaction(c))
+                                .map(|c| self.omp_node(s, c, cx)),
+                        )
+                        .children(
+                            s.kids(n)
+                                .filter(|c| !data::pending_compaction(c))
+                                .map(|c| self.omp_node(s, c, cx)),
+                        );
+                }
+                "omp.composer.mode" if data::pending_compaction(n) => {
+                    return self.compaction_chip(s, n, cx);
+                }
                 "omp.composer.context" | "omp.composer.usage" => return div(),
                 "omp.composer.extras" => {
                     let mut extras = row().flex_1().min_w_0().flex_wrap();
@@ -511,10 +603,26 @@ impl Surface<'_> {
                 _ => {}
             }
         }
-        if n.kind == "list" && s.kids(n).all(|it| it.kind == "item") {
-            return self
-                .deck
-                .remote_list_for(self.live, Some(self.uid), s, n, cx.weak_entity());
+        if n.kind == "list" {
+            return self.grouped_list(s, n, cx);
+        }
+        match n.role() {
+            "omp.jobs.split" => return self.jobs_split(s, n, cx),
+            "omp.hud.job" if n.kind == "row" => return self.dock_job(s, n, cx),
+            "omp.hud.job.hook" => return div().flex_none().text_color(rgb(MUTED)).child("└"),
+            "omp.hud.job.dot" | "omp.hud.job.dot.queued" => {
+                let queued = n.role().ends_with(".queued");
+                return div()
+                    .flex_none()
+                    .size(px(7.))
+                    .rounded_full()
+                    .when(queued, |d| d.border_1().border_color(rgb(MUTED)))
+                    .when(!queued, |d| d.bg(rgb(BLUE)));
+            }
+            _ => {}
+        }
+        if n.kind == "checklist" && n.str("mode") == Some("hud") {
+            return self.checklist_hud(s, n, cx);
         }
         if matches!(n.kind.as_str(), "tabs" | "picker") {
             return self.remote_picker(s, n, cx);
@@ -536,12 +644,7 @@ impl Surface<'_> {
             if s.kids(n).any(|c| {
                 !c.hidden() && c.kind == "kbd" && c.arr("keys").iter().any(|key| key == "escape")
             }) {
-                stop = stop.child(
-                    div()
-                        .text_size(rems(10. / 14.))
-                        .text_color(rgb(MUTED))
-                        .child("Esc"),
-                );
+                stop = stop.child(data::keycap("escape"));
             }
             let stop = if n.flag("disabled") {
                 stop.cursor_not_allowed().opacity(0.5)
@@ -549,6 +652,13 @@ impl Surface<'_> {
                 self.bind_screen_action(stop, s, n, Gesture::Click, cx)
             };
             return row().flex_none().child(stop).children(offered);
+        }
+        match n.kind.as_str() {
+            "elapsed" => return self.elapsed(s, n, cx),
+            "rate" => return data::rate(n),
+            "shimmer" => return data::shimmer(n),
+            "kbd" if !action => return data::keycaps(n.arr("keys")),
+            _ => {}
         }
         if n.kind == "spinner" {
             return row()
@@ -626,7 +736,7 @@ impl Surface<'_> {
 
         let data = match n.kind.as_str() {
             "table" => data::table(n),
-            "kv" => data::key_values(n),
+            "kv" => self.key_values(s, n),
             "diff" => data::diff(n),
             "json" | "code" | "pre" | "ansi" | "rows" => data::code(n),
             _ => None,
@@ -651,7 +761,11 @@ impl Surface<'_> {
             .gap_1()
             .when(selected || picked, |d| d.map(chosen).rounded_md())
             .when(picked, |d| {
-                d.border_1().border_color(rgb(CHOSEN_LINE)).p_1()
+                d.border_1()
+                    .border_color(rgb(CHOSEN_LINE))
+                    .p_1()
+                    .relative()
+                    .children(self.live.hosted.rewind.marker(s, n))
             })
             .when(n.str("mark") == Some("drop"), |d| d.opacity(0.56));
 
@@ -786,4 +900,46 @@ impl Surface<'_> {
         body.children(offered)
             .children(s.kids(n).map(|c| self.omp_node(s, c, cx)))
     }
+}
+
+#[cfg(test)]
+fn hosted_fixture(ops: serde_json::Value) -> (deck_tsp::mirror::Mirror, Snap) {
+    use deck_tsp::stream::{Verb, encode_message};
+    let mut mirror = deck_tsp::mirror::Mirror::new();
+    mirror.feed(
+        &encode_message(
+            Verb::Open,
+            &[],
+            br#"{"id":"s","mode":"inline","role":"omp.session"}"#,
+        ),
+        std::time::Instant::now(),
+    );
+    let mut roots = serde_json::json!([
+        ["add","main","s",null,{"id":"main","k":"col"}],
+        ["add","layer","s",null,{"id":"layer","k":"col"}]
+    ]);
+    let serde_json::Value::Array(ops) = ops else {
+        panic!("expected fixture operations")
+    };
+    roots.as_array_mut().unwrap().extend(ops);
+    let mut snap = Snap::default();
+    fixture_frame(&mut mirror, &mut snap, 1, roots);
+    (mirror, snap)
+}
+
+#[cfg(test)]
+fn fixture_frame(
+    mirror: &mut deck_tsp::mirror::Mirror,
+    snap: &mut Snap,
+    seq: u64,
+    ops: serde_json::Value,
+) {
+    use deck_tsp::stream::{Verb, encode_message};
+    let frame = serde_json::json!({"sf":"s","s":seq,"ops":ops});
+    mirror.feed(
+        &encode_message(Verb::Frame, &[], &serde_json::to_vec(&frame).unwrap()),
+        std::time::Instant::now(),
+    );
+    let doc = mirror.document();
+    snap.sync(doc, doc.revision(), 0);
 }

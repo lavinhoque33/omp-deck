@@ -263,6 +263,10 @@ impl BarView {
         self.progress_label.as_ref().map(|(_, s)| s.as_str())
     }
     #[cfg(feature = "gpui-host")]
+    pub fn login_problems(&self) -> &[LoginProblem] {
+        &self.login_hint.problems
+    }
+    #[cfg(feature = "gpui-host")]
     pub fn needs_login(&self) -> bool {
         self.login_hint.nothing_logged_in || !self.login_hint.problems.is_empty()
     }
@@ -2360,6 +2364,34 @@ mod tests {
     use super::*;
     use deck_core::status::PrInfo;
     use std::path::PathBuf;
+
+    #[test]
+    fn login_actions_distinguish_disabled_accounts_from_missing_model_providers() {
+        let issue = CredentialIssue {
+            provider: "anthropic".into(),
+            name: "Anthropic".into(),
+            who: "account A".into(),
+            reason: "Expired".into(),
+            disabled: true,
+            kind: Some("oauth".into()),
+            ids: Vec::new(),
+        };
+        let models = [ModelInfo {
+            provider: "other".into(),
+            ..Default::default()
+        }];
+        let hint = login_hint(
+            std::slice::from_ref(&issue),
+            Some(&models),
+            Some("openai/model"),
+        );
+        assert_eq!(hint.problems[0].detail, "Expired");
+        assert_eq!(hint.problems[0].provider, "anthropic");
+        assert_eq!(hint.problems[1].provider, "openai");
+        let same = login_hint(&[issue], Some(&models), Some("anthropic/model"));
+        assert_eq!(same.problems, &hint.problems[..1]);
+        assert!(login_hint(&[], Some(&[]), None).nothing_logged_in);
+    }
 
     fn catalog() -> ModelsCache {
         let mut c = ModelsCache::default();

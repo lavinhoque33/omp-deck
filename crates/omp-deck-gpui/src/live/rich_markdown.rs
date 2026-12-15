@@ -140,6 +140,63 @@ fn recolor(mut style: HighlightStyle, from: &Palette, to: &Palette) -> Highlight
 }
 
 impl Markdown {
+    /// Syntax jobs use the same per-conversation worker cache as tool source.
+    /// Offsets stay in the projected Markdown text, including nested cards.
+    pub(super) fn highlight_fences(
+        &mut self,
+        cache: &desktop::SyntaxCache,
+        n: &SNode,
+        p: &cards::Pass,
+    ) {
+        fn visit(blocks: &[Block], emit: &mut impl FnMut(&Range<usize>, &str)) {
+            for block in blocks {
+                match block {
+                    Block::Directive { children, .. } => visit(children, emit),
+                    Block::Code { range, language }
+                        if !range.is_empty()
+                            && !language.is_empty()
+                            && !diff_language(language) =>
+                    {
+                        emit(range, language)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut tokens = Vec::new();
+        visit(&self.blocks, &mut |range, lang| {
+            let code = &self.text[range.clone()];
+            let key = format!("{}:fence:{}", n.id, range.start);
+            if let Some(hl) =
+                p.deck
+                    .read(p.cx)
+                    .desktop
+                    .syntax(cache, &key, n.gen_, || desktop::Source {
+                        lang: lang.into(),
+                        path: String::new(),
+                        lines: code.lines().map(str::to_owned).collect(),
+                        resets: Vec::new(),
+                    })
+            {
+                text::syntax_spans(&hl, code, 0, range.start, &mut tokens);
+            }
+        });
+        if !tokens.is_empty() {
+            // Remove only the fallback code ink beneath syntax spans. Retain
+            // any other formatting, and leave inline code and diffs untouched.
+            let mut i = 0;
+            for (range, style) in &mut self.spans {
+                while i < tokens.len() && tokens[i].0.end <= range.start {
+                    i += 1;
+                }
+                if tokens.get(i).is_some_and(|(r, _)| r.start < range.end) {
+                    style.color = None;
+                }
+            }
+            self.spans = combine_highlights(std::mem::take(&mut self.spans), tokens).collect();
+        }
+    }
+
     pub fn new(source: &str) -> Self {
         Self::parse_rich(source).unwrap_or_else(|| {
             let mut blocks = Vec::new();

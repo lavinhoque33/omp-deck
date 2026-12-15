@@ -38,6 +38,8 @@ jobs:
         with:
           workspaces: crates/omp-deck-gpui
       - run: cargo check --release --locked --bins --manifest-path crates/omp-deck-gpui/Cargo.toml
+      - name: Test GPUI chat, composer and hosted interactions
+        run: cargo test --locked --bin omp-deck --manifest-path crates/omp-deck-gpui/Cargo.toml
       - name: Check installed archive selection, replacement and rollback
         run: cargo test --locked -p deck-core --features native-themes --lib 'selfupdate::'
 

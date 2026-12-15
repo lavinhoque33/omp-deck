@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::Value;
-use std::{borrow::Cow, fmt::Write as _};
+use std::{
+    borrow::Cow,
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
 
 const MONO: &str = "JetBrains Mono";
 
@@ -138,25 +142,300 @@ pub(crate) fn table(n: &SNode) -> Option<Div> {
     )
 }
 
-pub(super) fn key_values(n: &SNode) -> Option<Div> {
-    let items = n.arr("items");
-    (!items.is_empty()).then(|| {
-        panel()
-            .w_full()
-            .text_size(px(12.))
-            .children(items.iter().enumerate().map(|(i, item)| {
-                div()
-                    .flex()
-                    .when(i > 0, |d| d.border_t_1().border_color(rgb(LINE)))
-                    .child(
-                        cell(item.get("k"), false)
-                            .max_w(relative(0.36))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(MUTED)),
-                    )
-                    .child(cell(item.get("v"), false))
-            }))
+fn fact_row(key: Div, value: Div, separated: bool) -> Div {
+    div()
+        .flex()
+        .when(separated, |d| d.border_t_1().border_color(rgb(LINE)))
+        .child(
+            key.max_w(relative(0.36))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(MUTED)),
+        )
+        .child(value)
+}
+
+pub(super) fn in_jobs_sheet<'a>(s: &'a Snap, mut n: &'a SNode) -> bool {
+    while n.role() != "omp.overlay.jobs" {
+        let Some(parent) = s.parent_of(&n.id) else {
+            return false;
+        };
+        n = parent;
+    }
+    true
+}
+
+pub(super) fn task_job_id<'a>(list: &SNode, n: &'a SNode) -> Option<&'a str> {
+    if n.kind == "item" && n.str("icon") == Some("agent") {
+        n.id.strip_prefix(list.id.as_str())?.strip_prefix('/')
+    } else {
+        None
+    }
+}
+
+pub(super) struct JobIdentity<'a> {
+    kind: Option<&'a str>,
+    model: Option<&'a str>,
+    effort: &'a str,
+}
+
+impl JobIdentity<'_> {
+    pub(super) fn badges(&self) -> Div {
+        row()
+            .min_w_0()
+            .gap_1()
+            .pl_4()
+            .flex_wrap()
+            .children(self.kind.map(|k| badge(k.to_owned(), MUTED)))
+            .children(self.model.map(model_badge))
+            .children((!self.effort.is_empty()).then(|| badge(self.effort.to_owned(), TEAL)))
+    }
+}
+
+fn model_badge(model: &str) -> Div {
+    badge(model.to_owned(), BLUE)
+        .max_w_full()
+        .truncate()
+        .font_family(MONO)
+}
+
+impl Deck {
+    pub(super) fn job_identity(&self, uid: u64, name: &str) -> Option<JobIdentity<'_>> {
+        let path = self.tabs.iter().find(|t| t.uid == uid)?.path.as_deref()?;
+        let agents = self.desktop.inspector_agents(path)?.metas();
+        let agent = agents.iter().find(|a| a.id == name).or_else(|| {
+            agents.iter().find(|a| {
+                a.id.chars()
+                    .map(|c| if c == '.' { '>' } else { c })
+                    .eq(name.chars())
+            })
+        })?;
+        let kind = agent.agent.as_deref().filter(|s| !s.is_empty());
+        let model = agent.model.as_deref().filter(|s| !s.is_empty());
+        let level = agent
+            .thinking
+            .as_deref()
+            .map_or("", desktop::thinking_level);
+        let effort = deck_service::statusfmt::thinking_short(level);
+        (kind.is_some() || model.is_some() || !effort.is_empty()).then_some(JobIdentity {
+            kind,
+            model,
+            effort,
+        })
+    }
+}
+
+impl Surface<'_> {
+    pub(super) fn key_values(&self, s: &Snap, n: &SNode) -> Option<Div> {
+        let items = n.arr("items");
+        let enrich = n.role() == "omp.jobs.facts" && in_jobs_sheet(s, n);
+        if items.is_empty() {
+            return None;
+        }
+        let mut body = panel().w_full().text_size(px(12.));
+        for (i, item) in items.iter().enumerate() {
+            body = body.child(fact_row(
+                cell(item.get("k"), false),
+                cell(item.get("v"), false),
+                i > 0,
+            ));
+            if enrich
+                && item.get("k").and_then(Value::as_str) == Some("Agent")
+                && let Some(agent) = item
+                    .get("v")
+                    .and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.as_array()?.first()?.get("t")?.as_str())
+                    })
+                    .and_then(|id| self.deck.job_identity(self.uid, id.trim()))
+            {
+                for (name, value) in [
+                    ("Model", agent.model.map(model_badge)),
+                    (
+                        "Thinking",
+                        (!agent.effort.is_empty() && agent.effort != "auto")
+                            .then(|| badge(agent.effort.to_owned(), TEAL)),
+                    ),
+                ] {
+                    if let Some(value) = value {
+                        body = body.child(fact_row(
+                            cell(None, false).child(name),
+                            cell(None, false).child(value),
+                            true,
+                        ));
+                    }
+                }
+            }
+        }
+        Some(body)
+    }
+
+    pub(super) fn compaction_chip(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Div {
+        let mut chip = toned_button(("compact-on-send", n.ord as usize), BLUE)
+            .self_start()
+            .flex_wrap()
+            .gap_1()
+            .child(glyph("x"))
+            .child("Compact on send")
+            .children(s.kids(n).map(|c| self.omp_node(s, c, cx)));
+        if let Some(title) = n.str("title") {
+            chip = chip.tooltip(crate::inventory::tip(&clean(title)));
+        }
+        if n.flag("disabled") {
+            chip = chip.opacity(0.5).cursor_not_allowed();
+        } else {
+            chip = self.bind_screen_action(chip, s, n, Gesture::Click, cx);
+        }
+        row().w_full().min_w_0().child(chip)
+    }
+}
+
+pub(super) fn pending_compaction(n: &SNode) -> bool {
+    !n.hidden() && n.role() == "omp.composer.mode" && n.click() == Some("compaction.cancel")
+}
+
+fn key_label(key: &str) -> String {
+    match key.to_ascii_lowercase().as_str() {
+        "enter" | "return" => "⏎",
+        "escape" | "esc" => "Esc",
+        "alt" | "option" => "Alt",
+        "ctrl" | "control" => "Ctrl",
+        "shift" => "⇧",
+        "up" => "↑",
+        "down" => "↓",
+        "left" => "←",
+        "right" => "→",
+        "tab" => "Tab",
+        "space" => "Space",
+        "backspace" => "⌫",
+        other => return other.to_uppercase(),
+    }
+    .to_owned()
+}
+
+pub(super) fn keycap(key: &str) -> Div {
+    badge(key_label(key), MUTED).font_family(MONO).py_0()
+}
+
+pub(super) fn keycaps(keys: &[Value]) -> Div {
+    row()
+        .gap_1()
+        .flex_none()
+        .children(keys.iter().filter_map(Value::as_str).map(keycap))
+}
+
+fn elapsed_text(ms: f64, clock: bool) -> String {
+    let s = (ms / 1000.).max(0.);
+    if clock {
+        let s = s as u64;
+        return if s < 3600 {
+            format!("{:02}:{:02}", s / 60, s % 60)
+        } else {
+            format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+        };
+    }
+    if ms < 1000. {
+        format!("{:.0}ms", ms.max(0.))
+    } else if s < 60. {
+        format!("{s:.1}s")
+    } else if s < 3600. {
+        format!("{}m {:02}s", (s / 60.) as u64, (s % 60.) as u64)
+    } else {
+        format!("{}h {:02}m", (s / 3600.) as u64, ((s / 60.) % 60.) as u64)
+    }
+}
+
+impl Surface<'_> {
+    pub(super) fn elapsed(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Div {
+        let Some(age) = n.num("age") else {
+            return div();
+        };
+        let clock = n.str("format") == Some("clock");
+        let finished = |node: &SNode| {
+            node.str("status")
+                .is_some_and(|st| !matches!(st, "running" | "pending"))
+        };
+        let mut ancestor = s.parent_of(&n.id);
+        while let Some(p) = ancestor {
+            if p.kind == "tool" {
+                break;
+            }
+            ancestor = s.parent_of(&p.id);
+        }
+        if n.flag("stopped") || finished(n) || ancestor.is_some_and(finished) {
+            return label(elapsed_text(age, clock)).flex_none();
+        }
+
+        // All visible clocks for this pane share one wake; their values still advance
+        // when decorative motion is disabled.
+        let now = Instant::now();
+        let mut wake = self.live.hosted.clock_wake.borrow_mut();
+        if wake.as_ref().is_none_or(|(due, _)| *due <= now) {
+            let due = now + Duration::from_millis(200);
+            *wake = Some((
+                due,
+                cx.spawn(async move |deck, cx| {
+                    cx.background_executor()
+                        .timer(due.saturating_duration_since(Instant::now()))
+                        .await;
+                    let _ = deck.update(cx, |_, cx| cx.notify());
+                }),
+            ));
+        }
+        label(elapsed_text(
+            age + now.saturating_duration_since(n.changed).as_secs_f64() * 1000.,
+            clock,
+        ))
+        .flex_none()
+    }
+}
+
+pub(super) fn rate(n: &SNode) -> Div {
+    n.num("value").map_or_else(div, |v| {
+        label(format!("{v:.0} {}", n.str("unit").unwrap_or("tok/s"))).flex_none()
     })
+}
+
+pub(super) fn shimmer(n: &SNode) -> Div {
+    let text = SharedString::from(desktop::node_plain(n));
+    let chars = text.chars().count();
+    if chars == 0 {
+        return div();
+    }
+    let animation = Animation::new(Duration::from_secs_f32((chars as f32 + 10.) / 9.))
+        .repeat_synced()
+        .with_steps(chars + 10);
+    let working = n.role() == "omp.working.label";
+    div().min_w_0().child(
+        div()
+            .min_w_0()
+            .text_color(rgb(BLUE))
+            .when(working, |d| d.truncate())
+            .with_animation(
+                ("omp-shimmer", n.ord as usize),
+                animation,
+                move |d, phase| {
+                    let center = ((chars + 10) as f32 * phase) as isize - 5;
+                    let start = (center - 3).max(0) as usize;
+                    let end = (center + 4).max(0) as usize;
+                    let styles = text
+                        .char_indices()
+                        .enumerate()
+                        .skip(start)
+                        .take(end - start)
+                        .map(|(i, (offset, c))| {
+                            let high = 1. - (i as isize - center).unsigned_abs() as f32 * 0.25;
+                            (
+                                offset..offset + c.len_utf8(),
+                                HighlightStyle {
+                                    color: Some(rgb(BLUE).blend(rgb(INK).alpha(high)).into()),
+                                    ..Default::default()
+                                },
+                            )
+                        });
+                    d.child(StyledText::new(text.clone()).with_highlights(styles))
+                },
+            ),
+    )
 }
 
 fn code_body(n: &SNode, entries: impl IntoIterator<Item = AnyElement>) -> Stateful<Div> {

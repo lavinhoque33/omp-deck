@@ -24,11 +24,13 @@ pub use dock::utf16_to_char;
 pub mod events;
 mod glyphs;
 #[cfg(feature = "gpui-host")]
-pub use ansi::fold_preview;
+pub use ansi::{ansi_runs, fold_preview};
 #[cfg(feature = "gpui-host")]
 pub use code::{Kind as DiffKind, classify as classify_diff, parse_hunk as parse_diff_hunk};
 #[cfg(feature = "gpui-host")]
 pub use glyphs::lucide as chat_glyph;
+#[cfg(feature = "gpui-host")]
+pub use md::url_ranges;
 mod highlight;
 #[cfg(feature = "gpui-host")]
 pub use highlight::{Cache as SyntaxCache, Hl, Source, Tok};
@@ -1582,13 +1584,13 @@ mod tests {
                     id: "CapOne".into(),
                     agent: Some("task".into()),
                     model: Some("fake/fake-1".into()),
-                    thinking: Some("high".into()),
+                    thinking: Some("max".into()),
                 },
                 AgentMeta {
                     id: "CapTwo".into(),
                     agent: Some("task".into()),
                     model: Some("fake/fake-1".into()),
-                    thinking: None,
+                    thinking: Some("xhigh".into()),
                 },
             ]
         };
@@ -1605,6 +1607,15 @@ mod tests {
             .filter(|g| g.2 == "fake/fake-1")
             .collect();
         assert_eq!(chips.len(), 2, "each tile shows its model chip");
+        for (name, level) in [("CapOne", "max"), ("CapTwo", "xhigh")] {
+            let title = centre_of(&out, name).expect("job title");
+            assert!(
+                galleys(&out).iter().any(|(p, size, text)| {
+                    text == level && (p.y + size.y / 2.0 - title.y).abs() < size.y
+                }),
+                "{name} shows its own {level} effort"
+            );
+        }
         let cap = centre_of(&out, "CapOne").expect("tile title");
         assert!(
             chips.iter().any(|(p, s, _)| (p.y - cap.y).abs() < s.y),

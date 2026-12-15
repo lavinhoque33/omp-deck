@@ -1,9 +1,10 @@
 use super::{
     BLUE, Deck, GOLD, INK, LINE, MUTED, PANEL, SELECT, TEAL, column, icon, label, panel, rgb, row,
 };
-use crate::chrome::family;
+use crate::chrome::{button, family};
+use desktop::PickerAction;
 use gpui::{prelude::*, *};
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 const OUTLINE: u32 = 0x405f80;
 const DANGER: u32 = 0xff8e9e;
@@ -34,6 +35,144 @@ impl Render for StatusTip {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Side {
+    Above,
+    AboveSubaction,
+    Left(Pixels),
+}
+
+#[derive(Default)]
+struct Hover {
+    bounds: Bounds<Pixels>,
+    content: Option<AnyView>,
+    visible: bool,
+    over_source: bool,
+    over_card: bool,
+    timer: Option<Task<()>>,
+}
+
+impl Hover {
+    fn change(&mut self, cx: &mut Context<Self>) {
+        let inside = self.over_source || self.over_card;
+        self.timer = None;
+        if inside == self.visible {
+            return;
+        }
+        // Match GPUI's tooltip delay, with a short grace period to cross the
+        // gap into a scrollable card. Never extend its hitbox over siblings.
+        let delay = Duration::from_millis(if inside { 500 } else { 150 });
+        self.timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |tip, cx| {
+                tip.visible = inside;
+                if !inside {
+                    tip.content = None;
+                }
+                cx.notify();
+            });
+        }));
+    }
+}
+
+type BuildTip = dyn Fn(&mut Window, &mut App) -> AnyView;
+
+#[derive(IntoElement)]
+struct OffsetTip {
+    side: Side,
+    build: Box<BuildTip>,
+}
+
+impl RenderOnce for OffsetTip {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_state(cx, |_, _| Hover::default());
+        let anchor = state.clone();
+        let source = state.clone();
+        let host = div()
+            .id("tip-source")
+            .absolute()
+            .inset_0()
+            .on_hover(move |inside, _, cx| {
+                source.update(cx, |tip, cx| {
+                    tip.over_source = *inside;
+                    tip.change(cx);
+                });
+            })
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        anchor.update(cx, |tip, _| tip.bounds = bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        if !state.read(cx).visible {
+            return host;
+        }
+        let mut bounds = state.read(cx).bounds;
+        let (corner, target, offset) = match self.side {
+            Side::Above => (
+                Anchor::BottomCenter,
+                Anchor::TopCenter,
+                point(px(0.), -px(10.)),
+            ),
+            Side::AboveSubaction => (
+                Anchor::BottomRight,
+                Anchor::TopRight,
+                point(px(0.), -px(10.)),
+            ),
+            Side::Left(extra) => {
+                bounds.origin.x -= extra;
+                bounds.size.width += extra;
+                (
+                    Anchor::RightCenter,
+                    Anchor::LeftCenter,
+                    point(-px(10.), px(0.)),
+                )
+            }
+        };
+        let content = state.update(cx, |tip, cx| {
+            tip.content
+                .get_or_insert_with(|| (self.build)(window, cx))
+                .clone()
+        });
+        let card = div()
+            .id("tip-card")
+            .occlude()
+            .on_hover(move |inside, _, cx| {
+                state.update(cx, |tip, cx| {
+                    tip.over_card = *inside;
+                    tip.change(cx);
+                });
+            })
+            .child(content);
+        host.child(
+            deferred(
+                anchored()
+                    .anchor(corner)
+                    .attach(bounds, target)
+                    .offset(offset)
+                    .snap_to_window_with_margin(px(6.))
+                    .child(card),
+            )
+            .with_priority(4),
+        )
+    }
+}
+
+pub(super) fn offset_tip(
+    chip: Stateful<Div>,
+    side: Side,
+    build: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+) -> Stateful<Div> {
+    chip.relative().child(OffsetTip {
+        side,
+        build: Box::new(build),
+    })
+}
+
 type TipText = Rc<dyn Fn(&Deck) -> String>;
 
 struct DockTip {
@@ -50,7 +189,7 @@ pub(super) fn dock_tip(
 ) -> Stateful<Div> {
     let deck = cx.weak_entity();
     let text: TipText = Rc::new(text);
-    chip.hoverable_tooltip(move |_, cx| {
+    offset_tip(chip, Side::Above, move |_, cx| {
         cx.new(|_| DockTip {
             kind,
             deck: deck.clone(),
@@ -71,6 +210,33 @@ impl Render for DockTip {
         }
         let text = || (self.text)(deck);
         let (subtitle, width, content, shortcut) = match self.kind {
+            "Log in" => {
+                let bar = deck.desktop.bar();
+                let mut content = body();
+                if bar.login_problems().is_empty() {
+                    content = content.child(prose(text()));
+                }
+                for (i, problem) in bar.login_problems().iter().enumerate() {
+                    let target = self.deck.clone();
+                    let provider = problem.provider.clone();
+                    content = content.child(
+                        tone_box()
+                            .child(prose(problem.title.clone()).text_color(rgb(GOLD)))
+                            .child(note(problem.detail.clone()))
+                            .child(button(("provider-login", i)).child("Log in").on_click(
+                                move |_, _, cx| {
+                                    let _ = target.update(cx, |d, cx| {
+                                        d.desktop.change_model(PickerAction::Login(Some(
+                                            provider.clone(),
+                                        )));
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    );
+                }
+                (Some("Provider accounts"), 338., content, None)
+            }
             "Usage" => (
                 Some("Provider quota"),
                 352.,
@@ -112,6 +278,7 @@ fn card(
 ) -> Div {
     let (glyph, tone) = match title {
         "Usage" | "Usage…" => ("\u{e1bf}", BLUE),
+        "Log in" => ("\u{e10d}", GOLD),
         "Agents" => ("\u{e125}", BLUE),
         "Git changes" => ("\u{e0e2}", BLUE),
         "Working directory" => ("\u{e0d7}", BLUE),

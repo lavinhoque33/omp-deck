@@ -1,5 +1,5 @@
 use super::{
-    text::{Preview, Shown, edit_tool, preview_of},
+    text::{Preview, Shown, preview_of},
     *,
 };
 use desktop::chat_events::{self, Click};
@@ -244,10 +244,8 @@ impl Conversation {
             return false;
         }
         if self.folds.get(&n.id).is_some_and(|v| v.0) {
-            // A tool with clamped children or a shared edit budget returns to its preview.
-            return !((preview == Preview::Children || edit_tool(n))
-                && preview != Preview::None
-                && self.hides_more(n, preview));
+            // Folding a long result restores the same window it had on arrival.
+            return preview == Preview::None || !self.hides_more(n, preview);
         }
         preview == Preview::None && self.collapsed(n)
     }
@@ -445,6 +443,7 @@ impl Conversation {
 
     pub(super) fn semantic_markdown(&self, n: &SNode, line: Div, p: &cards::Pass) -> Div {
         let mut markdown = rich_markdown::Markdown::new(n.text());
+        markdown.highlight_fences(&self.syntax, n, p);
         let (spans, pending) = self.decorate(n, &markdown.text, markdown.spans);
         markdown.spans = spans;
         let assistant = self
@@ -717,6 +716,44 @@ mod tests {
         reader
     }
 
+    #[test]
+    fn restoring_empty_remote_editor_with_staged_content_keeps_controls_visible() {
+        for role in [
+            "omp.composer.chip",
+            "omp.editor.ask.hidden",
+            "omp.editor.ask.approval",
+            "omp.composer.mode",
+        ] {
+            let live = reader(json!([
+                ["add","dock","s",null,{"id":"dock","k":"col","c":[
+                    {"id":"composer","k":"col","p":{"role":"omp.editor"},"c":[
+                        {"id":"mode","k":"row","p":{"role":role}},
+                        {"id":"field","k":"editor","p":{"sendable":true,"text":""}}
+                    ]}
+                ]}]
+            ]));
+            assert_eq!(live.interactive(), role != "omp.composer.mode", "{role}");
+        }
+    }
+
+    #[test]
+    fn refolding_a_shell_result_keeps_the_preview_and_selection() {
+        for (preview, want) in [(json!({"tail":1}), "last"), (json!({"lines":1}), "first")] {
+            let mut live = reader(json!([
+                ["add","run","main",null,{"id":"run","k":"tool","p":{"name":"bash","collapsible":true,"preview":preview},"c":[
+                    {"id":"out","k":"ansi","p":{"text":"first\nsecond\nlast"}}
+                ]}]
+            ]));
+            live.select_all();
+            assert_eq!(
+                live.selection_text().as_deref(),
+                Some("first\nsecond\nlast")
+            );
+            live.fold("run", true);
+            assert_eq!(live.selection_text().as_deref(), Some(want));
+        }
+    }
+
     fn mark(node: &str, index: usize) -> Mark {
         Mark {
             node: node.into(),
@@ -833,12 +870,16 @@ mod tests {
                 "name":"eval","collapsible":true,"collapsed":true,"preview":"children"
             },"c":[{"id":"run","k":"col","p":{"role":"omp.run"},"c":[
                 {"id":"input","k":"code","p":{"preview":{"lines":6},"text":"print(data)"}},
-                {"id":"data","k":"json","p":{"value":["hidden value"]}},
+                {"id":"small","k":"json","p":{"value":["austin","seattle"]}},
+                {"id":"data","k":"json","p":{"value":["hidden value", "x".repeat(96)]}},
                 {"id":"out","k":"ansi","p":{"follow":true,"preview":{"lines":1},"text":"early\nlate"}}
             ]}]}]
         ]));
         live.select_all();
-        assert_eq!(live.selection_text().as_deref(), Some("print(data)\nlate"));
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("print(data)\n[\"austin\",\"seattle\"]\nlate")
+        );
         live.expanded_blocks.insert("data".into());
         let selected = live.selection_text().unwrap();
         assert!(selected.contains("hidden value") && !selected.contains("early"));
@@ -847,7 +888,10 @@ mod tests {
         let selected = live.selection_text().unwrap();
         assert!(selected.contains("hidden value") && selected.contains("early\nlate"));
         live.fold("eval", true);
-        assert_eq!(live.selection_text().as_deref(), Some("print(data)\nlate"));
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("print(data)\n[\"austin\",\"seattle\"]\nlate")
+        );
     }
 
     #[test]

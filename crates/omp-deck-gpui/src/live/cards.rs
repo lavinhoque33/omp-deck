@@ -5,6 +5,9 @@ use super::{text::*, *};
 use desktop::prop_value;
 use serde_json::Value;
 
+mod agent_facts;
+mod media;
+
 pub(super) struct Pass<'a> {
     pub deck: &'a Entity<Deck>,
     pub cx: &'a App,
@@ -19,6 +22,10 @@ pub(super) struct Flow {
     dim: bool,
     /// Inside a tool body, whose card already shows the elapsed time.
     tool: bool,
+    /// The enclosing Eval cell already supplies the result frame and copy action.
+    eval_output: bool,
+    /// The surface behind a live thinking tail's fade.
+    surface: Option<Rgba>,
 }
 
 // ---- small pieces ------------------------------------------------------------------------------
@@ -122,12 +129,12 @@ fn fmt_tokens(n: f64) -> String {
     } else if n >= 1000.0 {
         format!("{:.1}k", n / 1000.0)
     } else {
-        format!("{}", n as i64)
+        format!("{}", n.round() as i64)
     }
 }
 
 fn split_path(p: &str) -> (&str, &str) {
-    match p.rfind('/') {
+    match p.rfind(['/', '\\']) {
         Some(i) if i + 1 < p.len() => p.split_at(i + 1),
         _ => ("", p),
     }
@@ -225,10 +232,131 @@ pub(crate) fn spinner(id: impl Into<ElementId>) -> AnyElement {
 fn toggler(p: &Pass, id: &str) -> impl Fn(&Point<Pixels>, &mut Window, &mut App) + 'static {
     let deck = p.deck.clone();
     let uid = p.uid;
+    let fence = uid.and_then(|_| {
+        let snap = &deck.read(p.cx).live.snap;
+        snap.get(id).map(|n| (snap.resets, n.gen_))
+    });
     let id = id.to_owned();
     move |_, _, cx| {
-        deck.update(cx, |d, cx| d.chat_toggle(uid, &id, cx));
+        cx.stop_propagation();
+        deck.update(cx, |d, cx| {
+            if fence.is_some_and(|(reset, generation)| {
+                d.live.snap.resets == reset
+                    && d.live
+                        .snap
+                        .get(&id)
+                        .is_some_and(|n| n.gen_ == generation && !n.hidden() && !n.flag("disabled"))
+            }) {
+                d.chat_toggle(uid, &id, cx);
+            }
+        });
     }
+}
+
+fn local_control(
+    p: &Pass,
+    snap: &Snap,
+    n: &SNode,
+    action: impl Fn(&mut Deck, u64, &str, &mut Context<Deck>) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let (uid, reset, id, generation) = (p.uid, snap.resets, n.id.clone(), n.gen_);
+    let deck = p.deck.downgrade();
+    move |_, _, cx| {
+        cx.stop_propagation();
+        let Some(uid) = uid else { return };
+        let _ = deck.update(cx, |d, cx| {
+            if d.desktop.active() == Some(uid)
+                && d.live.snap.resets == reset
+                && d.live
+                    .snap
+                    .get(&id)
+                    .is_some_and(|n| n.gen_ == generation && !n.hidden())
+            {
+                action(d, uid, &id, cx);
+            }
+        });
+    }
+}
+
+fn toggle_expanded(d: &mut Deck, id: &str, cx: &mut Context<Deck>) {
+    if !d.live.expanded_blocks.remove(id) {
+        d.live.expanded_blocks.insert(id.to_owned());
+    }
+    d.live.remeasure(id);
+    cx.notify();
+}
+
+fn usage_values(label: String) -> StyledText {
+    let spans = label
+        .split_whitespace()
+        .filter_map(|word| {
+            let color = match word.as_bytes().first()? {
+                b'0'..=b'9' | b'$' => rgb(INK),
+                _ if word == "·" => wash(rgb(MUTED), 0.65),
+                _ => return None,
+            };
+            let start = word.as_ptr() as usize - label.as_ptr() as usize;
+            Some((
+                start..start + word.len(),
+                HighlightStyle {
+                    color: Some(color.into()),
+                    ..Default::default()
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    StyledText::new(label).with_highlights(spans)
+}
+
+fn target_spans(value: &[Value], kind: &str, displayed: &str) -> Highlights {
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let (raw, marks) = spans(value);
+    if marks.is_empty() || raw == displayed {
+        return marks;
+    }
+    if kind == "path" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = usize::from(matches!(kind, "pattern" | "query"));
+    let mut first = 0;
+    for word in raw.split_whitespace() {
+        let offset = word.as_ptr() as usize - raw.as_ptr() as usize;
+        let end = start + word.len();
+        if displayed.get(start..end) != Some(word) {
+            return Vec::new();
+        }
+        while marks.get(first).is_some_and(|(r, _)| r.end <= offset) {
+            first += 1;
+        }
+        for (span, style) in marks[first..]
+            .iter()
+            .take_while(|(r, _)| r.start < offset + word.len())
+        {
+            let lower = span.start.max(offset);
+            let upper = span.end.min(offset + word.len());
+            if lower < upper {
+                out.push((start + lower - offset..start + upper - offset, *style));
+            }
+        }
+        start = end + 1;
+    }
+    out
+}
+
+fn turn_rule(color: Rgba, strong: f32) -> Div {
+    div()
+        .w_full()
+        .h(px(1.))
+        .mt(px(3.))
+        .mb(px(2.))
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(wash(color, strong), 0.),
+            linear_color_stop(wash(color, 0.), 1.),
+        ))
 }
 
 pub(super) fn more_lines(p: &Pass, ord: u32, owner: &str, hidden: Option<usize>) -> AnyElement {
@@ -276,6 +404,13 @@ fn item_status(item: &Value) -> &str {
     item.get("status")
         .and_then(Value::as_str)
         .unwrap_or("pending")
+}
+
+fn current_item(phases: &[Value]) -> Option<&Value> {
+    let items = || phases.iter().flat_map(phase_items);
+    items()
+        .find(|it| item_status(it) == "active")
+        .or_else(|| items().find(|it| item_status(it) == "pending"))
 }
 
 /// `(closed, total)` of a checklist; dropped items count as closed.
@@ -419,45 +554,47 @@ impl Conversation {
                 .or_insert_with(|| self.model_name().unwrap_or_default())
                 .clone();
             let teal = tint(TEAL);
-            col = col.child(
-                row()
-                    .gap(px(7.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(20.))
-                            .rounded(px(6.))
-                            .bg(wash(teal, 0.16))
-                            .border_1()
-                            .border_color(wash(teal, 0.4))
-                            .child(glyph("\u{e1bb}", 12., teal)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(teal)
-                            .child("omp"),
-                    )
-                    .when(!model.is_empty(), |r| {
-                        r.child(
+            col = col
+                .child(
+                    row()
+                        .gap(px(7.))
+                        .child(
                             div()
-                                .min_w_0()
-                                .truncate()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(5.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(20.))
+                                .rounded(px(6.))
+                                .bg(wash(teal, 0.16))
                                 .border_1()
-                                .border_color(rgb(LINE))
-                                .text_size(px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(model),
+                                .border_color(wash(teal, 0.4))
+                                .child(glyph("\u{e1bb}", 12., teal)),
                         )
-                    }),
-            );
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(teal)
+                                .child("omp"),
+                        )
+                        .when(!model.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(model),
+                            )
+                        }),
+                )
+                .child(turn_rule(tint(TEAL), 0.7));
         }
         col.children(self.grouped_children(n, p, Flow::default()))
             .into_any_element()
@@ -530,41 +667,37 @@ impl Conversation {
         body
     }
 
-    /// The footer under an answer: copy button and the turn's numbers, without the separator dot.
+    /// Keep the supplied order and separators. Omp can emit either one label or
+    /// separate text nodes for its parts, with a copy icon between them.
     fn usage(&self, n: &SNode, p: &Pass) -> Option<AnyElement> {
-        let mut acts = Vec::new();
-        let mut label = String::new();
-        for c in self.snap.kids(n) {
+        let mut content = row().gap(px(5.)).pt(px(2.)).flex_wrap();
+        let mut used = false;
+        for c in self.snap.kids(n).filter(|c| !c.hidden()) {
             if c.kind == "icon" && c.click().is_some() {
-                acts.push(self.icon_button(c, p));
+                content = content.child(self.icon_button(c, p));
+                used = true;
             } else if c.kind == "text" {
-                let t = desktop::node_plain(c);
-                if !t.trim().is_empty() && t.trim() != "·" {
-                    if !label.is_empty() {
-                        label.push_str(" · ");
-                    }
-                    label.push_str(t.trim());
+                let text = desktop::node_plain(c);
+                if !text.trim().is_empty() {
+                    content = content.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(rgb(MUTED))
+                            .child(usage_values(text.trim().to_owned())),
+                    );
+                    used = true;
                 }
             }
         }
-        if acts.is_empty() && label.is_empty() {
-            return None;
-        }
-        Some(
-            row()
-                .gap(px(4.))
-                .pt(px(2.))
-                .children(acts)
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(rgb(MUTED))
-                        .child(label),
-                )
-                .into_any_element(),
-        )
+        used.then(|| {
+            column()
+                .w_full()
+                .child(content)
+                .child(turn_rule(rgb(LINE), 0.95))
+                .into_any_element()
+        })
     }
 
     fn icon_button(&self, n: &SNode, p: &Pass) -> AnyElement {
@@ -602,6 +735,7 @@ impl Conversation {
             .cursor_pointer()
             .tooltip(crate::inventory::tip(caption.unwrap_or(name)))
             .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 deck.update(cx, |d, cx| d.chat_click(uid, &id, stamp, cx));
@@ -615,7 +749,42 @@ impl Conversation {
         if blank(&self.snap, n) {
             return None;
         }
-        let body = if let Some((caption, tone)) = side::note_kind(n) {
+        let owns_click = matches!(
+            n.kind.as_str(),
+            "tool"
+                | "agent"
+                | "section"
+                | "button"
+                | "icon"
+                | "image"
+                | "editor"
+                | "input"
+                | "checklist"
+        ) || matches!(
+            n.role(),
+            "omp.job.tile"
+                | "omp.ask.fold"
+                | "omp.ask.well"
+                | "omp.ask.well.multi"
+                | "omp.ask.options"
+        ) || matches!(n.kind.as_str(), "tabs" | "list" | "picker")
+            && matches!(n.click(), Some("select" | "activate"));
+        let generic_fold = !owns_click
+            && !n.flag("disabled")
+            && collapsible(n)
+            && (self.collapsed(n) || self.snap.kids(n).any(|c| !blank(&self.snap, c)));
+        let generic_click = !owns_click
+            && !n.flag("disabled")
+            && !generic_fold
+            && n.click().is_some_and(|c| c != "toggle");
+        let action_pass = Pass {
+            in_action: p.in_action || generic_click,
+            ..*p
+        };
+        let p = &action_pass;
+        let body = if n.role() == "omp.turn.usage" {
+            self.usage(n, p)
+        } else if let Some((caption, tone)) = side::note_kind(n) {
             Some(self.side_card(n, p, f, caption, tone))
         } else if matches!(n.role(), "omp.btw.question" | "omp.btw.followup") && n.kind == "md" {
             Some(
@@ -655,6 +824,7 @@ impl Conversation {
                     )
                 }
                 "checklist" => self.checklist(n, p),
+                "image" => Some(self.inline_image(n, p)),
                 "diff" | "json" => Some(self.text_block(n, p, f)),
                 "item" if n.get("label").is_some() && n.click().is_none() => {
                     Some(self.text_block(n, p, f))
@@ -903,15 +1073,58 @@ impl Conversation {
         }?;
         if let Some(uid) = p.uid
             && !matches!(n.kind.as_str(), "tool" | "agent" | "section")
-            && (menu::has_menu(n) || n.flag("collapsible") || n.click() == Some("toggle"))
+            && (menu::has_menu(n)
+                || generic_click
+                || generic_fold
+                || n.kind == "image" && n.str("href").is_some())
         {
             let controls = menu::hover_actions(self, n, p);
             let card = column()
                 .id(("chat-card-surface", n.ord as usize))
                 .w_full()
-                .children(controls.map(|actions| row().justify_end().child(actions)))
-                .child(body);
-            Some(menu::wire_card(card, p.deck, uid, n, collapsible(n)).into_any_element())
+                .children(controls.map(|actions| row().justify_end().child(actions)));
+            let card = if generic_fold {
+                card.child(
+                    row()
+                        .gap_1()
+                        .items_start()
+                        .child(
+                            div()
+                                .id(("generic-fold", n.ord as usize))
+                                .cursor_pointer()
+                                .p_1()
+                                .tooltip(crate::inventory::tip(if self.collapsed(n) {
+                                    "Expand"
+                                } else {
+                                    "Collapse"
+                                }))
+                                .hover(|s| s.bg(rgb(SELECT)).rounded_sm())
+                                .on_navigate(toggler(p, &n.id))
+                                .child(chevron(!self.collapsed(n), rgb(MUTED))),
+                        )
+                        .child(div().min_w_0().flex_1().child(body)),
+                )
+            } else {
+                card.child(body)
+            };
+            let card = if generic_click {
+                card.cursor_pointer()
+                    .rounded_md()
+                    .hover(|s| s.bg(wash(rgb(BLUE), 0.07)))
+                    .when_some(
+                        if n.role() == "omp.wait.agent" {
+                            Some("Open transcript in Agents")
+                        } else {
+                            n.str("title").or_else(|| n.str("aria"))
+                        },
+                        |d, title| d.tooltip(crate::inventory::tip(title)),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(self.node_click(n, p, true))
+            } else {
+                card
+            };
+            Some(menu::wire_card(card, p.deck, uid, n, generic_fold).into_any_element())
         } else {
             Some(body)
         }
@@ -1014,6 +1227,8 @@ impl Conversation {
         let command = self.command_text(n)?;
         Some(
             div()
+                .id(("shell-command", n.ord as usize))
+                .tooltip(crate::inventory::tip(command))
                 .w_full()
                 .flex()
                 .gap(px(8.))
@@ -1084,78 +1299,74 @@ impl Conversation {
             .into_any_element()
     }
 
+    fn node_click(
+        &self,
+        n: &SNode,
+        p: &Pass,
+        selectable: bool,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let (reset, generation, id) = (self.snap.resets, n.gen_, n.id.clone());
+        let (deck, uid) = (p.deck.downgrade(), p.uid);
+        move |e, window, cx| {
+            cx.stop_propagation();
+            let _ = deck.update(cx, |d, cx| {
+                if uid.is_none()
+                    || d.desktop.active() != uid
+                    || d.was_modal
+                    || d.questions.open
+                    || d.live.snap.resets != reset
+                    || (selectable && matches!(e, ClickEvent::Mouse(_)) && d.live.has_selection())
+                    || !d
+                        .live
+                        .snap
+                        .get(&id)
+                        .is_some_and(|n| n.gen_ == generation && !n.hidden() && !n.flag("disabled"))
+                {
+                    return;
+                }
+                d.return_to_omp(e, window, cx);
+                d.chat_click(uid, &id, generation, cx);
+            });
+        }
+    }
+
     fn generic(&self, n: &SNode, p: &Pass, f: Flow) -> Option<AnyElement> {
         let mut parts: Vec<AnyElement> = Vec::new();
         let question = matches!(
             n.role(),
             "omp.ask.fold" | "omp.ask.well" | "omp.ask.well.multi"
         ) && n.click().is_some();
-        if let Some(action) = n.click().filter(|_| n.kind != "image" && !question) {
-            let id = n.id.clone();
-            let name = (n.role() == "omp.wait.agent" && action.starts_with("fleet.open="))
-                .then_some("Open transcript in Agents")
-                .or_else(|| n.str("label"))
-                .or_else(|| n.str("title"))
-                .or_else(|| n.str("text"))
-                .filter(|s| !s.is_empty())
-                .unwrap_or(action);
-            let target = p.deck.clone();
-            let stamp = n.gen_;
-            let uid = p.uid;
-            let toggle = action == "toggle";
-            let collapsed = toggle && self.collapsed(n);
+        if n.kind == "button" {
+            let action = n.click().unwrap_or_default();
+            let name = n
+                .get("label")
+                .or_else(|| n.get("title"))
+                .map(prop_value)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    let text = desktop::node_plain(n);
+                    if text.trim().is_empty() {
+                        menu::action_label(action)
+                    } else {
+                        text
+                    }
+                });
             let key = ("chat-action", n.ord as usize);
-            let b = if action.starts_with("tray.kill=")
+            let button = if action.starts_with("tray.kill=")
                 || action.starts_with("tray.stop=")
                 || n.str("variant") == Some("danger")
             {
                 toned_button(key, DANGER)
             } else {
                 raised_button(key)
-            }
-            .when(toggle, |b| b.child(chevron(!collapsed, rgb(MUTED))))
-            .child(name.to_owned())
-            .on_click(move |e, w, cx| {
-                cx.stop_propagation();
-                target.update(cx, |d, cx| {
-                    if uid == d.desktop.active() {
-                        d.return_to_omp(e, w, cx);
-                        d.chat_click(uid, &id, stamp, cx);
-                    }
-                });
-            })
-            .into_any_element();
-            if n.kind == "button" || collapsed {
-                return Some(b);
-            }
-            parts.push(b);
-        }
-        if n.kind == "image"
-            && let Some(id) = n.str("blob")
-            && let Some(image) = self.surface_image(&self.snap, id)
-        {
-            let target = p.deck.clone();
-            parts.push(
-                div()
-                    .id(("zoom", n.ord as usize))
-                    .cursor_pointer()
-                    .self_start()
-                    .rounded_lg()
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        img(image.clone())
-                            .object_fit(ObjectFit::Contain)
-                            .h(px(220.))
-                            .max_w_full(),
-                    )
-                    .on_click(move |_, _, cx| {
-                        target.update(cx, |d, cx| {
-                            d.live.zoom = Some(image.clone());
-                            cx.notify();
-                        })
-                    })
+            };
+            let enabled = !action.is_empty() && !n.flag("disabled") && p.uid.is_some();
+            return Some(
+                button
+                    .child(name)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(enabled, |b| b.on_click(self.node_click(n, p, false)))
+                    .when(!enabled, |b| b.cursor_not_allowed().opacity(0.6))
                     .into_any_element(),
             );
         }
@@ -1166,11 +1377,34 @@ impl Conversation {
         } else if !n.text().is_empty() || !n.arr("spans").is_empty() || !n.arr("lines").is_empty() {
             parts.push(self.text_block(n, p, f));
         }
+        let cell = n.role() == "omp.run" && self.tool_of(n).is_some_and(eval_tool);
+        let mut output = None;
         for c in self.snap.kids(n) {
-            if let Some(e) = self.node(c, p, f) {
-                parts.push(e);
+            if self.hides(n, c) && !question {
+                continue;
+            }
+            let eval_output = cell && eval_result(c);
+            let Some(element) = self.node(c, p, Flow { eval_output, ..f }) else {
+                continue;
+            };
+            if eval_output {
+                let block = output.take().unwrap_or_else(|| {
+                    column()
+                        .w_full()
+                        .min_w_0()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .bg(output_fill())
+                        .px_3()
+                        .py_1()
+                });
+                output = Some(block.child(element));
+            } else {
+                parts.extend(output.take().map(IntoElement::into_any_element));
+                parts.push(element);
             }
         }
+        parts.extend(output.map(IntoElement::into_any_element));
         if question {
             let (uid, id, stamp) = (p.uid, n.id.clone(), n.gen_);
             let deck = p.deck.clone();
@@ -1186,7 +1420,9 @@ impl Conversation {
                     .cursor_pointer()
                     .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)))
                     .children(parts)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |e, w, cx| {
+                        cx.stop_propagation();
                         deck.update(cx, |d, cx| {
                             if d.desktop.active() == uid && !d.was_modal && !d.questions.open {
                                 d.return_to_omp(e, w, cx);
@@ -1198,6 +1434,16 @@ impl Conversation {
             );
         }
         match parts.len() {
+            0 if n.click().is_some() && !n.flag("disabled") => {
+                let label = n
+                    .get("head")
+                    .or_else(|| n.get("label"))
+                    .or_else(|| n.get("title"))
+                    .map(prop_value)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| menu::action_label(n.click().unwrap_or_default()));
+                Some(div().child(label).into_any_element())
+            }
             0 => None,
             1 if n.kind != "row" => parts.pop(),
             _ if n.kind == "row" => Some(
@@ -1222,9 +1468,13 @@ impl Conversation {
                 .text_size(px(12.5))
                 .line_height(px(19.));
         } else {
-            line = line.line_height(rems(if f.dim { 1.4 } else { 1.5 }));
+            line = line.line_height(rems(1.5));
             if f.dim {
-                line = line.text_size(px(13.)).text_color(rgb(MUTED)).italic();
+                line = line
+                    .text_size(px(13.))
+                    .line_height(px(media::THINK_LINE))
+                    .text_color(rgb(MUTED))
+                    .italic();
             } else if matches!(n.kind.as_str(), "md") {
                 line = line.text_size(rems(1.));
             }
@@ -1274,7 +1524,24 @@ impl Conversation {
         };
         let mut tail = false;
         let control = if json {
-            Some(block_control(n.ord).child(if expanded { "Hide JSON" } else { "Show JSON" }))
+            let summary = match n.get("value") {
+                Some(Value::Array(items)) => format!("Array · {} items", items.len()),
+                Some(Value::Object(fields)) => format!("Object · {} keys", fields.len()),
+                Some(Value::String(s)) => format!("String · {} bytes", s.len()),
+                _ => "JSON".to_owned(),
+            };
+            Some(
+                row()
+                    .id(("more", n.ord as usize))
+                    .gap_1()
+                    .py(px(2.))
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(BLUE)))
+                    .child(chevron(expanded, rgb(MUTED)))
+                    .child(summary),
+            )
         } else {
             (hidden != 0 || expanded)
                 .then(|| self.folded_clamp(n))
@@ -1308,6 +1575,29 @@ impl Conversation {
                 });
             })
         });
+        let line = if scroll {
+            div()
+                .id(("scroll", n.ord as usize))
+                .overflow_x_scroll()
+                .child(line)
+                .into_any_element()
+        } else {
+            line.into_any_element()
+        };
+        if f.eval_output {
+            if let Some(control) = control {
+                let block = column().min_w_0().w_full();
+                return if json && !expanded {
+                    block.child(control)
+                } else if tail || json {
+                    block.child(control).child(line)
+                } else {
+                    block.child(line).child(control)
+                }
+                .into_any_element();
+            }
+            return line;
+        }
         let copy = p.uid.map(|uid| {
             let deck = p.deck.downgrade();
             let id = n.id.clone();
@@ -1346,18 +1636,11 @@ impl Conversation {
             };
         }
         let eval = owner.is_some_and(eval_tool);
-        let body = div().px_3().py(px(if eval { 3. } else { 7. }));
-        let body = if scroll {
-            body.child(
-                div()
-                    .id(("scroll", n.ord as usize))
-                    .overflow_x_scroll()
-                    .child(line),
-            )
-        } else {
-            body.child(line)
-        };
+        let body = div().px_3().py(px(if eval { 3. } else { 7. })).child(line);
         let shaded = match n.kind.as_str() {
+            // Eval can run shell commands too. Shade results, not the cell source.
+            "ansi" | "rows" | "pre" | "json" if eval => true,
+            "code" if n.role() == "omp.tool.eval.status.preview" => true,
             "ansi" | "rows" => matches!(
                 owner.and_then(|t| t.str("name")),
                 Some("bash" | "shell" | "cmd")
@@ -1388,8 +1671,6 @@ impl Conversation {
             .border_1()
             .border_color(wash(rgb(LINE), 0.8));
         if eval {
-            // A run can alternate many short prints and JSON views. Don't spend
-            // a whole extra line on Copy for every fragment.
             let actions = row().gap_1().pr_1();
             return match control {
                 Some(button) => {
@@ -1424,7 +1705,7 @@ impl Conversation {
     fn panel(&self, n: &SNode, p: &Pass, f: Flow) -> Option<AnyElement> {
         let irc = n.role_under("omp.irc") || n.role_under("omp.agentMessage");
         let mut body = Vec::new();
-        for c in self.snap.kids(n) {
+        for c in self.snap.kids(n).filter(|c| !self.hides(n, c)) {
             if let Some(e) = self.node(c, p, f) {
                 body.push(e);
             }
@@ -1527,12 +1808,21 @@ impl Conversation {
                 })
                 .into_any_element()
         };
-        if foldable {
+        if can_fold {
             head = div()
                 .id(("fold", n.ord as usize))
                 .py(px(2.))
-                .when(can_fold, |d| d.cursor_pointer())
+                .cursor_pointer()
                 .on_navigate(toggler(p, &n.id))
+                .child(head)
+                .into_any_element();
+        } else if n.click().is_some_and(|c| c != "toggle") && !n.flag("disabled") && p.uid.is_some()
+        {
+            head = div()
+                .id(("section-action", n.ord as usize))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(self.node_click(n, p, false))
                 .child(head)
                 .into_any_element();
         }
@@ -1557,13 +1847,47 @@ impl Conversation {
             )
             .child(head);
         if !shown.is_empty() {
+            let content = column()
+                .w_full()
+                .gap(px(4.))
+                .flex_shrink_0()
+                .children(shown);
+            let body = if n.role() == "omp.thinking.live" {
+                let expanded = self.expanded_blocks.contains(&n.id);
+                let control = row()
+                    .w_full()
+                    .h(px(media::THINK_CONTROL))
+                    .justify_end()
+                    .child(
+                        block_control(n.ord)
+                            .py_0()
+                            .h(px(media::THINK_CONTROL))
+                            .child(if expanded {
+                                "Show less"
+                            } else {
+                                "Show earlier"
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(local_control(p, &self.snap, n, |d, _, id, cx| {
+                                toggle_expanded(d, id, cx);
+                            })),
+                    );
+                media::ThinkingTail {
+                    body: content.into_any_element(),
+                    control: control.into_any_element(),
+                    expanded,
+                    background: f.surface.unwrap_or_else(|| rgb(PANEL)),
+                }
+                .into_any_element()
+            } else {
+                content.into_any_element()
+            };
             col = col.child(
                 column()
-                    .gap(px(6.))
                     .pl(px(12.))
                     .border_l_2()
                     .border_color(rgb(LINE))
-                    .children(shown),
+                    .child(body),
             );
         }
         Some(
@@ -1599,10 +1923,8 @@ impl Conversation {
                 if blank(&this.snap, c) {
                     continue;
                 }
-                if eval
-                    && (c.flag("collapsible")
-                        || (c.kind == "json" && c.get("preview").is_none())
-                        || (c.kind == "text" && desktop::counts_left_out(&desktop::node_plain(c))))
+                if (eval && (c.flag("collapsible") || large_json(c)))
+                    || (c.kind == "text" && desktop::counts_left_out(&desktop::node_plain(c)))
                 {
                     return true;
                 }
@@ -1616,6 +1938,9 @@ impl Conversation {
                                 "json" => structured_text(c).map_or(0, |text| line_count(&text)),
                                 "ansi" | "rows" if !c.arr("lines").is_empty() => {
                                     c.arr("lines").len()
+                                }
+                                _ if !c.arr("spans").is_empty() => {
+                                    line_count(&desktop::node_plain(c))
                                 }
                                 _ => line_count(c.text()),
                             };
@@ -1672,11 +1997,18 @@ impl Conversation {
         let foldable = n.flag("collapsible");
         let collapsed = foldable && self.collapsed(n);
         let has_body = self.snap.kids(n).any(|c| !blank(&self.snap, c));
-        let show_body = has_body && !self.tool_body_hidden(n);
+        let body_hidden = self.tool_body_hidden(n);
+        let show_body = has_body && !body_hidden;
+        let grouped = self
+            .snap
+            .kids(n)
+            .any(|c| !blank(&self.snap, c) && matches!(c.kind.as_str(), "agent" | "checklist"));
         let can_fold = foldable
-            && has_body
-            && (!eval_tool(n) || !collapsed || self.hides_more(n, preview_of(n.get("preview"))));
+            && ((collapsed && body_hidden)
+                || (has_body && (grouped || self.hides_more(n, preview_of(n.get("preview"))))));
         let has_shell = self.has_shell(n);
+        let identity =
+            agent_facts::lone_task_agent(&self.snap, n).map(|agent| self.agent_identity(agent, p));
 
         let ms = if running {
             n.num("age")
@@ -1684,15 +2016,53 @@ impl Conversation {
         } else {
             n.num("took").or_else(|| n.num("age"))
         };
-        let meta = n
+        let mut meta = String::new();
+        for text in n
             .arr("meta")
             .iter()
             .map(prop_value)
             .filter(|s| !s.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
+        {
+            if !meta.is_empty() {
+                meta.push_str(" · ");
+            }
+            meta.push_str(&text);
+        }
         let progress = self.progress_of(n);
-
+        let title_spans = target_spans(n.arr("title"), "path", &title);
+        let title_tip = crate::inventory::tip(&title);
+        let mut facts = row().gap(px(5.)).min_w_0().overflow_hidden();
+        if !meta.is_empty() {
+            facts = facts.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(rgb(MUTED))
+                    .id(("tool-meta", n.ord as usize))
+                    .tooltip(crate::inventory::tip(&meta))
+                    .child(meta),
+            );
+        }
+        facts = facts
+            .children(n.arr("badges").iter().filter_map(|b| {
+                let t = b.get("text").and_then(Value::as_str)?;
+                Some(
+                    pill(
+                        clean(t).into_owned(),
+                        tone_token(b.get("tone").and_then(Value::as_str)),
+                    )
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .truncate(),
+                )
+            }))
+            .when_some(
+                n.get("note")
+                    .map(prop_value)
+                    .filter(|s| !s.trim().is_empty()),
+                |r, note| r.child(pill(note, GOLD).min_w_0().flex_shrink_1().truncate()),
+            );
         let tile = div()
             .flex_none()
             .flex()
@@ -1718,68 +2088,69 @@ impl Conversation {
                     .cursor_pointer()
                     .hover(|s| s.bg(wash(accent, 0.07)))
             })
+            .when(
+                !can_fold
+                    && p.uid.is_some()
+                    && n.click().is_some_and(|c| c != "toggle")
+                    && !n.flag("disabled"),
+                |h| {
+                    h.cursor_pointer()
+                        .hover(|s| s.bg(wash(accent, 0.07)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(self.node_click(n, p, false))
+                },
+            )
             .when(can_fold, |h| h.child(chevron(!collapsed, rgb(MUTED))))
             .child(tile)
             .child(
-                self.match_text(
-                    n,
-                    0,
-                    title,
-                    div()
-                        .flex_none()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if highlighted { accent } else { rgb(INK) }),
-                    p.deck,
-                ),
-            )
-            .child(
-                div()
+                row()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .when(progress.is_none(), |d| {
-                        d.children(self.target(n, accent, has_shell, p))
-                    }),
+                    .gap(px(6.))
+                    .child(
+                        self.match_text_styled(
+                            n,
+                            0,
+                            title,
+                            div()
+                                .flex_shrink_0()
+                                .max_w(relative(0.48))
+                                .truncate()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if highlighted { accent } else { rgb(INK) }),
+                            title_spans,
+                            p.deck,
+                        )
+                        .id(("tool-title", n.ord as usize))
+                        .tooltip(title_tip),
+                    )
+                    .children(if progress.is_none() && identity.is_none() {
+                        self.target(n, accent, has_shell, p)
+                    } else {
+                        None
+                    })
+                    .children(identity),
             )
-            .when(!meta.is_empty(), |h| {
+            .when_some(progress, |h, (done, total)| {
+                let token = if done == total { TEAL } else { BLUE };
                 h.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.5))
-                        .text_color(rgb(MUTED))
-                        .child(meta),
+                    row()
+                        .min_w_0()
+                        .gap_1()
+                        .child(pill(format!("{done}/{total}"), token))
+                        .when(total > 0, |r| {
+                            r.child(
+                                bar(done as f32 / total as f32, 44., token)
+                                    .flex_shrink_1()
+                                    .min_w_0(),
+                            )
+                        }),
                 )
             })
-            .when_some(progress, |h, (done, total)| {
-                h.child(pill(
-                    format!("{done}/{total}"),
-                    if done == total { TEAL } else { BLUE },
-                ))
-                .child(bar(
-                    if total == 0 {
-                        0.
-                    } else {
-                        done as f32 / total as f32
-                    },
-                    44.,
-                    if done == total { TEAL } else { BLUE },
-                ))
-            })
-            .children(n.arr("badges").iter().filter_map(|b| {
-                let t = b.get("text").and_then(Value::as_str)?;
-                Some(pill(
-                    clean(t).into_owned(),
-                    tone_token(b.get("tone").and_then(Value::as_str)),
-                ))
-            }))
-            .when_some(
-                n.get("note")
-                    .map(prop_value)
-                    .filter(|s| !s.trim().is_empty()),
-                |h, note| h.child(pill(note, GOLD)),
+            .when(
+                !n.arr("meta").is_empty() || !n.arr("badges").is_empty() || n.get("note").is_some(),
+                |h| h.child(facts.max_w(relative(0.22))),
             )
             .when_some(n.num("exit").filter(|c| *c != 0.0), |h, code| {
                 h.child(pill(format!("exit {}", code as i64), DANGER))
@@ -1800,10 +2171,16 @@ impl Conversation {
             stripe.into_any_element()
         };
 
+        let fill = if errored || matches!(token, GOLD | TASK_ROSE | BLUE) {
+            mixc(rgb(PANEL), accent, if compact { 0.04 } else { 0.07 })
+        } else {
+            rgb(0x09111d)
+        };
         let sep = mixc(rgb(LINE), accent, 0.22);
         let flow = Flow {
             depth: f.depth + 1,
             tool: true,
+            surface: Some(fill),
             ..f
         };
         let body = show_body.then(|| {
@@ -1837,11 +2214,6 @@ impl Conversation {
             }
             col
         });
-        let fill = if errored || matches!(token, GOLD | TASK_ROSE | BLUE) {
-            mixc(rgb(PANEL), accent, if compact { 0.04 } else { 0.07 })
-        } else {
-            rgb(0x09111d)
-        };
         column()
             .id(("tool-card", n.ord as usize))
             .relative()
@@ -1869,108 +2241,99 @@ impl Conversation {
     /// The primary argument of a tool call, styled by its kind.
     fn target(&self, n: &SNode, accent: Rgba, has_shell: bool, p: &Pass) -> Option<AnyElement> {
         let (kind, plain) = find_source::tool_target(n, has_shell)?;
-        let text = |plain, line| self.match_text(n, 2, plain, line, p.deck);
-        Some(match kind {
-            "path" => {
-                let (dir, _) = split_path(&plain);
-                let prefix = dir.len();
-                let href = n
-                    .str("href")
-                    .filter(|s| {
-                        s.starts_with("file:///")
-                            || s.starts_with("https://")
-                            || s.starts_with("http://")
-                    })
-                    .map(str::to_owned);
-                let chip = div()
-                    .id(("path", n.ord as usize))
-                    .flex()
-                    .items_center()
-                    .min_w_0()
-                    .max_w_full()
-                    .overflow_hidden()
-                    .px(px(8.))
-                    .py(px(2.))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(wash(accent, 0.3))
-                    .bg(wash(accent, 0.10))
-                    .text_size(px(12.5))
-                    .child(
-                        self.match_text_styled(
-                            n,
-                            2,
-                            plain,
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(INK)),
-                            if prefix == 0 {
-                                Vec::new()
-                            } else {
-                                vec![(
-                                    0..prefix,
-                                    HighlightStyle {
-                                        color: Some(rgb(MUTED).into()),
-                                        ..Default::default()
-                                    },
-                                )]
-                            },
-                            p.deck,
-                        ),
-                    );
-                match href {
-                    Some(url) => chip
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(wash(accent, 0.8)).bg(wash(accent, 0.2)))
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            cx.open_url(&url);
-                        })
-                        .into_any_element(),
-                    None => chip.into_any_element(),
-                }
+        let full = if kind == "command" {
+            n.str("command").map(clean).map(|s| s.into_owned())
+        } else {
+            None
+        }
+        .or_else(|| n.get("target").map(prop_value))
+        .filter(|s| !s.trim().is_empty());
+        let mut marks = target_spans(n.arr("target"), kind, &plain);
+        let tip = crate::inventory::tip(full.as_deref().unwrap_or(&plain));
+        let base = div()
+            .id(("tool-target", n.ord as usize))
+            .min_w_0()
+            .tooltip(tip);
+        let chip = |d: Stateful<Div>| {
+            d.px(px(7.))
+                .py(px(2.))
+                .rounded_md()
+                .border_1()
+                .border_color(wash(accent, 0.3))
+                .bg(wash(accent, 0.10))
+        };
+        if kind == "path" {
+            let (dir, _) = split_path(&plain);
+            if !dir.is_empty() {
+                marks = combine_highlights(
+                    vec![(
+                        0..dir.len(),
+                        HighlightStyle {
+                            color: Some(rgb(MUTED).into()),
+                            ..Default::default()
+                        },
+                    )],
+                    marks,
+                )
+                .collect();
             }
-            "command" => div()
-                .min_w_0()
-                .truncate()
+            // Keep the unbroken path aligned against the right edge of the
+            // clipped space. Shrinking drops directories before the basename.
+            let path = self.match_text_styled(
+                n,
+                2,
+                plain,
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::MEDIUM),
+                marks,
+                p.deck,
+            );
+            let link = chip(base).text_size(px(12.5)).overflow_hidden().child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .justify_end()
+                    .child(path),
+            );
+            return Some(
+                link.when(menu::target_link(n).is_some() && p.uid.is_some(), |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.border_color(wash(accent, 0.8)).bg(wash(accent, 0.2)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(local_control(p, &self.snap, n, |d, _, id, cx| {
+                            if let Some(url) = d.live.snap.get(id).and_then(menu::target_link) {
+                                cx.open_url(url);
+                            }
+                        }))
+                })
+                .into_any_element(),
+            );
+        }
+        let body = |line| self.match_text_styled(n, 2, plain, line, marks, p.deck);
+        Some(match kind {
+            "command" => base
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .overflow_hidden()
                 .font_family("JetBrains Mono")
                 .text_size(px(12.))
-                .text_color(rgb(INK))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .child(div().flex_none().text_color(tint(TEAL)).child("$"))
-                        .child(text(plain, div().min_w_0().truncate())),
-                )
+                .child(div().flex_none().text_color(tint(TEAL)).child("$"))
+                .child(body(div().min_w_0().truncate()))
                 .into_any_element(),
-            "pattern" | "query" => text(
-                plain,
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .px(px(8.))
-                    .py(px(2.))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(wash(accent, 0.3))
-                    .bg(wash(accent, 0.10))
-                    .font_family("JetBrains Mono")
-                    .text_size(px(12.))
-                    .text_color(accent),
-            )
-            .into_any_element(),
-            _ => text(
-                plain,
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.5))
-                    .text_color(rgb(INK)),
-            )
-            .into_any_element(),
+            "pattern" | "query" => chip(base)
+                .font_family("JetBrains Mono")
+                .text_size(px(12.))
+                .text_color(accent)
+                .child(body(div().min_w_0().truncate()))
+                .into_any_element(),
+            _ => base
+                .text_size(px(12.5))
+                .child(body(div().min_w_0().truncate()))
+                .into_any_element(),
         })
     }
 
@@ -2126,55 +2489,22 @@ impl Conversation {
         let has_body = self.snap.kids(n).any(|c| !blank(&self.snap, c));
         let can_fold = foldable && has_body;
         let indent = n.num("depth").unwrap_or(0.).clamp(0., 4.) as f32 * 14.;
-        let name = n
-            .str("name")
-            .map(|s| clean(s).into_owned())
-            .unwrap_or_default();
-        let deck = p.deck.read(p.cx);
-        let meta = p
-            .uid
-            .and_then(|uid| deck.tabs.iter().find(|tab| tab.uid == uid)?.path.as_deref())
-            .and_then(|path| deck.desktop.chat_agent(path, &self.snap, n));
-        let model = n
-            .str("model")
-            .or_else(|| meta.and_then(|a| a.model.as_deref()))
-            .map(|m| m.rsplit('/').next().unwrap_or(m).to_owned());
-        let thinking = n
-            .str("thinking")
-            .or_else(|| meta.and_then(|a| a.thinking.as_deref()))
-            .map(desktop::thinking_level)
-            .filter(|t| !t.is_empty());
+        let identity = self.agent_identity(n, p);
         let task = n
             .get("task")
             .filter(|_| collapsed || !has_assignment(&self.snap, n))
             .map(prop_value)
             .filter(|s| !s.trim().is_empty());
-        let stats = n.obj("stats").map(|s| {
-            let num = |k: &str| s.get(k).and_then(Value::as_f64);
-            let mut parts = Vec::new();
-            if let Some(t) = num("tools") {
-                let t = t as i64;
-                parts.push(format!("{t} {}", if t == 1 { "tool" } else { "tools" }));
-            }
-            if let Some(t) = num("tokens") {
-                parts.push(format!("{} tok", fmt_tokens(t)));
-            }
-            if let Some(c) = num("cost") {
-                parts.push(format!("${c:.2}"));
-            }
-            parts.join(" · ")
-        });
-        let ms = n
-            .obj("stats")
-            .and_then(|s| s.get("age"))
+        let facts = n.obj("stats");
+        let stats = facts.map(agent_facts::stats_line).filter(|s| !s.is_empty());
+        let ms = facts.and_then(|stats| agent_facts::clock(stats, running));
+        let progress = facts
+            .filter(|_| running)
+            .and_then(|s| s.get("done"))
             .and_then(Value::as_f64)
-            .map(|a| {
-                if running {
-                    a + n.changed.elapsed().as_secs_f64() * 1000.0
-                } else {
-                    a
-                }
-            });
+            .map(|done| done.clamp(0., 1.) as f32);
+        let tool = running.then(|| agent_facts::current_tool(n)).flatten();
+        let retry = agent_facts::retry(n);
         let head = div()
             .id(("agent-head", n.ord as usize))
             .flex()
@@ -2202,40 +2532,30 @@ impl Conversation {
                     .border_color(wash(accent, 0.42))
                     .child(glyph("\u{e1bb}", 12.5, accent)),
             )
-            .child(
-                self.match_text(
-                    n,
-                    0,
-                    name,
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(INK)),
-                    p.deck,
-                ),
-            )
-            .when_some(model, |h, m| {
-                h.child(
-                    div()
-                        .flex_none()
-                        .font_family("JetBrains Mono")
-                        .text_size(px(11.))
-                        .text_color(rgb(MUTED))
-                        .child(m),
-                )
-            })
-            .when_some(thinking, |h, level| h.child(pill(level.to_owned(), BLUE)))
+            .child(identity)
             .child(div().flex_1())
             .children(menu::hover_actions(self, n, p))
-            .children(n.arr("badges").iter().filter_map(|b| {
-                let t = b.get("text").and_then(Value::as_str)?;
-                Some(pill(
-                    clean(t).into_owned(),
-                    tone_token(b.get("tone").and_then(Value::as_str)),
-                ))
-            }))
+            .when(!n.arr("badges").is_empty(), |h| {
+                h.child(
+                    row()
+                        .min_w_0()
+                        .max_w(relative(0.18))
+                        .gap_1()
+                        .overflow_hidden()
+                        .children(n.arr("badges").iter().filter_map(|b| {
+                            let t = b.get("text").and_then(Value::as_str)?;
+                            Some(
+                                pill(
+                                    clean(t).into_owned(),
+                                    tone_token(b.get("tone").and_then(Value::as_str)),
+                                )
+                                .flex_shrink_1()
+                                .min_w_0()
+                                .truncate(),
+                            )
+                        })),
+                )
+            })
             .child(
                 row()
                     .flex_none()
@@ -2243,7 +2563,12 @@ impl Conversation {
                     .text_size(px(11.5))
                     .child(div().text_color(sc).child(label))
                     .when_some(ms, |r, ms| {
-                        r.child(div().text_color(rgb(MUTED)).child(fmt_ms(ms)))
+                        r.child(agent_facts::elapsed(
+                            n,
+                            div().text_color(rgb(MUTED)),
+                            ms,
+                            running,
+                        ))
                     })
                     .child(if running {
                         pulse(("agent-status", n.ord as usize), glyph(code, 13., sc))
@@ -2254,9 +2579,14 @@ impl Conversation {
         let flow = Flow {
             depth: f.depth + 1,
             tool: true,
+            surface: Some(rgb(PANEL)),
             ..f
         };
-        let detail = task.is_some() || stats.as_deref().is_some_and(|s| !s.is_empty());
+        let detail = task.is_some()
+            || stats.is_some()
+            || tool.is_some()
+            || progress.is_some()
+            || retry.is_some();
         let body = (has_body && !collapsed).then(|| {
             let col = column()
                 .gap(px(8.))
@@ -2313,9 +2643,22 @@ impl Conversation {
                                 ),
                             )
                         })
-                        .when_some(stats.filter(|s| !s.is_empty()), |c, s| {
+                        .children(tool)
+                        .when_some(stats, |c, s| {
                             c.child(div().text_size(px(11.5)).text_color(rgb(MUTED)).child(s))
-                        }),
+                        })
+                        .when_some(progress, |c, fraction| {
+                            c.child(
+                                row()
+                                    .gap_2()
+                                    .child(bar(fraction, 170., BLUE).max_w(relative(0.65)))
+                                    .child(crate::chrome::label(format!(
+                                        "{:.0}%",
+                                        fraction * 100.
+                                    ))),
+                            )
+                        })
+                        .children(retry),
                 )
             })
             .children(body)
@@ -2332,11 +2675,70 @@ impl Conversation {
                 if total == 0 {
                     return None;
                 }
+                let expanded = self.expanded_blocks.contains(&n.id);
+                let fraction = closed as f32 / total as f32;
+                let accent = if closed == total { TEAL } else { BLUE };
+                let current = current_item(phases)
+                    .and_then(|item| item.get("text"))
+                    .map(prop_value)
+                    .filter(|text| !text.trim().is_empty());
+                let hud = row()
+                    .id(("checklist-hud", n.ord as usize))
+                    .self_start()
+                    .min_w_0()
+                    .max_w_full()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_1()
+                    .border_color(wash(tint(accent), 0.45))
+                    .rounded_md()
+                    .bg(button_face(PANEL))
+                    .when(p.uid.is_some(), |r| {
+                        r.cursor_pointer().hover(|s| lift(s).bg(rgb(SELECT)))
+                    })
+                    .child(progress_ring(fraction, tint(accent)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Todo {closed}/{total}")),
+                    )
+                    .when_some(current, |r, text| {
+                        r.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(MUTED))
+                                .child(text),
+                        )
+                    })
+                    .when(p.uid.is_some(), |r| r.child(chevron(expanded, rgb(MUTED))))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(local_control(p, &self.snap, n, |d, uid, id, cx| {
+                        d.desktop.chat_event(
+                            uid,
+                            desktop::chat_events::activate(&d.live.snap.sf, id, "hud"),
+                        );
+                        toggle_expanded(d, id, cx);
+                    }));
                 Some(
-                    row()
+                    column()
                         .gap_2()
-                        .child(pill(format!("{closed}/{total}"), BLUE))
-                        .child(bar(closed as f32 / total as f32, 90., BLUE))
+                        .child(hud)
+                        .when(expanded, |r| {
+                            r.child(
+                                column()
+                                    .p_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .bg(rgb(PANEL))
+                                    .child(self.checklist_full(n, p, false)),
+                            )
+                        })
                         .into_any_element(),
                 )
             }
@@ -2373,7 +2775,11 @@ impl Conversation {
                                     )),
                             ),
                         )
-                        .children(open.into_iter().map(|it| self.todo_item(it, false)))
+                        .children(
+                            open.into_iter()
+                                .enumerate()
+                                .map(|(i, it)| self.todo_item(it, i, false)),
+                        )
                         .into_any_element(),
                 )
             }
@@ -2385,40 +2791,49 @@ impl Conversation {
                     .snap
                     .parent_of(&n.id)
                     .is_some_and(|t| t.kind == "tool" && t.str("status") == Some("running"));
-                let multi = phases.len() > 1;
-                let mut col = column().w_full().gap(px(10.));
-                for (i, ph) in phases.iter().enumerate() {
-                    let default_open = !ph
-                        .get("collapsed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                        || !multi;
-                    let flipped = self.phases.iter().any(|(id, k)| *id == n.id && *k == i);
-                    let open = default_open != flipped;
-                    let title = ph
-                        .get("title")
-                        .map(prop_value)
-                        .filter(|t| !t.trim().is_empty());
-                    let titled = multi || title.as_deref().is_some_and(|t| t != "Tasks");
-                    let items = phase_items(ph);
-                    let (c, t) = counts(std::slice::from_ref(ph));
-                    let mut block = column().gap(px(6.));
-                    if titled {
-                        let deck = p.deck.clone();
-                        let id = n.id.clone();
-                        block = block.child(
-                            div()
-                                .id(("phase", n.ord as usize * 64 + i))
-                                .flex()
-                                .items_center()
+                Some(self.checklist_full(n, p, running).into_any_element())
+            }
+        }
+    }
+
+    fn checklist_full(&self, n: &SNode, p: &Pass, running: bool) -> Stateful<Div> {
+        let phases = n.arr("phases");
+        let multi = phases.len() > 1;
+        column()
+            .id(("checklist-full", n.ord as usize))
+            .w_full()
+            .gap(px(10.))
+            .children(phases.iter().enumerate().map(|(i, ph)| {
+                let title = ph
+                    .get("title")
+                    .map(prop_value)
+                    .filter(|t| !t.trim().is_empty());
+                let titled = multi || title.as_deref().is_some_and(|t| t != "Tasks");
+                let default_open =
+                    !titled || ph.get("collapsed").and_then(Value::as_bool) != Some(true);
+                let flipped = self.phases.iter().any(|(id, k)| *id == n.id && *k == i);
+                let open = !titled || default_open != flipped;
+                let (c, t) = counts(std::slice::from_ref(ph));
+                let accent = if c == t && t > 0 { TEAL } else { BLUE };
+                column()
+                    .id(("phase", i))
+                    .gap_1()
+                    .when(titled, |b| {
+                        b.child(
+                            row()
+                                .id("phase-toggle")
                                 .gap(px(7.))
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| {
-                                    deck.update(cx, |d, cx| {
-                                        d.live.flip_phase(&id, i);
-                                        cx.notify();
-                                    });
+                                .px_1()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .when(p.uid.is_some(), |r| {
+                                    r.cursor_pointer().hover(|s| s.bg(rgb(SELECT)))
                                 })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(local_control(p, &self.snap, n, move |d, _, id, cx| {
+                                    d.live.flip_phase(id, i);
+                                    cx.notify();
+                                }))
                                 .child(chevron(open, rgb(MUTED)))
                                 .child(
                                     div()
@@ -2426,38 +2841,29 @@ impl Conversation {
                                         .truncate()
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(INK))
-                                        .child(title.unwrap_or_default()),
+                                        .child(title.unwrap_or_else(|| format!("Phase {}", i + 1))),
                                 )
-                                .child(pill(
-                                    format!("{c}/{t}"),
-                                    if c == t && t > 0 { TEAL } else { BLUE },
-                                ))
-                                .when(t > 0, |r| {
-                                    r.child(bar(
-                                        c as f32 / t as f32,
-                                        46.,
-                                        if c == t { TEAL } else { BLUE },
-                                    ))
-                                }),
-                        );
-                    }
-                    if open {
-                        block = block.child(
+                                .child(pill(format!("{c}/{t}"), accent))
+                                .when(t > 0, |r| r.child(bar(c as f32 / t as f32, 46., accent))),
+                        )
+                    })
+                    .when(open, |b| {
+                        b.child(
                             column()
                                 .gap(px(6.))
                                 .when(titled, |c| c.pl(px(18.)))
-                                .children(items.iter().map(|it| self.todo_item(it, running))),
-                        );
-                    }
-                    col = col.child(block);
-                }
-                Some(col.into_any_element())
-            }
-        }
+                                .children(
+                                    phase_items(ph)
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, it)| self.todo_item(it, i, running)),
+                                ),
+                        )
+                    })
+            }))
     }
 
-    fn todo_item(&self, it: &Value, live: bool) -> Div {
+    fn todo_item(&self, it: &Value, index: usize, live: bool) -> Div {
         let status = item_status(it);
         let text = it.get("text").map(prop_value).unwrap_or_default();
         let note = it
@@ -2489,7 +2895,7 @@ impl Conversation {
             "active" => {
                 let ring = progress_ring(0.5, tint(BLUE));
                 if live {
-                    pulse(("todo-active", 0usize), ring)
+                    pulse(("todo-active", index), ring)
                 } else {
                     ring.into_any_element()
                 }
@@ -2547,5 +2953,119 @@ impl Conversation {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_tsp::{
+        mirror::Mirror,
+        stream::{Verb, encode_message},
+    };
+    use serde_json::json;
+    use std::prelude::v1::test;
+    use std::time::Instant;
+
+    fn conversation(ops: Value) -> Conversation {
+        let now = Instant::now();
+        let mut mirror = Mirror::new();
+        mirror.feed(
+            &encode_message(
+                Verb::Open,
+                &[],
+                br#"{"id":"s","mode":"inline","role":"omp.session"}"#,
+            ),
+            now,
+        );
+        let mut frame =
+            json!({"sf":"s","s":1,"ops":[["add","main","s",null,{"id":"main","k":"col"}]]});
+        frame["ops"]
+            .as_array_mut()
+            .unwrap()
+            .extend(ops.as_array().unwrap().iter().cloned());
+        mirror.feed(
+            &encode_message(Verb::Frame, &[], &serde_json::to_vec(&frame).unwrap()),
+            now,
+        );
+        let mut live = Conversation::default();
+        let doc = mirror.document();
+        live.snap.sync(doc, doc.revision(), 0);
+        live
+    }
+
+    #[test]
+    fn task_head_names_only_a_single_agent() {
+        let live = conversation(json!([
+            ["add","one","main",null,{"id":"one","k":"tool","p":{"role":"omp.tool.task","name":"task"}}],
+            ["add","a","one",null,{"id":"a","k":"agent","p":{"name":"reviewer"}}],
+            ["add","two","main",null,{"id":"two","k":"tool","p":{"role":"omp.tool.task","name":"task"}}],
+            ["add","b","two",null,{"id":"b","k":"agent","p":{"name":"implementer"}}],
+            ["add","c","two",null,{"id":"c","k":"agent","p":{"name":"reviewer"}}]
+        ]));
+        let get = |id| live.snap.get(id).unwrap();
+        assert_eq!(
+            agent_facts::lone_task_agent(&live.snap, get("one")).map(|n| n.id.as_str()),
+            Some("a")
+        );
+        assert!(agent_facts::lone_task_agent(&live.snap, get("two")).is_none());
+    }
+
+    #[test]
+    fn non_eval_preview_detects_omissions_but_not_a_short_result() {
+        let live = conversation(json!([
+            ["add","find","main",null,{"id":"find","k":"tool","p":{"name":"find","preview":"children"}}],
+            ["add","more","find",null,{"id":"more","k":"text","p":{"text":"+3 more files"}}],
+            ["add","head","main",null,{"id":"head","k":"tool","p":{"name":"bash","preview":{"lines":1}}}],
+            ["add","out","head",null,{"id":"out","k":"pre","p":{"text":"first\nsecond"}}],
+            ["add","tail","main",null,{"id":"tail","k":"tool","p":{"name":"bash","preview":{"tail":2}}}],
+            ["add","short","tail",null,{"id":"short","k":"pre","p":{"text":"one\ntwo"}}]
+        ]));
+        let hides = |id| {
+            let n = live.snap.get(id).unwrap();
+            live.hides_more(n, preview_of(n.get("preview")))
+        };
+        assert!(hides("find"));
+        assert!(hides("head"));
+        assert!(!hides("tail"));
+    }
+
+    #[test]
+    fn checklist_hud_prefers_running_work_in_a_later_phase() {
+        let phases = json!([
+            {"items":[{"status":"pending","text":"next"},{"status":"dropped","text":"old"}]},
+            {"items":[{"status":"active","text":"now"},{"status":"done","text":"finished"}]}
+        ]);
+        let phases = phases.as_array().unwrap();
+        assert_eq!(
+            current_item(phases)
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str),
+            Some("now")
+        );
+        assert_eq!(counts(phases), (2, 4));
+    }
+
+    #[test]
+    fn semantic_target_ranges_stay_on_their_words_after_fitting() {
+        let target = json!([{"t":"  café", "s":"strong"},{"t":"\n\tnom", "s":"em"}]);
+        let shown = "\"café nom\"";
+        let marks = target_spans(target.as_array().unwrap(), "pattern", shown);
+        assert_eq!(
+            (&shown[marks[0].0.clone()], marks[0].1.font_weight),
+            ("café", Some(FontWeight::SEMIBOLD))
+        );
+        assert_eq!(
+            (&shown[marks[1].0.clone()], marks[1].1.font_style),
+            ("nom", Some(FontStyle::Italic))
+        );
+        assert_eq!(
+            split_path("C:\\src\\utility.rs:7"),
+            ("C:\\src\\", "utility.rs:7")
+        );
+        assert_eq!(
+            split_path("/src/long/utility.rs:7"),
+            ("/src/long/", "utility.rs:7")
+        );
     }
 }

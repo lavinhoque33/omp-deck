@@ -864,7 +864,7 @@ fn openable(url: &str) -> bool {
 
 /// Byte ranges of the bare `http(s)://` URLs of `s` (trailing punctuation and unbalanced closing
 /// brackets excluded).
-fn url_ranges(s: &str) -> Vec<(usize, usize)> {
+pub fn url_ranges(s: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(off) = s[from..].find("http") {

@@ -1859,23 +1859,10 @@ fn shows_effort(status: &str) -> bool {
 pub fn thinking_level(raw: &str) -> &str {
     let level = raw.trim().trim_start_matches("thinking");
     let level = level.strip_prefix("Level").unwrap_or(level);
-    let level = match level {
-        "Minimal" => "minimal",
-        "Low" => "low",
-        "Medium" => "medium",
-        "High" => "high",
-        "Xhigh" => "xhigh",
-        other => other,
-    };
-    match level.to_ascii_lowercase().as_str() {
-        "minimal" => "minimal",
-        "low" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        "xhigh" | "max" => "xhigh",
-        "auto" => "auto",
-        _ => "",
-    }
+    ["minimal", "low", "medium", "high", "xhigh", "max", "auto"]
+        .into_iter()
+        .find(|name| level.eq_ignore_ascii_case(name))
+        .unwrap_or("")
 }
 
 /// A settled agent's thinking level as a static text badge (`med`, `xhigh`): the effort ring
@@ -2728,6 +2715,9 @@ mod tests {
     fn thinking_tokens_reduce_to_level_names() {
         for (raw, want) in [
             ("thinkingXhigh", "xhigh"),
+            ("thinkingMax", "max"),
+            ("thinkingLevelMax", "max"),
+            ("max", "max"),
             ("thinkingHigh", "high"),
             ("thinkingMedium", "medium"),
             ("thinkingLow", "low"),

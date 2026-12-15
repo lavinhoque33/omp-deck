@@ -75,6 +75,12 @@ impl Conversation {
         if columns.is_empty() {
             return None;
         }
+        let finder = self.finder.borrow();
+        let place = finder.painting().then(|| self.place_of(n, 0)).flatten();
+        let hits = place
+            .map(|at| finder.highlights(at, usize::MAX, None))
+            .unwrap_or_default();
+        let pending = place.and_then(|at| finder.pending(at));
         let mut offset = 0;
         let body =
             column()
@@ -105,7 +111,25 @@ impl Conversation {
                             if text.is_empty() {
                                 return line;
                             }
+                            let end = start + text.len();
+                            let matches = hits[hits.partition_point(|(r, _)| r.end <= start)..]
+                                .iter()
+                                .take_while(|(r, _)| r.start < end)
+                                .map(|(r, s)| {
+                                    (r.start.saturating_sub(start)..r.end.min(end) - start, *s)
+                                });
+                            let styles = if hits.is_empty() {
+                                styles
+                            } else {
+                                combine_highlights(styles, matches).collect()
+                            };
                             let spans = self.selection_highlight(n, (0, start), &text, styles);
+                            let pending = pending
+                                .filter(|(_, at)| (start..end).contains(&at.start))
+                                .map(|(stamp, mut at)| {
+                                    at.start -= start;
+                                    (stamp, at)
+                                });
                             self.select_fragment(
                                 n,
                                 line,
@@ -116,7 +140,7 @@ impl Conversation {
                                     hidden: 0,
                                 },
                                 (0, start),
-                                None,
+                                pending,
                                 p,
                             )
                             .0

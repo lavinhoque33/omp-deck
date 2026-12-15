@@ -9,6 +9,95 @@ pub(super) enum Gesture {
     Offered(String),
 }
 
+#[derive(Clone)]
+pub(super) struct DocFence {
+    sf: String,
+    resets: u64,
+    epoch: Option<u64>,
+}
+
+impl DocFence {
+    pub(super) fn new(s: &Snap) -> Self {
+        Self {
+            sf: s.sf.clone(),
+            resets: s.resets,
+            epoch: s.stamp.map(|(_, epoch)| epoch),
+        }
+    }
+
+    pub(super) fn matches(&self, s: &Snap) -> bool {
+        self.sf == s.sf && self.resets == s.resets && self.epoch == s.stamp.map(|(_, epoch)| epoch)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct NodeFence {
+    doc: DocFence,
+    id: String,
+    generation: u64,
+}
+
+impl NodeFence {
+    pub(super) fn new(s: &Snap, n: &SNode) -> Self {
+        Self {
+            doc: DocFence::new(s),
+            id: n.id.clone(),
+            generation: n.gen_,
+        }
+    }
+
+    pub(super) fn same_node(&self, s: &Snap, n: &SNode) -> bool {
+        self.doc.matches(s) && self.id == n.id
+    }
+
+    pub(super) fn matches(&self, s: &Snap, n: &SNode) -> bool {
+        self.same_node(s, n) && self.generation == n.gen_
+    }
+
+    pub(super) fn get<'s>(&self, s: &'s Snap) -> Option<&'s SNode> {
+        s.get(&self.id)
+            .filter(|n| self.matches(s, n) && !n.hidden() && !n.flag("disabled"))
+    }
+}
+
+pub(super) struct Dismissal {
+    uid: u64,
+    doc: DocFence,
+    node: Option<NodeFence>,
+    redirect: bool,
+    action: Option<String>,
+}
+
+fn front_layer(s: &Snap) -> Option<&SNode> {
+    s.kids(s.region("layer")?)
+        .filter(|n| !n.hidden() && matches!(n.kind.as_str(), "picker" | "overlay"))
+        .last()
+}
+
+impl Dismissal {
+    fn new(uid: u64, s: &Snap, node: Option<&SNode>, redirect: bool, action: Option<&str>) -> Self {
+        Self {
+            uid,
+            doc: DocFence::new(s),
+            node: node.map(|n| NodeFence::new(s, n)),
+            redirect,
+            action: action.map(str::to_owned),
+        }
+    }
+
+    fn matches(&self, s: &Snap) -> bool {
+        self.doc.matches(s)
+            && match &self.node {
+                Some(fence) => fence.get(s).is_some_and(|n| {
+                    // An addressed close action cannot escape into a different surface.
+                    // Unaddressed Escape only belongs to the same top layer.
+                    self.action.is_some() || front_layer(s).is_some_and(|top| top.id == n.id)
+                }),
+                None => front_layer(s).is_none(),
+            }
+    }
+}
+
 /// Native controls remain reachable without taking Tab away from omp's editor.
 pub(super) fn focusable(b: Stateful<Div>) -> Stateful<Div> {
     b.role(Role::Button)
@@ -41,6 +130,105 @@ impl Deck {
         self.live.page.as_ref().unwrap_or(&self.live.snap)
     }
 
+    fn can_dismiss_omp(&self, uid: u64) -> bool {
+        self.desktop.active() == Some(uid)
+            && self.active.is_some_and(|i| {
+                let tab = &self.tabs[i];
+                tab.uid == uid && !tab.exited && !tab.terminal
+            })
+    }
+
+    pub(super) fn hosted_input(&self, uid: u64) -> bool {
+        self.can_dismiss_omp(uid)
+            && !self.was_modal
+            && !self.questions.open
+            && self.live.hosted.hidden.is_none()
+    }
+
+    pub(crate) fn omp_redirect(&mut self, hidden: Option<desktop::RedirectSurface>, esc: bool) {
+        self.live.hosted.hidden = hidden;
+        if self.live.hosted_page().is_none() {
+            self.live.hosted.rewind.clear();
+        }
+        if self.live.hosted.hud.as_ref().is_some_and(|hud| {
+            let doc = self.remote_doc();
+            !hud.doc.matches(doc) || doc.get(&hud.id).is_none_or(|n| n.hidden())
+        }) {
+            self.live.hosted.hud = None;
+        }
+        if !esc {
+            return;
+        }
+        let Some(uid) = self
+            .desktop
+            .active()
+            .filter(|&uid| self.can_dismiss_omp(uid))
+        else {
+            return;
+        };
+        let doc = self.remote_doc();
+        let node = match &self.live.hosted.hidden {
+            Some(desktop::RedirectSurface::Page(sf)) if sf == &doc.sf => front_layer(doc),
+            Some(desktop::RedirectSurface::Node(id)) => {
+                let Some(n) = doc.get(id) else { return };
+                Some(n)
+            }
+            _ => return,
+        };
+        self.live.hosted.dismissal = Some(Dismissal::new(uid, doc, node, true, None));
+    }
+
+    /// Keep only the explicitly requested dismissal while an injected command owns input.
+    /// A changed session, display mode, document, top layer, or node invalidates it.
+    pub(crate) fn flush_omp_dismissal(&mut self) {
+        let Some(request) = self.live.hosted.dismissal.take() else {
+            return;
+        };
+        let uid = request.uid;
+        if !self.can_dismiss_omp(uid)
+            || (!request.redirect && !self.hosted_input(uid))
+            || (request.redirect && self.live.hosted.hidden.is_none())
+            || !request.matches(self.remote_doc())
+        {
+            return;
+        }
+        let Some(term) = self.desktop.terminal_mut(uid) else {
+            return;
+        };
+        if !term.tsp().live() {
+            return;
+        }
+        if term.input_held() {
+            self.live.hosted.dismissal = Some(request);
+            return;
+        }
+        if let Some(act) = request.action {
+            let Some(node) = request.node else { return };
+            self.desktop
+                .chat_event(uid, chat_events::action(&request.doc.sf, &node.id, &act));
+        } else {
+            self.send_omp_key(uid, "escape", None, Mods::default(), false);
+        }
+    }
+
+    pub(super) fn dismiss_omp(&mut self, uid: u64) {
+        if !self.hosted_input(uid) {
+            return;
+        }
+        if self.live.hosted.hud.take().is_some() {
+            return;
+        }
+        let doc = self.remote_doc();
+        let node = front_layer(doc);
+        if node.is_some() || self.live.hosted_page().is_some() {
+            self.live.hosted.dismissal = Some(Dismissal::new(uid, doc, node, false, None));
+            self.flush_omp_dismissal();
+        } else {
+            // A composer Escape can interrupt a turn, so never replay it later.
+            self.omp_key(uid, "escape", None, Mods::default(), false);
+        }
+    }
+
     pub(crate) fn return_to_omp(&self, e: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
         if matches!(e, ClickEvent::Mouse(_))
             && let Some(focus) = &self.live.remote_focus
@@ -50,6 +238,26 @@ impl Deck {
     }
 }
 impl Surface<'_> {
+    pub(super) fn back_action(
+        &self,
+        s: &Snap,
+        cx: &Context<Deck>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<> {
+        let owner = cx.weak_entity();
+        let uid = self.uid;
+        let fence = Dismissal::new(uid, s, front_layer(s), false, None);
+        move |_, _, cx| {
+            let _ = owner.update(cx, |d, cx| {
+                if d.hosted_input(uid) && fence.matches(d.remote_doc()) {
+                    d.live.hosted.hud = None;
+                    d.dismiss_omp(uid);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            });
+        }
+    }
+
     pub(super) fn screen_gesture(
         &self,
         s: &Snap,
@@ -58,23 +266,34 @@ impl Surface<'_> {
         cx: &Context<Deck>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<> {
         let uid = self.uid;
-        let (id, sf, stamp, resets) = (n.id.clone(), s.sf.clone(), n.gen_, s.resets);
+        let fence = NodeFence::new(s, n);
         let owner = cx.weak_entity();
         move |e, w, cx| {
             let _ = owner.update(cx, |d, cx| {
-                if d.desktop.active() != Some(uid) || d.was_modal {
+                if !d.hosted_input(uid) {
                     return;
                 }
                 let doc = d.remote_doc();
-                let Some(n) = doc.get(&id).filter(|n| {
-                    doc.sf == sf
-                        && doc.resets == resets
-                        && n.gen_ == stamp
-                        && !n.hidden()
-                        && !n.flag("disabled")
-                }) else {
+                let Some(n) = fence
+                    .get(doc)
+                    .filter(|n| !d.live.hosted.hides_branch(doc, n))
+                else {
                     return;
                 };
+                if matches!(gesture, Gesture::Close) {
+                    d.live.hosted.dismissal = Some(Dismissal::new(
+                        uid,
+                        doc,
+                        Some(n),
+                        false,
+                        super::layers::close_action(n),
+                    ));
+                    cx.stop_propagation();
+                    d.return_to_omp(e, w, cx);
+                    d.flush_omp_dismissal();
+                    cx.notify();
+                    return;
+                }
                 let act = match &gesture {
                     Gesture::Click => {
                         let name = if e.click_count() == 2 {
@@ -87,7 +306,7 @@ impl Surface<'_> {
                     }
                     Gesture::Fold => "toggle",
                     Gesture::Zoom => "zoom",
-                    Gesture::Close => super::layers::close_action(n),
+                    Gesture::Close => return,
                     Gesture::Models => "status.model",
                     Gesture::Offered(act) => act.as_str(),
                 };
@@ -246,8 +465,9 @@ impl Surface<'_> {
         n: &SNode,
         cx: &Context<Deck>,
     ) -> Option<Stateful<Div>> {
+        let dock_job = n.role() == "omp.hud.job";
         let mut actions = crate::live::offered_actions(n)
-            .filter(|a| !a.id.is_empty() && Some(a.id) != n.click())
+            .filter(|a| !a.id.is_empty() && (dock_job || Some(a.id) != n.click()))
             .peekable();
         actions.peek()?;
         Some(
@@ -257,10 +477,15 @@ impl Surface<'_> {
                 .flex_wrap()
                 .children(actions.enumerate().map(|(i, a)| {
                     let enabled = !a.disabled && !n.flag("disabled");
-                    let text = a
-                        .label
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| crate::live::action_label(a.id));
+                    let name = a.id.split_once('=').map_or(a.id, |(name, _)| name);
+                    let text =
+                        a.label
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| match (dock_job, name) {
+                                (true, "job.show" | "show") => "Show job details".into(),
+                                (true, "job.cancel" | "cancel") => "Cancel job".into(),
+                                _ => crate::live::action_label(a.id),
+                            });
                     let tip = a
                         .keys
                         .map_or_else(|| text.clone(), |keys| format!("{text} · {keys}"));
@@ -274,7 +499,11 @@ impl Surface<'_> {
                         .size(px(24.))
                         .p_0()
                         .justify_center()
-                        .text_color(rgb(if a.danger { crate::live::DANGER } else { MUTED }))
+                        .text_color(rgb(if a.danger || (dock_job && name.ends_with("cancel")) {
+                            crate::live::DANGER
+                        } else {
+                            MUTED
+                        }))
                         .aria_label(text)
                         .tooltip(crate::inventory::tip(&tip))
                         .child(glyph(
@@ -292,5 +521,62 @@ impl Surface<'_> {
                     control
                 })),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn held_escape_cannot_reach_a_replaced_layer_or_another_surface_epoch() {
+        let (mut mirror, mut s) = super::super::hosted_fixture(json!([
+            ["add","jobs","layer",null,{"id":"jobs","k":"overlay","p":{"role":"omp.overlay.jobs"}}]
+        ]));
+        let req = Dismissal::new(13, &s, front_layer(&s), false, None);
+        super::super::fixture_frame(
+            &mut mirror,
+            &mut s,
+            2,
+            json!([
+                ["add","update","jobs",null,{"id":"update","k":"text","p":{"text":"Still running"}}]
+            ]),
+        );
+        assert!(
+            req.matches(&s),
+            "job updates within the same sheet must not lose the click"
+        );
+        super::super::fixture_frame(
+            &mut mirror,
+            &mut s,
+            3,
+            json!([
+                ["add","cover","layer",null,{"id":"cover","k":"picker","p":{"title":"Confirm"}}]
+            ]),
+        );
+        assert!(
+            !req.matches(&s),
+            "a delayed Esc must not close the new top layer"
+        );
+        super::super::fixture_frame(
+            &mut mirror,
+            &mut s,
+            4,
+            json!([
+                ["del","cover"], ["del","jobs"],
+                ["add","jobs","layer",null,{"id":"jobs","k":"overlay","p":{"title":"Different jobs"}}]
+            ]),
+        );
+        assert!(
+            !req.matches(&s),
+            "a reused node id is not the original sheet"
+        );
+
+        let new = Dismissal::new(13, &s, front_layer(&s), false, None);
+        let doc = mirror.document();
+        s.sync(doc, doc.revision(), 1);
+        assert!(!new.matches(&s), "a replay must not inherit a queued close");
     }
 }

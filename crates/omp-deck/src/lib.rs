@@ -46,11 +46,11 @@ pub mod updates {
     };
 }
 #[cfg(feature = "gpui-host")]
-pub use chat_view::redirect::{Latch, catch_layer, catch_page};
+pub use chat_view::redirect::{Latch, Surface as RedirectSurface, catch_layer, catch_page};
 #[cfg(feature = "gpui-host")]
 pub use chat_view::{
-    ChatToast, DiffKind, chat_glyph, classify_diff, counts_left_out, fold_preview, irc_tool,
-    merge_toasts, parse_diff_hunk, thinking_level, toast_of,
+    ChatToast, DiffKind, ansi_runs, chat_glyph, classify_diff, counts_left_out, fold_preview,
+    irc_tool, merge_toasts, parse_diff_hunk, thinking_level, toast_of, url_ranges,
 };
 #[cfg(feature = "gpui-host")]
 pub use chat_view::{

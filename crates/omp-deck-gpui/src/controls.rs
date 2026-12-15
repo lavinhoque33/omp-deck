@@ -15,7 +15,7 @@ mod tips;
 use shortcuts::Shortcut;
 pub(super) use shortcuts::command_overlay;
 pub(super) use tips::Insights;
-use tips::{StatusTip, dock_tip};
+use tips::{Side, StatusTip, dock_tip, offset_tip};
 
 fn dock_glyph(glyph: &'static str, color: u32) -> Div {
     icon(glyph)
@@ -314,16 +314,15 @@ impl DockPopup {
     }
 }
 
-fn dock_action_tip(
-    chip: Stateful<Div>,
+fn action_hint(
     action: &DockAction,
     disabled: Option<&'static str>,
-) -> Stateful<Div> {
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static + use<> {
     let DockAction { title, hint, .. } = *action;
-    chip.hoverable_tooltip(move |_, cx| {
+    move |_, cx| {
         let body = disabled.map_or_else(|| hint.into(), |why| format!("{hint}\n{why}"));
         cx.new(|_| StatusTip(title, body)).into()
-    })
+    }
 }
 
 fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Stateful<Div> {
@@ -372,7 +371,7 @@ fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Statefu
 /// Hover waits briefly before opening and lingers before closing, so a pointer crossing the
 /// composer toolbar or the gap to the menu never flickers it.
 const HOVER_OPEN: Duration = Duration::from_millis(90);
-const HOVER_CLOSE: Duration = Duration::from_millis(300);
+const HOVER_CLOSE: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy)]
 enum Over {
@@ -659,7 +658,7 @@ impl DockActions {
             }
             let disabled = action.disabled(&context);
             let chip = action_button(action, disabled).when(menu.is_none() && !self.modal, |b| {
-                dock_action_tip(b, action, disabled)
+                b.hoverable_tooltip(action_hint(action, disabled))
             });
             strip = strip.child(chip.when(!self.modal && disabled.is_none(), |chip| {
                 let pick = self.pick(&state, action.pick);
@@ -713,16 +712,13 @@ impl DockActions {
             );
             for (i, action) in menu.actions().iter().enumerate() {
                 let disabled = action.disabled(&context);
-                let item = dock_action_tip(
-                    raised_button(("dock-menu-action", i))
-                        .h(rems(1.86))
-                        .py_0()
-                        .gap_1()
-                        .child(dock_glyph(action.glyph, BLUE))
-                        .child(action.title),
-                    action,
-                    disabled,
-                );
+                let item = raised_button(("dock-menu-action", i))
+                    .h(rems(1.86))
+                    .py_0()
+                    .gap_1()
+                    .child(dock_glyph(action.glyph, BLUE))
+                    .child(action.title)
+                    .hoverable_tooltip(action_hint(action, disabled));
                 list = list.child(if disabled.is_some() {
                     item.cursor_not_allowed().opacity(0.48)
                 } else {
@@ -775,7 +771,11 @@ impl DockActions {
             .border_color(rgb(CONTROL_LINE))
             .child(dock_glyph("\u{e1b4}", BLUE).text_size(rems(18. / 14.)))
             .when(!open, |b| {
-                b.tooltip(crate::inventory::tip("Session actions"))
+                offset_tip(
+                    b,
+                    Side::Left(px(0.)),
+                    crate::inventory::tip("Session actions"),
+                )
             });
         if self.modal {
             trigger = trigger.cursor_not_allowed().opacity(0.48);
@@ -874,6 +874,12 @@ impl DockActions {
             .max_h((bounds.top() - px(16.)).max(px(64.)))
             .overflow_y_scroll()
             .track_scroll(&scroll);
+        // Reserve the open flyout too when moving to another rail icon.
+        let flyout_width = if parent.is_some() {
+            px(15. + 32. * (infos.len() - count) as f32)
+        } else {
+            px(0.)
+        };
         let chip = |i: usize| {
             let item = infos[i];
             let Item { action, disabled } = item;
@@ -932,7 +938,12 @@ impl DockActions {
                     )
                 });
             chip.when(parent != Some(i), |chip| {
-                dock_action_tip(chip, action, disabled)
+                let side = if nested {
+                    Side::AboveSubaction
+                } else {
+                    Side::Left(flyout_width)
+                };
+                offset_tip(chip, side, action_hint(action, disabled))
             })
             .when(disabled.is_some(), |r| r.cursor_not_allowed().opacity(0.48))
             .when(disabled.is_none(), |r| r.cursor_pointer())
@@ -1485,10 +1496,12 @@ impl Deck {
         if let Some((label, url)) = git.and_then(|g| g.pr.as_ref()) {
             let url = url.clone();
             details = details.child(
-                dock_chip("pull-request", "\u{e0e4}", TEAL)
-                    .child(label.clone())
-                    .tooltip(crate::inventory::tip(&url))
-                    .on_click(cx.listener(move |d, _, _, _| d.desktop.open_terminal_link(&url))),
+                offset_tip(
+                    dock_chip("pull-request", "\u{e0e4}", TEAL).child(label.clone()),
+                    Side::Above,
+                    crate::inventory::tip(&url),
+                )
+                .on_click(cx.listener(move |d, _, _, _| d.desktop.open_terminal_link(&url))),
             );
         }
         if self.active.is_some_and(|i| self.tabs[i].terminal) && !b.model_name.is_empty() {
@@ -1504,14 +1517,26 @@ impl Deck {
             );
         }
         if b.needs_login() {
-            details = details.child(
+            details = details.child(dock_tip(
                 dock_chip("login", "\u{e10d}", GOLD)
                     .child(dock_text("Log in"))
                     .on_click(cx.listener(|d, _, _, cx| {
-                        d.desktop.run_command_id("accounts.login");
+                        let bar = d.desktop.bar();
+                        let problems = bar.login_problems();
+                        let provider = bar
+                            .model_selector
+                            .as_deref()
+                            .and_then(|s| s.split_once('/'))
+                            .and_then(|(name, _)| problems.iter().find(|p| p.provider == name))
+                            .or_else(|| problems.first())
+                            .map(|p| p.provider.clone());
+                        d.desktop.change_model(PickerAction::Login(provider));
                         cx.notify();
                     })),
-            );
+                "Log in",
+                cx,
+                |_| "No provider is logged in. Click to add an account.".into(),
+            ));
         }
 
         let metric = |id, kind, glyph, color, value: &str| {
@@ -1596,16 +1621,19 @@ impl Deck {
                 b.progress_label().unwrap_or_default(),
             ))
             .child(
-                dock_chip("insights", "\u{e06b}", BLUE)
-                    .w(px(26.))
-                    .px_0()
-                    .justify_center()
-                    .tooltip(crate::inventory::tip(
+                offset_tip(
+                    dock_chip("insights", "\u{e06b}", BLUE)
+                        .w(px(26.))
+                        .px_0()
+                        .justify_center(),
+                    Side::Above,
+                    crate::inventory::tip(
                         "Session insights · Context, cost, tokens, progress and usage",
-                    ))
-                    .on_click(cx.listener(|d, _, _, cx| {
-                        d.toggle_insights(d.insights.open.unwrap_or("Context"), cx)
-                    })),
+                    ),
+                )
+                .on_click(cx.listener(|d, _, _, cx| {
+                    d.toggle_insights(d.insights.open.unwrap_or("Context"), cx)
+                })),
             )
             .child(agents);
 

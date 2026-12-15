@@ -20,6 +20,8 @@ struct Browse {
     draft: Draft,
 }
 
+type DraftSnapshot<'a> = (Revision, &'a [PathBuf], &'a [Revision], &'a [Revision]);
+
 struct Draft {
     revision: Revision,
     attachments: Vec<PathBuf>,
@@ -62,6 +64,22 @@ impl Recall {
 }
 
 impl Composer {
+    pub(super) fn browsing_recall(&self) -> bool {
+        self.recall
+            .as_ref()
+            .is_some_and(|recall| recall.browse.is_some())
+    }
+
+    pub(super) fn recall_draft(&self) -> Option<DraftSnapshot<'_>> {
+        let draft = &self.recall.as_ref()?.browse.as_ref()?.draft;
+        Some((
+            draft.revision.clone(),
+            &draft.attachments,
+            &draft.undo,
+            &draft.redo,
+        ))
+    }
+
     pub(super) fn cancel_recall_load(&mut self) {
         if let Some(recall) = &mut self.recall {
             recall.load = None;
@@ -84,7 +102,12 @@ impl Composer {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.marked.is_some() || self.inflight.is_some() || self.anchor != self.caret {
+        if self.marked.is_some()
+            || self.inflight.is_some()
+            || self.handoff.is_some()
+            || self.attaching != 0
+            || self.anchor != self.caret
+        {
             return false;
         }
         let at_edge = self.text.is_empty()

@@ -8,11 +8,16 @@
 use crate::chrome::ink as rgb;
 mod area;
 mod recall;
+mod storage;
 mod text;
+
+pub(crate) use storage::DraftKey;
 
 use std::{
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
 };
 
 use deck_service::{
@@ -70,6 +75,7 @@ pub(super) enum Edit {
     BackspaceWord,
     DeleteWord,
     CopyText,
+    CopyOrInterrupt,
     CutText,
     PasteText,
     Newline,
@@ -84,7 +90,12 @@ pub(super) enum Edit {
 pub(super) enum Intent {
     /// Run this command in the tab's session, then answer with [`Composer::finish`].
     Submit(Command),
-    Complete(SharedString),
+    Complete {
+        explicit: bool,
+    },
+    CancelCompaction,
+    CopyOrInterrupt,
+    Zoom(Arc<Image>),
     /// A session gesture that does not change the local draft.
     NativeKey {
         key: &'static str,
@@ -113,6 +124,7 @@ enum EditKind {
     Other,
 }
 
+#[derive(Clone)]
 struct Revision {
     text: SharedString,
     anchor: usize,
@@ -121,6 +133,18 @@ struct Revision {
 }
 
 type FieldSubmit = Box<dyn Fn(&mut Window, &mut App)>;
+
+pub(super) struct Handoff {
+    pub(super) target: deck_service::controller::SessionTarget,
+    pub(super) epoch: u64,
+    pub(super) surface: String,
+    pub(super) editor: String,
+    pub(super) text: SharedString,
+    pub(super) cursor: usize,
+    pub(super) explicit: bool,
+    pub(super) since: Instant,
+    pub(super) pending_key: Option<(&'static str, deck_term::input::Mods)>,
+}
 
 pub(super) struct Composer {
     focus: FocusHandle,
@@ -147,6 +171,20 @@ pub(super) struct Composer {
     layout: Option<Layout>,
     attachments: Vec<PathBuf>,
     picking: bool,
+    attaching: usize,
+    queued_submission: Option<(SharedString, bool)>,
+    draft_key: Option<DraftKey>,
+    previous_key: Option<DraftKey>,
+    loading: bool,
+    loading_input: String,
+    loading_attachments: Vec<PathBuf>,
+    save_reports: Option<async_channel::Sender<(u64, bool)>>,
+    save_version: u64,
+    saved_version: u64,
+    save_failed: bool,
+    compaction: Option<SharedString>,
+    pub(super) handoff: Option<Handoff>,
+    pub(super) delivery_uid: Option<u64>,
     error: Option<SharedString>,
     busy: bool,
     enabled: bool,
@@ -180,6 +218,20 @@ impl Composer {
             layout: None,
             attachments: Vec::new(),
             picking: false,
+            attaching: 0,
+            queued_submission: None,
+            draft_key: None,
+            previous_key: None,
+            loading: false,
+            loading_input: String::new(),
+            loading_attachments: Vec::new(),
+            save_reports: None,
+            save_version: 0,
+            saved_version: 0,
+            save_failed: false,
+            compaction: None,
+            handoff: None,
+            delivery_uid: None,
             error: None,
             busy: false,
             enabled: false,
@@ -196,10 +248,19 @@ impl Composer {
         }
     }
 
-    pub(super) fn session(history: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn session(
+        history: PathBuf,
+        key: Option<DraftKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut composer = Self::new(cx);
         composer.recall = Some(recall::Recall::new(history));
+        if let Some(key) = key {
+            composer.load_draft(key, window, cx);
+        }
         cx.on_blur(&composer.focus, window, |composer, _, _| {
+            composer.queued_submission = None;
             composer.cancel_recall_load();
         })
         .detach();
@@ -235,7 +296,7 @@ impl Composer {
             ("ctrl-backspace", BackspaceWord),
             ("ctrl-delete", DeleteWord),
             ("ctrl-a", SelectAll),
-            ("ctrl-c", CopyText),
+            ("ctrl-c", CopyOrInterrupt),
             ("ctrl-x", CutText),
             ("ctrl-v", PasteText),
             ("copy", CopyText),
@@ -301,6 +362,13 @@ impl Composer {
         }
     }
 
+    pub(super) fn set_compaction(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        if self.compaction.as_deref() != label.as_deref() {
+            self.compaction = label.map(Into::into);
+            cx.notify();
+        }
+    }
+
     /// Tab reaches the adjacent gutter button only while it is mounted.
     pub(super) fn bind_actions(&mut self, actions: DockActions) -> Option<DockActions> {
         self.actions_available = actions.available();
@@ -322,6 +390,7 @@ impl Composer {
         let Some(inflight) = self.inflight.take() else {
             return;
         };
+        self.delivery_uid = None;
         match result {
             Ok(()) => {
                 self.error = None;
@@ -329,21 +398,109 @@ impl Composer {
                     && sent.text == self.text
                     && sent.attachments == self.attachments
                 {
-                    self.text = "".into();
-                    self.anchor = 0;
-                    self.caret = 0;
-                    self.downstream = false;
-                    self.marked = None;
-                    self.goal_x = None;
-                    self.scroll = px(0.);
-                    self.attachments.clear();
-                    self.end_recall();
-                    self.history.clear();
-                    self.future.clear();
-                    self.last_edit = None;
+                    self.clear_draft();
+                    self.persist_draft(cx);
                 }
             }
             Err(error) => self.error = Some(error.into()),
+        }
+        cx.notify();
+    }
+
+    fn clear_draft(&mut self) {
+        self.text = "".into();
+        self.anchor = 0;
+        self.caret = 0;
+        self.downstream = false;
+        self.marked = None;
+        self.goal_x = None;
+        self.scroll = px(0.);
+        self.attachments.clear();
+        self.end_recall();
+        self.history.clear();
+        self.future.clear();
+        self.last_edit = None;
+    }
+
+    pub(super) fn handoff_candidate(&self, explicit: bool) -> Option<(SharedString, usize)> {
+        if self.available_for_delivery()
+            && self.marked.is_none()
+            && self.attachments.is_empty()
+            && self.selection().is_empty()
+            && !self.browsing_recall()
+            && completion_at(&self.text, self.caret, explicit)
+        {
+            Some((self.text.clone(), utf16_offset(&self.text, self.caret)))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn handoff_current(&self) -> (SharedString, usize) {
+        let revision = self.committed_revision();
+        let cursor = utf16_offset(&revision.text, revision.caret);
+        (revision.text, cursor)
+    }
+
+    pub(super) fn detach_handoff(&mut self, cx: &mut Context<Self>) {
+        if self.handoff.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn suspend_handoff(&mut self) {
+        self.queued_submission = None;
+        if let Some(handoff) = &mut self.handoff {
+            handoff.pending_key = None;
+            handoff.explicit = false;
+        }
+    }
+
+    pub(super) fn prepare_detach(&mut self, cx: &mut Context<Self>) {
+        self.suspend_handoff();
+        self.cancel_recall_load();
+        self.menu = None;
+        self.dragging = false;
+        self.persist_draft(cx);
+    }
+
+    /// True when there is no idle draft to clear and Ctrl+C belongs to omp.
+    pub(super) fn clear_or_interrupt(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.queued_submission = None;
+        if self.busy || (self.text.is_empty() && self.attachments.is_empty() && self.attaching == 0)
+        {
+            return self.enabled;
+        }
+        if self.attaching != 0 {
+            return false;
+        }
+        self.record(EditKind::Other);
+        self.text = "".into();
+        self.anchor = 0;
+        self.caret = 0;
+        self.downstream = false;
+        self.goal_x = None;
+        self.scroll = px(0.);
+        self.attachments.clear();
+        self.error = None;
+        self.persist_draft(cx);
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+        false
+    }
+
+    pub(super) fn can_forward_handoff_enter(&self) -> bool {
+        self.attaching == 0 && !self.picking && self.attachments.is_empty() && self.marked.is_none()
+    }
+
+    pub(super) fn finish_handoff(&mut self, cx: &mut Context<Self>) {
+        self.handoff = None;
+        if self.marked.is_none() {
+            // Attachments added after the text handoff still belong to the local draft.
+            let attachments = std::mem::take(&mut self.attachments);
+            self.clear_draft();
+            self.attachments = attachments;
+            self.persist_draft(cx);
         }
         cx.notify();
     }
@@ -354,14 +511,33 @@ impl Composer {
         self.text.chars().any(|ch| !ch.is_whitespace())
     }
 
-    fn can_submit(&self) -> bool {
+    fn available_for_delivery(&self) -> bool {
         self.enabled
+            && !self.loading
+            && self.attaching == 0
+            && !self.picking
             && self.inflight.is_none()
+            && self.handoff.is_none()
+    }
+
+    fn can_submit(&self) -> bool {
+        self.available_for_delivery()
             && (self.has_text() || (!self.busy && !self.attachments.is_empty()))
     }
 
     /// Enter: send when idle, steer when busy. `follow_up` queues for after the turn instead.
     fn submit(&mut self, follow_up: bool, cx: &mut Context<Self>) {
+        if self.attaching != 0
+            && self.enabled
+            && !self.loading
+            && !self.picking
+            && self.marked.is_none()
+            && self.inflight.is_none()
+            && self.handoff.is_none()
+        {
+            self.queued_submission = Some((self.text.clone(), follow_up));
+            return;
+        }
         if !self.can_submit() || self.marked.is_some() {
             return;
         }
@@ -394,7 +570,7 @@ impl Composer {
     }
 
     fn can_insert(&self) -> bool {
-        self.enabled && self.inflight.is_none() && (self.has_text() || !self.attachments.is_empty())
+        self.available_for_delivery() && (self.has_text() || !self.attachments.is_empty())
     }
 
     /// Pastes the draft and attachments into omp's own editor without submitting, in any
@@ -439,6 +615,7 @@ impl Composer {
             return;
         }
         self.picking = true;
+        cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -456,7 +633,7 @@ impl Composer {
                             Some(format!("Opening the file picker failed: {error}").into());
                         cx.notify();
                     }
-                    _ => {}
+                    _ => cx.notify(),
                 }
             })
             .ok();
@@ -469,40 +646,89 @@ impl Composer {
         paths: impl IntoIterator<Item = PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let (mut added, mut skipped) = (false, 0);
+        let mut paths: Vec<_> = paths.into_iter().collect();
+        let total = paths.len();
+        if total == 0 {
+            cx.notify();
+            return;
+        }
+        self.queued_submission = None;
+        let checked = cx.background_executor().spawn(async move {
+            paths.retain(|path| path.is_absolute() && path.is_file());
+            paths
+        });
+        self.attaching += 1;
+        self.cancel_recall_load();
+        cx.notify();
+        let pending = storage::begin_paste(cx);
+        cx.spawn(async move |this, cx| {
+            let paths = checked.await;
+            let skipped = total - paths.len();
+            let _ = this.update(cx, |composer, cx| {
+                composer.attaching -= 1;
+                composer.attach_checked(paths, cx);
+                if skipped > 0 {
+                    composer.error = Some(
+                        format!("Skipped {skipped} item(s): only existing files can be attached")
+                            .into(),
+                    );
+                }
+                composer.finish_attachment(skipped == 0, cx);
+            });
+            drop(pending);
+        })
+        .detach();
+    }
+
+    fn finish_attachment(&mut self, succeeded: bool, cx: &mut Context<Self>) {
+        if !succeeded {
+            self.queued_submission = None;
+        }
+        if self.attaching == 0
+            && let Some((text, follow_up)) = self.queued_submission.take()
+            && text == self.text
+        {
+            self.submit(follow_up, cx);
+        }
+        cx.notify();
+    }
+
+    fn attach_checked(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
+        let target = if self.loading {
+            &mut self.loading_attachments
+        } else {
+            &mut self.attachments
+        };
+        let old = target.len();
         for path in paths {
-            if !path.is_absolute() || !path.is_file() {
-                skipped += 1;
-            } else if !self.attachments.contains(&path) {
-                self.attachments.push(path);
-                added = true;
+            if !target.contains(&path) {
+                target.push(path);
             }
         }
-        if added {
+        if !self.loading && self.attachments.len() != old {
             self.end_recall();
-        }
-        if skipped > 0 {
-            self.error = Some(
-                format!("Skipped {skipped} item(s): only existing files can be attached").into(),
-            );
-        } else if added {
             self.error = None;
-        }
-        if added || skipped > 0 {
-            cx.notify();
+            self.persist_draft(cx);
         }
     }
 
     fn detach(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.attachments.len() {
+            self.queued_submission = None;
             self.end_recall();
             self.attachments.remove(ix);
+            self.persist_draft(cx);
             cx.notify();
         }
     }
 
     /// Stores a pasted image in the attachment store and attaches the stored file.
     fn attach_image(&mut self, image: Image, cx: &mut Context<Self>) {
+        self.queued_submission = None;
+        self.attaching += 1;
+        self.cancel_recall_load();
+        cx.notify();
+        let pending = storage::begin_paste(cx);
         let name = format!("pasted-{}.{}", image.id, image.format.extension());
         let stored = cx.background_executor().spawn(async move {
             AttachmentStore::open()
@@ -510,15 +736,19 @@ impl Composer {
         });
         cx.spawn(async move |this, cx| {
             let stored = stored.await;
-            this.update(cx, |composer, cx| match stored {
-                Ok(path) => composer.add_attachments([path], cx),
-                Err(error) => {
-                    composer.error =
-                        Some(format!("Attaching the pasted image failed: {error}").into());
-                    cx.notify();
+            let _ = this.update(cx, |composer, cx| {
+                composer.attaching -= 1;
+                let succeeded = stored.is_ok();
+                match stored {
+                    Ok(path) => composer.attach_checked([path], cx),
+                    Err(error) => {
+                        composer.error =
+                            Some(format!("Attaching the pasted image failed: {error}").into());
+                    }
                 }
-            })
-            .ok();
+                composer.finish_attachment(succeeded, cx);
+            });
+            drop(pending);
         })
         .detach();
     }
@@ -551,7 +781,9 @@ impl Composer {
 
     fn display(&self) -> (SharedString, bool) {
         if self.text.is_empty() {
-            let hint = if self.field {
+            let hint = if self.loading {
+                "Restoring draft…"
+            } else if self.field {
                 "Type here…"
             } else if !self.enabled {
                 "Session unavailable"
@@ -616,7 +848,17 @@ impl Composer {
         }
     }
 
+    fn committed_revision(&self) -> Revision {
+        if self.marked.is_some()
+            && let Some(previous) = self.history.last()
+        {
+            return previous.clone();
+        }
+        self.snapshot()
+    }
+
     fn record(&mut self, kind: EditKind) {
+        self.queued_submission = None;
         self.end_recall();
         let coalesce = self.last_edit.is_some_and(|last| {
             last == EditKind::Compose || (last == kind && kind != EditKind::Other)
@@ -633,6 +875,7 @@ impl Composer {
     }
 
     fn restore(&mut self, revision: Revision, window: &Window, cx: &mut Context<Self>) {
+        self.queued_submission = None;
         self.text = revision.text;
         self.anchor = revision.anchor;
         self.caret = revision.caret;
@@ -652,6 +895,7 @@ impl Composer {
             let current = self.snapshot();
             self.future.push(current);
             self.restore(previous, window, cx);
+            self.persist_draft(cx);
         }
     }
 
@@ -661,6 +905,7 @@ impl Composer {
             let current = self.snapshot();
             self.history.push(current);
             self.restore(next, window, cx);
+            self.persist_draft(cx);
         }
     }
 
@@ -672,6 +917,12 @@ impl Composer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.loading {
+            if composition.is_none() {
+                self.loading_input.push_str(&normalize(text));
+            }
+            return;
+        }
         self.cancel_recall_load();
         let mut text = normalize(text);
         if self.on_field_submit.is_some() && text.contains('\n') {
@@ -716,6 +967,12 @@ impl Composer {
         self.goal_x = None;
         self.reveal = true;
         self.error = None;
+        if self.marked.is_none() {
+            self.persist_draft(cx);
+            if self.handoff_candidate(false).is_some() {
+                cx.emit(Intent::Complete { explicit: false });
+            }
+        }
         window.notify_text_input_changed(&self.focus);
         cx.notify();
     }
@@ -725,6 +982,16 @@ impl Composer {
             .map(|range| byte_range(&self.text, range))
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection())
+    }
+
+    pub(super) fn drop_paths(
+        &mut self,
+        mut paths: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::workspace::separate_paths(&self.text, self.selection(), &mut paths);
+        self.insert_paths(&paths, window, cx);
     }
 
     pub(super) fn insert_paths(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
@@ -751,10 +1018,12 @@ impl Composer {
         }
         if !self.field && !paths.is_empty() {
             self.add_attachments(paths, cx);
+        } else if !self.field
+            && let Some(image) = image
+        {
+            self.attach_image(image, cx);
         } else if !text.is_empty() {
             self.replace(self.selection(), &text, None, window, cx);
-        } else if let Some(image) = image {
-            self.attach_image(image, cx);
         }
     }
 
@@ -804,6 +1073,12 @@ impl Composer {
             cx.propagate();
             return;
         }
+        if self.loading {
+            if *command == PasteText {
+                self.clipboard_edit(PasteText, window, cx);
+            }
+            return;
+        }
         let range = self.selection();
         let text = &self.text;
         let (anchor, caret) = match *command {
@@ -828,6 +1103,15 @@ impl Composer {
             }
             SelectWordLeft => (self.anchor, word_start(text, self.caret)),
             SelectWordRight => (self.anchor, word_end(text, self.caret)),
+            Up | Down if self.handoff.is_some() => {
+                if let Some(handoff) = &mut self.handoff {
+                    handoff.pending_key = Some((
+                        if *command == Up { "up" } else { "down" },
+                        Default::default(),
+                    ));
+                }
+                return;
+            }
             Up | Down | SelectUp | SelectDown => {
                 let delta = if matches!(*command, Up | SelectUp) {
                     -1
@@ -855,6 +1139,10 @@ impl Composer {
             SelectDocStart => (self.anchor, 0),
             SelectDocEnd => (self.anchor, text.len()),
             SelectAll => (0, text.len()),
+            Backspace if range == (0..0) && self.marked.is_none() && self.compaction.is_some() => {
+                cx.emit(Intent::CancelCompaction);
+                return;
+            }
             Backspace | Delete | BackspaceWord | DeleteWord => {
                 let range = if !range.is_empty() {
                     range
@@ -867,6 +1155,14 @@ impl Composer {
                     }
                 };
                 self.replace(range, "", None, window, cx);
+                return;
+            }
+            CopyOrInterrupt => {
+                if !range.is_empty() {
+                    self.clipboard_edit(CopyText, window, cx);
+                } else if !self.field && self.marked.is_none() && self.handoff.is_none() {
+                    cx.emit(Intent::CopyOrInterrupt);
+                }
                 return;
             }
             CopyText | CutText | PasteText => {
@@ -901,9 +1197,20 @@ impl Composer {
                 return;
             }
             Submit | FollowUp => {
-                if self.marked.is_some() {
+                if self.can_forward_handoff_enter()
+                    && let Some(handoff) = &mut self.handoff
+                {
+                    handoff.pending_key = Some((
+                        "enter",
+                        deck_term::input::Mods {
+                            alt: *command == FollowUp,
+                            ..Default::default()
+                        },
+                    ));
+                } else if self.marked.is_some() {
                     // Enter confirms an IME composition instead of sending.
                     self.marked = None;
+                    self.persist_draft(cx);
                     window.notify_text_input_changed(&self.focus);
                     cx.notify();
                 } else {
@@ -1077,6 +1384,7 @@ impl Composer {
                 (false, false, true, "tab") => Some("tab"), // cycle thinking, not completion
                 (false, false, false, "escape") => Some("escape"),
                 (false, false, false, "f5") => Some("f5"),
+                (false, true, false, "up") => Some("up"),
                 (false, true, false, "a") => Some("a"),
                 (false, true, false, "m") => Some("m"),
                 (false, true, false, "r") => Some("r"),
@@ -1119,11 +1427,11 @@ impl Composer {
         }
     }
     fn complete_or_focus_actions(&mut self, cx: &mut Context<Self>, window: &mut Window) {
-        if self.text.starts_with('/') && self.attachments.is_empty() {
-            if self.can_insert() {
-                cx.emit(Intent::Complete(self.text.clone()));
-                self.insert(cx);
-            }
+        if let Some(handoff) = &mut self.handoff {
+            handoff.pending_key = Some(("tab", Default::default()));
+            cx.stop_propagation();
+        } else if self.handoff_candidate(true).is_some() {
+            cx.emit(Intent::Complete { explicit: true });
             cx.stop_propagation();
         } else if self.actions_available {
             self.actions_focus.focus(window, cx);
@@ -1212,6 +1520,55 @@ impl Composer {
         }
     }
 
+    fn zoom_attachment(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.attachments.get(ix).cloned() else {
+            return;
+        };
+        let Some(format) = image_format(&path) else {
+            return;
+        };
+        let source = path.clone();
+        let read = cx.background_executor().spawn(async move {
+            use std::io::Read;
+            let limit = deck_service::attachments::MAX_FILE;
+            let metadata = std::fs::metadata(&source)?;
+            if !metadata.is_file() || metadata.len() > limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "not a previewable image file",
+                ));
+            }
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            std::fs::File::open(source)?
+                .take(limit + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "image exceeds the preview size limit",
+                ));
+            }
+            Ok(Arc::new(Image::from_bytes(format, bytes)))
+        });
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |composer, cx| {
+                if !composer.attachments.contains(&path) {
+                    return;
+                }
+                match read {
+                    Ok(image) => cx.emit(Intent::Zoom(image)),
+                    Err(error) => {
+                        composer.error =
+                            Some(format!("Could not preview attachment: {error}").into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn chip(&self, ix: usize, path: &Path, cx: &Context<Self>) -> Stateful<Div> {
         let name: SharedString = path
             .file_name()
@@ -1220,20 +1577,12 @@ impl Composer {
                 |name| name.to_string_lossy().into_owned(),
             )
             .into();
-        let image = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                matches!(
-                    extension.to_ascii_lowercase().as_str(),
-                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "tif" | "tiff"
-                )
-            });
+        let image = image_format(path).is_some();
         row()
             .id(("attachment", ix))
             .min_w_0()
             .max_w_full()
-            .h(px(26.))
+            .h(px(if image { 46. } else { 26. }))
             .pl_2()
             .pr_1()
             .gap_1()
@@ -1243,12 +1592,30 @@ impl Composer {
             .bg(rgb(SELECT))
             .text_size(px(12.))
             .text_color(rgb(INK))
-            .child(
-                icon(if image { "\u{e0f6}" } else { "\u{e0c0}" })
-                    .text_size(px(13.))
-                    .text_color(rgb(TEAL))
-                    .flex_shrink_0(),
-            )
+            .when(image, |chip| {
+                chip.child(
+                    div()
+                        .id(("zoom-attachment", ix))
+                        .size(px(38.))
+                        .rounded_sm()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .tooltip(tip("Enlarge image"))
+                        .child(img(path).size_full().object_fit(ObjectFit::Contain))
+                        .on_click(
+                            cx.listener(move |composer, _, _, cx| composer.zoom_attachment(ix, cx)),
+                        ),
+                )
+            })
+            .when(!image, |chip| {
+                chip.child(
+                    icon("\u{e0c0}")
+                        .text_size(px(13.))
+                        .text_color(rgb(TEAL))
+                        .flex_shrink_0(),
+                )
+            })
             .child(div().min_w_0().max_w(px(220.)).truncate().child(name))
             .child(
                 div()
@@ -1268,6 +1635,69 @@ impl Composer {
                         composer.focus(window, cx);
                     })),
             )
+    }
+}
+
+fn image_format(path: &Path) -> Option<ImageFormat> {
+    Some(
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "png" => ImageFormat::Png,
+            "jpg" | "jpeg" => ImageFormat::Jpeg,
+            "webp" => ImageFormat::Webp,
+            "gif" => ImageFormat::Gif,
+            "svg" => ImageFormat::Svg,
+            "bmp" => ImageFormat::Bmp,
+            "tif" | "tiff" => ImageFormat::Tiff,
+            "ico" => ImageFormat::Ico,
+            "pnm" | "ppm" | "pgm" | "pbm" => ImageFormat::Pnm,
+            _ => return None,
+        },
+    )
+}
+
+fn completion_at(text: &str, cursor: usize, explicit: bool) -> bool {
+    let prefix = &text[..cursor];
+    if prefix.starts_with('/')
+        && !prefix.chars().any(char::is_whitespace)
+        && (explicit || cursor == text.len())
+    {
+        return true;
+    }
+    let token = prefix
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    let Some(query) = token.strip_prefix('@') else {
+        return false;
+    };
+    // Automatic handoff follows the trigger itself, not ordinary editing elsewhere in an
+    // existing draft. Tab is an explicit request to complete a longer path query.
+    explicit || (query.is_empty() && cursor == text.len())
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::completion_at;
+
+    #[test]
+    fn hands_off_slash_and_path_queries_without_claiming_ordinary_edits() {
+        assert!(completion_at("/model", "/model".len(), false));
+        let draft = "Review 🍿 @";
+        assert!(completion_at(draft, draft.len(), false));
+        let path = "Review 🍿 @src/lib.rs";
+        assert!(completion_at(path, path.len(), true));
+        assert!(!completion_at(path, path.len(), false));
+        assert!(!completion_at(
+            "a@example.test",
+            "a@example.test".len(),
+            true
+        ));
+        assert!(!completion_at(
+            "Review @ and explain",
+            "Review @".len(),
+            false
+        ));
+        assert!(!completion_at("/tmp is a directory", "/tmp".len(), false));
     }
 }
 
@@ -1363,7 +1793,9 @@ impl Render for Composer {
         let can_insert = self.can_insert();
         let stopping = matches!(self.inflight, Some(Inflight::Stop));
 
-        let send = if pending && !stopping {
+        let send = if self.attaching != 0 {
+            primary("\u{e296}", "Attaching…", false)
+        } else if pending && !stopping {
             primary("\u{e296}", "Sending…", false)
         } else if self.busy {
             primary("\u{e049}", "Steer", can_submit)
@@ -1533,6 +1965,7 @@ impl Render for Composer {
                     .on_click(cx.listener(|composer, _, window, cx| {
                         composer.expanded = !composer.expanded;
                         composer.reveal = true;
+                        composer.persist_draft(cx);
                         composer.focus(window, cx);
                         cx.notify();
                     })),
@@ -1559,6 +1992,25 @@ impl Render for Composer {
                     composer.focus(window, cx);
                 }))
                 .on_action(cx.listener(Self::command))
+                .when_some(self.compaction.clone(), |card, detail| {
+                    card.child(
+                        button("compact-on-send")
+                            .self_start()
+                            .mt_2()
+                            .ml_3()
+                            .border_color(rgb(GOLD))
+                            .child(icon("\u{e1b2}").text_size(px(12.)).text_color(rgb(GOLD)))
+                            .child("Compact on send")
+                            .when(!detail.is_empty(), |chip| {
+                                chip.child(label(detail).text_color(rgb(GOLD)))
+                            })
+                            .tooltip(tip("Cancel compact on send"))
+                            .on_click(cx.listener(|composer, _, window, cx| {
+                                composer.focus(window, cx);
+                                cx.emit(Intent::CancelCompaction);
+                            })),
+                    )
+                })
                 .when(!self.attachments.is_empty(), |card| {
                     card.child(
                         div()
@@ -1601,6 +2053,14 @@ impl Render for Composer {
                             entity: cx.entity(),
                         }),
                 )
+                .when(self.save_failed, |card| {
+                    card.child(
+                        label("Could not save this draft on this device")
+                            .px_3()
+                            .pb_1()
+                            .text_color(rgb(DANGER)),
+                    )
+                })
                 .when_some(self.error.clone(), |card, error| {
                     card.child(
                         row()
@@ -1667,6 +2127,7 @@ impl EntityInputHandler for Composer {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked.take().is_some() {
+            self.persist_draft(cx);
             window.notify_text_input_changed(&self.focus);
             cx.notify();
         }

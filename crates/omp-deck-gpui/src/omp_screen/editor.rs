@@ -11,6 +11,53 @@ pub(crate) fn secret(n: &SNode) -> bool {
     n.flag("secret") || n.flag("password") || n.flag("masked") || n.str("type") == Some("password")
 }
 
+fn editor_selection(n: &SNode, local: Option<&ComposerSel>) -> UTF16Selection {
+    if let Some(sel) = local.filter(|sel| sel.is_for(&n.id, n.text())) {
+        let (from, to) = sel.utf16();
+        return UTF16Selection {
+            range: from as usize..to as usize,
+            reversed: sel.head < sel.anchor,
+        };
+    }
+    let len = n.text().encode_utf16().count();
+    let head = n
+        .num("cursor")
+        .map_or(len, |cursor| (cursor as usize).min(len));
+    let anchor = n
+        .num("anchor")
+        .map_or(head, |anchor| (anchor as usize).min(len));
+    UTF16Selection {
+        range: head.min(anchor)..head.max(anchor),
+        reversed: head < anchor,
+    }
+}
+
+fn ime_edit(snap: &Snap, n: &SNode, range: Range<usize>, text: &str) -> deck_tsp::wire::Event {
+    // Convert through the actual text so even an explicit IME replacement cannot split a
+    // surrogate pair. `replace` sends the document's observed length and the new UTF-16 cursor.
+    ComposerSel::new(
+        &n.id,
+        n.text(),
+        desktop::utf16_to_char(n.text(), range.start),
+        desktop::utf16_to_char(n.text(), range.end),
+    )
+    .replace(&snap.sf, text)
+}
+
+pub(crate) fn drop_edit(
+    snap: &Snap,
+    n: &SNode,
+    local: Option<&ComposerSel>,
+    mut paths: String,
+) -> deck_tsp::wire::Event {
+    let selection = editor_selection(n, local).range;
+    let text = n.text();
+    let start = desktop::utf16_to_char(text, selection.start);
+    let end = desktop::utf16_to_char(text, selection.end);
+    crate::workspace::separate_paths(text, byte(text, start)..byte(text, end), &mut paths);
+    ComposerSel::new(&n.id, text, start, end).replace(&snap.sf, &paths)
+}
+
 /// Keep the highlight local and move omp's caret to the same end as a drag.
 pub(crate) fn select_field(snap: &Snap, n: &SNode) -> (ComposerSel, Option<deck_tsp::wire::Event>) {
     let end = n.text().chars().count();
@@ -55,6 +102,7 @@ impl Deck {
             if m.control && matches!(k.key.as_str(), "c" | "x") {
                 cx.write_to_clipboard(ClipboardItem::new_string(sel.selected()));
                 if k.key == "c" {
+                    self.live.field_selection = None;
                     return true;
                 }
             }
@@ -87,6 +135,29 @@ impl Deck {
                 self.desktop.chat_event(uid, edit);
                 return true;
             }
+        }
+        if k.key == "backspace"
+            && !m.control
+            && !m.alt
+            && !m.shift
+            && !m.platform
+            && !m.function
+            && self.live.preedit.is_empty()
+            && self.live.page.is_none()
+            && let Some(n) = snap.composer().filter(|node| {
+                node.flag("sendable")
+                    && !node.hidden()
+                    && !node.flag("disabled")
+                    && !node.flag("readonly")
+                    && !secret(node)
+                    && snap.holds_keys(&node.id)
+            })
+            && editor_selection(n, self.live.field_selection.as_ref()).range == (0..0)
+            && let Some(chip) = crate::workspace::pending_compaction(snap)
+        {
+            let event = chat_events::action(&snap.sf, &chip.id, "compaction.cancel");
+            self.send_editor_edit(uid, snap.stamp, &event);
+            return true;
         }
         if !matches!(k.key.as_str(), "shift" | "control" | "alt" | "ctrl") {
             self.live.field_selection = None;
@@ -184,8 +255,10 @@ impl Deck {
             let view = deck.clone();
             let field = id.clone();
             let marked = live.preedit.encode_utf16().count();
+            let selection = (!masked).then(|| editor_selection(n, live.field_selection.as_ref()));
             let remote_caret = live.remote_caret.clone();
             let caret_sf = s.sf.clone();
+            let epoch = s.stamp.map(|(_, epoch)| epoch);
             b = b.child(
                 canvas(
                     |_, _, _| (),
@@ -199,7 +272,7 @@ impl Deck {
                             if previous.as_ref().is_none_or(|(sf, id, p)| {
                                 sf != &caret_sf || id != &field || *p != at
                             }) {
-                                *previous = Some((caret_sf, field.clone(), at));
+                                *previous = Some((caret_sf.clone(), field.clone(), at));
                                 w.request_animation_frame();
                             }
                         }
@@ -213,8 +286,12 @@ impl Deck {
                                     view,
                                     uid,
                                     field,
+                                    surface: caret_sf,
+                                    epoch,
+                                    generation: stamp,
                                     caret,
                                     marked,
+                                    selection,
                                 },
                                 cx,
                             );
@@ -310,24 +387,47 @@ struct RemoteIme {
     view: WeakEntity<Deck>,
     uid: u64,
     field: String,
+    surface: String,
+    epoch: Option<u64>,
+    generation: u64,
     caret: Bounds<Pixels>,
     marked: usize,
+    selection: Option<UTF16Selection>,
 }
 impl RemoteIme {
-    fn apply(&self, text: &str, commit: bool, cx: &mut App) {
+    fn apply(&self, text: &str, commit: bool, range: Option<Range<usize>>, cx: &mut App) {
         let _ = self.view.update(cx, |d, cx| {
-            if d.was_modal
-                || d.desktop.active() != Some(self.uid)
-                || !d.remote_doc().holds_keys(&self.field)
-                || d.remote_doc()
-                    .get(&self.field)
-                    .is_none_or(|n| n.hidden() || n.flag("disabled") || n.flag("readonly"))
-            {
+            if d.was_modal || d.questions.open || d.desktop.active() != Some(self.uid) {
                 return;
             }
+            let snap = d.remote_doc();
+            let Some(node) = snap.get(&self.field).filter(|node| {
+                snap.sf == self.surface
+                    && snap.stamp.map(|(_, epoch)| epoch) == self.epoch
+                    && node.gen_ == self.generation
+                    && snap.holds_keys(&node.id)
+                    && !node.hidden()
+                    && !node.flag("disabled")
+                    && !node.flag("readonly")
+            }) else {
+                return;
+            };
+            let masked = secret(node);
+            let edit = if commit && !masked && snap.can_edit {
+                let selection = editor_selection(node, d.live.field_selection.as_ref());
+                let replacement = range.unwrap_or(selection.range);
+                (!replacement.is_empty()).then(|| ime_edit(snap, node, replacement, text))
+            } else {
+                None
+            };
+            let stamp = snap.stamp;
             d.live.preedit.clear();
             if commit {
-                if let Some(term) = d.desktop.terminal_mut(self.uid)
+                d.live.field_selection = None;
+                if let Some(edit) = edit {
+                    d.send_editor_edit(self.uid, stamp, &edit);
+                } else if !text.is_empty()
+                    && let Some(term) = d.desktop.terminal_mut(self.uid)
                     && term.tsp().live()
                     && !term.input_held()
                 {
@@ -335,7 +435,7 @@ impl RemoteIme {
                         .keys
                         .route(term, &[KeyEvent::Commit(text)], Mods::default());
                 }
-            } else if d.remote_doc().get(&self.field).is_some_and(|n| !secret(n)) {
+            } else if !masked {
                 d.live.preedit.push_str(text);
             }
             cx.notify();
@@ -349,13 +449,24 @@ impl InputHandler for RemoteIme {
         _: &mut Window,
         _: &mut App,
     ) -> Option<UTF16Selection> {
-        Some(UTF16Selection {
-            range: self.marked..self.marked,
-            reversed: false,
+        self.selection.as_ref().map(|selection| {
+            if self.marked == 0 {
+                UTF16Selection {
+                    range: selection.range.clone(),
+                    reversed: selection.reversed,
+                }
+            } else {
+                let end = selection.range.start + self.marked;
+                UTF16Selection {
+                    range: end..end,
+                    reversed: false,
+                }
+            }
         })
     }
     fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
-        (self.marked > 0).then_some(0..self.marked)
+        let start = self.selection.as_ref()?.range.start;
+        (self.marked > 0).then_some(start..start + self.marked)
     }
     fn text_for_range(
         &mut self,
@@ -368,13 +479,15 @@ impl InputHandler for RemoteIme {
     }
     fn replace_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
+        range: Option<Range<usize>>,
         t: &str,
         _: &mut Window,
         cx: &mut App,
     ) {
+        // A marked range describes the local preedit, which was never sent to omp.
+        let range = if self.marked == 0 { range } else { None };
         self.marked = 0;
-        self.apply(t, true, cx);
+        self.apply(t, true, range, cx);
     }
     fn replace_and_mark_text_in_range(
         &mut self,
@@ -385,11 +498,11 @@ impl InputHandler for RemoteIme {
         cx: &mut App,
     ) {
         self.marked = t.encode_utf16().count();
-        self.apply(t, false, cx);
+        self.apply(t, false, None, cx);
     }
     fn unmark_text(&mut self, _: &mut Window, cx: &mut App) {
         self.marked = 0;
-        self.apply("", false, cx);
+        self.apply("", false, None, cx);
     }
     fn bounds_for_range(
         &mut self,
@@ -406,5 +519,33 @@ impl InputHandler for RemoteIme {
         _: &mut App,
     ) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::tests::editor_fixture;
+    use deck_tsp::wire::Event;
+    use serde_json::json;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn ime_replaces_both_pointer_and_omp_selections_in_utf16() {
+        let snap = editor_fixture(
+            json!({"sendable":true,"text":"a🍿é界","cursor":1,"anchor":4}),
+            json!([]),
+        );
+        let editor = snap.composer().unwrap();
+        let remote = editor_selection(editor, None);
+        assert!(remote.reversed);
+        assert!(matches!(drop_edit(&snap, editor, None, "/file".into()),
+            Event::Edit { from: 1, to: 4, len: 5, cursor: 8, text, .. } if text == " /file "));
+        assert!(matches!(ime_edit(&snap, editor, remote.range, "🦊"),
+            Event::Edit { from: 1, to: 4, len: 5, cursor: 3, text, .. } if text == "🦊"));
+        let pointer = ComposerSel::new(&editor.id, editor.text(), 4, 2);
+        let local = editor_selection(editor, Some(&pointer));
+        assert!(matches!(ime_edit(&snap, editor, local.range, "猫"),
+            Event::Edit { from: 3, to: 5, len: 5, cursor: 4, text, .. } if text == "猫"));
     }
 }

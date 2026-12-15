@@ -130,7 +130,7 @@ impl Deck {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let view = cx.entity().downgrade();
-        list(state, move |i, _, cx| {
+        let items = list(state.clone(), move |i, _, cx| {
             let Some(deck) = view.upgrade() else {
                 return div().into_any();
             };
@@ -237,7 +237,8 @@ impl Deck {
             }
             crate::workspace::chat_row(card).py_1().into_any()
         })
-        .flex_1()
+        .flex_1();
+        crate::scrollbar::scrollable("reader-scroll", &state, items)
     }
 
     fn reader_body(&self, content: Div, first: u64, cx: &Context<Self>) -> Div {

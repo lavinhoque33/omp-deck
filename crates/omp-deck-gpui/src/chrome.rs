@@ -223,22 +223,47 @@ impl NavigationPress for Stateful<Div> {}
 
 pub(super) fn section_header(id: impl Into<ElementId>) -> Stateful<Div> {
     let light = COLORS.get().bg.r > 128;
-    button(id)
+    let accent = rgb(BLUE);
+    let surface = rgb(PANEL);
+    let face = |top, bottom| {
+        linear_gradient(
+            180.,
+            linear_color_stop(surface.blend(accent.alpha(top)), 0.),
+            linear_color_stop(surface.blend(accent.alpha(bottom)), 1.),
+        )
+    };
+    let (rest, hovered) = if light {
+        (face(0.06, 0.20), face(0.10, 0.26))
+    } else {
+        (face(0.26, 0.11), face(0.34, 0.17))
+    };
+    button_base(id)
         .flex_shrink_0()
         .rounded_md()
-        .bg(gpui::white().alpha(if light { 0.55 } else { 0.055 }))
-        .border_color(rgb(CONTROL_LINE))
+        .bg(rest)
+        .border_color(rgb(CHOSEN_LINE).blend(accent.alpha(0.32)))
         .text_color(rgb(INK))
         .shadow(vec![
             BoxShadow::new(
                 px(0.),
                 px(1.),
-                gpui::white().alpha(if light { 0.75 } else { 0.11 }),
+                gpui::white().alpha(if light { 0.9 } else { 0.22 }),
             )
             .inset(),
-            BoxShadow::new(px(0.), px(-1.), gpui::black().alpha(0.07)).inset(),
-            BoxShadow::new(px(0.), px(2.), gpui::black().alpha(0.12)).blur_radius(px(3.)),
+            BoxShadow::new(
+                px(0.),
+                px(-2.),
+                gpui::black().alpha(if light { 0.10 } else { 0.30 }),
+            )
+            .inset(),
+            BoxShadow::new(
+                px(0.),
+                px(2.),
+                gpui::black().alpha(if light { 0.18 } else { 0.40 }),
+            )
+            .blur_radius(px(3.)),
         ])
+        .hover(move |s| lift(s).bg(hovered))
 }
 
 /// A flat selection reads as persistent state, not another raised action.
@@ -329,28 +354,73 @@ pub(crate) fn selected_spans(
         .collect()
 }
 
+type CopyContents = dyn Fn(&App) -> Option<String>;
+#[derive(IntoElement)]
+struct CopyBlock {
+    id: ElementId,
+    title: &'static str,
+    contents: Box<CopyContents>,
+}
+
 pub(crate) fn copy_block(
     id: impl Into<ElementId>,
     title: &'static str,
     contents: impl Fn(&App) -> Option<String> + 'static,
-) -> Stateful<Div> {
-    button(id)
-        .flex_none()
-        .px_2()
-        .py(px(2.))
-        .gap_1()
-        .border_color(rgb(CONTROL_LINE))
-        .bg(button_face(PANEL))
-        .child(icon(desktop::chat_glyph("copy")).text_size(rems(0.86)))
-        .child(label("Copy"))
-        .tooltip(crate::inventory::tip(title))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            if let Some(text) = contents(cx).filter(|text| !text.is_empty()) {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
-        })
+) -> impl IntoElement {
+    CopyBlock {
+        id: id.into(),
+        title,
+        contents: Box::new(contents),
+    }
+}
+
+impl RenderOnce for CopyBlock {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            title,
+            contents,
+        } = self;
+        let timer = window.use_keyed_state(id.clone(), cx, |_, _| None::<Task<()>>);
+        let copied = timer.read(cx).is_some();
+        button(id)
+            .flex_none()
+            .px_2()
+            .py(px(2.))
+            .gap_1()
+            .border_color(rgb(CONTROL_LINE))
+            .bg(button_face(PANEL))
+            .child(
+                icon(if copied {
+                    "\u{e06c}"
+                } else {
+                    desktop::chat_glyph("copy")
+                })
+                .text_size(rems(0.86))
+                .when(copied, |d| d.text_color(rgb(TEAL))),
+            )
+            .child(label("Copy"))
+            .tooltip(crate::inventory::tip(title))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                if let Some(text) = contents(cx).filter(|text| !text.is_empty()) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    timer.update(cx, |slot, cx| {
+                        *slot = Some(cx.spawn(async move |state, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(1200))
+                                .await;
+                            let _ = state.update(cx, |slot, cx| {
+                                *slot = None;
+                                cx.notify();
+                            });
+                        }));
+                        cx.notify();
+                    });
+                }
+            })
+    }
 }
 
 /// Semantic actions keep their own hue in both the face and the hover bevel.

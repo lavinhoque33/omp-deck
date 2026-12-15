@@ -1,6 +1,103 @@
-use super::{Composer, Deck, NativeAction, chrome::*, composer::Intent};
+use super::{
+    Composer, Deck, NativeAction,
+    chrome::*,
+    composer::{DraftKey, Handoff, Intent},
+};
 use crate::chrome::ink as rgb;
+use desktop::{
+    chat_events,
+    snap::{SNode, Snap},
+};
 use gpui::{prelude::*, *};
+
+pub(super) fn pending_compaction(snap: &Snap) -> Option<&SNode> {
+    snap.find(snap.region("dock")?, &|node| {
+        !node.hidden()
+            && node.role() == "omp.composer.mode"
+            && node.click() == Some("compaction.cancel")
+    })
+}
+
+fn compaction_label(snap: &Snap, node: &SNode) -> String {
+    let mut text = String::new();
+    for part in snap
+        .kids(node)
+        .filter(|part| !part.hidden() && part.kind == "text")
+    {
+        if !part.text().is_empty() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(part.text());
+        } else {
+            for span in part.arr("spans") {
+                if let Some(value) = span.get("t").and_then(|value| value.as_str()) {
+                    text.push_str(value);
+                }
+            }
+        }
+    }
+    if text.is_empty() {
+        text.push_str(node.str("title").unwrap_or_default());
+    }
+    text
+}
+
+fn completion_layer(n: &SNode) -> bool {
+    matches!(n.role(), "omp.autocomplete" | "omp.mention-picker")
+}
+
+fn text_draft(snap: &Snap, autocomplete: bool) -> Option<&SNode> {
+    let editor = snap.composer()?;
+    (editor.flag("sendable")
+        && !editor.hidden()
+        && !editor.flag("disabled")
+        && !editor.flag("readonly")
+        && !crate::omp_screen::secret(editor)
+        && snap.holds_keys(&editor.id)
+        && !snap.ask_pending()
+        && chat_events::viewing(snap).is_none()
+        && snap.region("layer").is_none_or(|layer| {
+            snap.kids(layer).all(|n| {
+                n.hidden()
+                    || matches!(n.kind.as_str(), "toast" | "spacer")
+                    || (autocomplete && completion_layer(n))
+            })
+        }))
+    .then_some(editor)
+}
+
+fn same_draft(old: &crate::NativeTab, new: &crate::NativeTab) -> bool {
+    match (&old.path, &new.path) {
+        (Some(a), Some(b)) => a == b,
+        (None, Some(_)) | (None, None) => {
+            old.target.key == new.target.key
+                && old.target.epoch == new.target.epoch
+                && (old.target.generation == new.target.generation
+                    || (new.path.is_some()
+                        && old.target.generation.checked_add(1) == Some(new.target.generation)))
+        }
+        _ => false,
+    }
+}
+
+// A drop inserts a path token, not a keystroke. Don't join adjacent words
+// or two consecutive drops into a single path.
+pub(crate) fn separate_paths(draft: &str, selection: std::ops::Range<usize>, paths: &mut String) {
+    let adjacent =
+        |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '\'' | '"');
+    if draft[..selection.start].ends_with(adjacent) {
+        paths.insert(0, ' ');
+    }
+    if draft[selection.end..].starts_with(adjacent) {
+        paths.push(' ');
+    }
+}
+
+fn replace_editor(snap: &Snap, node: &SNode, text: &str, cursor: usize) -> deck_tsp::wire::Event {
+    let length = node.text().encode_utf16().count() as u32;
+    chat_events::edit(&snap.sf, &node.id, 0, length, text, cursor as u32, length)
+}
 
 fn reader_key(
     tab: &crate::NativeTab,
@@ -204,16 +301,24 @@ impl Deck {
         let now = active.map(|i| &tabs[i]);
         let changed = was.map(reader_key) != now.map(reader_key);
         for (uid, result) in self.desktop.take_delivery() {
-            if result.is_err() && self.desktop.active() == Some(uid) {
-                self.live.completion = None;
-            }
             if self.inserting.remove(&uid) && result.is_ok() && self.desktop.active() == Some(uid) {
                 self.request_focus = true;
                 cx.notify();
             }
-            if let Some(field) = self.drafts.get(&uid) {
+            if let Some(field) = self
+                .drafts
+                .values()
+                .chain(self.detached_drafts.values())
+                .find(|field| field.read(cx).delivery_uid == Some(uid))
+            {
                 field.update(cx, |c, cx| c.finish(result, cx));
             }
+        }
+        if changed
+            && let Some(tab) = was
+            && let Some(field) = self.drafts.get(&tab.uid)
+        {
+            field.update(cx, |composer, _| composer.suspend_handoff());
         }
         if changed
             && let Some(tab) = was
@@ -233,9 +338,39 @@ impl Deck {
                 old.zip(new)
                     .is_some_and(|(a, b)| reader_key(a) == reader_key(b))
             });
-            self.drafts
-                .retain(|uid, _| next.iter().any(|t| t.uid == *uid));
+            self.drafts.retain(|uid, field| {
+                let old = self.tabs.iter().find(|t| t.uid == *uid);
+                let new = next.iter().find(|t| t.uid == *uid);
+                if let Some((old, new)) = old.zip(new).filter(|(old, new)| same_draft(old, new)) {
+                    if old.path.is_none()
+                        && new.path.is_some()
+                        && let Some(key) = DraftKey::for_tab(new)
+                    {
+                        field.update(cx, |composer, cx| composer.promote_draft(key, cx));
+                    }
+                    return true;
+                }
+                if let Some(key) = field.read(cx).draft_key().cloned()
+                    && field.read(cx).retain_draft()
+                {
+                    field.update(cx, |composer, cx| composer.prepare_detach(cx));
+                    self.detached_drafts.insert(key, field.clone());
+                }
+                false
+            });
+            self.detached_drafts
+                .retain(|_, field| field.read(cx).retain_draft());
             self.tabs = next;
+        }
+        if self.detached_drafts.len() > 16 {
+            let mut discard = self.detached_drafts.len() - 16;
+            self.detached_drafts.retain(|_, field| {
+                if discard > 0 && field.read(cx).can_evict_detached() {
+                    discard -= 1;
+                    return false;
+                }
+                true
+            });
         }
         self.active = active;
         if changed {
@@ -284,40 +419,15 @@ impl Deck {
             && let Some(handle) = self.desktop.tsp(self.tabs[i].uid)
         {
             self.live.sync(&handle);
-            if let Some((text, at)) = &self.live.completion {
-                if changed
-                    || at.elapsed() > std::time::Duration::from_secs(3)
-                    || self.was_modal
-                    || self.live.page.is_some()
-                {
-                    self.live.completion = None;
-                } else if !self.inserting.contains(&self.tabs[i].uid)
-                    && let Some(editor) = self.live.snap.composer()
-                    && editor.text() == text.trim_end()
-                    && self.live.snap.holds_keys(&editor.id)
-                    // Insert can be delivered before the gateway releases the input hold.
-                    && self.desktop.terminal_mut(self.tabs[i].uid).is_some_and(|t| !t.input_held())
-                {
-                    self.live.completion = None;
-                    if self
-                        .live
-                        .snap
-                        .region("layer")
-                        .is_none_or(|l| !self.live.snap.kids(l).any(|c| !c.hidden()))
-                    {
-                        self.omp_key(self.tabs[i].uid, "tab", None, Default::default(), false);
-                    }
-                }
-            }
+            self.sync_handoff(self.tabs[i].uid, cx);
             self.desktop.focus_agent(&self.live.snap);
             let caught = match &self.live.page {
                 Some(page) => desktop::catch_page(page),
                 None => desktop::catch_layer(&self.live.snap),
             };
             let verdict = self.live.redirects.judge(caught, std::time::Instant::now());
-            if verdict.esc {
-                self.omp_escape();
-            }
+            self.omp_redirect(verdict.hide, verdict.esc);
+            self.flush_omp_dismissal();
             if let Some(screen) = verdict.redirect
                 && self.desktop.redirect_screen(screen)
             {
@@ -547,7 +657,7 @@ impl Deck {
             }
             return body;
         }
-        if !tab.exited && self.live.page.is_some() {
+        if !tab.exited && self.live.hosted_page().is_some() {
             return body.child(self.omp_screen(width, window, cx));
         }
         let mut body = column().flex_1().w_full();
@@ -585,15 +695,22 @@ impl Deck {
             );
         }
         let uid = tab.uid;
-        if self.needs_omp_controls() {
-            return chat_frame().child(
+        if self.needs_omp_controls()
+            && self
+                .drafts
+                .get(&uid)
+                .is_none_or(|editor| editor.read(cx).handoff.is_none())
+        {
+            return chat_frame().child(Self::drop_surface(
+                uid,
                 body.child(
                     self.omp_screen(width, window, cx)
                         .w_full()
                         .max_w(CHAT_WIDTH)
                         .self_center(),
                 ),
-            );
+                cx,
+            ));
         }
         if self.live.remote_focus.take().is_some() {
             self.request_focus = true;
@@ -601,7 +718,12 @@ impl Deck {
         body = body.child(self.omp_dock(cx).w_full().max_w(CHAT_WIDTH).self_center());
         let actions = self.session_actions(false, self.was_modal, cx);
         let editor = self.drafts.entry(uid).or_insert_with(|| {
-            Self::new_editor(uid, self.desktop.prompt_history_path(), window, cx)
+            let key = DraftKey::for_tab(tab);
+            key.as_ref()
+                .and_then(|key| self.detached_drafts.remove(key))
+                .unwrap_or_else(|| {
+                    Self::new_editor(key, self.desktop.prompt_history_path(), window, cx)
+                })
         });
         let connected = self.desktop.connected();
         let bar = self.desktop.bar();
@@ -613,6 +735,11 @@ impl Deck {
                 tab.thinking.as_deref().or(bar.level.as_deref()),
                 cx,
             );
+            c.set_compaction(
+                pending_compaction(&self.live.snap)
+                    .map(|node| compaction_label(&self.live.snap, node)),
+                cx,
+            );
             c.bind_actions(actions)
         });
         if std::mem::take(&mut self.request_focus) {
@@ -622,50 +749,258 @@ impl Deck {
     }
 
     fn new_editor(
-        uid: u64,
+        key: Option<DraftKey>,
         history: std::path::PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Composer> {
-        let field = cx.new(|cx| Composer::session(history, window, cx));
-        cx.subscribe(&field, move |d, field, intent: &Intent, cx| match intent {
-            Intent::Models => d.command(NativeAction::Models, cx),
-            Intent::NativeKey { key, mods } => d.local_composer_key(uid, key, *mods, cx),
-            Intent::Complete(text) => {
-                d.live.completion = Some((text.clone(), std::time::Instant::now()))
-            }
-            Intent::Submit(cmd) => {
-                if let Some(models) = d.desktop.local_screen(uid, cmd) {
-                    field.update(cx, |c, cx| c.finish(Ok(()), cx));
-                    if models {
-                        d.open_models(cx);
+        let field = cx.new(|cx| Composer::session(history, key, window, cx));
+        cx.subscribe_in(&field, window, |d, field, intent: &Intent, window, cx| {
+            let Some(tab) = d.active.map(|i| &d.tabs[i]).filter(|tab| {
+                d.desktop.active() == Some(tab.uid)
+                    && !tab.terminal
+                    && !tab.exited
+                    && d.drafts.get(&tab.uid).is_some_and(|active| active == field)
+            }) else {
+                if matches!(intent, Intent::Submit(_)) {
+                    field.update(cx, |c, cx| {
+                        c.finish(Err("Session changed. Your draft was kept.".into()), cx)
+                    });
+                }
+                return;
+            };
+            let uid = tab.uid;
+            match intent {
+                Intent::Models => d.command(NativeAction::Models, cx),
+                Intent::NativeKey { key, mods } => d.local_composer_key(uid, key, *mods, cx),
+                Intent::CopyOrInterrupt
+                    if !d.was_modal && !d.questions.open && !d.needs_omp_controls() =>
+                {
+                    if d.live.copy(cx) {
+                        d.live.clear_selection();
+                        cx.notify();
+                    } else if field.update(cx, |c, cx| c.clear_or_interrupt(window, cx)) {
+                        d.local_composer_key(
+                            uid,
+                            "c",
+                            deck_term::input::Mods {
+                                ctrl: true,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    }
+                }
+                Intent::Complete { explicit } if field.read(cx).focused(window) => {
+                    d.begin_handoff(uid, field, *explicit, cx);
+                }
+                Intent::Complete { .. } | Intent::CopyOrInterrupt => {}
+                Intent::CancelCompaction => {
+                    let snap = &d.live.snap;
+                    if !d.was_modal
+                        && d.live.page.is_none()
+                        && d.menu.is_none()
+                        && !d.questions.open
+                        && d.desktop.drop_target(uid, &tab.target)
+                        && let Some(node) = pending_compaction(snap)
+                    {
+                        let event = chat_events::action(&snap.sf, &node.id, "compaction.cancel");
+                        d.desktop.chat_event(uid, event);
+                    }
+                }
+                Intent::Zoom(image) if !d.was_modal => {
+                    d.live.zoom = Some(image.clone());
+                    cx.notify();
+                }
+                Intent::Zoom(_) => {}
+                Intent::Submit(cmd) => {
+                    let compose = matches!(
+                        cmd,
+                        deck_service::controller::Command::Compose { .. }
+                            | deck_service::controller::Command::Steer { .. }
+                    );
+                    // A newly opened omp field/recipient must win the race with submissions from
+                    // a still-painted local composer. The local draft remains available below it.
+                    if compose && (d.needs_omp_controls() || d.was_modal || d.questions.open) {
+                        field.update(cx, |c, cx| {
+                            c.finish(
+                                Err("omp owns the current input. Your draft was kept.".into()),
+                                cx,
+                            )
+                        });
+                        return;
+                    }
+                    if let Some(models) = d.desktop.local_screen(uid, cmd) {
+                        field.update(cx, |c, cx| c.finish(Ok(()), cx));
+                        if models {
+                            d.open_models(cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    match d.desktop.submit(uid, &tab.target, cmd.clone()) {
+                        Err(error) => field.update(cx, |c, cx| c.finish(Err(error), cx)),
+                        Ok(()) => {
+                            field.update(cx, |c, _| c.delivery_uid = Some(uid));
+                            if matches!(
+                                cmd,
+                                deck_service::controller::Command::Compose {
+                                    mode: deck_service::inject::ComposeMode::Insert,
+                                    ..
+                                }
+                            ) {
+                                d.inserting.insert(uid);
+                            }
+                        }
                     }
                     cx.notify();
-                    return;
                 }
-                let result = d
-                    .active
-                    .map(|i| &d.tabs[i])
-                    .filter(|t| t.uid == uid)
-                    .ok_or_else(|| "Session changed. Your draft was kept.".to_owned())
-                    .and_then(|tab| d.desktop.submit(uid, &tab.target, cmd.clone()));
-                if let Err(error) = result {
-                    d.live.completion = None;
-                    field.update(cx, |c, cx| c.finish(Err(error), cx));
-                } else if matches!(
-                    cmd,
-                    deck_service::controller::Command::Compose {
-                        mode: deck_service::inject::ComposeMode::Insert,
-                        ..
-                    }
-                ) {
-                    d.inserting.insert(uid);
-                }
-                cx.notify();
             }
         })
         .detach();
         field
+    }
+
+    fn begin_handoff(
+        &mut self,
+        uid: u64,
+        field: &Entity<Composer>,
+        explicit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.was_modal || self.questions.open || self.menu.is_some() || self.needs_omp_controls()
+        {
+            return;
+        }
+        let Some((text, cursor)) = field.read(cx).handoff_candidate(explicit) else {
+            return;
+        };
+        let snap = &self.live.snap;
+        let Some(node) = text_draft(snap, false).filter(|n| snap.can_edit && n.text().is_empty())
+        else {
+            return;
+        };
+        let Some(stamp @ (_, epoch)) = snap.stamp else {
+            return;
+        };
+        let Some(target) = self.active.map(|i| &self.tabs[i].target).cloned() else {
+            return;
+        };
+        if !self.desktop.drop_target(uid, &target) {
+            return;
+        }
+        let event = replace_editor(snap, node, &text, cursor);
+        let (surface, editor) = (snap.sf.clone(), node.id.clone());
+        if self.send_editor_edit(uid, Some(stamp), &event) {
+            field.update(cx, |composer, cx| {
+                composer.handoff = Some(Handoff {
+                    target,
+                    epoch,
+                    surface,
+                    editor,
+                    text,
+                    cursor,
+                    explicit,
+                    since: std::time::Instant::now(),
+                    pending_key: None,
+                });
+                cx.notify();
+            });
+        }
+    }
+
+    pub(super) fn send_editor_edit(
+        &mut self,
+        uid: u64,
+        stamp: Option<(u64, u64)>,
+        event: &deck_tsp::wire::Event,
+    ) -> bool {
+        self.desktop.terminal_mut(uid).is_some_and(|term| {
+            let live = term.tsp();
+            live.live()
+                && !term.input_held()
+                && live.with_stamp(|_, rev, epoch| stamp == Some((rev, epoch)))
+                && term.send_tsp(event).is_ok()
+        })
+    }
+
+    fn sync_handoff(&mut self, uid: u64, cx: &mut Context<Self>) {
+        let Some(field) = self.drafts.get(&uid).cloned() else {
+            return;
+        };
+        let composer = field.read(cx);
+        let Some(pending) = composer.handoff.as_ref() else {
+            return;
+        };
+        let snap = &self.live.snap;
+        let editor = (!self.was_modal
+            && !self.questions.open
+            && self.live.page.is_none()
+            && self
+                .active
+                .is_some_and(|i| self.tabs[i].target == pending.target)
+            && snap.stamp.is_some_and(|(_, epoch)| epoch == pending.epoch)
+            && snap.sf == pending.surface)
+            .then(|| text_draft(snap, true))
+            .flatten()
+            .filter(|editor| editor.id == pending.editor);
+        let Some(editor) = editor.filter(|editor| editor.text() == pending.text.as_ref()) else {
+            if editor.is_none() || pending.since.elapsed() > std::time::Duration::from_secs(2) {
+                field.update(cx, |composer, cx| composer.detach_handoff(cx));
+            }
+            return;
+        };
+        let (text, cursor) = composer.handoff_current();
+        if text != pending.text || cursor != pending.cursor {
+            let event = replace_editor(snap, editor, &text, cursor);
+            if self.send_editor_edit(uid, snap.stamp, &event) {
+                field.update(cx, |composer, _| {
+                    if let Some(pending) = &mut composer.handoff {
+                        pending.text = text;
+                        pending.cursor = cursor;
+                        pending.since = std::time::Instant::now();
+                    }
+                });
+            }
+            return;
+        }
+        if self
+            .desktop
+            .terminal_mut(uid)
+            .is_none_or(|term| term.input_held())
+        {
+            return;
+        }
+        let key = pending
+            .pending_key
+            .filter(|(key, _)| *key != "enter" || composer.can_forward_handoff_enter())
+            .or_else(|| {
+                // An explicit Tab can request a popup; never automatically accept an item.
+                (pending.explicit
+                    && snap.region("layer").is_none_or(|layer| {
+                        !snap
+                            .kids(layer)
+                            .any(|child| !child.hidden() && completion_layer(child))
+                    }))
+                .then_some(("tab", Default::default()))
+            });
+        field.update(cx, |composer, cx| composer.finish_handoff(cx));
+        if let Some((key, mods)) = key {
+            if key == "enter"
+                && !mods.ctrl
+                && !mods.alt
+                && !mods.shift
+                && let Some(models) = self.desktop.completion_screen(uid, &self.live.snap)
+            {
+                if models {
+                    self.open_models(cx);
+                }
+            } else {
+                self.omp_key(uid, key, None, mods, false);
+            }
+        }
+        self.request_focus = true;
+        cx.notify();
     }
 
     pub(super) fn drop_paths(
@@ -675,7 +1010,8 @@ impl Deck {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.was_modal || self.menu.is_some() || paths.paths().is_empty() {
+        if self.was_modal || self.questions.open || self.menu.is_some() || paths.paths().is_empty()
+        {
             return;
         }
         let Some(tab) = self.tabs.iter().find(|tab| tab.uid == uid) else {
@@ -685,18 +1021,55 @@ impl Deck {
             return;
         }
         let raw = tab.terminal || (!tab.exited && self.desktop.tsp(uid).is_some_and(|t| !t.live()));
+        let mut remote_edit = None;
+        let mut remote = false;
         if !raw {
-            let reader = if self.desktop.active() == Some(uid) {
+            let reader = if self.active.is_some_and(|i| self.tabs[i].uid == uid) {
                 Some(&self.live)
             } else {
                 self.panes.others.get(&uid)
             };
-            if reader.is_none_or(|r| r.interactive()) {
+            let Some(reader) = reader.filter(|reader| reader.page.is_none() && reader.ready())
+            else {
+                return;
+            };
+            let snap = &reader.snap;
+            let Some(editor) = text_draft(snap, true) else {
+                return;
+            };
+            if reader.interactive_with(self.questions.replacement(snap)) {
+                remote = true;
+                if snap.can_edit {
+                    let text = deck_term::input::encode_dropped_paths(
+                        paths.paths().iter().map(|p| p.as_path()),
+                    );
+                    remote_edit = Some((
+                        snap.stamp,
+                        crate::omp_screen::drop_edit(
+                            snap,
+                            editor,
+                            reader.field_selection.as_ref(),
+                            text,
+                        ),
+                    ));
+                }
+            }
+            if self
+                .drafts
+                .get(&uid)
+                .is_some_and(|field| field.read(cx).handoff.is_some())
+            {
                 return;
             }
         }
         self.desktop.activate(uid);
-        if raw {
+        if let Some((stamp, edit)) = remote_edit {
+            if self.send_editor_edit(uid, stamp, &edit)
+                && self.active.is_some_and(|i| self.tabs[i].uid == uid)
+            {
+                self.live.field_selection = None;
+            }
+        } else if raw || remote {
             if let Some(term) = self.desktop.terminal_mut(uid) {
                 term.paste_dropped(paths.paths().iter().map(|p| p.as_path()));
             }
@@ -704,9 +1077,14 @@ impl Deck {
             let text =
                 deck_term::input::encode_dropped_paths(paths.paths().iter().map(|p| p.as_path()));
             let editor = self.drafts.entry(uid).or_insert_with(|| {
-                Self::new_editor(uid, self.desktop.prompt_history_path(), window, cx)
+                let key = DraftKey::for_tab(tab);
+                key.as_ref()
+                    .and_then(|key| self.detached_drafts.remove(key))
+                    .unwrap_or_else(|| {
+                        Self::new_editor(key, self.desktop.prompt_history_path(), window, cx)
+                    })
             });
-            editor.update(cx, |e, cx| e.insert_paths(&text, window, cx));
+            editor.update(cx, |e, cx| e.drop_paths(text, window, cx));
         }
         self.request_focus = true;
         cx.notify();
@@ -753,12 +1131,150 @@ impl Deck {
                         .child(actions),
                 )
             });
-        let transcript = body
-            .id(("drop-paths", uid))
+        chat_frame()
+            .child(Self::drop_surface(uid, body, cx))
+            .child(footer)
+    }
+
+    fn drop_surface(uid: u64, body: Div, cx: &Context<Self>) -> Stateful<Div> {
+        body.id(("drop-paths", uid))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(BLUE).alpha(0.10)))
             .on_drop(cx.listener(move |deck, paths: &ExternalPaths, w, cx| {
                 deck.drop_paths(uid, paths, w, cx);
-            }));
-        chat_frame().child(transcript).child(footer)
+            }))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use deck_tsp::{
+        mirror::Mirror,
+        stream::{Verb, encode_message},
+        wire::Event,
+    };
+    use serde_json::{Value, json};
+    use std::prelude::v1::test;
+    use std::time::Instant;
+
+    pub(crate) fn editor_fixture(props: Value, extra: Value) -> Snap {
+        let now = Instant::now();
+        let mut mirror = Mirror::new();
+        mirror.feed(
+            &encode_message(
+                Verb::Open,
+                &[],
+                br#"{"id":"s","mode":"inline","role":"omp.session"}"#,
+            ),
+            now,
+        );
+        let mut frame = json!({"sf":"s","s":1,"ops":[
+            ["add","main","s",null,{"id":"main","k":"col"}],
+            ["add","dock","s",null,{"id":"dock","k":"col","c":[
+                {"id":"editor","k":"editor","p":props}
+            ]}],
+            ["add","layer","s",null,{"id":"layer","k":"col"}]
+        ]});
+        frame["ops"]
+            .as_array_mut()
+            .unwrap()
+            .extend(extra.as_array().unwrap().iter().cloned());
+        mirror.feed(
+            &encode_message(Verb::Frame, &[], &serde_json::to_vec(&frame).unwrap()),
+            now,
+        );
+        let doc = mirror.document();
+        let mut snap = Snap::default();
+        snap.sync(doc, doc.revision(), 0);
+        snap
+    }
+
+    #[test]
+    fn mention_picker_keeps_the_editor_for_keys_typed_before_the_first_echo() {
+        let snap = editor_fixture(
+            json!({"sendable":true,"text":"@","cursor":1}),
+            json!([["add","popup","layer",null,{"id":"popup","k":"picker","p":{"role":"omp.mention-picker","modal":false}}]]),
+        );
+        assert!(text_draft(&snap, false).is_none());
+        let editor = text_draft(&snap, true).unwrap();
+        assert!(matches!(
+            replace_editor(&snap, editor, "@samp", 5),
+            Event::Edit {
+                from: 0,
+                to: 1,
+                len: 1,
+                cursor: 5,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_owned_draft_can_accept_drops_but_secrets_asks_and_other_recipients_cannot() {
+        let props = json!({"sendable":true,"text":"remote 🍿","cursor":9});
+        let snap = editor_fixture(
+            props.clone(),
+            json!([
+                ["add","popup","layer",null,{"id":"popup","k":"list","p":{"role":"omp.autocomplete"}}]
+            ]),
+        );
+        assert!(
+            text_draft(&snap, false).is_none(),
+            "initial handoff cannot take over an existing popup"
+        );
+        let editor =
+            text_draft(&snap, true).expect("an owned autocomplete editor still accepts paths");
+        let edit = replace_editor(&snap, editor, "remote 🍿 longer", 16);
+        assert!(matches!(
+            edit,
+            Event::Edit {
+                from: 0,
+                to: 9,
+                len: 9,
+                cursor: 16,
+                ..
+            }
+        ));
+        let secret = editor_fixture(
+            json!({"sendable":true,"text":"private","secret":true}),
+            json!([]),
+        );
+        assert!(text_draft(&secret, true).is_none());
+        let ask = editor_fixture(
+            props.clone(),
+            json!([
+                ["add","ask","main",null,{"id":"ask","k":"card","p":{"role":"omp.ask.card"}}]
+            ]),
+        );
+        assert!(text_draft(&ask, true).is_none());
+        let other = editor_fixture(
+            props,
+            json!([
+                ["add","focus","dock",null,{"id":"focus","k":"row","p":{"role":"omp.composer.focus"},"c":[
+                    {"id":"agent","k":"text","p":{"role":"omp.composer.agent","text":"Worker"}}
+                ]}]
+            ]),
+        );
+        assert!(text_draft(&other, true).is_none());
+    }
+
+    #[test]
+    fn compaction_chip_keeps_omp_method_and_budget_without_taking_editor_keys() {
+        let snap = editor_fixture(
+            json!({"sendable":true,"text":""}),
+            json!([
+                ["add","mode","dock","editor",{
+                    "id":"mode","k":"row","p":{"role":"omp.composer.mode","actions":{"click":"compaction.cancel"}},
+                    "c":[{"id":"method","k":"text","p":{"spans":[{"t":"Handoff "},{"t":"<64k"}]}}]
+                }]
+            ]),
+        );
+        let node = pending_compaction(&snap).unwrap();
+        assert_eq!(compaction_label(&snap, node), "Handoff <64k");
+        assert!(text_draft(&snap, false).is_some());
+        assert!(
+            matches!(chat_events::action(&snap.sf, &node.id, node.click().unwrap()),
+            Event::Action { id, act, .. } if id == "mode" && act == "compaction.cancel")
+        );
     }
 }

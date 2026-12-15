@@ -379,13 +379,26 @@ fn tail_bytes(s: &str, max: usize) -> &str {
 /// tabs (4 spaces) and erase-in-line; every other escape sequence is dropped.
 pub fn parse(text: &str) -> Doc {
     let cleaned = text::clean(text);
-    let text = tail_bytes(&cleaned, MAX_BYTES);
+    parse_lines("", tail_bytes(&cleaned, MAX_BYTES), |_| {})
+}
+
+fn parse_lines(mut prefix: &str, text: &str, mut line: impl FnMut(&mut Doc)) -> Doc {
     let mut p = Parser::default();
+    // A folded tail inherits styles and open links, but never needs cells for
+    // earlier lines. Skip printable text without decoding or allocating it.
+    while let Some((_, rest)) = prefix.split_once('\x1b') {
+        let mut chars = rest.chars();
+        p.escape(&mut chars);
+        prefix = chars.as_str();
+    }
     let mut it = text.chars();
     while let Some(c) = it.next() {
         match c {
             '\u{1b}' => p.escape(&mut it),
-            '\n' => p.flush(),
+            '\n' => {
+                p.flush();
+                line(&mut p.doc);
+            }
             '\r' => p.col = 0,
             '\u{8}' => p.col = p.col.saturating_sub(1),
             '\t' => {
@@ -399,8 +412,68 @@ pub fn parse(text: &str) -> Doc {
     }
     if !p.cells.is_empty() {
         p.flush();
+        line(&mut p.doc);
     }
     p.doc
+}
+
+/// A resolved span in the native reader, independent of egui's font layout.
+#[cfg(feature = "gpui-host")]
+pub struct AnsiRun<'a> {
+    pub text: &'a str,
+    pub fg: Option<[u8; 3]>,
+    pub bg: Option<[u8; 3]>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub href: Option<&'a str>,
+}
+
+/// Stream completed lines, preserving SGR and OSC state across line boundaries.
+/// The caller picks the visible window; whole-output copy must not truncate at MAX_BYTES.
+#[cfg(feature = "gpui-host")]
+pub fn ansi_runs(
+    prefix: &str,
+    text: &str,
+    colors: [[u8; 3]; 16],
+    mut emit: impl FnMut(Option<AnsiRun<'_>>),
+) {
+    let c = colors.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+    let pal = Pal {
+        c,
+        default: c[7],
+        strong: c[15],
+        card: c[0],
+        link: c[4],
+    };
+    let mut first = true;
+    parse_lines(prefix, &text::clean(text), |doc| {
+        if !first {
+            emit(None);
+        }
+        first = false;
+        for run in doc.lines.pop().into_iter().flatten() {
+            let st = run.style;
+            let href = run
+                .link
+                .checked_sub(1)
+                .and_then(|i| doc.urls.get(i as usize))
+                .map(String::as_str);
+            let (fg, bg) = pal.resolve(&st, href.is_some());
+            emit(Some(AnsiRun {
+                text: &run.text,
+                fg: (st.fg.is_some() || st.bold || st.dim || st.reverse || href.is_some())
+                    .then(|| [fg.r(), fg.g(), fg.b()]),
+                bg: bg.map(|b| [b.r(), b.g(), b.b()]),
+                bold: st.bold,
+                italic: st.italic,
+                underline: st.underline,
+                strike: st.strike,
+                href,
+            }));
+        }
+    });
 }
 
 // ---- colours --------------------------------------------------------------------------------

@@ -188,7 +188,7 @@ impl History {
         let view = cx.entity().downgrade();
         let key = (input.epoch, self.revision);
         let head = input.head.clone();
-        list(self.list.clone(), move |index, window, cx| {
+        let items = list(self.list.clone(), move |index, window, cx| {
             let Some(deck) = view.upgrade() else {
                 return div().into_any();
             };
@@ -325,7 +325,8 @@ impl History {
                 .into_any()
         })
         .flex_1()
-        .min_h_0()
+        .min_h_0();
+        crate::scrollbar::scrollable("history-scroll", &self.list, items)
     }
 }
 

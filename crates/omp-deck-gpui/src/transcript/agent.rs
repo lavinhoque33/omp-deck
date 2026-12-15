@@ -1143,7 +1143,12 @@ impl Deck {
                     .child(label(message))
                     .into_any()
             } else {
-                Self::detail_list(list, state.tab, cx).into_any_element()
+                crate::scrollbar::scrollable(
+                    ("agent-scroll", state.tab as usize),
+                    &list,
+                    Self::detail_list(list.clone(), state.tab, cx),
+                )
+                .into_any_element()
             });
         let counts = format!(
             "{} tokens  ·  ${:.3}",

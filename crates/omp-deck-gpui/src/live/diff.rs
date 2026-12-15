@@ -1,5 +1,5 @@
-//! The live reader's unified and side-by-side edit previews. Each pane uses one
-//! text layout, including for long diffs; only the currently mounted cards shape text.
+//! Split previews share a flex row for each change. Equal context lines can
+//! wrap together in one layout; offsets always refer to the unwrapped column.
 use super::{
     cards::{Pass, more_lines, wash},
     text::{DiffRow, Highlights, Links, Shown, edit_diff_limit, full_text},
@@ -105,6 +105,30 @@ impl DiffColumn {
         projected
     }
 
+    fn fragment(&self, rows: Range<usize>) -> (usize, Shown) {
+        let start = self.lines[rows.start].start;
+        let end = self
+            .lines
+            .get(rows.end)
+            .map_or(self.shown.text.len(), |next| next.start - 1);
+        let slice = &self.shown.text[start..end];
+        let spans = &self.shown.spans;
+        let spans = spans[spans.partition_point(|(r, _)| r.end <= start)..]
+            .iter()
+            .take_while(|(r, _)| r.start < end)
+            .map(|(r, s)| (r.start.saturating_sub(start)..r.end.min(end) - start, *s))
+            .collect();
+        (
+            start,
+            Shown {
+                text: slice.to_owned(),
+                spans,
+                links: Vec::new(),
+                hidden: 0,
+            },
+        )
+    }
+
     pub fn copy(&self, selected: Range<usize>, mut append: impl FnMut(&str)) {
         // Group consecutive real rows, preserving their internal newlines, but
         // skip padding rather than putting phantom lines from the other side on the clipboard.
@@ -182,7 +206,7 @@ fn columns(text: &str, rows: impl IntoIterator<Item = DiffRow>, paint: bool) -> 
 impl Conversation {
     pub(super) fn split_diff(&self, n: &SNode) -> bool {
         // A reader column is at most 880px, below the two 60-column panes auto
-        // mode needs. Explicit Split still works on narrow screens via horizontal scroll.
+        // mode needs. Explicit Split wraps to the available pane width.
         self.diff_modes
             .get(&n.id)
             .copied()
@@ -316,51 +340,82 @@ impl Conversation {
                             .collect();
                 }
             }
-            let mut reveal = pending;
-            row().items_stretch().gap_0().w_full().min_w_0().children(
-                columns.into_iter().enumerate().map(|(piece, mut column)| {
-                    let pending = reveal.and_then(|(stamp, mut at)| {
-                        at.start = column.position(at.start)?;
-                        reveal = None;
+            let gutter = gutter(columns.iter().flat_map(|c| c.lines.iter().map(|l| l.row)));
+            let mut reveals = columns.each_ref().map(|col| {
+                pending.and_then(|(stamp, mut at)| {
+                    at.start = col.position(at.start)?;
+                    Some((stamp, at))
+                })
+            });
+            if reveals[0].is_some() {
+                reveals[1] = None;
+            }
+            let mut split_body = column().gap_0().w_full().min_w_0();
+            let mut start = 0;
+            while start < columns[0].lines.len() {
+                let context = |i: usize| {
+                    columns[0].lines[i].source.is_some()
+                        && columns[0].lines[i].source == columns[1].lines[i].source
+                };
+                let mut end = start + 1;
+                if context(start) {
+                    while end < columns[0].lines.len() && context(end) {
+                        end += 1;
+                    }
+                }
+                let mut pair = row()
+                    .items_stretch()
+                    .gap_0()
+                    .w_full()
+                    .min_w_0()
+                    .min_h(px(19.));
+                for (piece, col) in columns.iter().enumerate() {
+                    let (offset, mut fragment) = col.fragment(start..end);
+                    let pending = reveals[piece].and_then(|(stamp, mut at)| {
+                        if !(offset..offset + fragment.text.len()).contains(&at.start) {
+                            return None;
+                        }
+                        at.start -= offset;
                         Some((stamp, at))
                     });
-                    column.shown.spans = self.selection_highlight(
+                    fragment.spans = self.selection_highlight(
                         n,
-                        (piece, 0),
-                        &column.shown.text,
-                        column.shown.spans,
+                        (piece, offset),
+                        &fragment.text,
+                        fragment.spans,
                     );
-                    let gutter = gutter(column.lines.iter().map(|line| line.row));
                     let (line, layout) = self.select_fragment(
                         n,
                         div()
                             .pl(gutter)
+                            .min_w_0()
+                            .w_full()
                             .font_family("JetBrains Mono")
-                            .whitespace_nowrap()
+                            .whitespace_normal()
                             .text_size(px(12.5))
                             .line_height(px(19.)),
-                        column.shown,
-                        (piece, 0),
+                        fragment,
+                        (piece, offset),
                         pending,
                         p,
                     );
-                    div()
-                        .id((
-                            if piece == 0 { "diff-old" } else { "diff-new" },
-                            n.ord as usize,
-                        ))
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_x_scroll()
-                        .when(piece == 1, |d| d.border_l_1().border_color(rgb(LINE)))
-                        .child(pane(
-                            line,
-                            layout,
-                            gutter,
-                            column.lines.into_iter().map(|line| line.row),
-                        ))
-                }),
-            )
+                    let rows = col.lines[start..end]
+                        .iter()
+                        .map(|l| l.row)
+                        .collect::<Vec<_>>();
+                    pair = pair.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(piece == 1, |d| d.border_l_1().border_color(rgb(LINE)))
+                            .when(piece == 0, |d| d.pr(px(1.)))
+                            .child(pane(line, layout, gutter, rows)),
+                    );
+                }
+                split_body = split_body.child(pair);
+                start = end;
+            }
+            split_body
         } else {
             let gutter = gutter(rows.iter().copied());
             let (line, layout) = self.select_shown(n, line.pl(gutter), shown, p);
@@ -480,6 +535,10 @@ mod tests {
         let mut fragments = Vec::new();
         new.copy(0..end, |text| fragments.push(text.to_owned()));
         assert_eq!(fragments, ["α\nnew 🦉"]);
+        let (base, row) = new.fragment(2..3);
+        assert_eq!(row.text, "new 🦉");
+        assert_eq!(&new.shown.text[base..base + row.text.len()], row.text);
+        assert_eq!(row.spans[0].0, 0..row.text.len());
         let offset = patch.find('🦉').unwrap();
         assert_eq!(old.position(offset), None);
         assert_eq!(new.position(offset), new.shown.text.find('🦉'));

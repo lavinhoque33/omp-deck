@@ -20,6 +20,7 @@ mod phone;
 mod preferences;
 mod projects;
 mod questions;
+mod scrollbar;
 mod search;
 mod sidebar;
 mod split;
@@ -60,6 +61,7 @@ struct Deck {
     desktop: Desktop,
     tabs: Vec<NativeTab>,
     drafts: HashMap<u64, Entity<Composer>>,
+    detached_drafts: HashMap<composer::DraftKey, Entity<Composer>>,
     inserting: HashSet<u64>,
     live: live::Conversation,
     panes: split::Panes,
@@ -193,6 +195,7 @@ impl Deck {
         Self {
             desktop,
             drafts: HashMap::new(),
+            detached_drafts: HashMap::new(),
             inserting: HashSet::new(),
             live: live::Conversation::default(),
             panes: Default::default(),
@@ -391,7 +394,9 @@ impl Deck {
         }
         if close {
             // GPUI still looks up this window to schedule presentation after render.
-            cx.spawn_in(window, async |_, cx| {
+            let flush = Composer::flush_drafts(cx);
+            cx.spawn_in(window, async move |_, cx| {
+                flush.await;
                 let _ = cx.update(|window, _| window.remove_window());
             })
             .detach();
