@@ -1,5 +1,5 @@
 //! Omp owns the editor. Pointer edits carry the length of the observed text in UTF-16;
-//! only a drag selection and uncommitted IME preedit are local.
+//! only the selection and uncommitted IME preedit are local.
 use super::*;
 use desktop::ComposerSel;
 use std::ops::Range;
@@ -7,14 +7,44 @@ use std::ops::Range;
 fn byte(text: &str, at: usize) -> usize {
     text.char_indices().nth(at).map_or(text.len(), |(i, _)| i)
 }
-fn secret(n: &SNode) -> bool {
+pub(crate) fn secret(n: &SNode) -> bool {
     n.flag("secret") || n.flag("password") || n.flag("masked") || n.str("type") == Some("password")
 }
+
+/// Keep the highlight local and move omp's caret to the same end as a drag.
+pub(crate) fn select_field(snap: &Snap, n: &SNode) -> (ComposerSel, Option<deck_tsp::wire::Event>) {
+    let end = n.text().chars().count();
+    let edit = (snap.can_edit && !n.flag("readonly"))
+        .then(|| desktop::caret_edit(&snap.sf, &n.id, n.text(), end));
+    (ComposerSel::new(&n.id, n.text(), 0, end), edit)
+}
+
 impl Deck {
     pub(super) fn field_key(&mut self, uid: u64, k: &Keystroke, cx: &mut Context<Self>) -> bool {
         let m = k.modifiers;
         let paste = (m.control && k.key == "v") || (m.shift && k.key == "insert");
         let snap = self.remote_doc();
+        if k.key == "a"
+            && m.control
+            && !m.alt
+            && !m.shift
+            && !m.platform
+            && !m.function
+            && self.live.preedit.is_empty()
+            && let Some(n) = snap.composer()
+            && snap.holds_keys(&n.id)
+            && !n.hidden()
+            && !n.flag("disabled")
+            && !secret(n)
+            && !n.text().is_empty()
+        {
+            let (selection, edit) = select_field(snap, n);
+            self.live.field_selection = Some(selection);
+            if let Some(edit) = edit {
+                self.desktop.chat_event(uid, edit);
+            }
+            return true;
+        }
         if let Some(sel) = self.live.field_selection.as_ref().filter(|sel| {
             !sel.is_empty()
                 && snap.holds_keys(&sel.node)

@@ -1,6 +1,7 @@
 use super::{text, *};
 use crate::context_menu::{Item, Menu, Popup};
-use desktop::{ComposerSel, chat_events};
+use crate::omp_screen::{secret as masked, select_field};
+use desktop::chat_events;
 use serde_json::Value;
 use std::ops::Range;
 
@@ -272,10 +273,6 @@ fn card_items(snap: &Snap, n: &SNode, connected: bool) -> Vec<Item<Pick>> {
         }
     }
     items
-}
-
-fn masked(n: &SNode) -> bool {
-    n.flag("secret") || n.flag("password") || n.flag("masked") || n.str("type") == Some("password")
 }
 
 fn cursor(n: &SNode) -> usize {
@@ -625,11 +622,8 @@ impl Deck {
                         self.desktop.chat_event(uid, event);
                     }
                     Pick::SelectAll => {
-                        let end = n.text().chars().count();
-                        let selection = ComposerSel::new(&n.id, n.text(), 0, end);
+                        let (selection, edit) = select_field(snap, n);
                         let focus = focus.then(|| chat_events::focus_field(sf, &n.id));
-                        let edit = (snap.can_edit && !n.flag("readonly"))
-                            .then(|| desktop::caret_edit(sf, &n.id, n.text(), end));
                         self.live.field_selection = Some(selection);
                         if let Some(event) = focus {
                             self.desktop.chat_event(uid, event);

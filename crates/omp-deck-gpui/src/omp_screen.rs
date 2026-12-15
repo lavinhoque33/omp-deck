@@ -25,6 +25,7 @@ struct Surface<'a> {
     uid: u64,
 }
 pub(crate) use data::copy_text;
+pub(crate) use editor::{secret, select_field};
 
 impl Deck {
     pub(super) fn needs_omp_controls(&self) -> bool {
@@ -326,7 +327,7 @@ impl Deck {
                     cx.notify();
                     return;
                 }
-                if d.field_key(uid, k, cx) {
+                if at_omp && d.field_key(uid, k, cx) {
                     cx.stop_propagation();
                     cx.notify();
                     return;
