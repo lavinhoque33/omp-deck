@@ -827,24 +827,43 @@ impl Popup {
                     });
                     let selection = self.selection.clone();
                     let submenu_scroll = self.submenu_scroll.get_or_init(ScrollHandle::new).clone();
+                    // Hover and click can both fire for one pointer approach.
+                    // Never toggle an already open submenu or reset its scroll.
+                    let open = move |cx: &mut Context<T>| {
+                        if !matches!(selection.get(), Selection::Child { parent, .. } if parent == index)
+                        {
+                            submenu_scroll.set_offset(Point::default());
+                            selection.set(Selection::Child {
+                                parent: index,
+                                selected: None,
+                            });
+                            cx.notify();
+                        }
+                    };
+                    let hover = open.clone();
                     entry(("native-context-submenu", i), selected == Some(index))
                         .role(Role::MenuItem)
                         .aria_label(title)
                         .aria_expanded(expanded)
                         .cursor_pointer()
                         .hover(|s| lift(s).bg(chrome::ink(SELECT)))
-                        .child(icon(desktop::chat_glyph(glyph)).text_size(px(14.)).flex_none())
+                        .child(
+                            icon(desktop::chat_glyph(glyph))
+                                .text_size(px(14.))
+                                .flex_none(),
+                        )
                         .child(div().flex_1().min_w_0().truncate().child(title))
-                        .child(icon(desktop::chat_glyph("chevron-right")).text_size(px(14.)).flex_none())
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            if matches!(selection.get(), Selection::Child { parent, .. } if parent == index) {
-                                selection.set(Selection::Main(Some(index)));
-                            } else {
-                                submenu_scroll.set_offset(Point::default());
-                                selection.set(Selection::Child { parent: index, selected: None });
+                        .child(
+                            icon(desktop::chat_glyph("chevron-right"))
+                                .text_size(px(14.))
+                                .flex_none(),
+                        )
+                        .on_hover(cx.listener(move |_, inside: &bool, _, cx| {
+                            if *inside {
+                                hover(cx);
                             }
-                            cx.notify();
                         }))
+                        .on_click(cx.listener(move |_, _, _, cx| open(cx)))
                         .into_any_element()
                 }
             };
@@ -887,6 +906,20 @@ impl Popup {
             ("native-context-item", row)
         };
         let control = entry(id, active)
+            // Keep the flyout open across the gap to its items. Dismiss it
+            // only when the pointer enters another parent-menu action.
+            .when(
+                !matches!(kind, Control::Child) && self.submenu_open(),
+                |r| {
+                    let selection = self.selection.clone();
+                    r.on_hover(cx.listener(move |_, inside: &bool, _, cx| {
+                        if *inside && matches!(selection.get(), Selection::Child { .. }) {
+                            selection.set(Selection::Main(None));
+                            cx.notify();
+                        }
+                    }))
+                },
+            )
             .role(if inline { Role::Button } else { Role::MenuItem })
             .aria_label(item.label.clone())
             .text_color(chrome::ink(ink))
