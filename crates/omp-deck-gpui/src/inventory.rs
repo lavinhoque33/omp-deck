@@ -903,7 +903,7 @@ impl Deck {
         let mut list = column()
             .id(("inv-transfer-list", usize::from(footer)))
             .max_h(px(300.))
-            .overflow_y_scroll();
+            .map(crate::scrollbar::vertical);
         if targets.is_empty() {
             list = list.child(label("No other projects").px_2().py_1());
         }

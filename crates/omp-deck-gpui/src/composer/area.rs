@@ -8,6 +8,7 @@ use gpui::{prelude::*, *};
 use super::Composer;
 use crate::chrome::ink as rgb;
 use crate::chrome::{BLUE, INK, MUTED};
+use crate::scrollbar::Overlay;
 
 /// Width added to a selection rectangle that also covers the line break after its row.
 const BREAK_PAD: Pixels = px(6.);
@@ -316,7 +317,7 @@ pub(super) struct Area {
 
 impl Element for Area {
     type RequestLayoutState = ();
-    type PrepaintState = Option<Layout>;
+    type PrepaintState = Option<(Layout, Option<Overlay>)>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -365,7 +366,7 @@ impl Element for Area {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<Layout> {
+    ) -> Self::PrepaintState {
         let composer = self.entity.read(cx);
         let (text, placeholder) = composer.display();
         let mut layout = Layout::shape(
@@ -397,7 +398,12 @@ impl Element for Area {
         layout.scroll = scroll;
         layout.bounds = bounds;
         layout.origin = point(bounds.left(), bounds.top() - scroll);
-        Some(layout)
+        // Keep the thumb in the editor's right padding, clear of the caret.
+        let rail = Bounds::new(bounds.origin + point(px(8.), px(0.)), bounds.size);
+        Some((
+            layout,
+            Overlay::editor(rail, most, scroll, &self.entity, window, cx),
+        ))
     }
 
     fn paint(
@@ -406,11 +412,11 @@ impl Element for Area {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
-        layout: &mut Option<Layout>,
+        layout: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(layout) = layout.take() else {
+        let Some((layout, bar)) = layout.take() else {
             return;
         };
         let (focus, selection, caret, downstream) = {
@@ -477,6 +483,9 @@ impl Element for Area {
             }
         });
 
+        if let Some(bar) = bar {
+            bar.paint(window, cx);
+        }
         let scroll = layout.scroll;
         self.entity.update(cx, |composer, _| {
             composer.layout = Some(layout);

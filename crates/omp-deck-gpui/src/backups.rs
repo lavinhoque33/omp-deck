@@ -418,8 +418,11 @@ impl Deck {
             )
             .child(
                 column()
-                    .id("backups-scroll")
-                    .overflow_y_scroll()
+                    .id(match page {
+                        BackupsPage::Backup => "backup-scroll",
+                        BackupsPage::Sync => "sync-scroll",
+                    })
+                    .map(crate::scrollbar::vertical)
                     .flex_1()
                     .items_center()
                     .child(

@@ -295,6 +295,7 @@ settings! {
     ProjectSyncInterval(project_sync_interval: SyncInterval) = Shared,
     SessionBackend(session_backend: BackendChoice) = Device,
     Memory(memory: MemoryConfig) = Device,
+    AttachmentQuota(attachment_quota_gib: u32) = Device,
     WorktreeBases(worktree_bases: BTreeMap<PathBuf, String>) = Device,
     RemovedWorktrees(removed_worktrees: BTreeMap<PathBuf, RemovedWorktree>) = Device,
     ParkedBranches(parked_branches: Vec<ParkedBranch>) = Device,
@@ -667,6 +668,7 @@ fn commit(writer: &Writer, edit: Edit) -> Result<Snapshot, SettingsError> {
     merged.ui_scale = clamp_ui_scale(merged.ui_scale);
     // Likewise the custom memory limits: every writer's values land inside their valid ranges.
     merged.memory = merged.memory.normalized();
+    merged.attachment_quota_gib = merged.attachment_quota_gib.clamp(1, 100);
     if merged != stored {
         merged
             .save_to(path)
@@ -805,6 +807,31 @@ mod tests {
             .expect("an unrelated edit merges");
         assert_eq!(merged.config.session_view, SessionView::Terminal);
         assert_eq!(merged.config.font_size, 19.0);
+    }
+
+    #[test]
+    fn mobile_quota_is_bounded_and_survives_unrelated_settings_edits() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let owner = open(&dir);
+        let other = open(&dir);
+        let base = other.snapshot().config;
+        for (requested, expected) in [(0, 1), (u32::MAX, 100), (7, 7)] {
+            let current = owner.snapshot().config;
+            let mut edit = (*current).clone();
+            edit.attachment_quota_gib = requested;
+            let saved = owner
+                .submit(Edit::between(current, &edit))
+                .wait()
+                .expect("quota change");
+            assert_eq!(saved.config.attachment_quota_gib, expected);
+        }
+        let mut edit = (*base).clone();
+        edit.font_size = 19.0;
+        other
+            .submit(Edit::between(base, &edit))
+            .wait()
+            .expect("merge");
+        assert_eq!(open(&dir).snapshot().config.attachment_quota_gib, 7);
     }
 
     #[test]

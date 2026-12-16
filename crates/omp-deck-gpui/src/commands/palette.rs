@@ -200,16 +200,19 @@ impl Deck {
                 })
                 .min_h(px(60.))
                 .flex_shrink_1()
-                .child(
+                .child(crate::scrollbar::scrollable(
+                    "palette-scroll",
+                    &palette.results,
                     list(
                         palette.results.clone(),
                         cx.processor(|d, index, _, cx| d.palette_item(index, cx)),
                     )
+                    .w_full()
                     .flex_1()
                     .min_h_0()
                     .px_1()
                     .py_1(),
-                )
+                ))
         }
         .rounded_lg()
         .border_1()
@@ -514,7 +517,7 @@ impl Deck {
                     .id("launcher-preview-body")
                     .when(wide, |c| c.flex_1())
                     .when(!wide, |c| c.max_h(px(152.)))
-                    .overflow_y_scroll()
+                    .map(crate::scrollbar::vertical)
                     .child(body),
             )
     }

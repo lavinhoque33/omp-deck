@@ -249,6 +249,11 @@ function Shell({ initialRoute, theme, onTheme, standalone, onShellLink, onShellB
   switcherOpen.current = switcher;
   useEffect(() => {
     onShellBack(() => {
+      const preview = document.querySelector<HTMLDialogElement>('dialog.drawing-viewer[open]');
+      if (preview) {
+        preview.close();
+        return true;
+      }
       if (switcherOpen.current) {
         setSwitcher(false);
         return true;

@@ -162,7 +162,7 @@ impl Deck {
             column()
                 .id("welcome")
                 .flex_1()
-                .overflow_y_scroll()
+                .map(crate::scrollbar::vertical)
                 .p_3()
                 .items_center()
                 .child(div().flex_1())

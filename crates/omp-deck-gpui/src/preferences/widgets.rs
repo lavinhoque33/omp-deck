@@ -101,7 +101,7 @@ pub(super) fn step(id: impl Into<ElementId>, glyph: &'static str, enabled: bool)
 }
 
 /// A text button with an optional leading glyph.
-pub(super) fn action(
+pub(crate) fn action(
     id: impl Into<ElementId>,
     glyph: Option<&'static str>,
     text: impl Into<SharedString>,
@@ -161,7 +161,7 @@ pub(super) fn tag(text: &'static str) -> Div {
 }
 
 /// An information value: badge-like, against its muted key.
-pub(super) fn badge(text: impl Into<SharedString>) -> Div {
+pub(crate) fn badge(text: impl Into<SharedString>) -> Div {
     div()
         .px_2()
         .py_0p5()
@@ -236,6 +236,6 @@ pub(super) fn setting(
 }
 
 /// A warning line.
-pub(super) fn warn(text: impl Into<SharedString>) -> Div {
+pub(crate) fn warn(text: impl Into<SharedString>) -> Div {
     label(text).text_color(rgb(GOLD))
 }

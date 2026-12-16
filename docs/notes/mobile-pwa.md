@@ -57,8 +57,10 @@ Recon facts used here (2026-10-30):
     omp reads the paths in turn and the Enter landed before the next one started. This mirrors desktop drag and drop
     (`deck-term` `encode_dropped_paths`). omp attaches an image path as an image and keeps the original path, so the
     files are durable, not temp files.
-  - Limits: 20 MiB per file and 200 MiB per device. When over quota, the oldest files more than 30 days old are
-    removed first, otherwise the upload is refused `too_large`. Revoking a device deletes its directory.
+  - Limits: 20 MiB per file and 5 GiB per paired device by default. Desktop Mobile access → Attachment storage
+    sets the per-device allowance (1–100 GiB), lists stored uploads and lets the user delete selected files.
+    When an upload needs space, files at least 30 days old go first, oldest first. If that cannot make
+    enough room, the upload fails with the remaining capacity. Revoking a device deletes its directory.
 - **Steering.**
   - `compose` mode `steer` pastes the text and sends Enter while omp is busy (omp: Enter while streaming = steer).
   - Mode `follow_up` pastes and sends Ctrl+Q, omp's queued follow-up (`app-keybindings.ts:159-164`).

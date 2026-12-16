@@ -190,7 +190,7 @@ impl Surface<'_> {
                 .w(rems(23.5))
                 .max_w(viewport.width * 0.85)
                 .max_h(viewport.height * 0.46)
-                .overflow_y_scroll()
+                .map(crate::scrollbar::vertical)
                 .p_1()
                 .child(content);
             return if let Some(caret) = caret {
@@ -272,7 +272,7 @@ impl Surface<'_> {
                 column()
                     .id("omp-sheet-body")
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .map(crate::scrollbar::vertical)
                     .p_3()
                     .child(content),
             );
@@ -418,7 +418,7 @@ impl Surface<'_> {
         let mut body = column()
             .id(("todo-hud-body", id))
             .max_h(rems(16.))
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .gap_2()
             .p_2();
         for (i, phase) in phases.iter().enumerate() {
@@ -535,7 +535,7 @@ impl Surface<'_> {
                 .min_w_0()
                 .gap_2()
                 .p_2()
-                .overflow_y_scroll();
+                .map(crate::scrollbar::vertical);
             let body = if pane.children.is_empty() {
                 body.child(self.omp_node(s, pane, cx))
             } else {

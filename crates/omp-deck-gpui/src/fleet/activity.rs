@@ -161,7 +161,9 @@ impl Deck {
                 "Change the kind, scope or search.",
             );
         }
-        column().flex_1().min_h_0().child(
+        column().flex_1().child(crate::scrollbar::uniform(
+            "fleet-events-scroll",
+            &self.fleet.activity.scroll,
             uniform_list(
                 "fleet-events",
                 listing.rows.len(),
@@ -173,8 +175,10 @@ impl Deck {
                 }),
             )
             .track_scroll(&self.fleet.activity.scroll)
-            .flex_1(),
-        )
+            .w_full()
+            .flex_1()
+            .min_h_0(),
+        ))
     }
 
     fn event_row(&self, i: usize, stride: Pixels, now: SystemTime, cx: &Context<Self>) -> Div {

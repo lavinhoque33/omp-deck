@@ -1,8 +1,8 @@
 //! The searchable table of every preference the native panel draws, in nav order. Rows share
 //! their title and explanation between the section view and the search results.
 
+use crate::phone::Tab as MobileTab;
 use deck_core::config::{AgentTools, AppConfig, MemoryProfile};
-use desktop::PreferencePage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Section {
@@ -47,7 +47,7 @@ impl Section {
                 "What agents of OmpDeck's sessions can call, and what OmpDeck does around their work"
             }
             Section::Memory => "How much memory this device spends on idle sessions and agents",
-            Section::Mobile => "Keep the gateway running so the phone app reaches your sessions",
+            Section::Mobile => "Pair devices, configure the gateway and manage mobile attachments",
             Section::Updates => "Keep OmpDeck and omp up to date",
         }
     }
@@ -62,29 +62,6 @@ impl Section {
             Section::Memory => "\u{e0a9}",
             Section::Mobile => "\u{e088}",
             Section::Updates => "\u{e07b}",
-        }
-    }
-}
-
-/// A row that only names a page of the full settings workspace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Link {
-    Pairing,
-    UpdateDetails,
-}
-
-impl Link {
-    pub(super) fn page(self) -> PreferencePage {
-        match self {
-            Link::Pairing => PreferencePage::General,
-            Link::UpdateDetails => PreferencePage::Updates,
-        }
-    }
-
-    pub(super) fn target(self) -> &'static str {
-        match self {
-            Link::Pairing => "Mobile access",
-            Link::UpdateDetails => "Software updates",
         }
     }
 }
@@ -125,11 +102,12 @@ pub(super) enum Id {
     GatewayAllow,
     GatewayLifetime,
     GatewayStatus,
+    AttachmentQuota,
     CheckApp,
     AppVersion,
     CheckOmp,
     OmpVersion,
-    Link(Link),
+    UpdateDetails,
 }
 
 pub(super) struct Item {
@@ -143,6 +121,16 @@ pub(super) struct Item {
 }
 
 impl Id {
+    pub(super) fn mobile_tab(self) -> Option<MobileTab> {
+        match self {
+            Self::GatewayAllow | Self::GatewayLifetime | Self::GatewayStatus => {
+                Some(MobileTab::Gateway)
+            }
+            Self::AttachmentQuota => Some(MobileTab::Storage),
+            _ => None,
+        }
+    }
+
     /// The control needs the whole row width, under the text.
     pub(super) fn stacked(self) -> bool {
         matches!(
@@ -582,12 +570,12 @@ pub(super) static ITEMS: &[Item] = &[
         "requested effective supervision registration background daemon"
     ),
     item!(
-        Id::Link(Link::Pairing),
+        Id::AttachmentQuota,
         Mobile,
-        "Phone",
-        "Pairing and devices",
-        "Pair a phone, scan the QR code, see and revoke paired devices, and manage the relay.",
-        "qr pair relay devices"
+        "Attachments",
+        "Mobile attachment quota",
+        "Maximum space per mobile device on this computer (1–100 GiB). Local attachments are separate.",
+        "attachment_quota_gib phone uploads storage limit disk"
     ),
     item!(
         Id::CheckApp,
@@ -622,7 +610,7 @@ pub(super) static ITEMS: &[Item] = &[
         "check now"
     ),
     item!(
-        Id::Link(Link::UpdateDetails),
+        Id::UpdateDetails,
         Updates,
         "More",
         "Software updates",
@@ -631,9 +619,8 @@ pub(super) static ITEMS: &[Item] = &[
     ),
 ];
 
-/// Whether `id` applies with the current settings (rows of another memory profile or of a
-/// switched-off gateway are hidden, like the legacy page does).
-pub(super) fn applies(id: Id, cfg: &AppConfig, gateway_on: bool) -> bool {
+/// Whether `id` applies with the current settings.
+pub(super) fn applies(id: Id, cfg: &AppConfig) -> bool {
     match id {
         Id::MemoryInheritParking => cfg.memory.profile == MemoryProfile::Inherit,
         Id::MemoryAgentIdle
@@ -642,7 +629,6 @@ pub(super) fn applies(id: Id, cfg: &AppConfig, gateway_on: bool) -> bool {
         | Id::MemoryCache
         | Id::MemoryTrim
         | Id::MemoryPressure => cfg.memory.profile == MemoryProfile::Custom,
-        Id::GatewayLifetime => gateway_on,
         Id::NotifySound => cfg!(target_os = "linux"),
         _ => true,
     }

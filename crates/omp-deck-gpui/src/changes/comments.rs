@@ -421,7 +421,7 @@ impl Deck {
         if !closed && let Some(review) = review {
             let mut comments = column()
                 .id("all-review-comments")
-                .overflow_y_scroll()
+                .map(crate::scrollbar::vertical)
                 .max_h(px(if short || draft.is_some() { 74. } else { 134. }))
                 .pr_1();
             for c in review.comments() {

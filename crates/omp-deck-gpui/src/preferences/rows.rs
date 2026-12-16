@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     Deck,
-    chrome::{BLUE, INK, MUTED, PANEL, column, ink as rgb, label, row},
+    chrome::{BLUE, INK, PANEL, column, ink as rgb, label, row},
 };
 use deck_core::{
     config::{
@@ -54,13 +54,16 @@ impl Deck {
             );
             let reset = if enabled {
                 reset.on_click(cx.listener(move |d, _, w, cx| {
-                    let Some(p) = &d.preferences else { return };
-                    let env = d.preference_env(p);
+                    let env = d.preference_env();
                     if super::reset::enabled(item.id, &env)
                         && let Some(change) = super::reset::change(item.id, &env)
                     {
-                        // Reset removes its own button. Keep keyboard events in the studio.
-                        p.focus.focus(w, cx);
+                        // Reset removes its own button. Keep keyboard events in its dialog.
+                        if item.id.mobile_tab().is_some() {
+                            d.focus_phone(w, cx);
+                        } else {
+                            d.focus_configuration(w, cx);
+                        }
                         d.pref(change, cx);
                     }
                 }))
@@ -512,7 +515,7 @@ impl Deck {
                             Change::GatewayMode(GatewayMode::Background),
                         ),
                     ],
-                    st.gateway_editable,
+                    st.gateway_editable && mode.enabled(),
                     cx,
                 )
                 .into_any_element()
@@ -535,6 +538,17 @@ impl Deck {
                     }));
                 }
                 facts.into_any_element()
+            }
+            Id::AttachmentQuota => {
+                let quota = cfg.attachment_quota_gib;
+                self.stepper(
+                    i,
+                    format!("{quota} GiB"),
+                    (quota > 1).then(|| Change::AttachmentQuota(quota - 1)),
+                    (quota < 100).then(|| Change::AttachmentQuota(quota + 1)),
+                    cx,
+                )
+                .into_any_element()
             }
             Id::CheckApp => self
                 .toggle(
@@ -636,16 +650,11 @@ impl Deck {
                     })
                     .into_any_element()
             }
-            Id::Link(link) => {
-                extra = Some(
-                    label(link.target())
-                        .text_color(rgb(MUTED))
-                        .into_any_element(),
-                );
-                action(eid(i, 0), Some("\u{e0b9}"), "Open", true)
-                    .on_click(cx.listener(move |d, _, _, cx| d.open_full(link.page(), cx)))
-                    .into_any_element()
-            }
+            Id::UpdateDetails => action(eid(i, 0), Some("\u{e0b9}"), "Open", true)
+                .on_click(
+                    cx.listener(|d, _, _, cx| d.open_full(desktop::PreferencePage::Updates, cx)),
+                )
+                .into_any_element(),
         };
         (control, extra)
     }

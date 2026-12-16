@@ -866,6 +866,10 @@ Both phone apps render omp’s Markdown cards, callouts, tabs, columns, steps, s
 and details. Tap a tab to switch panels or a card or details heading to fold it.
 Columns stack when space is tight.
 
+Fenced `html`, `htm` and `svg` drawings open as static previews. Tap **Source** or **Copy** for the markup.
+Tap a drawing to enlarge it, pinch to zoom and drag to pan. **Fit** resets the view. Previews support a
+subset of layout and styling; they never run scripts or fetch external resources. Unsupported blocks show source.
+
 On the phone, tap an image in a reply to enlarge it. For a standalone `<img>` line pointing to
 a PNG, JPEG, GIF or WebP inside the session's project, the desktop sends the current file through
 the encrypted connection. The file must still exist. Links, hidden files and paths outside the
@@ -877,10 +881,10 @@ Google's push service, and reconnects.
 1. Run the relay on a server your phone can reach over HTTPS. The release's `omp-deck-relay-<version>-x86_64-linux`
    archive holds the binary, the phone app (`web/`) and a systemd unit. Setup, TLS, containers and room
    enrollment are in [docs/relay.md](docs/relay.md).
-2. In OmpDeck: **Settings → OmpDeck → General → Mobile access**. Turn it on, set the relay URL and the room key
-   from `omp-deck-relay enroll`, and pick **While open** or **Always on**. With Always on the phone also works
-   while OmpDeck's window is closed, and it survives logins and crashes.
-3. **Pair a device** shows a QR code. Scan it with the phone, check that both screens show the same
+2. Open **Tools → Mobile access → Gateway**. Turn on mobile access and choose **While open** or **Always on**.
+   With Always on the phone also works while OmpDeck's window is closed, and it survives logins and crashes.
+3. In **Devices**, set the relay URL and the room key from `omp-deck-relay enroll`. Choose **Pair device**
+   to show a QR code. Scan it with the phone, check that both screens show the same
    fingerprint, and approve the device with the permissions it gets: **View** (read only), **Control** (prompts,
    steering, terminal input, starting sessions) and **Manage** (deleting, settings, backups, updates).
    Paired devices are listed in the same card, with their notification state, and can be revoked there.
@@ -1003,6 +1007,15 @@ In the agent reader, use Ctrl+A and Ctrl+C to
 select and copy across the document. Open **Mobile access** from the command palette to manage
 paired devices. Compare the phone fingerprint with the one on the phone before approving access.
 
+**Mobile access → Attachment storage** shows uploads by phone. Each paired device starts with
+a 5 GiB allowance across all sessions. Set the per-device limit from 1 to 100 GiB, or select files
+to delete after reviewing their sizes. Deleting a file can break references in older chats. Lowering
+the limit does not delete files immediately. When a new upload needs space, only uploads at least
+30 days old are eligible for automatic removal. Individual files are limited to 20 MiB.
+
+When content doesn’t fit, drag the scrollbar or click its track to jump. In **Backup & sync**,
+the page tabs stay visible while you scroll through server settings or project folders.
+
 The command center (Ctrl+Shift+K) and quick switcher (Ctrl+Shift+E) show a preview of the
 highlighted result. F1 folds the preview. In **Agents** or an expanded inspector card, use
 **Open in chat** to work with an agent, or **Read transcript**, **Output** or **Task** to
@@ -1011,8 +1024,9 @@ inspect its work. The session tree (Ctrl+Shift+B) has a resizable reading pane. 
 or expand it for a full-width review. Right-click a file or press Shift+F10 for file actions.
 Search for a file, choose unified or side-by-side review, drag across code to
 copy it, or use line numbers to comment. **Checkpoints** previews what a rollback would change.
-Open **Settings → Updates → Software updates** to compare versions, track a download, or
-open **Health** for diagnostics.
+Use **Tools → Software updates** to check or install updates for omp and OmpDeck separately.
+Open **Settings → Updates → Software updates** to compare versions or track a download,
+or open **Health** for diagnostics.
 
 Click a context, token, cost or progress chip to pin **Session insights** beside the conversation.
 The panel follows the focused session. Model totals reflect recorded spend across branches;
@@ -1047,7 +1061,7 @@ The [mobile companion contract](docs/notes/mobile-companion.md) records command 
 slices. The shared service, per-user **gateway** (`omp-deck-gateway`), relay, pairing, device protocol
 and PWA are built and shipped. The desktop is a
 private-local-IPC client of the gateway, which owns sessions, jobs, watchers, settings and notifications and
-is started on demand (singleton per user/namespace). Settings → General → *Mobile access* chooses the lifetime:
+is started on demand (singleton per user/namespace). **Mobile access → Gateway** chooses the lifetime:
 Off (default; the gateway still serves the desktop and exits after the last window and accepted work),
 While OmpDeck is open, or Always on (user systemd unit on Linux, logon scheduled task on Windows;
 enabling picks Always on). Installers and self-update drain the gateway before replacing binaries and

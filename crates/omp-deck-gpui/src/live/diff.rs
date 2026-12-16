@@ -420,13 +420,16 @@ impl Conversation {
             let gutter = gutter(rows.iter().copied());
             let (line, layout) = self.select_shown(n, line.pl(gutter), shown, p);
             let body = pane(line, layout, gutter, rows);
-            div().w_full().min_w_0().child(
-                div()
-                    .id(("diff-scroll", n.ord as usize))
-                    .min_w_0()
-                    .when(scroll, |d| d.overflow_x_scroll())
-                    .child(body),
-            )
+            let pane = div()
+                .id(("diff-scroll", n.ord as usize))
+                .min_w_0()
+                .child(body);
+            let frame = div().w_full().min_w_0();
+            if scroll {
+                frame.child(crate::scrollbar::horizontal(pane))
+            } else {
+                frame.child(pane)
+            }
         };
         column()
             .w_full()

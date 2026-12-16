@@ -364,7 +364,10 @@ fn queue(
     inbox.queue_compact = Some(compact);
     let scroll = &inbox.queue_scroll[compact as usize];
     let mut rows = if compact {
-        row().id("decision-queue-compact").p_1().overflow_x_scroll()
+        row()
+            .id("decision-queue-compact")
+            .p_1()
+            .map(crate::scrollbar::horizontal)
     } else {
         column()
             .id("decision-queue-wide")
@@ -372,7 +375,7 @@ fn queue(
             .px_1()
             .pb_1()
             .gap_2()
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
     }
     .track_scroll(scroll);
     for (index, (controller, request)) in source
@@ -835,8 +838,8 @@ impl Deck {
         let headline = model::headline(p);
         let mut body = column()
             .id("decision-body")
+            .map(crate::scrollbar::vertical)
             .track_scroll(&state.scroll)
-            .overflow_y_scroll()
             .flex_1()
             .p_3()
             .gap_3()

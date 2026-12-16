@@ -2,6 +2,7 @@
 use crate::{
     Deck,
     chrome::{ink as rgb, *},
+    context_menu::Item,
     inventory::{DANGER, pill},
 };
 use desktop::{
@@ -23,14 +24,46 @@ fn focusable(button: Stateful<Div>) -> Stateful<Div> {
 }
 
 fn key(name: &'static str, primary: bool) -> Stateful<Div> {
-    focusable(button(name))
-        .child(name)
-        .text_size(rems(0.86))
-        .border_color(rgb(CONTROL_LINE))
-        .bg(button_face(PANEL))
-        .shadow_sm()
-        .when(primary, raised)
-        .flex_shrink_0()
+    let key = if primary {
+        let surface = rgb(PANEL);
+        let accent = rgb(BLUE);
+        toned_button(name, BLUE)
+            .role(Role::Button)
+            .tab_index(0)
+            .focus_visible(|s| s.border_color(rgb(INK)))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(surface.blend(accent.alpha(0.36)), 0.),
+                linear_color_stop(surface.blend(accent.alpha(0.18)), 1.),
+            ))
+            .text_color(rgb(INK))
+            .border_color(accent)
+            .font_weight(FontWeight::SEMIBOLD)
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(1.), white().alpha(0.20)).inset(),
+                BoxShadow::new(px(0.), px(2.), accent.alpha(0.36).into()).blur_radius(px(9.)),
+            ])
+    } else {
+        focusable(button(name))
+            .border_color(rgb(CONTROL_LINE))
+            .bg(button_face(PANEL))
+            .shadow_sm()
+    };
+    key.child(name).text_size(rems(0.86)).flex_shrink_0()
+}
+
+#[derive(Clone)]
+pub(super) enum UpdatePick {
+    Command(&'static str),
+    App(Action),
+    Manager,
+}
+
+struct OmpChoice {
+    title: &'static str,
+    glyph: &'static str,
+    command: &'static str,
+    primary: bool,
 }
 
 fn note(text: impl Into<SharedString>, tone: u32) -> Div {
@@ -113,6 +146,167 @@ impl Deck {
         cx.notify();
     }
 
+    fn omp_choices(&self, installed: bool, checking: bool) -> impl Iterator<Item = OmpChoice> {
+        let (title, command) = if self.desktop.canary() {
+            ("Switch to stable channel…", "omp.stable")
+        } else {
+            ("Switch to canary channel…", "omp.canary")
+        };
+        [
+            (!installed).then_some(OmpChoice {
+                title: "Install omp",
+                glyph: "download",
+                command: "omp.install",
+                primary: true,
+            }),
+            installed.then_some(OmpChoice {
+                title: if checking {
+                    "Checking for omp updates…"
+                } else {
+                    "Check for omp updates"
+                },
+                glyph: "refresh",
+                command: "omp.check",
+                primary: false,
+            }),
+            installed.then_some(OmpChoice {
+                title: "Update omp",
+                glyph: "download",
+                command: "omp.update",
+                primary: true,
+            }),
+            installed.then_some(OmpChoice {
+                title: "Update plugins",
+                glyph: "package",
+                command: "omp.update_plugins",
+                primary: false,
+            }),
+            installed.then_some(OmpChoice {
+                title,
+                glyph: "rocket",
+                command,
+                primary: false,
+            }),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(super) fn update_menu_items<A>(&self, pick: impl Fn(UpdatePick) -> A) -> Vec<Item<A>> {
+        let st = self.desktop.preference_status();
+        let card = self.desktop.update_detail();
+        let app = |action, title, glyph| Item::new(pick(UpdatePick::App(action)), title, glyph);
+        let mut items = Vec::with_capacity(10);
+        let offline = "The gateway is not connected";
+        let omp_blocked = if !st.link_up {
+            Some(offline)
+        } else if st.omp_found && st.omp_checking {
+            Some("An omp update check is already running")
+        } else {
+            None
+        };
+        for choice in self.omp_choices(st.omp_found, st.omp_checking) {
+            let mut item = Item::new(
+                pick(UpdatePick::Command(choice.command)),
+                choice.title,
+                choice.glyph,
+            );
+            if let Some(why) = omp_blocked {
+                item = item.disabled(why);
+            }
+            if items.is_empty() {
+                item = item.section("omp");
+            }
+            items.push(item);
+        }
+        let app_blocked: Option<SharedString> = if !st.link_up {
+            Some(offline.into())
+        } else if st.app_busy {
+            Some("An OmpDeck update or check is already running".into())
+        } else if matches!(card.phase, Phase::NeedsManual { .. }) {
+            Some("Finish installing the downloaded update first".into())
+        } else {
+            card.kind.and_then(updates::cannot_update).map(Into::into)
+        };
+        let check = app(Action::Check, "Check for OmpDeck updates", "refresh").section("OmpDeck");
+        items.push(
+            if st.app_checkable && matches!(card.phase, Phase::Idle | Phase::Failed(_)) {
+                check
+            } else {
+                check.disabled(app_blocked.clone().unwrap_or_else(|| {
+                    "Waiting for the gateway to report how OmpDeck was installed".into()
+                }))
+            },
+        );
+        match card.phase {
+            Phase::Downloading { .. } => {
+                items.push(app(Action::Cancel, "Cancel download", "close"))
+            }
+            Phase::NeedsManual { command } => {
+                items.push(app(
+                    Action::CopyCommand(command.clone()),
+                    "Copy install command",
+                    "copy",
+                ));
+            }
+            _ => {
+                let install = app(Action::Install, "Update and restart", "download");
+                items.push(if st.app_install.is_some() {
+                    install
+                } else {
+                    install.disabled(app_blocked.unwrap_or_else(|| {
+                        "No newer OmpDeck version is known; check for updates first".into()
+                    }))
+                });
+            }
+        }
+        if let Some(release) = card.available {
+            items.push(app(
+                Action::OpenPage(release.page_url.clone()),
+                "Release notes",
+                "external-link",
+            ));
+            if !st.app_busy && matches!(card.phase, Phase::Idle | Phase::Failed(_)) {
+                items.push(app(
+                    Action::Skip(release.version.clone()),
+                    "Skip this version",
+                    "close",
+                ));
+            }
+        }
+        items.push(
+            Item::new(
+                pick(UpdatePick::Manager),
+                "Open update manager…",
+                "settings",
+            )
+            .separate(),
+        );
+        items
+    }
+
+    fn run_update_command(&mut self, id: &'static str) {
+        self.desktop.run_command_id(id);
+        // Show the session running the update, or the channel-switch confirmation.
+        if id.starts_with("omp.") && id != "omp.check" {
+            self.updates = None;
+            self.request_focus = true;
+        }
+    }
+
+    pub(super) fn apply_update_pick(
+        &mut self,
+        pick: UpdatePick,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match pick {
+            UpdatePick::Command(id) => self.run_update_command(id),
+            UpdatePick::App(action) => self.desktop.update_action(action),
+            UpdatePick::Manager => self.open_updates(window, cx),
+        }
+    }
+
     pub(super) fn updates_key(
         &mut self,
         event: &KeyDownEvent,
@@ -156,12 +350,7 @@ impl Deck {
         };
         let run = |name, id: &'static str, primary| {
             key(name, primary).on_click(cx.listener(move |d, _, _, cx| {
-                d.desktop.run_command_id(id);
-                // omp commands run in their own terminal; keep the updating process visible.
-                if id.starts_with("omp.") && id != "omp.check" {
-                    d.updates = None;
-                    d.request_focus = true;
-                }
+                d.run_update_command(id);
                 cx.notify();
             }))
         };
@@ -240,18 +429,21 @@ impl Deck {
             ("Stable", TEAL)
         };
         let omp = center.card(1, Component {name:"omp",installed:st.omp_version.unwrap_or("Unknown version"),available:latest,status:omp_state,tone:color,busy:st.omp_checking},cx, || {
-            if !st.omp_found {
-                return column().child(note("Install omp to start local sessions.",MUTED)).when(st.link_up, |c| c.child(row().child(run("Install omp","omp.install",true))));
-            }
-            column().child(note(st.omp_update,INK)).child(note("Running sessions keep their current version until you restart them. Plugins update separately.", MUTED))
-                .when(st.link_up && !st.omp_checking, |c| c.child(row().flex_wrap().child(run("Check omp","omp.check",false))
-                    .child(run("Update omp","omp.update",latest.is_some())).child(run("Update plugins","omp.update_plugins",false))
-                    .child(if self.desktop.canary() {run("Switch to stable…","omp.stable",false)} else {run("Switch to canary…","omp.canary",false)})))
+            let content = if st.omp_found {
+                column().child(note(st.omp_update, INK))
+                    .child(note("Running sessions keep their current version until you restart them. Plugins update separately.", MUTED))
+            } else {
+                column().child(note("Install omp to start local sessions.", MUTED))
+            };
+            content.when(st.link_up && (!st.omp_found || !st.omp_checking), |c| {
+                c.child(row().flex_wrap().children(self.omp_choices(st.omp_found, st.omp_checking)
+                    .map(|choice| run(choice.title, choice.command, choice.primary))))
+            })
         });
         let mut body = column()
             .id("update-body")
             .gap_3()
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .p_4()
             .when(!st.link_up, |c| {
                 c.child(note(
@@ -317,7 +509,7 @@ impl Deck {
                     && (has_omp || has_relay || app_checkable),
                 |h| {
                     h.child(
-                        key("Check all", true).on_click(cx.listener(move |d, _, _, cx| {
+                        key("Check all", false).on_click(cx.listener(move |d, _, _, cx| {
                             if has_omp {
                                 d.desktop.run_command_id("omp.check");
                             }

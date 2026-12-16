@@ -297,7 +297,7 @@ pub(super) fn activity(
         .flex_shrink_0()
         .track_focus(&focus)
         .tab_index(0)
-        .overflow_x_scroll()
+        .map(crate::scrollbar::horizontal)
         .restrict_scroll_to_axis()
         .track_scroll(&scroll)
         .rounded_md()

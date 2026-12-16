@@ -65,7 +65,7 @@ pub(super) fn modal(
             .child(
                 column()
                     .id(key)
-                    .overflow_y_scroll()
+                    .map(crate::scrollbar::vertical)
                     .flex_1()
                     .child(body.flex_shrink_0().px_5().py_4().gap_3()),
             )
@@ -266,11 +266,11 @@ pub(super) fn hint(el: Stateful<Div>, text: &str) -> Stateful<Div> {
 
 /// A list that scrolls on its own inside a dialog once it is taller than `max_h`, so the
 /// controls after it (target folder, parts, totals) stay within reach.
-pub(super) fn scroll_list(id: &'static str, max_h: f32, list: Div) -> Stateful<Div> {
+pub(super) fn scroll_list(id: &'static str, max_h: f32, list: Div) -> crate::scrollbar::Area {
     list.id(id)
         .flex_shrink_0()
         .max_h(px(max_h))
-        .overflow_y_scroll()
+        .map(crate::scrollbar::vertical)
 }
 
 /// A text button with an optional leading glyph; a disabled one carries no handler.

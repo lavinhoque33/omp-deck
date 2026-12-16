@@ -92,6 +92,8 @@ struct Deck {
     activity_fold: Option<u64>,
     picker: Option<controls::Picker>,
     closing: bool,
+    geometry_changed: bool,
+    restoring_maximized: bool,
     request_focus: bool,
     awaiting_open: Option<std::path::PathBuf>,
     timer: Option<(Instant, Task<()>)>,
@@ -120,6 +122,7 @@ fn wake(tx: &async_channel::Sender<()>) -> impl Fn() + Send + 'static {
 impl Deck {
     fn new(init: desktop::AppInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = SessionsRoot::at(init.profile.sessions_root.clone());
+        let restoring_maximized = init.cfg.window.is_some_and(|g| g.maximized);
         let frame_override = frame::frame_override(window, init.cfg.native_decorations);
         // One pending wake is enough: each watcher publishes its latest snapshot.
         let (tx, rx) = async_channel::bounded(1);
@@ -168,24 +171,10 @@ impl Deck {
         .detach();
         cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
-        cx.observe_window_bounds(window, |deck, w, cx| {
-            if let WindowBounds::Windowed(bounds) | WindowBounds::Maximized(bounds) =
-                w.window_bounds()
-            {
-                let maximized = w.is_maximized();
-                let mut geometry = deck_core::config::WindowGeometry {
-                    width: bounds.size.width.into(),
-                    height: bounds.size.height.into(),
-                    // Under a reparenting X11 WM these offsets are relative to the frame.
-                    x: cfg!(windows).then(|| bounds.origin.x.into()),
-                    y: cfg!(windows).then(|| bounds.origin.y.into()),
-                    maximized,
-                };
-                if maximized && let Some(prev) = deck.desktop.preferences().window {
-                    geometry = deck_core::config::WindowGeometry { maximized, ..prev };
-                }
-                deck.desktop.geometry(geometry);
-            }
+        // A configure event can precede the window manager's maximized-state
+        // notification. Sample them together on the next draw, not mid-transition.
+        cx.observe_window_bounds(window, |deck, _, cx| {
+            deck.geometry_changed = true;
             cx.notify();
         })
         .detach();
@@ -226,6 +215,8 @@ impl Deck {
             activity_fold: None,
             picker: None,
             closing: false,
+            geometry_changed: true,
+            restoring_maximized,
             request_focus: false,
             awaiting_open: None,
             timer: None,
@@ -350,6 +341,12 @@ impl Deck {
         use desktop::WindowEffect as E;
         let mut close = std::mem::take(&mut self.closing);
         let hidden = !window.visibility().is_visible();
+        // A minimized X11 window reports is_maximized() == false. Never let an
+        // off-screen update replace its last visible geometry with that value.
+        if !hidden && self.geometry_changed {
+            self.geometry_changed = false;
+            self.save_geometry(window);
+        }
         self.desktop.tick(
             window.is_window_active() && !hidden,
             hidden,
@@ -395,6 +392,9 @@ impl Deck {
             self.release_trails(cx);
         }
         if close {
+            if !hidden {
+                self.save_geometry(window);
+            }
             // GPUI still looks up this window to schedule presentation after render.
             let flush = Composer::flush_drafts(cx);
             cx.spawn_in(window, async move |_, cx| {
@@ -404,6 +404,40 @@ impl Deck {
             .detach();
         }
     }
+    fn save_geometry(&mut self, window: &Window) {
+        if window.is_fullscreen() {
+            return;
+        }
+        let bounds = match window.window_bounds() {
+            WindowBounds::Windowed(bounds) | WindowBounds::Maximized(bounds) => bounds,
+            WindowBounds::Fullscreen(_) => return,
+        };
+        let maximized = window.is_maximized();
+        // Ignore initial normal bounds until the WM acknowledges maximization.
+        // After that, a normal window is an intentional Restore.
+        if self.restoring_maximized && !maximized {
+            return;
+        }
+        self.restoring_maximized = false;
+        let previous = self.desktop.preferences().window;
+        let geometry = if let Some(normal) = previous.filter(|_| maximized) {
+            deck_core::config::WindowGeometry {
+                maximized,
+                ..normal
+            }
+        } else {
+            deck_core::config::WindowGeometry {
+                width: bounds.size.width.into(),
+                height: bounds.size.height.into(),
+                // X11 offsets are relative to the reparenting window manager's frame.
+                x: cfg!(windows).then(|| bounds.origin.x.into()),
+                y: cfg!(windows).then(|| bounds.origin.y.into()),
+                maximized,
+            }
+        };
+        self.desktop.geometry(geometry);
+    }
+
     fn request_close(&mut self, cx: &mut Context<Self>) {
         self.closing = true;
         cx.notify();
@@ -524,7 +558,11 @@ fn run() -> anyhow::Result<()> {
             }
             _ => Bounds::centered(None, dimensions, cx),
         };
-        let bounds = if geometry.is_some_and(|w| w.maximized) {
+        // GPUI 0.3 calls zoom before map_window. X11 sends a toggle to a WM
+        // that may not manage the window yet. Send it exactly once, after map.
+        let maximize = geometry.is_some_and(|w| w.maximized);
+        let maximize_after_map = maximize && cx.compositor_name() == "X11";
+        let bounds = if maximize && !maximize_after_map {
             WindowBounds::Maximized(bounds)
         } else {
             WindowBounds::Windowed(bounds)
@@ -547,7 +585,25 @@ fn run() -> anyhow::Result<()> {
             },
             move |window, cx| {
                 window.set_window_title("OmpDeck");
-                cx.new(|cx| Deck::new(init, window, cx))
+                let deck = cx.new(|cx| Deck::new(init, window, cx));
+                if maximize {
+                    let weak = deck.downgrade();
+                    window.on_next_frame(move |window, _| {
+                        if maximize_after_map && !window.is_maximized() && !window.is_fullscreen() {
+                            window.zoom_window();
+                        }
+                        // Resume tracking even if the WM declines the request or
+                        // coalesces it with an immediate user Restore.
+                        window.on_next_frame(move |_, cx| {
+                            let _ = weak.update(cx, |deck, cx| {
+                                deck.restoring_maximized = false;
+                                deck.geometry_changed = true;
+                                cx.notify();
+                            });
+                        });
+                    });
+                }
+                deck
             },
         );
         cx.spawn(async move |cx| {

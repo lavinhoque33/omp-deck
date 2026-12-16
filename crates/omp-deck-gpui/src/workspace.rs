@@ -216,7 +216,7 @@ impl Deck {
                     .child(
                         column()
                             .id("action-body")
-                            .overflow_y_scroll()
+                            .map(crate::scrollbar::vertical)
                             .gap_3()
                             .when_some(self.active, |p, i| {
                                 let t = &self.tabs[i];
@@ -486,68 +486,70 @@ impl Deck {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        use crate::context_menu::Item;
+        use crate::{
+            context_menu::{Item, Row},
+            updates::UpdatePick,
+        };
         use NativeAction::*;
-        use deck_core::theme::NativeTheme;
-        #[derive(Clone, Copy)]
+        #[derive(Clone)]
         enum Tool {
             Open(NativeAction),
             Command(&'static str),
             Reopen,
             Backups,
-            Updates,
-            Theme(NativeTheme),
+            Update(UpdatePick),
+            ResizeFont(i8),
             Fullscreen,
             Quit,
         }
-        let mut items = vec![
-            Item::new(Tool::Open(Palette), "Command palette", "search").keys("Ctrl+Shift+K"),
-            Item::new(Tool::Open(Switcher), "Switch session", "search").keys("Ctrl+Shift+E"),
-            Item::new(Tool::Open(Sessions), "Session library", "folder").keys("Ctrl+Shift+S"),
+        let rows = [
+            Item::new(Tool::Open(Palette), "Command palette", "search")
+                .keys("Ctrl+Shift+K")
+                .into(),
+            Item::new(Tool::Open(Switcher), "Switch session", "search")
+                .keys("Ctrl+Shift+E")
+                .into(),
+            Item::new(Tool::Open(Sessions), "Session library", "folder")
+                .keys("Ctrl+Shift+S")
+                .into(),
             Item::new(Tool::Reopen, "Reopen closed tab", "undo")
                 .keys("Ctrl+Shift+T")
-                .enabled(self.desktop.can_reopen()),
-            Item::new(Tool::Command("app.refresh"), "Refresh sessions", "refresh"),
-            Item::new(Tool::Open(Agents), "Agents", "bot")
-                .keys("Ctrl+Shift+A")
-                .separate(),
-            Item::new(Tool::Open(Changes), "Changes", "git").keys("Ctrl+Shift+G"),
-            Item::new(Tool::Open(Tree), "Session tree", "git")
-                .keys("Ctrl+Shift+B")
-                .enabled(self.active.is_some()),
-            Item::new(Tool::Open(Models), "Model explorer", "cpu").enabled(self.active.is_some()),
-            Item::new(Tool::Open(Usage), "Usage and accounts", "chart")
-                .keys("Ctrl+Shift+U")
-                .separate(),
-            Item::new(Tool::Command("accounts.login"), "Log in to provider", "key"),
-            Item::new(Tool::Open(Notifications), "Activity", "bell"),
-            Item::new(Tool::Open(NeedsYou), "Needs you", "message").keys("Ctrl+Shift+I"),
-            Item::new(Tool::Open(MobileAccess), "Mobile access", "phone"),
-            Item::new(Tool::Backups, "Backup & sync", "upload"),
-            Item::new(Tool::Updates, "Software updates", "download"),
+                .enabled(self.desktop.can_reopen())
+                .into(),
+            Item::new(Tool::Command("app.refresh"), "Refresh sessions", "refresh").into(),
+            Item::new(Tool::Command("accounts.login"), "Log in to provider", "key")
+                .separate()
+                .into(),
+            Item::new(Tool::Open(NeedsYou), "Needs you", "message")
+                .keys("Ctrl+Shift+I")
+                .into(),
+            Item::new(Tool::Open(MobileAccess), "Mobile access", "phone").into(),
+            Item::new(Tool::Backups, "Backup & sync", "upload").into(),
+            Row::Submenu {
+                title: "Software updates",
+                glyph: "download",
+                items: if menu.submenu_open() {
+                    self.update_menu_items(Tool::Update)
+                } else {
+                    Vec::new()
+                },
+            },
             Item::new(Tool::Open(Settings), "Configuration studio", "settings")
                 .keys("Ctrl+,")
-                .separate(),
-            Item::new(Tool::Command("font.larger"), "Larger terminal text", "plus")
-                .keys("Ctrl+Shift++"),
-            Item::new(
-                Tool::Command("font.smaller"),
-                "Smaller terminal text",
-                "minus",
-            )
-            .keys("Ctrl+Shift+−"),
-            Item::new(Tool::Command("font.reset"), "Reset terminal text", "undo"),
-        ];
-        let cfg = self.desktop.preferences();
-        for theme in NativeTheme::ALL {
-            let mut item = Item::new(Tool::Theme(theme), theme.label(), "palette");
-            item.separator = theme == NativeTheme::ALL[0];
-            if theme == NativeTheme::resolve(cfg.style, cfg.theme) {
-                item = item.keys("Current");
-            }
-            items.push(item);
-        }
-        items.push(
+                .separate()
+                .into(),
+            Row::Inline {
+                label: format!("Text size · {:.0}", self.desktop.terminal_size()).into(),
+                glyph: "type",
+                controls: vec![
+                    Item::new(Tool::ResizeFont(-1), "Smaller terminal text", "minus")
+                        .keys("Ctrl+Shift+-"),
+                    Item::new(Tool::ResizeFont(1), "Larger terminal text", "plus")
+                        .keys("Ctrl+Shift+="),
+                    Item::new(Tool::ResizeFont(0), "Reset terminal text", "undo")
+                        .keys("Ctrl+Shift+0"),
+                ],
+            },
             Item::new(
                 Tool::Fullscreen,
                 if window.is_fullscreen() {
@@ -557,10 +559,16 @@ impl Deck {
                 },
                 "maximize",
             )
-            .separate(),
-        );
-        items.push(Item::new(Tool::Quit, "Quit OmpDeck", "close"));
-        menu.render("Tools", items, window, cx, |d, tool, w, cx| {
+            .separate()
+            .into(),
+            Item::new(Tool::Quit, "Quit OmpDeck", "close").into(),
+        ];
+        menu.render_rows("Tools", rows, window, cx, |d, tool, w, cx| {
+            if let Some(Tool::ResizeFont(step)) = tool {
+                d.desktop.resize_font(step);
+                cx.notify();
+                return;
+            }
             if let Some(menu) = d.tools.take() {
                 menu.restore_focus(w, cx);
             }
@@ -569,13 +577,10 @@ impl Deck {
                 Some(Tool::Command(id)) => d.desktop.run_command_id(id),
                 Some(Tool::Reopen) => d.desktop.reopen(),
                 Some(Tool::Backups) => d.preferences_page(desktop::PreferencePage::Backup, cx),
-                Some(Tool::Updates) => d.open_updates(w, cx),
-                Some(Tool::Theme(theme)) => d
-                    .desktop
-                    .change_preference(desktop::PreferenceChange::Theme(theme)),
+                Some(Tool::Update(pick)) => d.apply_update_pick(pick, w, cx),
                 Some(Tool::Fullscreen) => w.toggle_fullscreen(),
                 Some(Tool::Quit) => d.request_close(cx),
-                None => {}
+                Some(Tool::ResizeFont(_)) | None => {}
             }
             cx.notify();
         })
@@ -1119,7 +1124,7 @@ impl Deck {
                     .w_full()
                     .max_w(CHAT_WIDTH)
                     .self_center()
-                    .overflow_y_scroll()
+                    .map(crate::scrollbar::vertical)
                     .child(editor.clone()),
             )
             .when_some(actions, |footer, actions| {

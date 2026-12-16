@@ -285,7 +285,9 @@ impl Deck {
             );
             // Compact and hover share a scroll anchor. Keep the same row pitch
             // so expanding under the pointer never changes the project hit.
-            return rail.child(
+            return rail.child(crate::scrollbar::uniform(
+                "rail-list-scroll",
+                &n.rail,
                 uniform_list(
                     "rail-scroll",
                     n.rail_indices.len(),
@@ -305,13 +307,15 @@ impl Deck {
                     }),
                 )
                 .track_scroll(&n.rail)
-                .flex_1(),
-            );
+                .w_full()
+                .flex_1()
+                .min_h_0(),
+            ));
         }
         let mut list = column()
             .flex_1()
             .id("picker-scroll")
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .px(px(5.))
             .py_1();
         let query = n.project_search.read(cx).value().trim().to_lowercase();

@@ -325,10 +325,10 @@ impl Wizard {
         provider: Option<&str>,
         w: &mut Window,
         cx: &mut Context<Deck>,
-    ) -> Stateful<Div> {
+    ) -> crate::scrollbar::Area {
         let body = column()
             .id("login-steps")
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .gap_2()
             .flex_1();
         if !matches!(&step, Step::Flow(_)) {

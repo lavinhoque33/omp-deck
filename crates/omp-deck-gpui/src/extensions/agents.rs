@@ -159,7 +159,7 @@ impl Deck {
         }
         let mut list = column()
             .id("ext-agent-list")
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .flex_1()
             .min_h_0()
             .gap_2();
@@ -346,13 +346,14 @@ impl Deck {
             .child(list);
         let detail = v.detail.as_ref().filter(|d| ui.scope.includes(d.scope));
         let right = match detail {
-            Some(d) => self.agents_detail(d, cx),
+            Some(d) => self.agents_detail(d, cx).into_any_element(),
             None => column()
                 .id("ext-no-agent")
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .child(label("Select an agent")),
+                .child(label("Select an agent"))
+                .into_any_element(),
         };
         root = root.when_some(v.error, |r, e| {
             r.child(banner(format!("Could not read the agents: {e}"), DANGER))
@@ -487,7 +488,7 @@ impl Deck {
         root
     }
 
-    fn agents_detail(&self, d: &AgentDetail, cx: &Context<Self>) -> Stateful<Div> {
+    fn agents_detail(&self, d: &AgentDetail, cx: &Context<Self>) -> crate::scrollbar::Area {
         let (scope, color) = scope_tag(d.scope);
         let path = d.path.to_path_buf();
         let mut head = row()
@@ -530,7 +531,7 @@ impl Deck {
                 "ext-agent-detail:{}",
                 d.path.display()
             )))
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -757,7 +758,7 @@ impl Deck {
                     column()
                         .id("ext-agent-prompt-ro")
                         .max_h(px(320.))
-                        .overflow_y_scroll()
+                        .map(crate::scrollbar::vertical)
                         .p_2()
                         .rounded_lg()
                         .border_1()

@@ -136,18 +136,26 @@ impl Deck {
             let n = run.order().len();
             let widths: Vec<(RunCol, f32, bool)> =
                 cols.iter().map(|c| (c.col, c.w, c.right)).collect();
-            column().flex_1().gap_1().child(cols_header).child(
-                uniform_list(
-                    "inv-running",
-                    n,
-                    cx.processor(move |d, range: Range<usize>, _, cx| {
-                        d.running_rows(range, &widths, cx)
-                    }),
-                )
-                .track_scroll(&self.inventory.running)
-                .w_full()
-                .flex_1(),
-            )
+            column()
+                .flex_1()
+                .min_h_0()
+                .gap_1()
+                .child(cols_header)
+                .child(crate::scrollbar::uniform(
+                    "inv-running-scroll",
+                    &self.inventory.running,
+                    uniform_list(
+                        "inv-running",
+                        n,
+                        cx.processor(move |d, range: Range<usize>, _, cx| {
+                            d.running_rows(range, &widths, cx)
+                        }),
+                    )
+                    .track_scroll(&self.inventory.running)
+                    .w_full()
+                    .flex_1()
+                    .min_h_0(),
+                ))
         };
         column()
             .flex_1()

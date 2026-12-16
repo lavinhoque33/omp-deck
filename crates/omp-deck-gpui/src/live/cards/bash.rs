@@ -482,7 +482,7 @@ impl Element for Body {
                     .id(("bash-preview-scroll", n.ord as usize))
                     .flex_1()
                     .min_w_0()
-                    .overflow_x_scroll()
+                    .map(crate::scrollbar::horizontal)
                     .child(line.whitespace_nowrap())
                     .into_any_element()
             } else {

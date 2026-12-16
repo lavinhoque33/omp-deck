@@ -8,7 +8,7 @@ The APK wraps the existing React phone UI in an Android WebView. It bundles the 
 - Google Play Services for native FCM notifications. Session access itself does not depend on Firebase.
 - A configured HTTPS/WSS relay and an OmpDeck gateway with Android push support.
 
-Install the APK, open it, and paste the desktop's **Mobile access → Pair a device** link. Compare fingerprints before approving. Browser pairings are separate and are not imported or removed. Each desktop retains its own pairing and notification preferences.
+Install the APK, open it, and paste the desktop's **Mobile access → Devices → Pair device** link. Compare fingerprints before approving. Browser pairings are separate and are not imported or removed. Each desktop retains its own pairing and notification preferences.
 
 The app uses the system file picker/camera for attachments and the system save dialog for downloads. It does not request broad storage or direct camera/microphone access. External links open in their system handler, outside the privileged WebView.
 

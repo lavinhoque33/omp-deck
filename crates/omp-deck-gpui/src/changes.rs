@@ -294,7 +294,7 @@ impl Deck {
         if expanded {
             let mut body = column()
                 .id(("review-instructions-body", ask.request))
-                .overflow_y_scroll()
+                .map(crate::scrollbar::vertical)
                 .min_h(px(36.))
                 .max_h(px(if compact { 112. } else { 220. }))
                 .p_2()

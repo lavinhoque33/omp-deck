@@ -216,7 +216,7 @@ pub(super) fn render(
     let state = desktop.usage_ui();
     let list = column()
         .id("account-provider-rail")
-        .overflow_y_scroll()
+        .map(crate::scrollbar::vertical)
         .min_h_0()
         .gap_1();
     let list = if narrow {
@@ -266,7 +266,7 @@ pub(super) fn render(
         .id(selected.map_or("account-empty".into(), |p| {
             SharedString::from(format!("account-pane-{}", p.id))
         }))
-        .overflow_y_scroll()
+        .map(crate::scrollbar::vertical)
         .flex_1()
         .min_w_0()
         .gap_2();

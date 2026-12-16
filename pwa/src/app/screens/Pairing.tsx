@@ -115,7 +115,7 @@ function PairingForm({ invite, onInvite, standalone }: { invite: string | null; 
           <p className="muted" style={{ margin: 0 }}>
             {active !== null
               ? 'Name this phone, then approve it on your desktop.'
-              : 'On your desktop, open OmpDeck → Settings → Mobile access → Pair a phone, then open the link on this phone or paste it here.'}
+              : 'On your desktop, open Tools → Mobile access → Devices → Pair device, then open the link on this phone or paste it here.'}
           </p>
         </div>
         <InstallHint standalone={standalone} />

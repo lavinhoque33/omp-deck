@@ -59,7 +59,7 @@ pub(super) fn code(id: impl Into<ElementId>, text: &str) -> Div {
         .rounded_md()
         .overflow_hidden()
         .child(
-            div().id(id).overflow_x_scroll().p_2().child(
+            div().id(id).map(crate::scrollbar::horizontal).p_2().child(
                 div()
                     .whitespace_nowrap()
                     .font_family(MONO)
@@ -111,7 +111,7 @@ fn table(id: usize, rows: &[Vec<Vec<UiSpan>>], header_rows: u32) -> Option<Div> 
             .child(
                 div()
                     .id(("decision-table", id))
-                    .overflow_x_scroll()
+                    .map(crate::scrollbar::horizontal)
                     .child(grid),
             ),
     )

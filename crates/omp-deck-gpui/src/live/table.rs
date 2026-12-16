@@ -150,7 +150,7 @@ impl Conversation {
             panel().w_full().text_size(px(12.)).child(
                 div()
                     .id(("live-table", n.ord as usize))
-                    .overflow_x_scroll()
+                    .map(crate::scrollbar::horizontal)
                     .child(body),
             ),
         )

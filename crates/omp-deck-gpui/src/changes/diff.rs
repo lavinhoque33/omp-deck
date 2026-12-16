@@ -363,7 +363,9 @@ impl Deck {
         }
         let deck = cx.entity().downgrade();
         let epoch = state.epoch;
-        editor = editor.child(
+        editor = editor.child(crate::scrollbar::scrollable(
+            "diff-scroll",
+            &state.list,
             list(state.list.clone(), move |slot, _, app| {
                 let Some(deck_entity) = deck.upgrade() else {
                     return div().into_any_element();
@@ -373,9 +375,10 @@ impl Deck {
                     .diff_row(slot, epoch, &highlights, &deck)
                     .into_any_element()
             })
+            .w_full()
             .min_h_0()
             .flex_1(),
-        );
+        ));
         if state.max_offset() > px(0.) {
             let full = state.width + state.max_offset();
             let ratio = (state.width / full).clamp(0.08, 1.);

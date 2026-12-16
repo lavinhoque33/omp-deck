@@ -118,13 +118,21 @@ impl Deck {
         );
         if !closed {
             dock = dock.child(
-                uniform_list(
-                    "live-list",
-                    count,
-                    cx.processor(|d, range: std::ops::Range<usize>, _, cx| {
-                        range.map(|i| d.dock_row(i, cx)).collect()
-                    }),
+                crate::scrollbar::uniform(
+                    "live-list-scroll",
+                    &self.nav.dock,
+                    uniform_list(
+                        "live-list",
+                        count,
+                        cx.processor(|d, range: std::ops::Range<usize>, _, cx| {
+                            range.map(|i| d.dock_row(i, cx)).collect()
+                        }),
+                    )
+                    .track_scroll(&self.nav.dock)
+                    .w_full()
+                    .h_full(),
                 )
+                .flex_none()
                 .h(height - px(CHROME)),
             );
         }

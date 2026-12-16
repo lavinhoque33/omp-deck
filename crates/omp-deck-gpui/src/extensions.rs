@@ -271,14 +271,14 @@ fn overlay(content: impl IntoElement) -> Div {
 }
 
 /// A dialog's panel.
-fn dialog(id: &'static str, width: f32) -> Stateful<Div> {
+fn dialog(id: &'static str, width: f32) -> crate::scrollbar::Area {
     panel()
         .id(id)
         .shadow_lg()
         .w(px(width))
         .max_w_full()
         .max_h_full()
-        .overflow_y_scroll()
+        .map(crate::scrollbar::vertical)
         .p_4()
         .gap_2()
 }

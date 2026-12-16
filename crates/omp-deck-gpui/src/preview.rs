@@ -158,7 +158,7 @@ impl RenderOnce for Drawing {
                     .child(
                         div()
                             .id(format!("fallback-{id}"))
-                            .overflow_x_scroll()
+                            .map(crate::scrollbar::horizontal)
                             .child(
                                 div()
                                     .font_family("JetBrains Mono")

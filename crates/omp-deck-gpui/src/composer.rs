@@ -1491,6 +1491,12 @@ impl Composer {
         self.set(self.anchor, index, downstream, window, cx);
     }
 
+    pub(super) fn scroll_to(&mut self, offset: Pixels, cx: &mut Context<Self>) {
+        self.scroll = offset;
+        self.reveal = false;
+        cx.notify();
+    }
+
     fn wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let Some(layout) = self.layout() else {
             return;
@@ -1503,8 +1509,7 @@ impl Composer {
             .max(px(0.))
             .min(most);
         if next != self.scroll {
-            self.scroll = next;
-            cx.notify();
+            self.scroll_to(next, cx);
             cx.stop_propagation();
         }
     }
@@ -2016,7 +2021,7 @@ impl Render for Composer {
                         div()
                             .id("attachments")
                             .max_h(px(82.))
-                            .overflow_y_scroll()
+                            .map(crate::scrollbar::vertical)
                             .flex()
                             .flex_wrap()
                             .gap_1()

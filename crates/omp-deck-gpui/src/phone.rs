@@ -7,9 +7,35 @@ use crate::{
 use deck_service::gateway::protocol::{DeviceView, MobileView, PairingState, RelayLink};
 use desktop::phone::{self, Action, Form};
 use gpui::{prelude::*, *};
+
+mod storage;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Tab {
+    #[default]
+    Devices,
+    Gateway,
+    Storage,
+}
+
+impl Tab {
+    const ALL: [Self; 3] = [Self::Devices, Self::Gateway, Self::Storage];
+
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Devices => "Devices",
+            Self::Gateway => "Gateway",
+            Self::Storage => "Attachment storage",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Phone {
     pub open: bool,
+    tab: Tab,
+    storage: Option<storage::Storage>,
+    return_focus: Option<FocusHandle>,
     form: Option<Form>,
     value: Option<Entity<Search>>,
     secret: Option<Entity<Search>>,
@@ -18,9 +44,13 @@ pub(super) struct Phone {
     timer: Option<Task<()>>,
 }
 
-fn panel_state_key(form: Option<&Form>) -> &'static str {
+fn panel_state_key(tab: Tab, form: Option<&Form>) -> &'static str {
     match form {
-        None => "device-overview",
+        None => match tab {
+            Tab::Devices => "device-overview",
+            Tab::Gateway => "mobile-gateway-settings",
+            Tab::Storage => "mobile-storage-confirmation",
+        },
         Some(Form::Pair(pair)) if matches!(pair.state, PairingState::Waiting) => "device-scan",
         Some(Form::Pair(_)) => "device-verify",
         Some(_) => "device-edit",
@@ -71,13 +101,32 @@ fn notice(text: impl Into<SharedString>, color: u32) -> Div {
         .child(label(text).min_w_0().flex_1().text_color(rgb(color)))
 }
 
+fn focusable(button: Stateful<Div>) -> Stateful<Div> {
+    button
+        .role(Role::Button)
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(BLUE)))
+}
+
+fn modal(body: impl IntoElement) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(rgba(0x020714bb))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(body)
+}
+
 fn action(name: &'static str, action: Action, cx: &Context<Deck>) -> Stateful<Div> {
     let tone = match action {
         Action::Revoke(_) | Action::ClearRelay => DANGER,
         Action::Pair | Action::Reconnect => BLUE,
         _ => INK,
     };
-    (if tone == DANGER {
+    focusable(if tone == DANGER {
         toned_button(name, tone)
     } else {
         raised_button(name).text_color(rgb(tone))
@@ -98,7 +147,7 @@ impl Phone {
         card()
             .id(id.clone())
             .child(
-                button("device-details")
+                focusable(button("device-details"))
                     .px_1()
                     .py_1()
                     .text_color(rgb(INK))
@@ -157,7 +206,16 @@ impl Phone {
                     })
                     .child(pill(format!("Relay · {}", link.text), color)),
             )
-            .when_some(link.detail, |c, why| c.child(notice(why, color)))
+            .when_some(link.detail, |c, why| {
+                c.child(notice(
+                    if off {
+                        "Open the Gateway tab to turn on mobile access.".to_owned()
+                    } else {
+                        why
+                    },
+                    color,
+                ))
+            })
             .when_some(v.relay.as_ref(), |c, r| {
                 c.child(
                     row()
@@ -173,17 +231,6 @@ impl Phone {
             .child(
                 row()
                     .flex_wrap()
-                    .child(
-                        button("mobile-settings")
-                            .border_color(rgb(LINE))
-                            .child(icon("\u{e154}"))
-                            .child(if off {
-                                "Enable mobile access…"
-                            } else {
-                                "Gateway settings…"
-                            })
-                            .on_click(cx.listener(|d, _, _, cx| d.mobile_preferences(cx))),
-                    )
                     .child(action(
                         if v.relay.is_some() {
                             "Change relay…"
@@ -204,7 +251,7 @@ impl Phone {
             .child(row().mt_1().flex_wrap().child(heading("Paired devices"))
                 .child(pill(v.devices.len().to_string(),BLUE)).child(div().flex_1())
                 .when(block.is_none(), |r| r.child(action("Pair device",Action::Pair,cx)))
-                .when(v.pairing.is_some(), |r| r.child(raised_button("restore-pair").child("Show pairing")
+                .when(v.pairing.is_some(), |r| r.child(focusable(raised_button("restore-pair")).child("Show pairing")
                     .on_click(cx.listener(|d,_,_,cx| {d.desktop.mobile_restore();cx.notify();})))))
             .when_some(block.filter(|_| v.pairing.is_none()), |c,why| c.child(label(why.text())))
             .when(v.devices.is_empty(), |c| c.child(card().items_center().py_5()
@@ -218,7 +265,65 @@ impl Phone {
 }
 
 impl Deck {
-    pub(super) fn phone_reply(&mut self, answer: Option<bool>, cx: &mut Context<Self>) {
+    pub(super) fn open_mobile_access(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_mobile_tab(Tab::Devices, w, cx);
+    }
+
+    pub(super) fn open_mobile_tab(&mut self, tab: Tab, w: &mut Window, cx: &mut Context<Self>) {
+        self.phone.open = true;
+        self.select_mobile_tab(tab, cx);
+        self.focus_phone(w, cx);
+    }
+
+    fn select_mobile_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.phone.tab = tab;
+        if tab == Tab::Storage && self.phone.storage.is_none() {
+            self.phone.storage = Some(storage::Storage::load(cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn focus_phone(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.phone.focus.is_none() {
+            self.phone.return_focus = w.focused(cx);
+        }
+        self.phone
+            .focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .focus(w, cx);
+    }
+
+    fn close_phone(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let previous = std::mem::take(&mut self.phone).return_focus;
+        if self.configuration_open() {
+            if let Some(previous) = previous {
+                previous.focus(w, cx);
+            } else {
+                self.focus_configuration(w, cx);
+            }
+        } else {
+            self.request_focus = true;
+        }
+    }
+
+    pub(super) fn phone_key(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = &ev.keystroke;
+        let m = key.modifiers;
+        match key.key.as_str() {
+            "escape" => self.phone_reply(None, w, cx),
+            "tab" if !m.control && !m.alt && !m.platform && !ev.prefer_character_input => {
+                if m.shift {
+                    w.focus_prev(cx);
+                } else {
+                    w.focus_next(cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn phone_reply(&mut self, answer: Option<bool>, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(form) = &self.phone.form {
             let value = self.phone.value.as_ref().map_or("", |e| e.read(cx).value());
             let key = self
@@ -233,26 +338,66 @@ impl Deck {
             if self.desktop.mobile_form().is_none() {
                 self.phone.form = None;
                 self.phone.value = None;
-                self.phone.focus = None;
+                if self.phone.open {
+                    self.focus_phone(w, cx);
+                } else {
+                    self.close_phone(w, cx);
+                }
             }
+        } else if self.phone.tab == Tab::Storage
+            && self
+                .phone
+                .storage
+                .as_ref()
+                .is_some_and(storage::Storage::locked)
+        {
+            self.cancel_mobile_delete(w, cx);
         } else {
-            self.phone = Default::default();
-            self.request_focus = true;
+            self.close_phone(w, cx);
         }
         cx.notify();
     }
+
+    fn phone_tabs(&self, locked: bool, cx: &Context<Self>) -> Stateful<Div> {
+        row()
+            .id("phone-tabs")
+            .role(Role::TabList)
+            .flex_shrink_0()
+            .flex_wrap()
+            .px_4()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .children(Tab::ALL.into_iter().map(|tab| {
+                let button = page_tab(
+                    ("phone-tab", tab as usize),
+                    tab == self.phone.tab,
+                    tab.title(),
+                );
+                if locked {
+                    button.tab_stop(false).cursor_default().opacity(0.5)
+                } else {
+                    button.on_click(cx.listener(move |d, _, _, cx| d.select_mobile_tab(tab, cx)))
+                }
+            }))
+    }
+
     pub(super) fn phone_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        if self.phone.focus.is_none() {
+            self.focus_phone(w, cx);
+        }
         let (view, off, up, now) = self.desktop.mobile_state();
         let panel_state = self.desktop.mobile_form();
         let form = panel_state.as_ref().map(|p| &p.form);
-        let focus = self.phone.focus.get_or_insert_with(|| {
-            let f = cx.focus_handle();
-            f.focus(w, cx);
-            f
-        });
+        let storage = self.phone.storage.as_ref();
+        let deleting = form.is_none() && storage.is_some_and(storage::Storage::deleting);
+        let confirming = form.is_none() && storage.is_some_and(storage::Storage::confirming);
         let mut b = panel()
-            .track_focus(focus)
+            .id("phone-wizard")
+            .track_focus(self.phone.focus.as_ref().unwrap())
+            .tab_group()
+            .tab_stop(false)
             .max_h(relative(0.92))
+            .when(form.is_none(), |b| b.h(relative(0.92)).max_h(px(690.)))
             .w(px(808.))
             .max_w(relative(0.94))
             .shadow_lg()
@@ -279,14 +424,26 @@ impl Deck {
                         .flex_1(),
                     )
                     .child(
-                        button("dismiss-phone")
+                        focusable(button("dismiss-phone"))
                             .tooltip(tip(if matches!(form, Some(Form::Pair(_))) {
-                                "Hide pairing"
+                                "Hide pairing (Esc)"
+                            } else if confirming {
+                                "Cancel deletion (Esc)"
+                            } else if deleting {
+                                "Wait for deletion to finish"
                             } else {
-                                "Close"
+                                "Close (Esc)"
                             }))
                             .child(icon("\u{e1b2}"))
-                            .on_click(cx.listener(|d, _, _, cx| d.phone_reply(None, cx))),
+                            .when_else(
+                                deleting,
+                                |b| b.tab_stop(false).cursor_default().opacity(0.5),
+                                |b| {
+                                    b.on_click(
+                                        cx.listener(|d, _, w, cx| d.phone_reply(None, w, cx)),
+                                    )
+                                },
+                            ),
                     ),
             );
         let mut list = column().gap_3();
@@ -307,6 +464,11 @@ impl Deck {
             self.phone.timer = None;
         }
         if self.phone.form.as_ref() != form {
+            if form.is_none()
+                && let Some(focus) = &self.phone.focus
+            {
+                focus.focus(w, cx);
+            }
             self.phone.form = form.cloned();
             self.phone.value = None;
             self.phone.secret = None;
@@ -479,7 +641,7 @@ impl Deck {
                             .when(on, |c| c.border_color(rgb(GOLD)))
                             .child(
                                 row().child(heading(name).flex_1()).child(
-                                    button(name)
+                                    focusable(button(name))
                                         .border_color(rgb(CONTROL_LINE))
                                         .bg(button_face(PANEL))
                                         .child(if on { "Enabled" } else { "Disabled" })
@@ -509,22 +671,22 @@ impl Deck {
                         .flex_wrap()
                         .justify_end()
                         .child(
-                            crate::chrome::raised_button("phone-no").child(no).on_click(
-                                cx.listener(|d, _, _, cx| d.phone_reply(Some(false), cx)),
+                            focusable(raised_button("phone-no")).child(no).on_click(
+                                cx.listener(|d, _, w, cx| d.phone_reply(Some(false), w, cx)),
                             ),
                         )
                         .when(
                             !expired && (yes != "Copy pairing link" || p.value.is_empty()),
                             |r| {
                                 r.child(
-                                    (if destructive {
+                                    focusable(if destructive {
                                         toned_button("phone-yes", DANGER)
                                     } else {
                                         raised_button("phone-yes")
                                     })
                                     .child(yes)
                                     .on_click(
-                                        cx.listener(|d, _, _, cx| d.phone_reply(Some(true), cx)),
+                                        cx.listener(|d, _, w, cx| d.phone_reply(Some(true), w, cx)),
                                     ),
                                 )
                             },
@@ -537,21 +699,40 @@ impl Deck {
                         .child(label("Waiting for gateway…")),
                 );
             }
-        } else if let Some(v) = view.as_deref() {
-            list = self.phone.overview(v, off, up, now, cx);
-        } else if !up {
-            list = list.child(notice(
-                "Gateway is offline. Device information is unavailable.",
-                GOLD,
-            ));
         } else {
-            list = list.child("Waiting for mobile access status…");
+            b = b.child(self.phone_tabs(confirming || deleting, cx));
+            match self.phone.tab {
+                Tab::Devices => {
+                    list = if let Some(v) = view.as_deref() {
+                        self.phone.overview(v, off, up, now, cx)
+                    } else if !up {
+                        list.child(notice(
+                            "Gateway is offline. Open Gateway to see status and settings.",
+                            GOLD,
+                        ))
+                    } else {
+                        list.child(label("Waiting for mobile access status…"))
+                    };
+                }
+                Tab::Gateway => {
+                    list = list.child(panel().child(self.mobile_preference_rows(Tab::Gateway, cx)));
+                }
+                Tab::Storage if confirming => {
+                    list = list.child(self.mobile_delete_confirmation(cx));
+                }
+                Tab::Storage => {
+                    let storage = self.phone.storage.as_ref().unwrap();
+                    return modal(b.child(self.mobile_storage_body(storage, cx)));
+                }
+            }
         }
         b = b
             .child(
                 column()
-                    .id(panel_state_key(self.phone.form.as_ref()))
-                    .overflow_y_scroll()
+                    .id(panel_state_key(self.phone.tab, self.phone.form.as_ref()))
+                    .when(self.phone.form.is_none(), |b| b.flex_1())
+                    .min_h_0()
+                    .map(crate::scrollbar::vertical)
                     .bg(rgb(PANEL))
                     .child(list.flex_shrink_0().p_4()),
             )
@@ -564,14 +745,6 @@ impl Deck {
                         .border_color(rgb(LINE)),
                 )
             });
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(0x020714bb))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(b)
+        modal(b)
     }
 }

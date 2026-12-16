@@ -5,6 +5,8 @@ import { Marked } from "../pi-utils/marked";
 import { listMayContinueAt } from "../pi-utils/marked-list";
 import type { ReactNode } from "react";
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { DrawingPreview } from "../../../app/transcript/DrawingPreview";
 import { escapeHtml } from "../lib/format";
 import { alertExtension, detailsExtension, directiveExtension, inlineTagExtension, isDirective } from "./directives";
 import { loadKatex, mathExtension, takeMathPending } from "./math";
@@ -64,6 +66,14 @@ export function safeHref(href: string): string | null {
 const md = new Marked({
 	gfm: true,
 	renderer: {
+		code({ raw, lang, text }) {
+			const language = lang?.toLowerCase();
+			if (language !== "html" && language !== "htm" && language !== "svg") return false;
+			// Leave the open tail as code while a response is streaming.
+			const fence = raw.trimStart().match(/^(`{3,}|~{3,})/)?.[1];
+			if (!fence || !new RegExp(`\\n {0,3}${fence[0]}{${fence.length},}[ \\t]*\\n?$`).test(raw)) return false;
+			return `<div data-drawing="${language}">${escapeHtml(text)}</div>\n`;
+		},
 		// Raw HTML tokens (block + inline both arrive here) are escaped, never emitted.
 		html({ text }) {
 			const cleaned = text.replace(/<\/?(?:advisory|span|text)\b(?:\s[^>]*)?\s*\/?>/gi, "");
@@ -221,6 +231,7 @@ function MarkdownDocument({ text, onRendered, slotPrefix, streaming }: SettledMa
 	const id = useId();
 	const prefixRef = useRef<{ text: string; prefix: FrozenMarkdownPrefix } | null>(null);
 	const [mathLoaded, setMathLoaded] = useState(0);
+	const [drawings, setDrawings] = useState<{ slot: HTMLElement; source: string }[]>([]);
 	const { html, needsMath, prefix } = useMemo(() => {
 		takeMathPending();
 		const prior = prefixRef.current;
@@ -250,7 +261,17 @@ function MarkdownDocument({ text, onRendered, slotPrefix, streaming }: SettledMa
 	}, [streaming, text, prefix]);
 	useLayoutEffect(() => {
 		// Snapshot the native controls before replacing their generated markup.
-		if (root.current) setRichHtml(root.current, html, id);
+		if (!root.current) return;
+		setRichHtml(root.current, html, id);
+		if (html.includes(" data-drawing=")) {
+			setDrawings(Array.from(root.current.querySelectorAll<HTMLElement>("[data-drawing]"), slot => {
+				const source = slot.textContent ?? "";
+				slot.replaceChildren();
+				return { slot, source };
+			}));
+		} else {
+			setDrawings(previous => previous.length ? [] : previous);
+		}
 	}, [html, id]);
 	useLayoutEffect(() => {
 		if (!onRendered) return;
@@ -265,6 +286,10 @@ function MarkdownDocument({ text, onRendered, slotPrefix, streaming }: SettledMa
 			onKeyDown={event => {
 				if (activateRichTab(event.currentTarget, event.target, event.key)) event.preventDefault();
 			}}
-		/>
+		>
+			{drawings.map(({ slot, source }, index) =>
+				createPortal(<DrawingPreview language={slot.dataset["drawing"]!} source={source} />, slot, String(index)),
+			)}
+		</div>
 	);
 }

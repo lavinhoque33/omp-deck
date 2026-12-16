@@ -370,7 +370,7 @@ pub(super) fn list(
                 .id("trails-list")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .map(crate::scrollbar::vertical)
                 .track_scroll(&open.scroll)
                 .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                 .child(content),

@@ -7,7 +7,11 @@ use crate::{
 use deck_core::config::SessionView;
 use desktop::{Side, SidebarAction as A, TransferKind};
 use gpui::{prelude::*, *};
-use std::{cell::Cell, path::Path, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell},
+    path::Path,
+    rc::Rc,
+};
 
 pub(super) enum Menu {
     Sidebar(SidebarMenu),
@@ -510,8 +514,9 @@ pub(super) struct Popup {
     position: Point<Pixels>,
     focus: FocusHandle,
     return_to: Option<FocusHandle>,
-    selection: Rc<Cell<Option<usize>>>,
+    selection: Rc<Cell<Selection>>,
     scroll: ScrollHandle,
+    submenu_scroll: OnceCell<ScrollHandle>,
     _blur: Subscription,
 }
 
@@ -521,9 +526,82 @@ pub(super) struct Item<A> {
     pub glyph: &'static str,
     pub keys: Option<SharedString>,
     pub enabled: bool,
-    disabled_reason: Option<&'static str>,
+    disabled_reason: Option<SharedString>,
     pub danger: bool,
     pub separator: bool,
+    section: Option<&'static str>,
+}
+
+pub(super) enum Row<A> {
+    Item(Item<A>),
+    Inline {
+        label: SharedString,
+        glyph: &'static str,
+        controls: Vec<Item<A>>,
+    },
+    Submenu {
+        title: &'static str,
+        glyph: &'static str,
+        items: Vec<Item<A>>,
+    },
+}
+
+impl<A> From<Item<A>> for Row<A> {
+    fn from(item: Item<A>) -> Self {
+        Self::Item(item)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Selection {
+    Main(Option<usize>),
+    Child {
+        parent: usize,
+        selected: Option<usize>,
+    },
+}
+
+impl Selection {
+    fn selected(self, child: bool) -> Option<usize> {
+        match (self, child) {
+            (Self::Main(selected), false) => selected,
+            (Self::Child { parent, .. }, false) => Some(parent),
+            (Self::Child { selected, .. }, true) => selected,
+            (Self::Main(_), true) => None,
+        }
+    }
+
+    fn back(self) -> Self {
+        match self {
+            Self::Child { parent, .. } => Self::Main(Some(parent)),
+            main => main,
+        }
+    }
+}
+
+enum Control {
+    Main,
+    Inline,
+    Child,
+}
+
+enum Pick<A> {
+    Action(A),
+    Submenu,
+}
+
+struct Choice<A> {
+    row: usize,
+    keys: Option<SharedString>,
+    pick: Option<Pick<A>>,
+}
+
+type Run<T, A> = fn(&mut T, Option<A>, &mut Window, &mut Context<T>);
+
+struct Pane<A> {
+    list: crate::scrollbar::Area,
+    choices: Vec<Choice<A>>,
+    submenu: Option<(usize, &'static str, Vec<Item<A>>)>,
 }
 
 impl<A> Item<A> {
@@ -541,6 +619,7 @@ impl<A> Item<A> {
             disabled_reason: None,
             danger: false,
             separator: false,
+            section: None,
         }
     }
 
@@ -554,9 +633,9 @@ impl<A> Item<A> {
         self
     }
 
-    pub(super) fn disabled(mut self, reason: &'static str) -> Self {
+    pub(super) fn disabled(mut self, reason: impl Into<SharedString>) -> Self {
         self.enabled = false;
-        self.disabled_reason = Some(reason);
+        self.disabled_reason = Some(reason.into());
         self
     }
 
@@ -564,11 +643,61 @@ impl<A> Item<A> {
         self.separator = true;
         self
     }
+
+    pub(super) fn section(mut self, name: &'static str) -> Self {
+        self.section = Some(name);
+        self.separator = true;
+        self
+    }
+}
+
+fn entry(row: impl Into<ElementId>, active: bool) -> Stateful<Div> {
+    chrome::row()
+        .id(row)
+        .h(px(28.))
+        .flex_shrink_0()
+        .px_2()
+        .rounded_md()
+        .border_1()
+        .border_color(transparent_black())
+        .when(active, |r| {
+            r.border_color(chrome::ink(BLUE)).bg(chrome::ink(SELECT))
+        })
+}
+
+fn shortcut_matches(hint: &str, event: &KeyDownEvent) -> bool {
+    let Some(hint) = hint.strip_prefix("Ctrl+") else {
+        return false;
+    };
+    let shift = hint.strip_prefix("Shift+");
+    let hint = shift.unwrap_or(hint);
+    let key = &event.keystroke;
+    let mods = key.modifiers;
+    // XKB can report the shifted character rather than Shift and the base key.
+    let folded = shift.is_some()
+        && matches!(
+            (hint, key.key.as_str()),
+            ("=", "+") | ("-", "_") | ("0", ")")
+        );
+    mods.control
+        && !mods.alt
+        && !mods.platform
+        && !mods.function
+        && !event.prefer_character_input
+        && (folded || (mods.shift == shift.is_some() && hint.eq_ignore_ascii_case(&key.key)))
+}
+
+fn divider() -> Div {
+    div().h(px(1.)).my(px(2.)).bg(chrome::ink(LINE))
 }
 
 impl Popup {
     pub(super) fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+    }
+
+    pub(super) fn submenu_open(&self) -> bool {
+        matches!(self.selection.get(), Selection::Child { .. })
     }
 
     pub(super) fn open<T: 'static>(
@@ -585,8 +714,9 @@ impl Popup {
             position,
             focus,
             return_to,
-            selection: Rc::default(),
+            selection: Rc::new(Cell::new(Selection::Main(None))),
             scroll: ScrollHandle::new(),
+            submenu_scroll: OnceCell::new(),
             _blur: subscription,
         }
     }
@@ -605,81 +735,299 @@ impl Popup {
         items: Vec<Item<A>>,
         window: &Window,
         cx: &Context<T>,
-        run: fn(&mut T, Option<A>, &mut Window, &mut Context<T>),
+        run: Run<T, A>,
     ) -> AnyElement {
-        let viewport = window.viewport_size();
-        let list_height = (viewport.height - px(62.)).max(px(28.));
-        let scroll = self.scroll.clone();
+        self.render_rows(title, items.into_iter().map(Row::Item), window, cx, run)
+    }
+
+    fn pane<T: 'static, A: Clone + 'static>(
+        &self,
+        rows: impl IntoIterator<Item = Row<A>>,
+        scroll: &ScrollHandle,
+        list_height: Pixels,
+        child: bool,
+        cx: &Context<T>,
+        run: Run<T, A>,
+    ) -> Pane<A> {
+        let state = self.selection.get();
+        let selected = state.selected(child);
         let mut list = column()
             .id("native-context-items")
-            .track_scroll(&scroll)
-            .overflow_y_scroll()
+            .role(Role::Menu)
+            .map(crate::scrollbar::vertical)
+            .track_scroll(scroll)
             .max_h(list_height)
             .gap(px(1.));
-        let selected = self.selection.get();
-        for (i, item) in items.iter().enumerate() {
-            let action = item.action.clone();
-            let active = item.enabled && selected == Some(i);
-            let ink = if !item.enabled {
-                MUTED
-            } else if item.danger {
-                0xff8f8f
-            } else {
-                INK
-            };
-            let entry = row()
-                .id(("native-context-item", i))
-                .h(px(28.))
-                .flex_shrink_0()
-                .px_2()
-                .rounded_md()
-                .border_1()
-                .border_color(transparent_black())
-                .text_color(chrome::ink(ink))
-                .when(active, |r| {
-                    r.border_color(chrome::ink(BLUE)).bg(chrome::ink(SELECT))
-                })
-                .child(icon(item.glyph).text_size(px(14.)).flex_none())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(item.label.clone()),
-                )
-                .children(
-                    item.keys
-                        .clone()
-                        .map(|keys| label(keys).text_size(px(10.)).flex_none()),
-                )
-                .when(item.enabled, |entry| {
-                    entry
+        let rows = rows.into_iter();
+        let mut choices = Vec::with_capacity(rows.size_hint().0);
+        let mut submenu = None;
+        for (i, row) in rows.enumerate() {
+            let body = match row {
+                Row::Item(item) => {
+                    let section = item.section;
+                    let separate = item.separator && i != 0;
+                    let kind = if child { Control::Child } else { Control::Main };
+                    let control = self.control(item, i, kind, cx, run, &mut choices);
+                    if separate || section.is_some() {
+                        column()
+                            .flex_shrink_0()
+                            .children(separate.then(divider))
+                            .children(section.map(|name| {
+                                heading(name).px_2().py_1().text_color(chrome::ink(BLUE))
+                            }))
+                            .child(control)
+                            .into_any_element()
+                    } else {
+                        control.into_any_element()
+                    }
+                }
+                Row::Inline {
+                    label,
+                    glyph,
+                    controls,
+                } => {
+                    let mut line = chrome::row()
+                        .h(px(28.))
+                        .flex_shrink_0()
+                        .gap_1()
+                        .px_2()
+                        .child(
+                            icon(desktop::chat_glyph(glyph))
+                                .text_size(px(14.))
+                                .flex_none(),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(label));
+                    for item in controls {
+                        line = line.child(self.control(
+                            item,
+                            i,
+                            Control::Inline,
+                            cx,
+                            run,
+                            &mut choices,
+                        ));
+                    }
+                    line.into_any_element()
+                }
+                Row::Submenu {
+                    title,
+                    glyph,
+                    items,
+                } => {
+                    let index = choices.len();
+                    let expanded =
+                        matches!(state, Selection::Child { parent, .. } if parent == index);
+                    if expanded {
+                        submenu = Some((i, title, items));
+                    }
+                    choices.push(Choice {
+                        row: i,
+                        keys: None,
+                        pick: Some(Pick::Submenu),
+                    });
+                    let selection = self.selection.clone();
+                    let submenu_scroll = self.submenu_scroll.get_or_init(ScrollHandle::new).clone();
+                    entry(("native-context-submenu", i), selected == Some(index))
+                        .role(Role::MenuItem)
+                        .aria_label(title)
+                        .aria_expanded(expanded)
                         .cursor_pointer()
                         .hover(|s| lift(s).bg(chrome::ink(SELECT)))
-                        .on_click(cx.listener(move |owner, _, window, cx| {
-                            run(owner, Some(action.clone()), window, cx);
+                        .child(icon(desktop::chat_glyph(glyph)).text_size(px(14.)).flex_none())
+                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .child(icon(desktop::chat_glyph("chevron-right")).text_size(px(14.)).flex_none())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if matches!(selection.get(), Selection::Child { parent, .. } if parent == index) {
+                                selection.set(Selection::Main(Some(index)));
+                            } else {
+                                submenu_scroll.set_offset(Point::default());
+                                selection.set(Selection::Child { parent: index, selected: None });
+                            }
+                            cx.notify();
                         }))
-                })
-                .when(!item.enabled, |entry| {
-                    entry
-                        .cursor_not_allowed()
-                        .opacity(0.56)
-                        .when_some(item.disabled_reason, |e, why| {
-                            e.tooltip(crate::inventory::tip(why))
-                        })
-                });
-            list = if i != 0 && item.separator {
-                list.child(
-                    column()
-                        .flex_shrink_0()
-                        .child(div().h(px(1.)).my(px(2.)).bg(chrome::ink(LINE)))
-                        .child(entry),
-                )
-            } else {
-                list.child(entry)
+                        .into_any_element()
+                }
             };
+            list = list.child(body);
         }
+        Pane {
+            list,
+            choices,
+            submenu,
+        }
+    }
 
+    fn control<T: 'static, A: Clone + 'static>(
+        &self,
+        item: Item<A>,
+        row: usize,
+        kind: Control,
+        cx: &Context<T>,
+        run: Run<T, A>,
+        choices: &mut Vec<Choice<A>>,
+    ) -> Stateful<Div> {
+        let index = choices.len();
+        let inline = matches!(kind, Control::Inline);
+        let active = item.enabled
+            && self
+                .selection
+                .get()
+                .selected(matches!(kind, Control::Child))
+                == Some(index);
+        let ink = if !item.enabled {
+            MUTED
+        } else if item.danger {
+            0xff8f8f
+        } else {
+            INK
+        };
+        let id = if inline {
+            ("native-context-inline", index)
+        } else {
+            ("native-context-item", row)
+        };
+        let control = entry(id, active)
+            .role(if inline { Role::Button } else { Role::MenuItem })
+            .aria_label(item.label.clone())
+            .text_color(chrome::ink(ink))
+            .child(icon(item.glyph).text_size(px(14.)).flex_none())
+            .when(inline, |r| {
+                let title = item.keys.as_ref().map_or_else(
+                    || item.label.to_string(),
+                    |keys| format!("{} ({keys})", item.label),
+                );
+                r.size(px(26.))
+                    .px_0()
+                    .justify_center()
+                    .border_color(chrome::ink(if active { BLUE } else { CONTROL_LINE }))
+                    .when(!active, |r| r.bg(button_face(PANEL)))
+                    .tooltip(crate::inventory::tip(&title))
+            })
+            .when(!inline, |r| {
+                r.child(div().flex_1().min_w_0().truncate().child(item.label))
+                    .children(
+                        item.keys
+                            .clone()
+                            .map(|keys| label(keys).text_size(px(10.)).flex_none()),
+                    )
+            });
+        if item.enabled {
+            let action = item.action.clone();
+            choices.push(Choice {
+                row,
+                keys: item.keys,
+                pick: Some(Pick::Action(item.action)),
+            });
+            let selection = self.selection.clone();
+            control
+                .cursor_pointer()
+                .hover(|s| lift(s).bg(chrome::ink(SELECT)))
+                .on_click(cx.listener(move |owner, _, window, cx| {
+                    if inline {
+                        selection.set(Selection::Main(Some(index)));
+                    }
+                    run(owner, Some(action.clone()), window, cx);
+                }))
+        } else {
+            choices.push(Choice {
+                row,
+                keys: None,
+                pick: None,
+            });
+            control
+                .cursor_not_allowed()
+                .opacity(0.56)
+                .when_some(item.disabled_reason, |e, why| {
+                    e.tooltip(crate::inventory::tip(&why))
+                })
+        }
+    }
+
+    pub(super) fn render_rows<T: 'static, A: Clone + 'static>(
+        &self,
+        title: impl Into<SharedString>,
+        rows: impl IntoIterator<Item = Row<A>>,
+        window: &Window,
+        cx: &Context<T>,
+        run: Run<T, A>,
+    ) -> AnyElement {
+        let viewport = window.viewport_size();
+        let inset = px(8.) + window.client_inset().unwrap_or_default();
+        let available_width = (viewport.width - inset * 2.).max(px(0.));
+        let list_height = (viewport.height - inset * 2. - px(42.)).max(px(0.));
+        let main_width = px(232.).min(available_width);
+        let child_width = px(260.).min(available_width);
+        let main_x = self
+            .position
+            .x
+            .max(inset)
+            .min(inset + available_width - main_width);
+        let gap = px(4.);
+        // Open beside the trigger when there is room; on narrow windows, reuse
+        // the same surface, with a Back button and the parent's scroll position kept.
+        let child_x = if main_x + main_width + gap + child_width <= inset + available_width {
+            Some(main_x + main_width + gap)
+        } else if main_x - gap - child_width >= inset {
+            Some(main_x - gap - child_width)
+        } else {
+            None
+        };
+        let main = self.pane(rows, &self.scroll, list_height, false, cx, run);
+        let child_scroll = self.submenu_scroll.get();
+        let mut child_choices = Vec::new();
+        let child = main
+            .submenu
+            .zip(child_scroll)
+            .map(|((row, title, items), scroll)| {
+                let pane = self.pane(
+                    items.into_iter().map(Row::Item),
+                    scroll,
+                    list_height,
+                    true,
+                    cx,
+                    run,
+                );
+                child_choices = pane.choices;
+                let position = child_x.map_or(self.position, |x| {
+                    let visible = self.scroll.bounds();
+                    let y = self
+                        .scroll
+                        .bounds_for_item(row)
+                        .map_or(self.position.y, |bounds| {
+                            (bounds.top() + self.scroll.offset().y)
+                                .max(visible.top())
+                                .min(visible.bottom())
+                        });
+                    point(x, y)
+                });
+                let selection = self.selection.clone();
+                let back = button("back-to-menu")
+                    .size(px(24.))
+                    .p_0()
+                    .justify_center()
+                    .role(Role::Button)
+                    .aria_label("Back to Tools")
+                    .tooltip(crate::inventory::tip("Back to Tools (Esc)"))
+                    .child(icon(desktop::chat_glyph("left")).text_size(px(14.)))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        selection.set(selection.get().back());
+                        cx.notify();
+                    }));
+                deferred(
+                    anchored()
+                        .position(position)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu_panel(
+                            "native-context-child",
+                            title,
+                            child_width,
+                            Some(back),
+                            pane.list,
+                        )),
+                )
+                .with_priority(5)
+            });
+        let show_main = child.is_none() || child_x.is_some();
         let outside = div()
             .w(viewport.width)
             .h(viewport.height)
@@ -689,115 +1037,154 @@ impl Popup {
                 cx.stop_propagation();
             }));
         let selection = self.selection.clone();
-        let menu = panel()
+        let scroll = self.scroll.clone();
+        let child_scroll = child_scroll.cloned();
+        let choices = main.choices;
+        div()
+            .absolute()
             .id("native-context-popup")
-            .occlude()
             .track_focus(&self.focus)
-            .on_any_mouse_down(|_, window, _| window.prevent_default())
-            .w(px(232.).min((viewport.width - px(16.)).max(px(0.))))
-            .p_1()
-            .shadow_lg()
-            .text_size(px(12.))
             .on_key_down(cx.listener(move |owner, e: &KeyDownEvent, window, cx| {
-                let current = selection
-                    .get()
-                    .filter(|&i| items.get(i).is_some_and(|a| a.enabled));
+                window.prevent_default();
+                cx.stop_propagation();
+                let state = selection.get();
+                let child = matches!(state, Selection::Child { .. });
+                let items = if child { &child_choices } else { &choices };
+                let enabled = |i: usize| items[i].pick.is_some();
+                let current = state.selected(child).filter(|&i| i < items.len());
+                let same_row = |i: usize| current.is_some_and(|j| items[i].row == items[j].row);
+                let len = items.len();
+                let end = current.unwrap_or(len);
+                let start = current.map_or(0, |i| i + 1);
                 let prev = || {
-                    let end = current.unwrap_or(items.len());
                     (0..end)
                         .rev()
-                        .chain((end..items.len()).rev())
-                        .find(|&i| items[i].enabled)
+                        .chain((end..len).rev())
+                        .filter(|&i| enabled(i))
                 };
-                let next = || {
-                    let start = current.map_or(0, |i| i + 1);
-                    (start..items.len())
-                        .chain(0..start)
-                        .find(|&i| items[i].enabled)
-                };
+                let next = || (start..len).chain(0..start).filter(|&i| enabled(i));
                 let key = &e.keystroke;
-                let shortcut = key.modifiers.control
-                    && !key.modifiers.alt
-                    && !key.modifiers.platform
-                    && !key.modifiers.shift;
-                let matching = shortcut
-                    .then(|| {
-                        items.iter().find(|item| {
-                            item.enabled
-                                && item
-                                    .keys
-                                    .as_deref()
-                                    .and_then(|hint| hint.strip_prefix("Ctrl+"))
-                                    .is_some_and(|hint| hint.eq_ignore_ascii_case(&key.key))
-                        })
-                    })
-                    .flatten();
-                if e.is_held
-                    && (matching.is_some() || matches!(key.key.as_str(), "enter" | "space"))
-                {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    return;
-                }
-                if let Some(item) = matching {
-                    run(owner, Some(item.action.clone()), window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    return;
-                }
-                let pick = match key.key.as_str() {
-                    "escape" => {
+                let shortcut = items.iter().position(|item| {
+                    item.keys
+                        .as_deref()
+                        .is_some_and(|hint| shortcut_matches(hint, e))
+                });
+                let pressed = key.key.as_str();
+                if pressed == "escape" || (child && pressed == "left") {
+                    if child {
+                        selection.set(state.back());
+                        cx.notify();
+                    } else {
                         run(owner, None, window, cx);
-                        None
                     }
-                    "enter" | "space" => {
-                        if let Some(i) = current.or_else(next) {
-                            run(owner, Some(items[i].action.clone()), window, cx);
+                    return;
+                }
+                let activate = shortcut.or_else(|| match pressed {
+                    // If a highlighted action just became disabled, do not run a different one.
+                    "enter" | "space" => current.or_else(|| (0..len).find(|&i| enabled(i))),
+                    "right" => current.filter(|&i| matches!(items[i].pick, Some(Pick::Submenu))),
+                    _ => None,
+                });
+                if let Some(i) = activate {
+                    if !e.is_held {
+                        match &items[i].pick {
+                            Some(Pick::Action(action)) => {
+                                run(owner, Some(action.clone()), window, cx)
+                            }
+                            Some(Pick::Submenu) => {
+                                if let Some(scroll) = &child_scroll {
+                                    scroll.set_offset(Point::default());
+                                }
+                                selection.set(Selection::Child {
+                                    parent: i,
+                                    selected: None,
+                                });
+                                cx.notify();
+                            }
+                            None => {}
                         }
-                        None
                     }
-                    "down" => next(),
-                    "up" => prev(),
-                    "tab" if e.keystroke.modifiers.shift => prev(),
-                    "tab" => next(),
-                    "home" => items.iter().position(|a| a.enabled),
-                    "end" => items.iter().rposition(|a| a.enabled),
+                    return;
+                }
+                let pick = match pressed {
+                    "down" => next().find(|&i| !same_row(i)),
+                    "up" => prev().find(|&i| !same_row(i)),
+                    "right" => next().find(|&i| i >= start && same_row(i)),
+                    "left" => prev().find(|&i| i < end && same_row(i)),
+                    "tab" if key.modifiers.shift => prev().next(),
+                    "tab" => next().next(),
+                    "home" => (0..len).find(|&i| enabled(i)),
+                    "end" => (0..len).rev().find(|&i| enabled(i)),
                     _ => None,
                 };
                 if let Some(i) = pick {
-                    selection.set(Some(i));
-                    scroll.scroll_to_item(i);
+                    match state {
+                        Selection::Main(_) => {
+                            selection.set(Selection::Main(Some(i)));
+                            scroll.scroll_to_item(items[i].row);
+                        }
+                        Selection::Child { parent, .. } => {
+                            selection.set(Selection::Child {
+                                parent,
+                                selected: Some(i),
+                            });
+                            if let Some(scroll) = &child_scroll {
+                                scroll.scroll_to_item(items[i].row);
+                            }
+                        }
+                    }
                     cx.notify();
                 }
-                window.prevent_default();
-                cx.stop_propagation();
             }))
-            .child(
-                heading(title)
-                    .truncate()
-                    .px_2()
-                    .py_1()
-                    .mb_1()
-                    .border_b_1()
-                    .border_color(chrome::ink(LINE))
-                    .text_color(chrome::ink(BLUE)),
-            )
-            .child(list);
-        div()
-            .absolute()
-            .child(
-                deferred(anchored().position(point(px(0.), px(0.))).child(outside))
-                    .with_priority(3),
-            )
-            .child(
-                deferred(
-                    anchored()
-                        .position(self.position)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(menu),
+            .child(deferred(anchored().position(Point::default()).child(outside)).with_priority(3))
+            .when(show_main, |d| {
+                d.child(
+                    deferred(
+                        anchored()
+                            .position(self.position)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(menu_panel(
+                                "native-context-main",
+                                title,
+                                main_width,
+                                None,
+                                main.list,
+                            )),
+                    )
+                    .with_priority(4),
                 )
-                .with_priority(4),
-            )
+            })
+            .children(child)
             .into_any_element()
     }
+}
+
+fn menu_panel(
+    id: &'static str,
+    title: impl Into<SharedString>,
+    width: Pixels,
+    back: Option<Stateful<Div>>,
+    list: crate::scrollbar::Area,
+) -> Stateful<Div> {
+    panel()
+        .id(id)
+        .occlude()
+        .on_any_mouse_down(|_, window, _| window.prevent_default())
+        .w(width)
+        .p(px(4.))
+        .shadow_lg()
+        .text_size(px(12.))
+        .child(
+            row()
+                .h(px(28.))
+                .flex_none()
+                .gap_1()
+                .px_2()
+                .mb(px(4.))
+                .border_b_1()
+                .border_color(chrome::ink(LINE))
+                .children(back)
+                .child(heading(title).min_w_0().text_color(chrome::ink(BLUE))),
+        )
+        .child(list)
 }

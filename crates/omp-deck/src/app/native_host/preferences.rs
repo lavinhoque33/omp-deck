@@ -48,6 +48,7 @@ pub enum PreferenceChange {
     SessionView(SessionView),
     SessionBackend(BackendChoice),
     Memory(MemoryConfig),
+    AttachmentQuota(u32),
     AgentTools(AgentTools),
     Checkpoints(bool),
     FollowAgentWorktree(bool),
@@ -296,6 +297,11 @@ impl Desktop {
             PreferenceChange::SessionView(v) => A::SessionView(v),
             PreferenceChange::SessionBackend(v) => A::SessionBackend(v),
             PreferenceChange::Memory(v) => A::Memory(v),
+            PreferenceChange::AttachmentQuota(v) => {
+                self.app.cfg.attachment_quota_gib = v.clamp(1, 100);
+                self.app.dirty = true;
+                return;
+            }
             PreferenceChange::AgentTools(v) => A::AgentTools(v),
             PreferenceChange::Checkpoints(v) => A::Checkpoints(v),
             PreferenceChange::FollowAgentWorktree(v) => A::FollowAgentWorktree(v),

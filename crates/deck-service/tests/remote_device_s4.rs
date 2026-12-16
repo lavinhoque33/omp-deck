@@ -286,6 +286,55 @@ fn slice4_device_ops_through_the_relay() {
         },
     );
 
+    // The same phone can retry immediately after a quota change, without losing
+    // earlier attachments. Use a sparse file only under the isolated Linux XDG root.
+    #[cfg(target_os = "linux")]
+    {
+        let client = sb.client();
+        wait_for("the gateway link", STEP, || {
+            matches!(client.link(), Link::Up(_)).then_some(())
+        });
+        let dir = sb.root.join("data/omp-deck/attachments").join(&phone.id);
+        std::fs::create_dir_all(&dir).expect("test device uploads");
+        let prior = dir.join("0123456789abcdef-previous.bin");
+        std::fs::File::create(&prior)
+            .expect("prior upload")
+            .set_len(1 << 30)
+            .expect("fill the configured quota");
+        support::device::edit_settings(&client, |cfg| cfg.attachment_quota_gib = 1);
+        let ReplyResult::Ok(Resp::Upload { upload }) = a.call(
+            &mut [],
+            None,
+            Op::UploadBegin {
+                name: "note.txt".into(),
+                mime: "text/plain".into(),
+                size: 5,
+            },
+        ) else {
+            panic!("quota is checked at the completed upload");
+        };
+        let reply = a.call(
+            &mut [],
+            None,
+            Op::UploadChunk {
+                upload,
+                offset: 0,
+                data: "aGVsbG8=".into(),
+            },
+        );
+        let ReplyResult::Err(ApiError::Failed { message }) = reply else {
+            panic!("full storage must explain the remaining capacity: {reply:?}");
+        };
+        assert!(message.contains("0.00 MiB remaining"), "{message}");
+        assert!(
+            message.contains("Mobile access → Attachment storage"),
+            "{message}"
+        );
+        assert!(!message.contains(&root));
+        support::device::edit_settings(&client, |cfg| cfg.attachment_quota_gib = 5);
+        assert_eq!(prior.metadata().expect("kept prior upload").len(), 1 << 30);
+    }
+
     // -- an upload composed into omp's editor --
     let upload = match a.call(
         &mut [],

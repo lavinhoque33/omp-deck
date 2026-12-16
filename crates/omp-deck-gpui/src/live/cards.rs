@@ -1593,7 +1593,7 @@ impl Conversation {
         let line = if scroll {
             div()
                 .id(("scroll", n.ord as usize))
-                .overflow_x_scroll()
+                .map(crate::scrollbar::horizontal)
                 .child(line)
                 .into_any_element()
         } else {

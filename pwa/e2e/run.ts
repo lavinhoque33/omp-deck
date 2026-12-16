@@ -14,7 +14,7 @@ import * as fixtures from '../test/smoke/fixtures.ts';
 
 const OUT = process.env['E2E_OUT'] ?? '/tmp/pwa-smoke/e2e';
 const TIMEOUT = 15_000;
-const group = ['tree', 'draft', 'images', 'agents', 'rich'].find((name) => process.argv.includes(`--${name}`));
+const group = ['tree', 'draft', 'images', 'agents', 'rich', 'attachments', 'pairing'].find((name) => process.argv.includes(`--${name}`));
 const only = group ? `${group}:` : null;
 mkdirSync(OUT, { recursive: true });
 
@@ -67,7 +67,7 @@ async function openSession(page: Page, title: string): Promise<void> {
 }
 
 try {
-  await scenario('pair with an invite link', `pair=${smoke.invite}`, async (page) => {
+  await scenario('pairing: pair with an invite link', `pair=${smoke.invite}`, async (page) => {
     await page.getByRole('button', { name: 'Pair this phone' }).click();
     await page.getByText('Approve on your desktop').waitFor();
     // The harness approves after ~1 s; the app lands on the session list, online.
@@ -195,7 +195,7 @@ try {
     await gatewayConnections(page, { first: 1, second: 0 });
   });
 
-  await scenario('forget one desktop: the next one becomes active; forget the last: pairing screen', 'route=sessions&desktops=2', async (page) => {
+  await scenario('pairing: forget one desktop, switch to the next, forget the last', 'route=sessions&desktops=2', async (page) => {
     await chip(page, 'Workstation').waitFor();
     const forgetHere = async (): Promise<void> => {
       await page.getByRole('navigation', { name: 'Main' }).getByRole('button', { name: /Settings/ }).click();
@@ -209,6 +209,8 @@ try {
     await page.getByText('Refactor tmux launcher').first().waitFor().catch(() => undefined);
     await forgetHere();
     await page.getByRole('heading', { name: 'Pair with your desktop' }).waitFor();
+    await page.getByText(/Mobile access → Devices → Pair device/).waitFor();
+    await page.screenshot({ path: join(OUT, 'pairing-screen.png'), scale: 'css' });
     await gatewayConnections(page, { first: 0, second: 0 });
   });
 
@@ -578,6 +580,78 @@ try {
   };
   const extraBeforeImages = gw.extraItems.get(imagesSession);
   if (only === null || only === 'rich:') {
+    const html = '<style>.tile{display:flex;padding:24px;background:var(--accent);color:#111}</style><section class="tile"><b>Preview &amp; copy</b></section>';
+    const svg = '<svg viewBox="0 0 600 180"><rect width="600" height="180" fill="var(--c3)"/><text x="25" y="100" font-size="40">Zoom this drawing</text></svg>';
+    const rejected = [
+      '<script>document.title="unexpected"</script>',
+      '<div onclick="alert(1)">Not interactive</div>',
+      '<img src="/drawing-probe">',
+      '<style>div{background:url(/drawing-probe)}</style><div>CSS</div>',
+      '<svg><image href="/drawing-probe"/></svg>',
+      '<iframe src="/drawing-probe"></iframe>',
+    ];
+    gw.extraItems.set(imagesSession, [{
+      type: 'assistant', model: 'demo', at_unix_ms: null,
+      text: ['```html', html, '```', '~~~SVG', svg, '~~~', ...rejected.flatMap(s => ['```html', s, '```']),
+        '```htm', '<b>Incomplete fence</b>'].join('\n'),
+    }]);
+    await scenario('rich: static HTML and SVG, copy, narrow screen, pinch and pan', imagesConversation, async (page, context) => {
+      await page.setViewportSize({ width: 320, height: 720 });
+      const cards = page.locator('.drawing');
+      const first = cards.nth(0);
+      const second = cards.nth(1);
+      await first.locator('.tile b', { hasText: 'Preview & copy' }).waitFor();
+      await second.locator('svg text', { hasText: 'Zoom this drawing' }).waitFor();
+      if (await cards.locator('.drawing-thumb').count() !== 2 || await cards.locator('pre').count() !== rejected.length)
+        throw new Error('unsafe drawing previewed or safe drawing rejected');
+      await page.locator('.tr-md pre code', { hasText: 'Incomplete fence' }).waitFor();
+      if (await page.evaluate(() => performance.getEntriesByType('resource').some(r => r.name.includes('drawing-probe'))))
+        throw new Error('drawing requested a resource');
+      await first.evaluate(el => el.scrollIntoView({ behavior: 'instant', block: 'start' }));
+      await page.screenshot({ path: join(OUT, 'rich-drawings.png'), scale: 'css' });
+      await first.getByText('Source', { exact: true }).tap();
+      if (await first.locator('pre code').textContent() !== html) throw new Error('markup changed in source mode');
+      await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+      await first.getByText('Copy', { exact: true }).tap();
+      await first.getByText('Copied', { exact: true }).waitFor();
+      if (await page.evaluate(() => navigator.clipboard.readText()) !== html) throw new Error('copied rendered text instead of source');
+      if (await cards.evaluateAll(nodes => nodes.some(n => n.scrollWidth > n.clientWidth + 1 || n.getBoundingClientRect().right > innerWidth)))
+        throw new Error('preview overflows phone');
+      await first.getByText('Preview', { exact: true }).tap();
+      await first.locator('.tile').waitFor();
+      await second.getByRole('button', { name: 'Enlarge preview' }).tap();
+      const viewer = page.getByRole('dialog', { name: 'Drawing preview' });
+      const surface = viewer.locator('.drawing-surface');
+      await surface.waitFor();
+      const transform = () => surface.evaluate(el => {
+        const m = new DOMMatrix(getComputedStyle(el).transform);
+        return { scale: m.a, x: m.e };
+      });
+      const fit = await transform();
+      await page.screenshot({ path: join(OUT, 'rich-viewer.png'), scale: 'css' });
+      const cdp = await context.newCDPSession(page);
+      const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', ...xs: number[]) =>
+        cdp.send('Input.dispatchTouchEvent', { type, touchPoints: xs.map((x, id) => ({ x, y: 350, id })) });
+      await touch('touchStart', 120, 200);
+      await touch('touchMove', 45, 275);
+      await touch('touchEnd');
+      const zoom = await transform();
+      if (zoom.scale <= fit.scale * 1.5) throw new Error('pinch did not zoom');
+      await touch('touchStart', 160);
+      await touch('touchMove', 215);
+      await touch('touchEnd');
+      if ((await transform()).x <= zoom.x) throw new Error('drag did not pan');
+      await viewer.getByText('Actual size').tap();
+      await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.querySelector('dialog .drawing-surface')!).transform).a === 1);
+      await viewer.getByLabel('Zoom in').tap();
+      if ((await transform()).scale <= 1) throw new Error('zoom in did not enlarge');
+      await viewer.getByLabel('Zoom out').tap();
+      if ((await transform()).scale !== 1) throw new Error('zoom out did not restore size');
+      await viewer.getByText('Fit').tap();
+      if ((await transform()).scale !== fit.scale) throw new Error('fit did not restore scale');
+      await viewer.getByLabel('Close preview').tap();
+      await viewer.waitFor({ state: 'detached' });
+    });
     const lines = [
       ':::cards', '::: card A: compute the auto IP directly', '**Local** routing', ':::',
       '::: card B: keep auto through validation', 'Use `auto` at first.', ':::', ':::',
@@ -1059,7 +1133,26 @@ try {
     if (!html.includes('<html')) throw new Error('the export is not HTML');
   });
 
-  await scenario('attach a file and send it', 'route=conversation&session=s-idle&title=Refactor%20tmux%20launcher', async (page) => {
+  await scenario('attachments: show remaining capacity without clipping the error', 'route=conversation&session=s-idle', async page => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    const message = 'Attachment storage: 8.00 MiB needed, 2.50 MiB remaining of 5120.00 MiB. On desktop, open Mobile access → Attachment storage.';
+    gw.uploadFailure = message;
+    try {
+      await page.locator('.composer input[type=file]:not([capture])').setInputFiles({
+        name: 'screenshot.png', mimeType: 'image/png', buffer: Buffer.alloc(100),
+      });
+      const error = page.locator('.attach-chip.error small', { hasText: message });
+      await error.waitFor();
+      if (await error.evaluate(el => el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight))
+        throw new Error('attachment quota guidance clipped');
+      await page.screenshot({ path: join(OUT, 'attachment-quota.png'), scale: 'css' });
+      await page.getByLabel('Remove screenshot.png').tap();
+      await error.waitFor({ state: 'detached' });
+    } finally {
+      gw.uploadFailure = null;
+    }
+  });
+  await scenario('attachments: attach a file and send it', 'route=conversation&session=s-idle&title=Refactor%20tmux%20launcher', async (page) => {
     await page.locator('.composer input[type=file]:not([capture])').setInputFiles({
       name: 'notes.txt',
       mimeType: 'text/plain',

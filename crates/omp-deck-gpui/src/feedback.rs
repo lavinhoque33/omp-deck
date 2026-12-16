@@ -120,7 +120,7 @@ impl Deck {
             .w(px(368.).min(window.viewport_size().width - px(36.)))
             .max_h(relative(0.72))
             .id("feedback-stack")
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .gap_2();
         for t in session.iter() {
             let body = column()

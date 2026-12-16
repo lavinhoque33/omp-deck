@@ -183,7 +183,11 @@ impl Deck {
                 );
             }
         }
-        div().child(body.id("omp-jobs").max_h(px(156.)).overflow_y_scroll())
+        div().child(
+            body.id("omp-jobs")
+                .max_h(px(156.))
+                .map(crate::scrollbar::vertical),
+        )
     }
     pub(super) fn omp_screen(
         &mut self,
@@ -228,10 +232,6 @@ impl Deck {
             .py_2()
             .min_h_0()
             .when(page_open, |d| d.flex_1())
-            .when(git.is_none(), |d| d.overflow_y_scroll())
-            .when_some(rewind.filter(|_| git.is_none()), |d, handle| {
-                d.track_scroll(&handle)
-            })
             .when_some(git, |d, root| {
                 d.child(surface.git_page(snap, root, width >= w.rem_size() * 44., cx))
             })
@@ -259,6 +259,13 @@ impl Deck {
                         .map(|n| surface.omp_node(snap, n, cx)),
                 )
             });
+        let content = if git.is_some() {
+            content.into_any_element()
+        } else {
+            crate::scrollbar::vertical(content)
+                .when_some(rewind, |d, handle| d.track_scroll(&handle))
+                .into_any_element()
+        };
         let viewport = w.viewport_size();
         let overlays = layer
             .into_iter()
@@ -445,7 +452,7 @@ impl Deck {
                         .gap_1()
                         .min_h_0()
                         .max_h(relative(0.30))
-                        .overflow_y_scroll()
+                        .map(crate::scrollbar::vertical)
                         .px_3()
                         .py_1()
                         .children(
@@ -482,7 +489,7 @@ impl Deck {
             .min_h_0()
             .when(page, |p| p.flex_1())
             .when(!page, |p| p.max_h(relative(0.55)))
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .when_some(live.hosted.rewind.update(shown_page), |p, scroll| {
                 p.track_scroll(&scroll)
             });

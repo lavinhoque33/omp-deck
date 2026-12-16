@@ -8,7 +8,6 @@ use crate::{
     inventory::{DANGER, OK, action_button, pill},
 };
 use desktop::advanced as model;
-use desktop::phone::{self, Action};
 use gpui::{prelude::*, *};
 use model::Hue;
 
@@ -52,12 +51,12 @@ impl Deck {
         &self,
         report: model::Diagnostics,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> crate::scrollbar::Area {
         let mut list = column()
             .id("health")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .gap_3();
         for (i, (title, entries)) in [
             ("Runtime", report.runtime),
@@ -149,83 +148,29 @@ impl Deck {
                         );
                     }
                 } else if i == 2 {
-                    let (view, off, up, _) = self.desktop.mobile_state();
-                    let status = self.desktop.preference_status();
                     actions = actions.child(
                         focusable(crate::chrome::raised_button("health-mobile"))
                             .child("Mobile access")
                             .text_color(rgb(BLUE))
-                            .on_click(cx.listener(|d, _, _, cx| {
-                                d.leave_advanced(cx);
-                                d.phone.open = true;
-                            })),
+                            .on_click(cx.listener(|d, _, w, cx| d.open_mobile_access(w, cx))),
                     );
-                    if let Some(m) = view.as_deref().filter(|_| up) {
-                        let mobile = |name: &'static str, action: Action| {
-                            focusable(button(name))
-                                .border_color(rgb(LINE))
-                                .child(name)
-                                .on_click(cx.listener(move |d, _, _, cx| {
-                                    d.desktop.mobile_action(action.clone());
-                                    cx.notify();
-                                }))
-                        };
-                        actions = actions
-                            .child(mobile(
-                                if m.relay.is_some() {
-                                    "Change relay…"
-                                } else {
-                                    "Set relay…"
-                                },
-                                Action::EditRelay,
-                            ))
-                            .when(phone::can_reconnect(Some(m), off), |r| {
-                                r.child(mobile("Reconnect", Action::Reconnect))
-                            })
-                            .when(phone::pair_block(Some(m), off, up).is_none(), |r| {
-                                r.child(mobile("Pair device…", Action::Pair))
-                            })
-                            .when(m.relay.is_some(), |r| {
-                                let check = action_button(
-                                    "health-probe",
-                                    "\u{e145}",
-                                    "Check version",
-                                    report.check_relay,
-                                    false,
-                                );
-                                r.child(if report.check_relay {
-                                    focusable(check).on_click(cx.listener(|d, _, _, cx| {
-                                        d.desktop.refresh_relay();
-                                        cx.notify();
-                                    }))
-                                } else {
-                                    check
-                                })
-                            })
-                            .when(off, |r| {
-                                let enable = action_button(
-                                    "health-enable",
-                                    "\u{e088}",
-                                    "Enable mobile access",
-                                    status.gateway_editable,
-                                    false,
-                                );
-                                r.child(if status.gateway_editable {
-                                    focusable(enable).on_click(cx.listener(|d, _, _, cx| {
-                                        d.desktop.change_preference(
-                                            desktop::PreferenceChange::GatewayMode(
-                                                deck_core::config::GatewayMode::Background,
-                                            ),
-                                        );
-                                        cx.notify();
-                                    }))
-                                } else {
-                                    enable
-                                })
-                            });
-                    }
-                    if let Some(error) = status.gateway_error {
-                        actions = actions.child(label(error.to_owned()).text_color(rgb(GOLD)));
+                    let (view, _, up, _) = self.desktop.mobile_state();
+                    if up && view.is_some_and(|m| m.relay.is_some()) {
+                        let check = action_button(
+                            "health-probe",
+                            "\u{e145}",
+                            "Check version",
+                            report.check_relay,
+                            false,
+                        );
+                        actions = actions.child(if report.check_relay {
+                            focusable(check).on_click(cx.listener(|d, _, _, cx| {
+                                d.desktop.refresh_relay();
+                                cx.notify();
+                            }))
+                        } else {
+                            check
+                        });
                     }
                 }
                 if i != 1 {

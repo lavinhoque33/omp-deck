@@ -85,6 +85,7 @@ export class SmokeGateway {
   readonly forks = new Map<string, fx.LiveSpec>();
   readonly liveOverrides = new Map<string, api.LiveSession>();
   forkResumeFailure: string | null = null;
+  uploadFailure: string | null = null;
   treeNav = false;
   treeListing: ((op: Extract<api.Op, { op: 'tree' }>) => Extract<api.Resp, { type: 'tree' }>) | null = null;
   navigate: ((op: Extract<api.Op, { op: 'navigate' }>) => api.DoneView) | null = null;
@@ -494,6 +495,7 @@ export class SmokeConnection {
         const upload = gw.uploads.get(op.upload);
         if (upload === undefined) return { err: { code: 'not_found', what: 'upload' } };
         if (op.offset !== upload.received) return { err: { code: 'bad_request', message: `expected offset ${upload.received}` } };
+        if (gw.uploadFailure !== null) return { err: { code: 'failed', message: gw.uploadFailure } };
         const bytes = Buffer.from(op.data, 'base64').length;
         const { promise, resolve } = Promise.withResolvers<{ ok: api.Resp }>();
         setTimeout(() => {

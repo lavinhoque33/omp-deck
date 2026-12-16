@@ -5,11 +5,12 @@ mod catalog;
 mod memory;
 mod reset;
 mod rows;
-mod widgets;
+pub(super) mod widgets;
 
 use super::{
     Deck,
     chrome::*,
+    phone::Tab as MobileTab,
     search::{Changed, Search},
 };
 use crate::{chrome::ink as rgb, inventory::tip};
@@ -173,10 +174,10 @@ impl Deck {
         cx.notify();
     }
 
-    pub(super) fn mobile_preferences(&mut self, cx: &mut Context<Self>) {
-        self.phone = Default::default();
-        self.open_preferences(cx);
-        self.select_destination(Destination::Desktop(Section::Mobile), cx);
+    pub(super) fn focus_configuration(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &self.preferences {
+            p.focus.focus(w, cx);
+        }
     }
 
     pub(super) fn preferences_page(&mut self, page: PreferencePage, cx: &mut Context<Self>) {
@@ -212,7 +213,6 @@ impl Deck {
         }
         self.close_preferences(cx);
         match page {
-            PreferencePage::General => self.phone.open = true,
             PreferencePage::Updates => self.updates = Some(crate::updates::Center::new(cx)),
             page => self.desktop.open_full_settings(page),
         }
@@ -229,6 +229,19 @@ impl Deck {
                 Some(_) => Destination::Omp,
                 None => Destination::Desktop(p.section),
             },
+        }
+    }
+
+    fn activate_destination(
+        &mut self,
+        target: Destination,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target == Destination::Desktop(Section::Mobile) {
+            self.open_mobile_access(w, cx);
+        } else {
+            self.select_destination(target, cx);
         }
     }
 
@@ -343,16 +356,18 @@ impl Deck {
             }
             "pageup" | "pagedown" if primary && !locked && !advanced && !extensions => {
                 let sections = Section::ALL;
-                let at = sections.iter().position(|s| *s == section).unwrap_or(0);
+                let mut at = sections.iter().position(|s| *s == section).unwrap_or(0);
                 let delta = if k.key == "pageup" {
                     sections.len() - 1
                 } else {
                     1
                 };
-                self.select_destination(
-                    Destination::Desktop(sections[(at + delta) % sections.len()]),
-                    cx,
-                );
+                // Mobile access opens a wizard without changing the Studio section.
+                at = (at + delta) % sections.len();
+                if sections[at] == Section::Mobile {
+                    at = (at + delta) % sections.len();
+                }
+                self.select_destination(Destination::Desktop(sections[at]), cx);
             }
             _ if advanced && !searching => return self.advanced_studio_key(ev, w, cx),
             _ => return,
@@ -408,7 +423,7 @@ impl Deck {
             body.into_any_element()
         } else {
             let p = self.preferences.as_ref().unwrap();
-            let env = self.preference_env(p);
+            let env = self.preference_env();
             self.preference_scroll(self.section_view(p, &env, modified, cx))
                 .into_any_element()
         };
@@ -594,12 +609,12 @@ impl Deck {
         searching: bool,
         locked: bool,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> crate::scrollbar::Area {
         column()
             .id("studio-nav")
             .w(px(192.))
             .flex_shrink_0()
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .border_r_1()
             .border_color(rgb(LINE))
             .bg(rgb(PANEL))
@@ -664,9 +679,9 @@ impl Deck {
                 )
                 .w_full()
                 .when(locked, |b| b.opacity(0.5).cursor_default())
-                .on_click(cx.listener(move |d, _, _, cx| {
+                .on_click(cx.listener(move |d, _, w, cx| {
                     if !locked {
-                        d.select_destination(target, cx);
+                        d.activate_destination(target, w, cx);
                     }
                 })),
             );
@@ -674,20 +689,35 @@ impl Deck {
         stack
     }
 
-    fn preference_env(&self, p: &Preferences) -> Env<'_> {
+    fn preference_env(&self) -> Env<'_> {
         let cfg = self.desktop.preferences();
         Env {
             cfg,
             status: self.desktop.preference_status(),
-            scale: p.scale.unwrap_or(cfg.ui_scale),
+            scale: self
+                .preferences
+                .as_ref()
+                .and_then(|p| p.scale)
+                .unwrap_or(cfg.ui_scale),
         }
     }
 
-    fn preference_scroll(&self, body: Div) -> Stateful<Div> {
+    pub(super) fn mobile_preference_rows(&self, tab: MobileTab, cx: &Context<Self>) -> Div {
+        let env = self.preference_env();
+        column().children(
+            ITEMS
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.id.mobile_tab() == Some(tab))
+                .map(|(i, item)| self.pref_row(i, item, &env, cx)),
+        )
+    }
+
+    fn preference_scroll(&self, body: Div) -> crate::scrollbar::Area {
         column()
             .id("studio-scroll")
+            .map(crate::scrollbar::vertical)
             .track_scroll(&self.preferences.as_ref().unwrap().scroll)
-            .overflow_y_scroll()
             .flex_1()
             .min_h_0()
             .min_w_0()
@@ -706,7 +736,7 @@ impl Deck {
         let mut card = None;
         for (i, item) in ITEMS.iter().enumerate() {
             if item.section != p.section
-                || !applies(item.id, env.cfg, env.status.gateway_mode.enabled())
+                || !applies(item.id, env.cfg)
                 || (modified && reset::change(item.id, env).is_none())
             {
                 continue;
@@ -751,11 +781,16 @@ impl Deck {
         )
     }
 
-    fn studio_search(&mut self, raw: &str, modified: bool, cx: &Context<Self>) -> Stateful<Div> {
+    fn studio_search(
+        &mut self,
+        raw: &str,
+        modified: bool,
+        cx: &Context<Self>,
+    ) -> crate::scrollbar::Area {
         let terms = desktop::advanced::query_terms(raw);
         let agents = self.search_agents(&terms, modified);
         let p = self.preferences.as_ref().unwrap();
-        let env = self.preference_env(p);
+        let env = self.preference_env();
         let words: Vec<_> = terms.iter().map(String::as_str).collect();
         let mut view = column().gap_2();
         let mut found = false;
@@ -779,7 +814,9 @@ impl Deck {
                         target.title(),
                         true,
                     )
-                    .on_click(cx.listener(move |d, _, _, cx| d.select_destination(target, cx))),
+                    .on_click(
+                        cx.listener(move |d, _, w, cx| d.activate_destination(target, w, cx)),
+                    ),
                 );
             }
             if found {
@@ -796,7 +833,7 @@ impl Deck {
             let title = section.title();
             for (i, item) in ITEMS.iter().enumerate() {
                 if item.section != section
-                    || !applies(item.id, env.cfg, env.status.gateway_mode.enabled())
+                    || !applies(item.id, env.cfg)
                     || !item.matches(&words)
                     || (modified && reset::change(item.id, &env).is_none())
                 {
@@ -807,9 +844,45 @@ impl Deck {
                     .unwrap_or_else(|| self.studio_card("studio-search-desktop", title, n, cx));
                 card = Some(if p.collapsed.contains(title) {
                     c
+                } else if let Some(tab) = item.id.mobile_tab() {
+                    c.child(self.search_result(
+                        ("studio-mobile-hit", i),
+                        item.title.to_owned(),
+                        format!("Mobile access · {}", tab.title()),
+                        cx.listener(move |d, _, w, cx| d.open_mobile_tab(tab, w, cx)),
+                    ))
                 } else {
                     c.child(self.pref_row(i, item, &env, cx))
                 });
+            }
+            if section == Section::Mobile && !modified {
+                for (tab, keys) in [
+                    (
+                        MobileTab::Devices,
+                        "pairing paired devices scan qr codes phone android relay",
+                    ),
+                    (MobileTab::Gateway, "mobile access gateway settings"),
+                    (
+                        MobileTab::Storage,
+                        "mobile attachment storage phone uploads delete stored files clean up disk usage",
+                    ),
+                ] {
+                    if matches_text(&terms, &[tab.title(), keys]) {
+                        let c = card.take().unwrap_or_else(|| {
+                            self.studio_card("studio-search-desktop", title, n, cx)
+                        });
+                        card = Some(if p.collapsed.contains(title) {
+                            c
+                        } else {
+                            c.child(self.search_result(
+                                ("studio-mobile-tab", tab as usize),
+                                tab.title().to_owned(),
+                                "Mobile access wizard".to_owned(),
+                                cx.listener(move |d, _, w, cx| d.open_mobile_tab(tab, w, cx)),
+                            ))
+                        });
+                    }
+                }
             }
             if let Some(c) = card {
                 found = true;

@@ -537,7 +537,7 @@ impl Deck {
         focus: bool,
         width: Pixels,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> crate::scrollbar::Area {
         let mut choices = column().gap_1();
         let mut has_choices = false;
         for tab in self
@@ -583,7 +583,7 @@ impl Deck {
             .id(("pane-picker", slot.index))
             .tab_group()
             .flex_1()
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .items_center()
             .p_2()
             .when(!focus, |p| {

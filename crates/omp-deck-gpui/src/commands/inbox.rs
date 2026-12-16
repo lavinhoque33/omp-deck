@@ -83,10 +83,11 @@ impl Deck {
                 .py_6()
                 .child(icon(CAUGHT_UP).text_size(px(26.)).text_color(rgb(TEAL)))
                 .child(label("You're all caught up"))
+                .into_any_element()
         } else {
             let mut list = column()
                 .id("inbox-rows")
-                .overflow_y_scroll()
+                .map(crate::scrollbar::vertical)
                 .p_3()
                 .gap_2()
                 .bg(rgb(PANEL));
@@ -231,7 +232,7 @@ impl Deck {
                     )
                     .when(!closed, |l| l.child(items));
             }
-            list
+            list.into_any_element()
         };
         panel()
             .shadow_lg()

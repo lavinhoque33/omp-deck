@@ -288,35 +288,41 @@ impl Deck {
     }
 
     fn base_picker(&self, p: &Bases, cx: &Context<Self>) -> Div {
-        let list = uniform_list(
-            "worktree-refs",
-            p.matches.len(),
-            cx.processor(|d, range: std::ops::Range<usize>, _, cx| {
-                let Some(p) = &d.destination.bases else {
-                    return Vec::new();
-                };
-                range
-                    .filter_map(|row| {
-                        let &index = p.matches.get(row)?;
-                        let name = d.desktop.destination_bases().nth(index)?;
-                        Some(
-                            button(("base", index))
-                                .h(px(32.))
-                                .w_full()
-                                .when(row == p.cursor, chosen)
-                                .child(icon("\u{e0e2}"))
-                                .child(div().truncate().flex_1().child(name.to_owned()))
-                                .tooltip(crate::inventory::tip(name))
-                                .on_click(cx.listener(move |d, _, w, cx| {
-                                    d.close_bases(Some(index), w, cx)
-                                })),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&p.scroll)
-        .flex_1();
+        let list = crate::scrollbar::uniform(
+            "worktree-refs-scroll",
+            &p.scroll,
+            uniform_list(
+                "worktree-refs",
+                p.matches.len(),
+                cx.processor(|d, range: std::ops::Range<usize>, _, cx| {
+                    let Some(p) = &d.destination.bases else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|row| {
+                            let &index = p.matches.get(row)?;
+                            let name = d.desktop.destination_bases().nth(index)?;
+                            Some(
+                                button(("base", index))
+                                    .h(px(32.))
+                                    .w_full()
+                                    .when(row == p.cursor, chosen)
+                                    .child(icon("\u{e0e2}"))
+                                    .child(div().truncate().flex_1().child(name.to_owned()))
+                                    .tooltip(crate::inventory::tip(name))
+                                    .on_click(cx.listener(move |d, _, w, cx| {
+                                        d.close_bases(Some(index), w, cx)
+                                    })),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&p.scroll)
+            .w_full()
+            .flex_1()
+            .min_h_0(),
+        );
         column()
             .gap_2()
             .h(px(318.))
@@ -343,52 +349,59 @@ impl Deck {
     }
 
     fn transfer_projects(p: &Targets, browsing: bool, cx: &Context<Self>) -> Div {
-        let list = uniform_list(
-            "transfer-projects",
-            p.matches.len(),
-            cx.processor(move |d, range: std::ops::Range<usize>, _, cx| {
-                let Some(p) = &d.destination.targets else {
-                    return Vec::new();
-                };
-                range
-                    .filter_map(|row| {
-                        let path = p.project(row)?;
-                        let name = path
-                            .file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy()
-                            .into_owned();
-                        let display = path.to_string_lossy().into_owned();
-                        Some(
-                            button(("transfer-project", row))
-                                .gap_1()
-                                .h(rems(2.55))
-                                .w_full()
-                                .when(row == p.cursor, chosen)
-                                .child(icon("\u{e247}").flex_none().text_color(rgb(TEAL)))
-                                .child(
-                                    column()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(heading(name).text_size(rems(0.92)))
-                                        .child(
-                                            label(deck_core::sessions::abbreviate_home(path))
-                                                .truncate(),
-                                        ),
-                                )
-                                .tooltip(crate::inventory::tip(&display))
-                                .when(browsing, |b| b.opacity(0.56).cursor_default())
-                                .when(!browsing, |b| {
-                                    b.on_click(cx.listener(move |d, _, w, cx| {
-                                        d.choose_destination(display.clone(), w, cx);
-                                    }))
-                                }),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }),
+        let list = crate::scrollbar::uniform(
+            "transfer-projects-scroll",
+            &p.scroll,
+            uniform_list(
+                "transfer-projects",
+                p.matches.len(),
+                cx.processor(move |d, range: std::ops::Range<usize>, _, cx| {
+                    let Some(p) = &d.destination.targets else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|row| {
+                            let path = p.project(row)?;
+                            let name = path
+                                .file_name()
+                                .unwrap_or(path.as_os_str())
+                                .to_string_lossy()
+                                .into_owned();
+                            let display = path.to_string_lossy().into_owned();
+                            Some(
+                                button(("transfer-project", row))
+                                    .gap_1()
+                                    .h(rems(2.55))
+                                    .w_full()
+                                    .when(row == p.cursor, chosen)
+                                    .child(icon("\u{e247}").flex_none().text_color(rgb(TEAL)))
+                                    .child(
+                                        column()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(heading(name).text_size(rems(0.92)))
+                                            .child(
+                                                label(deck_core::sessions::abbreviate_home(path))
+                                                    .truncate(),
+                                            ),
+                                    )
+                                    .tooltip(crate::inventory::tip(&display))
+                                    .when(browsing, |b| b.opacity(0.56).cursor_default())
+                                    .when(!browsing, |b| {
+                                        b.on_click(cx.listener(move |d, _, w, cx| {
+                                            d.choose_destination(display.clone(), w, cx);
+                                        }))
+                                    }),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&p.scroll)
+            .w_full()
+            .h_full(),
         )
-        .track_scroll(&p.scroll)
+        .flex_none()
         .h(rems(8.));
         column()
             .flex_none()
@@ -463,7 +476,7 @@ impl Deck {
                 .id("destination-body")
                 .gap_2()
                 .min_h_0()
-                .overflow_y_scroll()
+                .map(crate::scrollbar::vertical)
                 .child(label(v.title).text_color(rgb(INK)));
             if tree {
                 body = body.child(label(if moving {

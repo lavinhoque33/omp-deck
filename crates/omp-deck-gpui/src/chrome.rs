@@ -531,7 +531,11 @@ fn detail_value(id: &'static str, glyph: &'static str, key: &'static str, value:
 
 impl Deck {
     fn inspector(&mut self, blocked: bool, cx: &Context<Self>) -> Div {
-        let mut body = column().id("agents").overflow_y_scroll().gap_3().p_3();
+        let mut body = column()
+            .id("agents")
+            .map(crate::scrollbar::vertical)
+            .gap_3()
+            .p_3();
         if let Some(active) = self.active {
             let tab = &self.tabs[active];
             let (status, tone) = if tab.exited {
@@ -1177,7 +1181,7 @@ impl Render for Deck {
                                 .child(
                                     column()
                                         .id("confirm-body")
-                                        .overflow_y_scroll()
+                                        .map(crate::scrollbar::vertical)
                                         .p_4()
                                         .gap_3()
                                         .child(div().whitespace_normal().child(q.body.clone()))
@@ -1193,7 +1197,7 @@ impl Render for Deck {
                                                         div()
                                                             .id("draft-preview")
                                                             .max_h(px(140.))
-                                                            .overflow_y_scroll()
+                                                            .map(crate::scrollbar::vertical)
                                                             .bg(rgb(PANEL))
                                                             .border_1()
                                                             .border_color(rgb(LINE))

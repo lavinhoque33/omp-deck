@@ -515,7 +515,7 @@ fn section(
                             .child(
                                 div()
                                     .id(format!("markdown-code-{node}-{i}"))
-                                    .overflow_x_scroll()
+                                    .map(crate::scrollbar::horizontal)
                                     .child(line),
                             ),
                     );
@@ -562,7 +562,7 @@ fn section(
                     panel().mx(inset).min_w_0().overflow_hidden().child(
                         div()
                             .id(format!("markdown-table-{node}-{i}"))
-                            .overflow_x_scroll()
+                            .map(crate::scrollbar::horizontal)
                             .child(grid),
                     ),
                 );

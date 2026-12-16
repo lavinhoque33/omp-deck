@@ -264,39 +264,44 @@ impl Deck {
         let providers = self.providers(p, cx);
         let index = p.provider_index;
         let empty = providers.is_empty();
-        let list = uniform_list(
-            "provider-list",
-            providers.len(),
-            cx.processor(move |deck, range: std::ops::Range<usize>, window, cx| {
-                let focused = deck
-                    .picker
-                    .as_ref()
-                    .is_some_and(|p| p.provider_filter.read(cx).focused(window));
-                range
-                    .map(|i| {
-                        let (name, count) = &providers[i];
-                        let active = deck.desktop.provider() == name.as_deref();
-                        let name = name.clone();
-                        picker_option(("provider", i), active)
-                            .w_full()
-                            .h(px(32.))
-                            .min_w_0()
-                            .when(focused && i == index, |b| b.border_color(rgb(BLUE)))
-                            .child(
-                                dock_text(name.clone().unwrap_or_else(|| "All models".into()))
-                                    .flex_1(),
-                            )
-                            .child(label(count.to_string()).flex_shrink_0())
-                            .on_click(cx.listener(move |d, _, w, cx| {
-                                d.select_provider(name.clone(), w, cx)
-                            }))
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&p.provider_scroll)
-        .flex_1()
-        .min_h_0();
+        let list = crate::scrollbar::uniform(
+            "provider-list-scroll",
+            &p.provider_scroll,
+            uniform_list(
+                "provider-list",
+                providers.len(),
+                cx.processor(move |deck, range: std::ops::Range<usize>, window, cx| {
+                    let focused = deck
+                        .picker
+                        .as_ref()
+                        .is_some_and(|p| p.provider_filter.read(cx).focused(window));
+                    range
+                        .map(|i| {
+                            let (name, count) = &providers[i];
+                            let active = deck.desktop.provider() == name.as_deref();
+                            let name = name.clone();
+                            picker_option(("provider", i), active)
+                                .w_full()
+                                .h(px(32.))
+                                .min_w_0()
+                                .when(focused && i == index, |b| b.border_color(rgb(BLUE)))
+                                .child(
+                                    dock_text(name.clone().unwrap_or_else(|| "All models".into()))
+                                        .flex_1(),
+                                )
+                                .child(label(count.to_string()).flex_shrink_0())
+                                .on_click(cx.listener(move |d, _, w, cx| {
+                                    d.select_provider(name.clone(), w, cx)
+                                }))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&p.provider_scroll)
+            .w_full()
+            .flex_1()
+            .min_h_0(),
+        );
         column()
             .w(px(if wide { 196. } else { 152. }))
             .flex_shrink_0()
@@ -417,7 +422,7 @@ impl Deck {
                 column()
                     .id(("model-facts", p.preview.or(p.highlighted).unwrap_or(0)))
                     .flex_1()
-                    .overflow_y_scroll()
+                    .map(crate::scrollbar::vertical)
                     .child(body),
             )
     }

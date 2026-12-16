@@ -221,6 +221,7 @@ pub(super) struct Navigation {
     project_search: Entity<Search>,
     filter: Entity<Search>,
     rail: UniformListScrollHandle,
+    dock: UniformListScrollHandle,
     rail_indices: Vec<usize>,
     dock_drag: Option<(Pixels, Pixels)>,
     sidebar_drag: Option<SidebarDrag>,
@@ -261,6 +262,7 @@ impl Navigation {
             project_search,
             filter,
             rail: UniformListScrollHandle::new(),
+            dock: UniformListScrollHandle::new(),
             rail_indices: Vec::new(),
             dock_drag: None,
             sidebar_drag: None,
@@ -1189,7 +1191,13 @@ impl Deck {
             threads = threads.child(label(status).p_2());
         }
         if let Some(scroll) = scroll {
-            threads = threads.child(
+            threads = threads.child(crate::scrollbar::uniform(
+                if searching {
+                    "session-results-scroll"
+                } else {
+                    "project-sessions-scroll"
+                },
+                scroll,
                 uniform_list(
                     if searching {
                         "session-results"
@@ -1202,8 +1210,10 @@ impl Deck {
                     }),
                 )
                 .track_scroll(scroll)
-                .flex_1(),
-            );
+                .w_full()
+                .flex_1()
+                .min_h_0(),
+            ));
         }
         let body = div()
             .relative()

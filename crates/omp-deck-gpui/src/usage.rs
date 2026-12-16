@@ -257,7 +257,7 @@ impl Deck {
         }
         let body = column()
             .id(("usage-page", page as usize))
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .flex_1()
             .gap_3();
         let body = match page {
@@ -277,10 +277,10 @@ impl Deck {
 
     fn saved_resets(
         &self,
-        mut body: Stateful<Div>,
+        mut body: crate::scrollbar::Area,
         session: Option<&deck_core::ctl::LiveAccount>,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> crate::scrollbar::Area {
         if self.desktop.usage().load() == Load::OmpMissing {
             return body.child(action("Install omp", A::InstallOmp, cx));
         }

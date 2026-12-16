@@ -2898,9 +2898,6 @@ impl App {
     /// Submits what this window changed since the last reconciliation as field edits against
     /// its baseline. Never blocks: the gateway persists on its own thread.
     fn submit_settings(&mut self) {
-        if self.gw.config().is_none() {
-            return; // nothing committed to compare against yet
-        }
         let edited = self.pending_config();
         let edit = Edit::between(self.cfg_base.clone(), &edited);
         if edit.changes.is_empty() {
@@ -3054,9 +3051,13 @@ impl App {
             if since < SAVE_DEBOUNCE {
                 ctx.request_repaint_after(SAVE_DEBOUNCE - since);
             } else if self.saving.is_none() {
-                self.submit_settings();
-                self.dirty = false;
-                self.last_save = Instant::now();
+                // A replacement gateway may still be starting. Keep changes made
+                // during handover dirty until its first settings snapshot wakes us.
+                if self.gw.config().is_some() {
+                    self.submit_settings();
+                    self.dirty = false;
+                    self.last_save = Instant::now();
+                }
             } else {
                 // The previous edit is still at the owner; its result arrives through `logic`.
                 ctx.request_repaint_after(Duration::from_millis(100));

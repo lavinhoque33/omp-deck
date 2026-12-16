@@ -326,6 +326,8 @@
 .attach-chips {
   display: flex;
   flex-wrap: wrap;
+  max-height: min(25dvh, 152px);
+  overflow-y: auto;
   gap: 6px;
   margin-bottom: 8px;
 }
@@ -358,6 +360,7 @@
   background: var(--ok);
 }
 .attach-chip.error {
+  flex-basis: 100%;
   border-color: color-mix(in oklab, var(--danger-border) 60%, var(--border));
   background: var(--danger-tint);
 }
@@ -366,6 +369,8 @@
 }
 .attach-chip.error small {
   color: var(--danger-text);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .attach-chip.uploading {
   border-color: color-mix(in oklab, var(--accent) 50%, var(--border));
@@ -554,6 +559,91 @@
   object-fit: contain;
   margin: auto;
 }
+
+/* Static fenced drawings share the transcript's palette, not its page styles. */
+.drawing {
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface);
+  min-width: 0;
+  overflow: hidden;
+}
+.drawing-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px;
+  background: var(--raised);
+  border-bottom: 1px solid var(--border);
+}
+.drawing-tools strong {
+  font: 600 10px var(--mono);
+  color: var(--accent);
+  margin: 0 auto 0 3px;
+}
+.drawing-tools button {
+  font-size: 11px;
+  line-height: 1.3;
+  min-height: 32px;
+  padding: 4px 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  box-shadow: 0 2px 0 #0005;
+}
+.drawing-tools button[aria-pressed=true] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.drawing-tools button:disabled { opacity: .5; }
+.drawing small { display: block; padding: 8px; color: var(--warn); }
+.tr-md .drawing pre { margin: 0; border: 0; border-radius: 0; white-space: pre; }
+.drawing-thumb { display: block; width: 100%; cursor: zoom-in; padding: 6px; }
+.drawing-stage {
+  position: relative;
+  overflow: hidden;
+  contain: strict;
+  background: var(--surface);
+  min-height: 1px;
+  text-align: left;
+}
+.drawing-surface {
+  position: absolute;
+  inset: 0 auto auto 0;
+  transform-origin: top left;
+  pointer-events: none;
+  white-space: normal;
+  word-break: normal;
+  color: var(--fg);
+  font: 16px/1.4 sans-serif;
+  --success: var(--ok);
+  --warning: var(--warn);
+  --error: var(--danger-text);
+  --c1: #ff8e9e;
+  --c2: #9bd36c;
+  --c3: var(--accent);
+  --c4: var(--warn);
+  --c5: #8dddeb;
+  --c6: #ff9cc8;
+}
+.drawing-viewer[open] {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  border: 0;
+  background: var(--bg);
+  color: var(--text);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.drawing-viewer .drawing-tools { justify-content: center; }
+.drawing-viewer button { min-width: 36px; min-height: 40px; font-size: 13px; text-align: center; }
+.drawing-viewer .drawing-stage { touch-action: none; user-select: none; cursor: grab; }
+.drawing-viewer .drawing-stage:active { cursor: grabbing; }
 
 /* ---- context breakdown ---- */
 .ctx-head {

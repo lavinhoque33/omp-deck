@@ -98,7 +98,7 @@ impl Deck {
         let mut timeline = column()
             .id("checkpoint-timeline")
             .flex_1()
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .p_2()
             .gap_1();
         for item in &data.items {
@@ -269,7 +269,7 @@ impl Deck {
         let mut details = column()
             .id("checkpoint-deltas")
             .flex_1()
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .p_2()
             .gap_2();
         match &cp.preview {

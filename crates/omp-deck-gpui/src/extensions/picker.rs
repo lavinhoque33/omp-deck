@@ -76,7 +76,7 @@ impl Deck {
         }
         let mut providers = row()
             .id("ext-providers")
-            .overflow_x_scroll()
+            .map(crate::scrollbar::horizontal)
             .flex_shrink_0()
             .gap_1();
         let names = models
@@ -118,17 +118,23 @@ impl Deck {
         }
         let empty = rows.is_empty();
         let current = p.current.clone();
-        let list = uniform_list(
-            "ext-catalog",
-            rows.len(),
-            cx.processor(move |d, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|i| d.extensions_model_row(&rows[i], i, current.as_deref(), cx))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&p.scroll)
-        .flex_1();
+        let list = crate::scrollbar::uniform(
+            "ext-catalog-scroll",
+            &p.scroll,
+            uniform_list(
+                "ext-catalog",
+                rows.len(),
+                cx.processor(move |d, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| d.extensions_model_row(&rows[i], i, current.as_deref(), cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&p.scroll)
+            .w_full()
+            .flex_1()
+            .min_h_0(),
+        );
         let content = panel()
             .shadow_lg()
             .w(px(610.))

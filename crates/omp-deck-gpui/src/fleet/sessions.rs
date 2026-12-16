@@ -361,7 +361,7 @@ impl Deck {
                                 column()
                                     .id("reply-body")
                                     .max_h(px(256.))
-                                    .overflow_y_scroll()
+                                    .map(crate::scrollbar::vertical)
                                     .child(quote(e.full.as_deref().unwrap_or(r), TEAL, 0)),
                             ),
                             Some(e) => {
@@ -879,9 +879,9 @@ impl Deck {
                     column()
                         .id("full-assignment")
                         .max_h(px(218.))
-                        .overflow_y_scroll()
+                        .map(crate::scrollbar::vertical)
                         .child(quote(&a.task, BLUE, 0))
-                        .into_any()
+                        .into_any_element()
                 } else {
                     label(v.gist.clone()).line_clamp(2).into_any()
                 });
@@ -1094,11 +1094,14 @@ impl Deck {
 }
 
 /// The session's todo list: phases, tasks with their state, and the goal.
-fn todo_block(i: usize, p: &deck_core::ctl::Progress) -> Stateful<Div> {
+fn todo_block(i: usize, p: &deck_core::ctl::Progress) -> crate::scrollbar::Area {
     let all = || p.phases.iter().flat_map(|ph| &ph.tasks);
     let total = all().count();
     let done = all().filter(|t| t.status == TodoStatus::Completed).count();
-    let mut b = inset().id(("todo", i)).max_h(px(170.)).overflow_y_scroll();
+    let mut b = inset()
+        .id(("todo", i))
+        .max_h(px(170.))
+        .map(crate::scrollbar::vertical);
     if total > 0 {
         b = b.child(
             row()

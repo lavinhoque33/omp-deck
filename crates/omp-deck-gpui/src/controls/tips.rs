@@ -338,7 +338,7 @@ fn card(
         .child(
             column()
                 .id("status-tip-body")
-                .overflow_y_scroll()
+                .map(crate::scrollbar::vertical)
                 .min_h_0()
                 .max_h((viewport.height * 0.55).min(px(430.)))
                 .child(content.flex_shrink_0()),
@@ -673,7 +673,7 @@ impl Deck {
                 column()
                     .id((active, uid.unwrap_or_default()))
                     .flex_1()
-                    .overflow_y_scroll()
+                    .map(crate::scrollbar::vertical)
                     .child(insight_content(self, active, Some(cx)).flex_shrink_0()),
             )
     }

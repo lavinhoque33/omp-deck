@@ -51,7 +51,14 @@ pub(super) fn overlay(open: &Open, cx: &Context<Deck>) -> Option<Div> {
             .items_center()
             .justify_center()
             .bg(rgba(0x030813aa))
-            .child(card),
+            .child(
+                column()
+                    .id("trails-dialog-scroll")
+                    .max_w(relative(0.94))
+                    .max_h(relative(0.92))
+                    .map(crate::scrollbar::vertical)
+                    .child(card.max_w_full().flex_shrink_0()),
+            ),
     )
 }
 

@@ -164,7 +164,7 @@ impl Deck {
             .min_w_0()
             .gap_1()
             .max_h(px(185.))
-            .overflow_y_scroll();
+            .map(crate::scrollbar::vertical);
         let selected = n.str("selected");
         let mut count = 0;
         let mut selected_index = None;
@@ -400,7 +400,7 @@ impl Surface<'_> {
         let mut list = column()
             .id(("picker-items", n.ord as usize))
             .max_h(rems(17.))
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .gap_1();
         let mut count = 0;
         {

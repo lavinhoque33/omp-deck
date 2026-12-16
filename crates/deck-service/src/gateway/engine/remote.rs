@@ -22,6 +22,7 @@ use deck_remote::noise::{
 use deck_remote::relay::{self, Hash, MAX_TOKENS, PeerId, close};
 
 use super::{Engine, Fin, Msg};
+use crate::attachments::MOBILE_OWNER_PREFIX as DEVICE_ID_PREFIX;
 use crate::gateway::protocol::{
     Done, GatewayError, MobileView, Mutation, RelayConnectionView, RelayLink, SecretText,
 };
@@ -380,9 +381,6 @@ pub(super) fn is_mobile(op: &Mutation) -> bool {
             | Mutation::DeviceSetPermissions { .. }
     )
 }
-
-/// Every paired device's id (and so its client id) starts with this.
-const DEVICE_ID_PREFIX: &str = "d-";
 
 /// `id` is (or claims to be) a paired device's: reserved for device sessions.
 pub(super) fn is_device_id(id: &str) -> bool {

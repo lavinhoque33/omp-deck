@@ -190,8 +190,8 @@ podman exec omp-deck-relay omp-deck-relay enroll --state-dir /var/lib/omp-deck-r
 
 It prints the room id and the **room key** (`ompdeck-relay-v1:…`). The key is shown only once and is
 not stored on the relay (only `sha256(secret)` is); treat it like a password. It belongs in OmpDeck
-together with the relay URL (`wss://relay.example.com`): **Settings → General → Mobile access → Set relay…**
-(Mobile access must be on). The card then shows the link state; **Pair a device** opens a QR code for the
+together with the relay URL (`wss://relay.example.com`): **Tools → Mobile access → Devices → Set relay…**
+(turn on mobile access in **Gateway** first). The card then shows the link state; **Pair device** opens a QR code for the
 phone. A lost key cannot be recovered: remove the room and enroll a new one.
 
 The running relay picks up a new room at its first gateway hello or update request (within about

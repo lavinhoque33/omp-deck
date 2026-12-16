@@ -490,7 +490,7 @@ impl Deck {
         };
         let mut list = column()
             .id(("fleet", tab as usize))
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .gap_3()
             .p(px(2.))
             .flex_1();
@@ -611,7 +611,10 @@ impl Deck {
                     })),
                 );
                 card = card.child(filters);
-                let mut filters = row().id("activity-sessions").overflow_x_scroll().gap_2();
+                let mut filters = row()
+                    .id("activity-sessions")
+                    .map(crate::scrollbar::horizontal)
+                    .gap_2();
                 for (i, (p, name)) in sessions.into_iter().enumerate() {
                     let on = a.session.as_ref() == Some(&p);
                     filters = filters.child(seg(("scope", i), name, on).on_click(cx.listener(
@@ -628,15 +631,19 @@ impl Deck {
                 if let Some(p) = &a.session
                     && let Some(sa) = dash.sessions.get(p)
                 {
-                    let mut scopes = row().id("agent-scopes").overflow_x_scroll().gap_2().child(
-                        seg("all", "All agents", a.scope == fleet::Range::All).on_click(
-                            cx.listener(|d, _, _, cx| {
-                                d.reset_activity_scroll();
-                                d.desktop.dashboard_mut().activity.scope = fleet::Range::All;
-                                cx.notify();
-                            }),
-                        ),
-                    );
+                    let mut scopes = row()
+                        .id("agent-scopes")
+                        .map(crate::scrollbar::horizontal)
+                        .gap_2()
+                        .child(
+                            seg("all", "All agents", a.scope == fleet::Range::All).on_click(
+                                cx.listener(|d, _, _, cx| {
+                                    d.reset_activity_scroll();
+                                    d.desktop.dashboard_mut().activity.scope = fleet::Range::All;
+                                    cx.notify();
+                                }),
+                            ),
+                        );
                     for (i, agent) in sa.view.agents().iter().enumerate() {
                         for (j, scope) in [
                             fleet::Range::Agent(agent.id.clone()),

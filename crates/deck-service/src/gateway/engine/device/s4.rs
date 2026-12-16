@@ -906,9 +906,15 @@ impl Engine {
                         // Counted here, before a revocation on this thread could pass it.
                         let writer = self.devices.revoked.writer(device);
                         let device = device.to_owned();
+                        // The setting at upload time: lowering it deletes nothing, it only
+                        // limits the next stores.
+                        let quota = crate::attachments::quota_bytes(
+                            self.settings.snapshot().config.attachment_quota_gib,
+                        );
                         self.spawn_worker("attachment", move || {
                             let result = writer.and_then(|w| {
-                                AttachmentStore::open().and_then(|s| s.store_for(&w, &name, &bytes))
+                                AttachmentStore::open()
+                                    .and_then(|s| s.store_for(&w, &name, &bytes, quota))
                             });
                             Fin::Device(Box::new(DeviceFin::Stored {
                                 conn,
@@ -1108,6 +1114,11 @@ impl Engine {
                     }
                     Err(e) => Err(match e {
                         AttachError::TooLarge => ApiError::TooLarge {},
+                        AttachError::OverQuota { .. } => ApiError::Failed {
+                            message: format!(
+                                "{e} On desktop, open Mobile access → Attachment storage."
+                            ),
+                        },
                         e => ApiError::Failed {
                             message: self.devices.canon.scrub(&e.to_string()),
                         },

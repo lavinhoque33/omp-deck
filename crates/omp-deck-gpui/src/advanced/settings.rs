@@ -599,15 +599,21 @@ impl Deck {
                 empty(g::INFO, "Nothing to show in this category", "").into_any_element()
             }
         } else {
-            list(
-                state,
-                cx.processor(
-                    |d: &mut Deck, ix: usize, _: &mut Window, cx: &mut Context<Deck>| {
-                        d.settings_item(ix, cx)
-                    },
-                ),
+            crate::scrollbar::scrollable(
+                "advanced-settings-scroll",
+                &state,
+                list(
+                    state.clone(),
+                    cx.processor(
+                        |d: &mut Deck, ix: usize, _: &mut Window, cx: &mut Context<Deck>| {
+                            d.settings_item(ix, cx)
+                        },
+                    ),
+                )
+                .w_full()
+                .flex_1()
+                .min_h_0(),
             )
-            .size_full()
             .into_any_element()
         };
         let rows = div()
@@ -675,7 +681,7 @@ impl Deck {
         modified: bool,
         compact: bool,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> crate::scrollbar::Area {
         let mut chips = row()
             .id("settings-category-tabs")
             .role(Role::TabList)
@@ -734,12 +740,12 @@ impl Deck {
                 .id("settings-categories")
                 .flex_shrink_0()
                 .max_h(px(96.))
-                .overflow_y_scroll()
+                .map(crate::scrollbar::vertical)
                 .child(chips)
         } else {
             column()
                 .id("settings-categories")
-                .overflow_y_scroll()
+                .map(crate::scrollbar::vertical)
                 .w(px(212.))
                 .flex_shrink_0()
                 .child(stack)

@@ -475,7 +475,7 @@ impl Deck {
             .id("inv-projects")
             .flex_1()
             .gap_1()
-            .overflow_y_scroll();
+            .map(crate::scrollbar::vertical);
         for (i, p) in model.projects().iter().enumerate() {
             let on = model.scope.as_ref() == Some(&p.cwd);
             let cwd = p.cwd.clone();
@@ -604,7 +604,9 @@ impl Deck {
                 .flex_1()
                 .gap_1()
                 .child(self.card_header(view, cx))
-                .child(
+                .child(crate::scrollbar::uniform(
+                    "inv-cards-scroll",
+                    &self.inventory.cards,
                     uniform_list(
                         "inv-cards",
                         model.visible().len(),
@@ -613,9 +615,10 @@ impl Deck {
                         }),
                     )
                     .track_scroll(&self.inventory.cards)
+                    .w_full()
                     .min_h_0()
                     .flex_1(),
-                )
+                ))
         } else {
             self.session_table(view, avail_w - PANE_INSETS, cx)
         };
@@ -648,7 +651,7 @@ impl Deck {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .overflow_x_scroll()
+                    .map(crate::scrollbar::horizontal)
                     .track_scroll(&self.inventory.table_x)
                     .child(
                         column()
@@ -656,7 +659,9 @@ impl Deck {
                             .flex_shrink_0()
                             .gap_1()
                             .child(header)
-                            .child(
+                            .child(crate::scrollbar::uniform(
+                                "inv-table-scroll",
+                                &self.inventory.table,
                                 uniform_list(
                                     "inv-table",
                                     n,
@@ -664,10 +669,11 @@ impl Deck {
                                         d.table_rows(range, &cols, cx)
                                     }),
                                 )
+                                .w_full()
                                 .min_h_0()
                                 .track_scroll(&self.inventory.table)
                                 .flex_1(),
-                            ),
+                            )),
                     ),
             )
             .when(natural > avail, |r| {
@@ -1272,7 +1278,7 @@ impl Deck {
                     .id("inv-detail")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .map(crate::scrollbar::vertical)
                     .track_scroll(&self.inventory.preview_scroll)
                     .child(body),
             )

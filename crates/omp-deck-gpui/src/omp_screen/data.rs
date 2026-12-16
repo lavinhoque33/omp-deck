@@ -136,7 +136,7 @@ pub(crate) fn table(n: &SNode) -> Option<Div> {
         panel().w_full().text_size(px(12.)).child(
             div()
                 .id(("tsp-table", n.ord as usize))
-                .overflow_x_scroll()
+                .map(crate::scrollbar::horizontal)
                 .child(body),
         ),
     )
@@ -438,12 +438,12 @@ pub(super) fn shimmer(n: &SNode) -> Div {
     )
 }
 
-fn code_body(n: &SNode, entries: impl IntoIterator<Item = AnyElement>) -> Stateful<Div> {
+fn code_body(n: &SNode, entries: impl IntoIterator<Item = AnyElement>) -> crate::scrollbar::Area {
     div()
         .id(("tsp-code", n.ord as usize))
         .flex()
         .gap_2()
-        .overflow_x_scroll()
+        .map(crate::scrollbar::horizontal)
         .font_family(MONO)
         .text_size(px(12.))
         .line_height(px(18.))

@@ -157,15 +157,19 @@ impl Deck {
     }
 
     fn list_of(&self, n: usize, row_h: f32, cx: &Context<Self>) -> Div {
-        column().flex_1().child(
+        column().flex_1().child(crate::scrollbar::uniform(
+            "inv-resume-scroll",
+            &self.inventory.list,
             uniform_list(
                 "inv-resume",
                 n,
                 cx.processor(move |d, range: Range<usize>, _, cx| d.resume_rows(range, row_h, cx)),
             )
             .track_scroll(&self.inventory.list)
-            .flex_1(),
-        )
+            .w_full()
+            .flex_1()
+            .min_h_0(),
+        ))
     }
 
     fn resume_rows(

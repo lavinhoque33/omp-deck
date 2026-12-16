@@ -533,7 +533,7 @@ fn reader_header(
     tree: bool,
     collapsed: &HashSet<String>,
     cx: &Context<Deck>,
-) -> Stateful<Div> {
+) -> crate::scrollbar::Area {
     let a = view.agent;
     let roster_view = view.roster;
     let agents = roster_view.agents();
@@ -576,7 +576,7 @@ fn reader_header(
     };
     let mut lineage = row()
         .id("reader-lineage")
-        .overflow_x_scroll()
+        .map(crate::scrollbar::horizontal)
         .min_w_0()
         .gap_1()
         .child(label("Parent").flex_shrink_0());
@@ -617,7 +617,7 @@ fn reader_header(
         .id("reader-header")
         .flex_shrink_0()
         .max_h(relative(0.52))
-        .overflow_y_scroll()
+        .map(crate::scrollbar::vertical)
         .gap_1()
         .px_3()
         .py_2()
@@ -680,7 +680,7 @@ fn reader_header(
         .child(
             row()
                 .id("reader-roster-nav")
-                .overflow_x_scroll()
+                .map(crate::scrollbar::horizontal)
                 .min_w_0()
                 .gap_1()
                 .child(nav_button(
@@ -1070,7 +1070,7 @@ impl Deck {
         }
         let navigation = row()
             .id("reader-tabs")
-            .overflow_x_scroll()
+            .map(crate::scrollbar::horizontal)
             .flex_shrink_0()
             .min_w_0()
             .gap_2()
@@ -1159,7 +1159,7 @@ impl Deck {
             .id("reader-tools")
             .flex_wrap()
             .max_h(rems(3.2))
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .flex_1()
             .min_w_0()
             .gap_1()

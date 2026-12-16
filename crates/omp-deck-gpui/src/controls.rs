@@ -872,7 +872,7 @@ impl DockActions {
             .gap(px(2.))
             .p(px(3.))
             .max_h((bounds.top() - px(16.)).max(px(64.)))
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .track_scroll(&scroll);
         // Reserve the open flyout too when moving to another rail icon.
         let flyout_width = if parent.is_some() {
@@ -1166,10 +1166,7 @@ impl Deck {
             return;
         }
         if self.phone.open || self.desktop.mobile_form().is_some() {
-            if k.key == "escape" {
-                self.phone_reply(None, cx);
-                cx.stop_propagation();
-            }
+            self.phone_key(ev, window, cx);
             return;
         }
         if self.desktop.action_prompt().is_some() {
@@ -1441,7 +1438,7 @@ impl Deck {
             .min_w(px(112.))
             .flex_1()
             .id("metrics-scroll")
-            .overflow_x_scroll()
+            .map(crate::scrollbar::horizontal)
             .gap(px(5.))
             .child(dock_tip(
                 dock_chip(
@@ -1785,19 +1782,23 @@ impl Deck {
                     }))
                 }),
             );
-        let list = uniform_list(
-            "catalog",
-            rows.len(),
-            cx.processor(move |d, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .map(|i| d.model_row(&rows[i], i, tasks, cx))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&p.scroll)
-        .w_full()
-        .min_h_0()
-        .flex_1();
+        let list = crate::scrollbar::uniform(
+            "catalog-scroll",
+            &p.scroll,
+            uniform_list(
+                "catalog",
+                rows.len(),
+                cx.processor(move |d, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| d.model_row(&rows[i], i, tasks, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&p.scroll)
+            .w_full()
+            .min_h_0()
+            .flex_1(),
+        );
         let content = panel()
             .shadow_lg()
             .border_color(rgb(0x405f80))

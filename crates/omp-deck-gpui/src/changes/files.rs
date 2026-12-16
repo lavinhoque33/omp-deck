@@ -285,7 +285,9 @@ impl Deck {
             )
             .when(!hint.is_empty(), |p| p.child(label(hint.to_owned()).p_2()))
             .when(!tree.rows.is_empty(), |p| {
-                p.child(
+                p.child(crate::scrollbar::uniform(
+                    "review-files-scroll",
+                    &tree.scroll,
                     uniform_list(
                         "review-files",
                         tree.rows.len(),
@@ -294,11 +296,12 @@ impl Deck {
                         }),
                     )
                     .track_scroll(&tree.scroll)
+                    .w_full()
                     .flex_1()
                     .min_h_0()
                     .px_1()
                     .py_1(),
-                )
+                ))
             })
     }
 

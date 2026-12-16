@@ -77,6 +77,7 @@ pub fn parse_config(bytes: &[u8]) -> Result<AppConfig, serde_json::Error> {
     cfg.plain_folder_paths();
     cfg.ui_scale = clamp_ui_scale(cfg.ui_scale);
     cfg.memory = cfg.memory.normalized();
+    cfg.attachment_quota_gib = cfg.attachment_quota_gib.clamp(1, 100);
     Ok(cfg)
 }
 
@@ -130,6 +131,8 @@ pub struct AppConfig {
     pub session_backend: BackendChoice,
     /// Per-device resource policy for OmpDeck sessions and inactive chat views.
     pub memory: MemoryConfig,
+    /// Storage budget for each paired phone, shared across its conversations.
+    pub attachment_quota_gib: u32,
     /// Worktree path → base branch recorded when OmpDeck created / moved a session into it;
     /// pruned when the worktree is removed.
     pub worktree_bases: BTreeMap<PathBuf, String>,
@@ -390,6 +393,7 @@ impl Default for AppConfig {
             project_sync_interval: SyncInterval::default(),
             session_backend: BackendChoice::default(),
             memory: MemoryConfig::default(),
+            attachment_quota_gib: 5,
             worktree_bases: BTreeMap::new(),
             notify: NotifyConfig::default(),
             agent_tools: AgentTools::default(),

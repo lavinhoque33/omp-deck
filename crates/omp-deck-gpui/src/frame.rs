@@ -43,6 +43,8 @@ pub(super) fn frame_override(window: &Window, native: bool) -> bool {
     cfg!(windows)
 }
 
+pub(super) const RESIZE_EDGE: Pixels = px(5.);
+
 pub(super) fn resizable(mut surface: Div, window: &Window) -> Div {
     if window.is_maximized() || window.is_fullscreen() || cfg!(windows) {
         return surface;
@@ -82,8 +84,8 @@ pub(super) fn resizable(mut surface: Div, window: &Window) -> Div {
                     d.right_0()
                 })
                 .map(|d| match edge {
-                    Top | Bottom => d.left_0().w_full().h(px(5.)),
-                    Left | Right => d.top_0().h_full().w(px(5.)),
+                    Top | Bottom => d.left_0().w_full().h(RESIZE_EDGE),
+                    Left | Right => d.top_0().h_full().w(RESIZE_EDGE),
                     _ => d.size(px(9.)),
                 })
                 .on_mouse_down(MouseButton::Left, move |_, win, _| {
@@ -268,6 +270,9 @@ impl Deck {
             ))
             .child(
                 button("tools")
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_color(rgb(BLUE)))
                     .tooltip(crate::inventory::tip("Tools and quick settings"))
                     .occlude()
                     .child(icon("\u{e1b1}"))
@@ -371,8 +376,8 @@ impl Deck {
             .id("tabs")
             .flex_1()
             .min_w_0()
+            .map(crate::scrollbar::horizontal)
             .track_scroll(&self.nav.tabs)
-            .overflow_x_scroll()
             .gap_2()
             .h_full();
         // Select on a completed click: selecting on press would move a hidden

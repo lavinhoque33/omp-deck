@@ -112,10 +112,15 @@ pub(super) fn change(id: Id, env: &Env<'_>) -> Option<Change> {
             d.gateway_mode.enabled(),
             |_| Change::GatewayMode(d.gateway_mode)
         ),
-        Id::GatewayLifetime => changed!(
+        Id::GatewayLifetime if env.status.gateway_mode.enabled() => changed!(
             env.status.gateway_mode,
             deck_core::config::GatewayMode::ENABLED_DEFAULT,
             Change::GatewayMode
+        ),
+        Id::AttachmentQuota => changed!(
+            c.attachment_quota_gib,
+            d.attachment_quota_gib,
+            Change::AttachmentQuota
         ),
         Id::CheckApp => changed!(
             c.check_app_updates,

@@ -279,7 +279,7 @@ impl Deck {
         let focus = self.extensions.advisor_focus;
         let mut list = column()
             .id("ext-advisor-list")
-            .overflow_y_scroll()
+            .map(crate::scrollbar::vertical)
             .flex_1()
             .min_h_0()
             .gap_2()
