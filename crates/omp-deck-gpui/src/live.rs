@@ -181,10 +181,11 @@ pub(super) struct Conversation {
     pub(super) choice_scroll: RefCell<HashMap<String, (ScrollHandle, Option<usize>)>>,
     pub(super) keys: deck_term::native::Keyboard,
     syntax: desktop::SyntaxCache,
-    pub(super) zoom: Option<Arc<Image>>,
+    pub(super) zoom: Option<crate::image_viewer::Viewer>,
     selection: Option<Selection>,
     drag_origin: Option<Point<Pixels>>,
     selection_hits: interaction::Hits,
+    bash_windows: RefCell<cards::BashWindows>,
     diff_modes: HashMap<String, bool>,
     hovered_cards: HashSet<String>,
     finder: RefCell<explorer::Finder>,
@@ -227,6 +228,7 @@ impl Conversation {
     pub(super) fn deactivate(&mut self) {
         self.end_drag();
         self.selection_hits.borrow_mut().clear();
+        self.bash_windows = Default::default();
         self.finder.get_mut().deactivate();
         self.hovered_cards.clear();
         self.zoom = None;
@@ -337,6 +339,7 @@ impl Conversation {
             None => {
                 n.flag("collapsed")
                     && (n.kind != "tool"
+                        || cards::bash_fold(n)
                         || text::eval_tool(n)
                         || (!self.snap.kids(n).any(|c| c.kind == "checklist")
                             && self.hides_more(n, text::preview_of(n.get("preview")))))
@@ -444,6 +447,7 @@ impl Conversation {
         if reset != self.snap.resets {
             self.hosted = Default::default();
             self.card_copy = None;
+            self.bash_windows = Default::default();
             self.remote_caret.borrow_mut().take();
             self.pickers.get_mut().clear();
             self.choice_scroll.get_mut().clear();

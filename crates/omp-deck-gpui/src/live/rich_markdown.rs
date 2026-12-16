@@ -5,6 +5,7 @@ use super::{
     text::{Highlights, Links, parse_markdown},
     *,
 };
+use crate::preview::{Drawing, Format, MAX_SOURCE};
 use pulldown_cmark::Alignment;
 use std::{cell::Cell, ops::Range, sync::Mutex};
 
@@ -67,8 +68,7 @@ impl<'a> Controls<'a> {
         id: usize,
         value: usize,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<> {
-        // Only a directive can request a state transition.
-        let change = self.change.clone().expect("directive controls");
+        let change = self.change.clone().expect("interactive Markdown controls");
         move |_, _, cx| {
             cx.stop_propagation();
             change(id, value, cx);
@@ -97,6 +97,25 @@ pub(crate) enum Block {
 }
 
 impl Block {
+    pub(super) fn interactive(&self) -> bool {
+        match self {
+            Self::Directive { .. } => true,
+            Self::Code { language, range } => {
+                range.len() <= MAX_SOURCE && Format::parse(language).is_some()
+            }
+            Self::Table { .. } => false,
+        }
+    }
+
+    // Directives count from zero. Fence choices use the other end of the
+    // key space so nested tabs and drawings never share a disclosure state.
+    pub(super) fn source_key(&self) -> Option<usize> {
+        match self {
+            Self::Code { range, .. } if self.interactive() => Some(usize::MAX - range.start),
+            _ => None,
+        }
+    }
+
     pub(crate) fn range(&self) -> &Range<usize> {
         match self {
             Self::Code { range, .. }
@@ -212,7 +231,26 @@ impl Markdown {
     }
 
     pub(crate) fn parse_rich(source: &str) -> Option<Self> {
-        let parts = directives::parse(source)?;
+        let parts = directives::parse(source).or_else(|| {
+            // History and agent readers normally use a simpler block renderer.
+            // Route visual fences through the same projection as live chat.
+            if !(source.contains("```") || source.contains("~~~")) {
+                return None;
+            }
+            source
+                .lines()
+                .any(|line| {
+                    let lead = line.trim_start_matches([' ', '\t', '>']);
+                    (lead.starts_with("```") || lead.starts_with("~~~"))
+                        && lead
+                            .trim_start_matches(['`', '~'])
+                            .split_whitespace()
+                            .next()
+                            .and_then(Format::parse)
+                            .is_some()
+                })
+                .then(|| vec![Part::Markdown(source.into())])
+        })?;
         let mut doc = Self {
             text: String::with_capacity(source.len()),
             palette: Some(palette()),
@@ -412,49 +450,76 @@ fn section(
                 ));
             }
             Block::Code { range, language } => {
-                let (line, layout) = fragment(
-                    div()
-                        .font_family("JetBrains Mono")
-                        .whitespace_nowrap()
-                        .text_size(rems(0.82))
-                        .line_height(rems(1.25))
-                        .p_2(),
-                    range.start.min(text.len())..range.end.min(text.len()),
-                );
-                body = body.child(
-                    panel()
-                        .overflow_hidden()
-                        .min_w_0()
-                        .child(
-                            row()
-                                .bg(code_wash())
-                                .px_2()
-                                .py_1()
-                                .border_b_1()
-                                .border_color(rgb(LINE))
-                                .child(icon("\u{e181}").text_color(rgb(BLUE)))
+                let key = block.source_key();
+                let preview = key.is_some_and(|key| controls.choices.get(key) != Some(1))
+                    && !controls.reveal.is_some_and(|at| range.contains(&at));
+                let header = row()
+                    .bg(code_wash())
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(icon("\u{e181}").text_color(rgb(BLUE)))
+                    .child(
+                        label(if language.is_empty() {
+                            "Code".into()
+                        } else {
+                            language.clone()
+                        })
+                        .truncate()
+                        .flex_1(),
+                    )
+                    .when_some(key, |h, key| {
+                        h.child(
+                            button(format!("source-{node}-{i}"))
+                                .py(px(2.))
                                 .child(
-                                    label(if language.is_empty() {
-                                        "Code".into()
-                                    } else {
-                                        language.clone()
-                                    })
-                                    .truncate()
-                                    .flex_1(),
+                                    label(if preview { "Source" } else { "Preview" })
+                                        .text_color(rgb(BLUE)),
                                 )
-                                .child(copy_block(
-                                    format!("copy-code-{node}-{i}"),
-                                    "Copy code",
-                                    move |_| Some(layout.text()),
-                                )),
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(controls.action(key, usize::from(preview))),
                         )
-                        .child(
-                            div()
-                                .id(format!("markdown-code-{node}-{i}"))
-                                .overflow_x_scroll()
-                                .child(line),
-                        ),
-                );
+                    });
+                let copy_id = format!("copy-code-{node}-{i}");
+                let frame = panel().min_w_0();
+                if preview && let Some(format) = Format::parse(language) {
+                    let source: SharedString = text[range.clone()].to_owned().into();
+                    let copy = source.clone();
+                    body = body.child(
+                        frame
+                            .child(header.child(copy_block(copy_id, "Copy source", move |_| {
+                                Some(copy.to_string())
+                            })))
+                            .child(Drawing {
+                                id: format!("drawing-{node}-{i}"),
+                                format,
+                                source,
+                            }),
+                    );
+                } else {
+                    let (line, layout) = fragment(
+                        div()
+                            .font_family("JetBrains Mono")
+                            .whitespace_nowrap()
+                            .text_size(rems(0.82))
+                            .line_height(rems(1.25))
+                            .p_2(),
+                        range.start.min(text.len())..range.end.min(text.len()),
+                    );
+                    body = body.child(
+                        frame
+                            .child(header.child(copy_block(copy_id, "Copy code", move |_| {
+                                Some(layout.text())
+                            })))
+                            .child(
+                                div()
+                                    .id(format!("markdown-code-{node}-{i}"))
+                                    .overflow_x_scroll()
+                                    .child(line),
+                            ),
+                    );
+                }
             }
             Block::Table {
                 alignment, rows, ..
@@ -592,6 +657,19 @@ impl Markdown {
 #[cfg(test)]
 mod tests {
     use super::{Block, Markdown};
+
+    #[test]
+    fn find_reveals_only_the_matching_drawing_and_preserves_its_source() {
+        let source = "~~~SVG\n<svg><text>α</text></svg>\n~~~\n\n```html\n<p>β</p>\n\n```";
+        let doc = Markdown::parse_rich(source).unwrap();
+        let choices = super::Choices::default();
+        let hidden = doc.hidden_ranges(&choices);
+        assert_eq!(&doc.text[hidden[0].clone()], "<svg><text>α</text></svg>");
+        assert_eq!(&doc.text[hidden[1].clone()], "<p>β</p>\n");
+        assert!(doc.reveal(&choices, doc.text.find('β').unwrap()));
+        assert_eq!(doc.hidden_ranges(&choices), &hidden[..1]);
+        assert!(Markdown::parse_rich("```rust\nlet s = \"<svg/>\";\n```").is_none());
+    }
 
     #[test]
     fn cards_keep_unicode_links_diff_and_tables_in_one_searchable_document() {

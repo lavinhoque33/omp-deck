@@ -337,7 +337,7 @@ impl Surface<'_> {
                     }
                     Click::Zoom => {
                         let image = n.str("blob").and_then(|id| d.live.surface_image(doc, id));
-                        d.live.zoom = image;
+                        d.live.zoom = image.map(Into::into);
                     }
                 }
                 cx.notify();

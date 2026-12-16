@@ -809,7 +809,7 @@ impl Deck {
                     }
                 }
                 Intent::Zoom(image) if !d.was_modal => {
-                    d.live.zoom = Some(image.clone());
+                    d.live.zoom = Some(image.clone().into());
                     cx.notify();
                 }
                 Intent::Zoom(_) => {}

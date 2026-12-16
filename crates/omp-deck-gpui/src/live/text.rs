@@ -720,8 +720,17 @@ impl Conversation {
     /// What `n` shows. Syntax colours need the deck's cache: `syn` is `None` for copy and
     /// selection bookkeeping, which only need the text.
     pub(super) fn shown(&self, n: &SNode, syn: Option<(&Entity<Deck>, &App)>) -> Shown {
+        self.shown_with_clamp(n, syn, self.clamp_of(n))
+    }
+
+    pub(super) fn shown_with_clamp(
+        &self,
+        n: &SNode,
+        syn: Option<(&Entity<Deck>, &App)>,
+        clamp: Option<Clamp>,
+    ) -> Shown {
         if let Some(mut text) = structured_text(n) {
-            let (range, _, hidden) = window(&text, self.clamp_of(n));
+            let (range, _, hidden) = window(&text, clamp);
             text.truncate(range.end);
             if range.start != 0 {
                 text.drain(..range.start);
@@ -743,8 +752,8 @@ impl Conversation {
                     hidden: 0,
                 }
             }
-            "diff" => self.shown_diff(n, false).0,
-            kind if line_kind(kind) => self.shown_lines(n, syn),
+            "diff" => DiffInput::of(n).shown(clamp, false).0,
+            kind if line_kind(kind) => self.shown_lines(n, syn, clamp),
             _ => {
                 let (text, spans) = if n.arr("spans").is_empty() {
                     (clean(n.text()).into_owned(), Vec::new())
@@ -765,14 +774,19 @@ impl Conversation {
         DiffInput::of(n).shown(self.clamp_of(n), paint)
     }
 
-    fn shown_lines(&self, n: &SNode, syn: Option<(&Entity<Deck>, &App)>) -> Shown {
+    fn shown_lines(
+        &self,
+        n: &SNode,
+        syn: Option<(&Entity<Deck>, &App)>,
+        clamp: Option<Clamp>,
+    ) -> Shown {
         let terminal = matches!(n.kind.as_str(), "ansi" | "rows");
         let raw = if terminal {
             ansi_source(n)
         } else {
             Cow::Borrowed(n.text())
         };
-        let (range, first, hidden) = window(&raw, self.clamp_of(n));
+        let (range, first, hidden) = window(&raw, clamp);
         let prefix = &raw[..range.start];
         let slice = &raw[range];
         if terminal {
@@ -1138,7 +1152,13 @@ pub(super) fn append_markdown(
             }
         }
     }
+    // Preserve blank lines inside a final fence: its source range, Find and Copy
+    // all address the same projected bytes, including in a nested card.
     let end = base + out[base..].trim_end_matches('\n').len();
+    let end = match blocks.as_deref().and_then(|b| b.last()) {
+        Some(rich_markdown::Block::Code { range, .. }) => end.max(range.end),
+        _ => end,
+    };
     out.truncate(end);
     fn trim<T>(items: &mut Vec<(Range<usize>, T)>, end: usize) {
         while items.last().is_some_and(|(range, _)| range.start >= end) {

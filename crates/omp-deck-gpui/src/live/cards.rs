@@ -6,7 +6,9 @@ use desktop::prop_value;
 use serde_json::Value;
 
 mod agent_facts;
+mod bash;
 mod media;
+pub(super) use bash::{BashWindows, bash_fold};
 
 pub(super) struct Pass<'a> {
     pub deck: &'a Entity<Deck>,
@@ -1067,7 +1069,7 @@ impl Conversation {
                             .into_any_element(),
                     )
                 }
-                "shell" => self.command_block(n, p),
+                "shell" => bash::command(self, n, p),
                 _ => self.generic(n, p, f),
             }
         }?;
@@ -1225,6 +1227,9 @@ impl Conversation {
     /// The command a shell tool ran, as the tool prop carries it (the node has no text).
     fn command_block(&self, n: &SNode, p: &Pass) -> Option<AnyElement> {
         let command = self.command_text(n)?;
+        let compact = self
+            .tool_of(n)
+            .is_some_and(|tool| bash_fold(tool) && self.collapsed(tool));
         Some(
             div()
                 .id(("shell-command", n.ord as usize))
@@ -1232,15 +1237,18 @@ impl Conversation {
                 .w_full()
                 .flex()
                 .gap(px(8.))
-                .px_3()
-                .py(px(6.))
-                .rounded_md()
-                .bg(rgb(0x09111d))
-                .border_1()
-                .border_color(wash(rgb(LINE), 0.8))
+                .when(!compact, |command| {
+                    command
+                        .px_3()
+                        .py(px(6.))
+                        .rounded_md()
+                        .bg(rgb(0x09111d))
+                        .border_1()
+                        .border_color(wash(rgb(LINE), 0.8))
+                })
                 .font_family("JetBrains Mono")
                 .text_size(px(12.5))
-                .line_height(px(19.))
+                .line_height(px(if compact { 17. } else { 19. }))
                 .child(div().flex_none().text_color(tint(TEAL)).child("$"))
                 .child(
                     self.select_shown(
@@ -1460,6 +1468,9 @@ impl Conversation {
 
     /// The tool whose card folds the lines `n` shows, for the "N more lines" footer.
     fn text_block(&self, n: &SNode, p: &Pass, f: Flow) -> AnyElement {
+        if let Some(child) = bash::child(self, n, p) {
+            return child;
+        }
         let mono = line_kind(&n.kind);
         let mut line = div().whitespace_normal().min_w_0();
         if mono {
@@ -1506,12 +1517,16 @@ impl Conversation {
             return self.selectable(n, line, p).0.into_any_element();
         }
         let scroll = n.get("wrap") == Some(&Value::Bool(false));
-        let line = if scroll {
+        let mut line = if scroll {
             line.whitespace_nowrap()
         } else {
             line
         };
         let owner = self.tool_of(n);
+        let bash_folded = owner.is_some_and(|tool| bash_fold(tool) && self.collapsed(tool));
+        if bash_folded {
+            line = line.line_height(px(17.));
+        }
         if n.kind == "diff" {
             return self.diff_card(n, owner, p, line, scroll);
         }
@@ -1596,6 +1611,9 @@ impl Conversation {
                 }
                 .into_any_element();
             }
+            return line;
+        }
+        if bash_folded && !expanded && !json && control.is_none() {
             return line;
         }
         let copy = p.uid.map(|uid| {
@@ -2003,9 +2021,14 @@ impl Conversation {
             .snap
             .kids(n)
             .any(|c| !blank(&self.snap, c) && matches!(c.kind.as_str(), "agent" | "checklist"));
+        let preview = preview_of(n.get("preview"));
+        let bash_folded = collapsed && bash_fold(n);
         let can_fold = foldable
             && ((collapsed && body_hidden)
-                || (has_body && (grouped || self.hides_more(n, preview_of(n.get("preview"))))));
+                || (has_body
+                    && (grouped
+                        || self.hides_more(n, preview)
+                        || bash::is_bash(n) && bash::can_fold(self, n, preview))));
         let has_shell = self.has_shell(n);
         let identity =
             agent_facts::lone_task_agent(&self.snap, n).map(|agent| self.agent_identity(agent, p));
@@ -2185,10 +2208,10 @@ impl Conversation {
         };
         let body = show_body.then(|| {
             let mut col = column()
-                .gap(px(6.))
+                .gap(px(if bash_folded { 3. } else { 6. }))
                 .pl(px(11.))
                 .pr_3()
-                .py(px(6.))
+                .py(px(if bash_folded { 4. } else { 6. }))
                 .border_t_1()
                 .border_color(sep);
             if let Some(intent) = find_source::tool_intent(n) {
@@ -2200,7 +2223,11 @@ impl Conversation {
                     p.deck,
                 ));
             }
-            col = col.children(self.grouped_children(n, p, flow));
+            col = if bash_folded && let Some(body) = bash::body(self, n, p) {
+                col.child(body)
+            } else {
+                col.children(self.grouped_children(n, p, flow))
+            };
             if can_fold && let Some(limit) = edit_diff_limit(n) {
                 let max = if collapsed {
                     usize::MAX

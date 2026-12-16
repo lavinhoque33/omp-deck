@@ -1139,6 +1139,16 @@ impl Deck {
             cx.stop_propagation();
             return;
         }
+        if let Some(viewer) = self.live.zoom.as_mut() {
+            if k.key == "escape" {
+                self.live.zoom = None;
+                cx.notify();
+            } else if viewer.key(k.key.as_str()) {
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.desktop.login_open() {
             if k.key == "escape" {
                 self.close_provider_login(window, cx);
@@ -1216,7 +1226,6 @@ impl Deck {
         // first discarding their state. The host rejects these during a wizard.
         if let Some(action) = command_overlay(ev)
             && self.picker.is_none()
-            && self.live.zoom.is_none()
         {
             if !ev.is_held {
                 self.command(action, cx);
@@ -1269,14 +1278,6 @@ impl Deck {
             if self.detail_key(k, window, cx) {
                 cx.stop_propagation();
             }
-            return;
-        }
-        if self.live.zoom.is_some() {
-            if k.key == "escape" {
-                self.live.zoom = None;
-                cx.notify();
-            }
-            cx.stop_propagation();
             return;
         }
         if self.picker.is_some() {

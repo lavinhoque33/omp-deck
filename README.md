@@ -966,6 +966,7 @@ and More open a horizontal row to the left. Use ↑/↓ on the bar and ←/→ i
 for the same actions with labels. Right-click the conversation or composer for selection and editing
 commands. Up on the first line recalls recent prompts from the current omp profile. Down on the last
 line moves forward to your draft. Drag past the conversation edge to select across screens.
+Folded Bash cards keep a compact preview. Expand the card for the full command and output.
 Compact Eval cards show the first lines of source and the last lines of output. Click **more lines**
 or **earlier lines** to expand just that block. Each cell keeps prints, tables, Markdown and JSON
 together in order. Small JSON values appear inline; click an array or object summary to unfold it.
@@ -980,6 +981,13 @@ keeping their existing order.
 Chat and agent transcripts render omp’s Markdown cards, callouts, tabs, columns, steps,
 stats, trees and details. Switch tabs or fold a card locally. Find opens the matching tab
 and any enclosing folds. Idle summaries appear separately as **Recap while you were away**.
+Fenced `svg` and `html` blocks open as static previews. Choose **Source** to read the markup,
+**Preview** to return to the drawing, or **Copy** to copy the code. HTML supports a subset of
+layout and styling, not a browser: previews never run scripts or fetch external resources.
+Click a drawing or chat image to fit it to the window. Scroll or pinch over a detail to zoom,
+or use **−** and **+**. Drag or use the arrow keys to pan. **Actual size** (`1`) shows one
+image pixel per display pixel. **Fit** (`0`) follows window resizes. Click without dragging
+or press Escape to close.
 
 The Agents heading in Details folds the list. **Agents** on the session bar opens
 the dashboard with the current session expanded first. Choose **Orchestration** to follow child

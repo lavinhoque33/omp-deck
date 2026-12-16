@@ -26,6 +26,11 @@ image = { version = "0.25", default-features = false }
 anyhow = "1"
 pulldown-cmark = {version = "0.13", default-features = false}
 alacritty_terminal = "0.26"
+resvg = "0.49"
+roxmltree = "0.21"
+simplecss = "0.2"
+scraper = { version = "0.24", default-features = false }
+ego-tree = "0.10"
 
 # The cross-OS facade also resolves its web backend, which pins an incompatible
 # unicode-properties. Use the two supported native backends directly.

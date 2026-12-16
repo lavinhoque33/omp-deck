@@ -93,6 +93,13 @@ fn members(blocks: &[Block], kind: Kind) -> impl Iterator<Item = Directive<'_>> 
 
 /// Open every ancestor of a match, returning whether its layout needs remeasurement.
 pub(crate) fn reveal(block: &Block, choices: &Choices, offset: usize) -> bool {
+    if let Some(id) = block.source_key()
+        && block.range().contains(&offset)
+        && choices.get(id) != Some(1)
+    {
+        choices.set(id, 1);
+        return true;
+    }
     let Some(d) = Directive::of(block) else {
         return false;
     };
@@ -117,6 +124,12 @@ fn hide(d: Directive<'_>, out: &mut Vec<Range<usize>>) {
 /// Copy omits exactly the same bodies the widgets omit. Titles remain visible,
 /// including those of inactive tabs, and unrelated siblings never get folded into one.
 pub(crate) fn hidden_ranges(block: &Block, choices: &Choices, out: &mut Vec<Range<usize>>) {
+    if let Some(id) = block.source_key()
+        && choices.get(id) != Some(1)
+    {
+        out.push(block.range().clone());
+        return;
+    }
     let Some(d) = Directive::of(block) else {
         return;
     };

@@ -233,7 +233,7 @@ impl Conversation {
                                 .get(&id)
                                 .is_some_and(|n| n.gen_ == generation && !n.hidden())
                         {
-                            d.live.zoom = Some(image.clone());
+                            d.live.zoom = Some(image.clone().into());
                             cx.notify();
                         }
                     });

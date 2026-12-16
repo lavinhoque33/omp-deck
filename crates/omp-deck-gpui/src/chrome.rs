@@ -1083,24 +1083,6 @@ impl Render for Deck {
             .when_some(self.picker.as_ref(), |d, p| {
                 d.child(self.model_picker(p, window.viewport_size(), cx))
             })
-            .when_some(self.live.zoom.clone(), |d, image| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .bg(rgba(0x030712e8))
-                        .p_6()
-                        .child(img(image).size_full().object_fit(ObjectFit::Contain))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|d, _, _, cx| {
-                                d.live.zoom = None;
-                                cx.notify();
-                            }),
-                        ),
-                )
-            })
             .when(self.desktop.inventory_open(), |d| {
                 d.child(self.inventory_panel(window, cx))
             })
@@ -1139,6 +1121,9 @@ impl Render for Deck {
             })
             .when(self.desktop.login_open(), |d| {
                 d.child(self.provider_login_panel(window, cx))
+            })
+            .when_some(self.live.zoom.as_mut(), |d, viewer| {
+                d.child(viewer.render(window, cx))
             })
             .when_some(self.desktop.confirmation(), |d, (q, draft)| {
                 if let Some(review) = self.backup_restore_confirmation(cx) {

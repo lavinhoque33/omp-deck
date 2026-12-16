@@ -240,7 +240,7 @@ impl Conversation {
             return false;
         }
         let preview = preview_of(n.get("preview"));
-        if text::eval_tool(n) && preview == Preview::Children {
+        if cards::bash_fold(n) || text::eval_tool(n) && preview == Preview::Children {
             return false;
         }
         if self.folds.get(&n.id).is_some_and(|v| v.0) {
@@ -339,6 +339,21 @@ impl Conversation {
                 out.push_str(text);
                 previous_row = Some(row);
             };
+            if let Some(window) = self.bash_selection_window(n) {
+                if let Some(window) = window {
+                    let text = if n.kind == "shell" {
+                        self.command_text(n).unwrap_or_default().into()
+                    } else {
+                        text::full_text(n)
+                    };
+                    if let Some(visible) = text.get(window.clone())
+                        && let Some(range) = selected(ends, ord, 0, window.start, visible)
+                    {
+                        append(&visible[range]);
+                    }
+                }
+                continue;
+            }
             if n.kind == "md"
                 && let Some(doc) = rich_markdown::Markdown::parse_rich(n.text())
             {
@@ -489,7 +504,7 @@ impl Conversation {
         if !markdown
             .blocks
             .iter()
-            .any(|b| matches!(b, rich_markdown::Block::Directive { .. }))
+            .any(rich_markdown::Block::interactive)
         {
             return line.child(markdown.render_inset(
                 rich_markdown::Controls::plain(n.ord),
@@ -537,6 +552,31 @@ impl Conversation {
         let (spans, pending) = self.decorate(n, &shown.text, shown.spans);
         shown.spans = spans;
         self.select_fragment(n, line, shown, (0, 0), pending, p)
+    }
+
+    /// Bash preview fragments keep offsets in the complete command or output, so a selection
+    /// can't include hidden text and search still indexes (and can uncover) the full source.
+    pub(super) fn select_bash_window(
+        &self,
+        n: &SNode,
+        line: Div,
+        mut shown: Shown,
+        offset: usize,
+        p: &cards::Pass,
+    ) -> (Div, TextLayout) {
+        let finder = self.finder.borrow();
+        if finder.painting()
+            && let Some(at) = self.place_of(n, 0)
+        {
+            shown.spans = combine_highlights(
+                shown.spans,
+                finder.highlights(at, shown.text.len(), Some(&shown.text)),
+            )
+            .collect();
+        }
+        drop(finder);
+        shown.spans = self.selection_highlight(n, (0, offset), &shown.text, shown.spans);
+        self.select_fragment(n, line, shown, (0, offset), None, p)
     }
 
     pub(super) fn select_fragment(
@@ -752,6 +792,89 @@ mod tests {
             live.fold("run", true);
             assert_eq!(live.selection_text().as_deref(), Some(want));
         }
+    }
+
+    #[test]
+    fn bash_body_shares_head_and_tail_budgets_across_its_children() {
+        // A semantic equivalent of the omp Bash gallery's two-line command and output.
+        let command = "git status --short\n  && git log --oneline -5";
+        let output = " M src/tools/bash.ts\n9f8e7d6 Add lifecycle states\n7a8b9c0 Cap previews";
+        for (preview, folded) in [
+            (
+                json!({"lines":3}),
+                format!("{command}\n M src/tools/bash.ts"),
+            ),
+            (
+                json!({"tail":2}),
+                "9f8e7d6 Add lifecycle states\n7a8b9c0 Cap previews".to_owned(),
+            ),
+        ] {
+            let mut live = reader(json!([
+                ["add","bash","main",null,{"id":"bash","k":"tool","p":{
+                    "name":"bash","collapsible":true,"collapsed":true,"preview":preview,"command":command
+                },"c":[{"id":"run","k":"col","p":{"role":"omp.run"},"c":[
+                    {"id":"cmd","k":"shell"},
+                    {"id":"out","k":"ansi","p":{"role":"omp.tool.bash.output","text":output}}
+                ]}]}]
+            ]));
+            live.select_all();
+            assert_eq!(live.selection_text().as_deref(), Some(folded.as_str()));
+            live.fold("bash", false);
+            assert_eq!(live.selection_text(), Some(format!("{command}\n{output}")));
+            live.fold("bash", true);
+            assert_eq!(live.selection_text().as_deref(), Some(folded.as_str()));
+        }
+    }
+
+    #[test]
+    fn folded_bash_omits_synthetic_command_only_when_output_exists() {
+        for (output, folded, expanded) in [
+            ("", "echo first", "echo first"),
+            ("first", "first", "echo first\nfirst"),
+        ] {
+            let mut live = reader(json!([
+                ["add","bash","main",null,{"id":"bash","k":"tool","p":{
+                    "name":"bash","command":"echo first","collapsible":true,"collapsed":true,"preview":"children"
+                },"c":[{"id":"cmd","k":"shell","p":{"preview":{"lines":6}}},
+                       {"id":"out","k":"ansi","p":{"text":output,"preview":{"tail":10}}}]}]
+            ]));
+            live.select_all();
+            assert_eq!(live.selection_text().as_deref(), Some(folded));
+            live.fold("bash", false);
+            assert_eq!(live.selection_text().as_deref(), Some(expanded));
+        }
+    }
+
+    #[test]
+    fn bash_children_keep_independent_command_head_and_ansi_tail() {
+        let mut live = reader(json!([
+            ["add","bash","main",null,{"id":"bash","k":"tool","p":{
+                "name":"bash","collapsible":true,"collapsed":true,"preview":"children"
+            },"c":[{"id":"run","k":"col","p":{"role":"omp.run"},"c":[
+                {"id":"cmd","k":"code","p":{"role":"omp.tool.bash.command","lang":"bash",
+                    "text":"printf first\nprintf second\nprintf hidden","preview":{"lines":2}}},
+                {"id":"out","k":"ansi","p":{"role":"omp.tool.bash.output",
+                    "text":"\u{1b}[31mdiscard\nαβ\nlast\u{1b}[0m","preview":{"tail":2}}}
+            ]}]}]
+        ]));
+        live.select_all();
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("printf first\nprintf second\nαβ\nlast")
+        );
+        // Hit offsets are in the original decoded bytes even when the selected tail starts
+        // after earlier output; it must not copy the original prefix or split a UTF-8 glyph.
+        live.selection = Some(Selection(
+            mark("out", "discard\nα".len()),
+            mark("out", "discard\nαβ".len()),
+        ));
+        assert_eq!(live.selection_text().as_deref(), Some("β"));
+        live.fold("bash", false);
+        live.select_all();
+        assert_eq!(
+            live.selection_text().as_deref(),
+            Some("printf first\nprintf second\nprintf hidden\ndiscard\nαβ\nlast")
+        );
     }
 
     fn mark(node: &str, index: usize) -> Mark {
@@ -1011,6 +1134,7 @@ impl Deck {
                 self.live.zoom = n
                     .str("blob")
                     .and_then(|id| self.live.surface_image(&self.live.snap, id))
+                    .map(Into::into)
             }
             Click::Send(event) => self.desktop.chat_event(uid, event),
         }
