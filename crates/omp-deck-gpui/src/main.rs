@@ -422,6 +422,63 @@ fn main() {
     }
 }
 
+fn desktop_fonts() -> Vec<Cow<'static, [u8]>> {
+    // Keep the blank, positive-width U+0020 added to lucide-static when updating it.
+    // GPUI 0.3 computes a DirectWrite tab stop even for a single icon with no tabs.
+    let icons = include_bytes!("../../omp-deck/assets/fonts/lucide.ttf").as_slice();
+    desktop::bundled_fonts()
+        .chain([icons])
+        .map(Cow::Borrowed)
+        .collect()
+}
+
+#[cfg(test)]
+mod font_tests {
+    use gpui::{FontRun, font, px};
+
+    #[test]
+    fn window_controls_and_toolbar_icons_shape_as_standalone_lines() -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        let platform = gpui_platform_linux::current_platform(true);
+        // Windows' headless platform uses NoopTextSystem, not DirectWrite.
+        #[cfg(windows)]
+        use gpui::Platform;
+        #[cfg(windows)]
+        let platform = gpui_platform_windows::WindowsPlatform::new(false)?;
+        let text = platform.text_system();
+        text.add_fonts(super::desktop_fonts())?;
+        let font_id = text.font_id(&font("lucide"))?;
+        let space = text
+            .glyph_for_char(font_id, ' ')
+            .expect("missing Lucide space");
+        assert_ne!(space.0, 0, "space must not resolve to .notdef");
+        assert!(text.advance(font_id, space)?.width > 0.);
+
+        // Each control starts its own run. A text prefix would mask a broken icon font.
+        for ch in [
+            '\u{e11c}', '\u{e167}', '\u{e09e}', '\u{e1b2}', '\u{e059}', '\u{e154}', '\u{e151}',
+            '\u{e13d}', '\u{e3dd}', // Lucide's existing "space" icon is not U+0020.
+        ] {
+            let glyph = text.glyph_for_char(font_id, ch).expect("missing icon");
+            assert_ne!(glyph.0, 0, "{ch:?}");
+            assert_ne!(glyph, space, "blank icon for {ch:?}");
+            let run = FontRun {
+                font_id,
+                len: ch.len_utf8(),
+            };
+            let line = text.layout_line(ch.encode_utf8(&mut [0; 4]), px(13.5), &[run]);
+            assert!(line.width > px(0.), "empty icon layout for {ch:?}");
+            assert!(
+                line.runs
+                    .iter()
+                    .any(|r| r.font_id == font_id && r.glyphs.iter().any(|g| g.id == glyph)),
+                "wrong glyph for {ch:?}"
+            );
+        }
+        Ok(())
+    }
+}
+
 fn run() -> anyhow::Result<()> {
     deck_host::configure_allocator();
     let mut args = std::env::args().skip(1);
@@ -446,12 +503,7 @@ fn run() -> anyhow::Result<()> {
     Application::with_platform(platform).run(move |cx| {
         search::Search::bind(cx);
         Composer::bind(cx);
-        let icons = include_bytes!("../../omp-deck/assets/fonts/lucide.ttf").as_slice();
-        let fonts = desktop::bundled_fonts()
-            .chain([icons])
-            .map(Cow::Borrowed)
-            .collect();
-        if let Err(e) = cx.text_system().add_fonts(fonts) {
+        if let Err(e) = cx.text_system().add_fonts(desktop_fonts()) {
             eprintln!("Bundled fonts: {e}");
         }
         cx.on_window_closed(|cx, _| {
