@@ -1,7 +1,7 @@
 //! Split previews share a flex row for each change. Equal context lines can
 //! wrap together in one layout; offsets always refer to the unwrapped column.
 use super::{
-    cards::{Pass, more_lines, wash},
+    cards::{MONO_SIZE, Pass, more_lines, wash},
     text::{DiffRow, Highlights, Links, Shown, edit_diff_limit, full_text},
     *,
 };
@@ -390,9 +390,9 @@ impl Conversation {
                             .pl(gutter)
                             .min_w_0()
                             .w_full()
-                            .font_family("JetBrains Mono")
+                            .font_family(output_family())
                             .whitespace_normal()
-                            .text_size(px(12.5))
+                            .text_size(px(MONO_SIZE))
                             .line_height(px(19.)),
                         fragment,
                         (piece, offset),
@@ -474,7 +474,7 @@ fn pane(
             let clip = window.content_mask().bounds;
             let mut y = layout.bounds().top();
             let height = layout.line_height();
-            let face = gpui::font("JetBrains Mono");
+            let face = gpui::font(output_family());
             for (row, wrap) in rows.into_iter().zip(layout.line_layouts()) {
                 let h = wrap.size(height).height;
                 let top = y;
@@ -507,7 +507,7 @@ fn pane(
                     let shaped =
                         window
                             .text_system()
-                            .shape_line(number.into(), px(12.5), &[run], None);
+                            .shape_line(number.into(), px(MONO_SIZE), &[run], None);
                     let x = bounds.left() + gutter - px(6.) - shaped.width();
                     let _ = shaped.paint(point(x, top), height, TextAlign::Left, None, window, cx);
                 }

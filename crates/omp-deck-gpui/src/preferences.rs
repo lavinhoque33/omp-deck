@@ -14,7 +14,7 @@ use super::{
     search::{Changed, Search},
 };
 use crate::{chrome::ink as rgb, inventory::tip};
-use catalog::{ITEMS, Section, applies};
+use catalog::{ITEMS, Id, Section, applies};
 use deck_core::config::AppConfig;
 use desktop::{PreferenceChange, PreferencePage, PreferenceStatus, extensions::Page};
 use gpui::{prelude::*, *};
@@ -29,6 +29,7 @@ pub(super) struct Preferences {
     section: Section,
     backup_return: Option<PreferencePage>,
     collapsed: HashSet<&'static str>,
+    output_tab: bool,
     scale: Option<f32>,
     _commit: Option<Task<()>>,
     focus: FocusHandle,
@@ -141,6 +142,7 @@ impl Deck {
             section: Section::General,
             backup_return: None,
             collapsed: HashSet::new(),
+            output_tab: false,
             scale: None,
             _commit: None,
             focus: cx.focus_handle(),
@@ -724,6 +726,56 @@ impl Deck {
             .child(body.flex_shrink_0())
     }
 
+    /// Show one picker when both font settings match. A filter that finds
+    /// just one (e.g. "bash" or Modified only) opens that setting directly.
+    fn studio_row(
+        &self,
+        i: usize,
+        env: &Env<'_>,
+        words: &[&str],
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let item = &ITEMS[i];
+        if !matches!(item.id, Id::UiFont | Id::ChatOutputFont) {
+            return Some(self.pref_row(i, item, env, cx));
+        }
+        let p = self.preferences.as_ref()?;
+        let fonts = ITEMS
+            .iter()
+            .filter(|it| matches!(it.id, Id::UiFont | Id::ChatOutputFont));
+        if !fonts
+            .clone()
+            .all(|it| it.matches(words) && (!p.modified || reset::change(it.id, env).is_some()))
+        {
+            return Some(self.pref_row(i, item, env, cx));
+        }
+        if (item.id == Id::ChatOutputFont) != p.output_tab {
+            return None;
+        }
+        let tabs = row()
+            .id("studio-font-tabs")
+            .role(Role::TabList)
+            .flex_wrap()
+            .px_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .children(fonts.map(|it| {
+                let output = it.id == Id::ChatOutputFont;
+                page_tab(
+                    ("studio-font", usize::from(output)),
+                    output == p.output_tab,
+                    if output { "Chat output" } else { "UI font" },
+                )
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    if let Some(p) = &mut d.preferences {
+                        p.output_tab = output;
+                        cx.notify();
+                    }
+                }))
+            }));
+        Some(column().child(tabs).child(self.pref_row(i, item, env, cx)))
+    }
+
     fn section_view(
         &self,
         p: &Preferences,
@@ -749,7 +801,7 @@ impl Deck {
                 card = Some(self.studio_card("studio-pref-group", item.group, i, cx));
             }
             if !p.collapsed.contains(item.group) {
-                card = card.map(|c| c.child(self.pref_row(i, item, env, cx)));
+                card = card.map(|c| c.children(self.studio_row(i, env, &[], cx)));
             }
         }
         match card {
@@ -852,7 +904,7 @@ impl Deck {
                         cx.listener(move |d, _, w, cx| d.open_mobile_tab(tab, w, cx)),
                     ))
                 } else {
-                    c.child(self.pref_row(i, item, &env, cx))
+                    c.children(self.studio_row(i, &env, &words, cx))
                 });
             }
             if section == Section::Mobile && !modified {

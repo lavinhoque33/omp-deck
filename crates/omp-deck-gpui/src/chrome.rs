@@ -10,9 +10,22 @@ thread_local! {
     // GPUI builds and paints all descendants on the app thread.
     static COLORS: Cell<&'static theme::Palette> = Cell::new(theme::NativeTheme::Carbon.palette());
     static FAMILY: Cell<&'static str> = const { Cell::new("Inter") };
+    static OUTPUT_FAMILY: Cell<&'static str> = const { Cell::new("JetBrains Mono") };
 }
 pub(super) fn family() -> &'static str {
     FAMILY.get()
+}
+
+pub(super) fn output_family() -> &'static str {
+    OUTPUT_FAMILY.get()
+}
+
+fn resolve_font(font: UiFont, auto: &'static str) -> &'static str {
+    match font {
+        UiFont::Auto => auto,
+        UiFont::System => ".SystemUIFont",
+        f => f.label(),
+    }
 }
 
 pub(super) fn ink(token: u32) -> gpui::Rgba {
@@ -761,11 +774,8 @@ impl Render for Deck {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.desktop.preferences();
         COLORS.set(theme::NativeTheme::resolve(cfg.style, cfg.theme).palette());
-        FAMILY.set(match cfg.ui_font {
-            UiFont::Auto => "Inter",
-            UiFont::System => ".SystemUIFont",
-            f => f.label(),
-        });
+        FAMILY.set(resolve_font(cfg.ui_font, "Inter"));
+        OUTPUT_FAMILY.set(resolve_font(cfg.chat_output_font, family()));
         let rem = px(if cfg.density == Density::Compact {
             14.
         } else {

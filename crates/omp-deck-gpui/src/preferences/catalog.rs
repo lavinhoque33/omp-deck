@@ -75,6 +75,7 @@ pub(super) enum Id {
     AppScale,
     TerminalFont,
     UiFont,
+    ChatOutputFont,
     Density,
     SeparatedPanels,
     NotifyTurnFinished,
@@ -135,7 +136,7 @@ impl Id {
     pub(super) fn stacked(self) -> bool {
         matches!(
             self,
-            Id::Theme | Id::UiFont | Id::MemoryFacts | Id::GatewayStatus
+            Id::Theme | Id::UiFont | Id::ChatOutputFont | Id::MemoryFacts | Id::GatewayStatus
         )
     }
 }
@@ -248,6 +249,14 @@ pub(super) static ITEMS: &[Item] = &[
         "UI font",
         "Menus, tabs, sidebar and dialogs (not the terminal).",
         "typeface family"
+    ),
+    item!(
+        Id::ChatOutputFont,
+        Appearance,
+        "Fonts and scale",
+        "Chat output font",
+        "Bash, Grep, Eval, diffs and code blocks. Choose a mono font to keep columns aligned. Does not change the terminal.",
+        "typeface family monospace shell command tool output search results"
     ),
     item!(
         Id::Density,

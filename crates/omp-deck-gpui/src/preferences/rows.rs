@@ -211,8 +211,25 @@ impl Deck {
                 )
                 .into_any_element()
             }
-            Id::UiFont => {
+            Id::UiFont | Id::ChatOutputFont => {
+                let output = item.id == Id::ChatOutputFont;
+                let (current, change): (_, fn(UiFont) -> Change) = if output {
+                    (cfg.chat_output_font, Change::ChatOutputFont)
+                } else {
+                    (cfg.ui_font, Change::UiFont)
+                };
                 let mut groups = column().gap_2();
+                if output {
+                    groups = groups.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(PANEL))
+                            .font_family(crate::chrome::output_family())
+                            .text_size(px(crate::live::OUTPUT_SIZE))
+                            .child("src/main.rs:42   10 passed, 0 failed"),
+                    );
+                }
                 let mut k = 0;
                 for (kind, caption) in [
                     (UiFontKind::Default, "Default"),
@@ -221,15 +238,19 @@ impl Deck {
                 ] {
                     let mut line = row().flex_wrap().gap_1();
                     for font in UiFont::ALL.into_iter().filter(|f| f.kind() == kind) {
-                        let selected = cfg.ui_font == font;
-                        let mut c = chip(eid(i, k), font.label(), selected, true);
+                        let selected = current == font;
+                        let name = if output && font == UiFont::Auto {
+                            "Match UI font"
+                        } else {
+                            font.label()
+                        };
+                        let mut c = chip(eid(i, k), name, selected, true);
                         if kind != UiFontKind::Default {
                             c = c.font_family(font.label());
                         }
                         if !selected {
-                            c = c.on_click(
-                                cx.listener(move |d, _, _, cx| d.pref(Change::UiFont(font), cx)),
-                            );
+                            c = c
+                                .on_click(cx.listener(move |d, _, _, cx| d.pref(change(font), cx)));
                         }
                         line = line.child(c);
                         k += 1;

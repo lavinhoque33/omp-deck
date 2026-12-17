@@ -3,8 +3,6 @@
 use super::*;
 use std::ops::Range;
 
-const FONT: &str = "JetBrains Mono";
-const FONT_SIZE: f32 = 12.5;
 const PITCH: f32 = 17.;
 const GAP: f32 = 3.;
 const CONTROL: f32 = 19.;
@@ -139,7 +137,7 @@ fn row_starts(block: &Block, width: Option<Pixels>, window: &mut Window) -> Vec<
     if let Some(width) = width.filter(|_| !block.nowrap) {
         let width = (width - px(if block.shell { PROMPT } else { 0. })).max(px(1.));
         let mut style = window.text_style();
-        style.font_family = FONT.into();
+        style.font_family = output_family().into();
         let mut runs = Vec::new();
         let mut offset = 0;
         for (range, highlight) in &block.spans {
@@ -163,7 +161,7 @@ fn row_starts(block: &Block, width: Option<Pixels>, window: &mut Window) -> Vec<
         if let Ok(lines) =
             window
                 .text_system()
-                .shape_text(text.clone(), px(FONT_SIZE), &runs, Some(width), None)
+                .shape_text(text.clone(), px(MONO_SIZE), &runs, Some(width), None)
         {
             let mut starts = Vec::with_capacity(lines.len());
             let mut start = 0;
@@ -469,8 +467,8 @@ impl Element for Body {
             let mut line = div()
                 .flex_1()
                 .min_w_0()
-                .font_family(FONT)
-                .text_size(px(FONT_SIZE))
+                .font_family(output_family())
+                .text_size(px(MONO_SIZE))
                 .line_height(px(PITCH));
             if let Some(tone) = block.tone {
                 line = line.text_color(tone);

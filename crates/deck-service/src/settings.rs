@@ -281,6 +281,7 @@ settings! {
     ViewRev(view_rev: u32) = Shared,
     Density(density: Density) = Shared,
     UiFont(ui_font: UiFont) = Shared,
+    ChatOutputFont(chat_output_font: UiFont) = Shared,
     UiScale(ui_scale: f32) = Shared,
     SeparatedPanels(separated_panels: bool) = Shared,
     NativeDecorations(native_decorations: bool) = Device,

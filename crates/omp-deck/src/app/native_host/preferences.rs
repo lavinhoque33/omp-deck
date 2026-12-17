@@ -43,6 +43,7 @@ pub enum PreferenceChange {
     Density(Density),
     SeparatedPanels(bool),
     UiFont(UiFont),
+    ChatOutputFont(UiFont),
     /// Takes effect after restarting OmpDeck (the app says so).
     NativeDecorations(bool),
     SessionView(SessionView),
@@ -293,6 +294,11 @@ impl Desktop {
             PreferenceChange::Density(v) => A::Density(v),
             PreferenceChange::SeparatedPanels(v) => A::SeparatedPanels(v),
             PreferenceChange::UiFont(v) => A::UiFont(v),
+            PreferenceChange::ChatOutputFont(v) => {
+                self.app.cfg.chat_output_font = v;
+                self.app.dirty = true;
+                return;
+            }
             PreferenceChange::NativeDecorations(v) => A::NativeDecorations(v),
             PreferenceChange::SessionView(v) => A::SessionView(v),
             PreferenceChange::SessionBackend(v) => A::SessionBackend(v),

@@ -955,6 +955,10 @@ Ctrl+, opens preferences. In **Appearance**, choose Carbon or Ultraviolet for a 
 Blueprint for cool blue, Copper for warm dark colors, or Porcelain for light. New GPUI profiles
 start in Carbon. Existing styles are shown as their closest match; selecting a theme also updates
 the shared desktop preference. Ctrl+PageUp/PageDown switches sections while preferences are open.
+In **Appearance → Fonts and scale**, switch between **UI font** and **Chat output**.
+The latter changes Bash, Grep, Eval, diffs and code blocks
+without changing the terminal. Keep JetBrains Mono (the default) for aligned columns, pick another
+face, or select **Match UI font** to follow the interface.
 Alt+P opens **Model Explorer**. Tab switches between model and provider search. Browse with the
 arrow keys or Page Up/Down, Enter selects, Ctrl+D toggles a favorite and Ctrl+T switches between
 the current session and task agents. Select a model to switch, or use the numbered Ctrl shortcuts

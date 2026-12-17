@@ -500,7 +500,7 @@ fn section(
                 } else {
                     let (line, layout) = fragment(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family(output_family())
                             .whitespace_nowrap()
                             .text_size(rems(0.82))
                             .line_height(rems(1.25))

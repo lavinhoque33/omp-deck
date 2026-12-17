@@ -59,6 +59,11 @@ pub(super) fn change(id: Id, env: &Env<'_>) -> Option<Change> {
             ((c.font_size - terminal).abs() > 0.001).then_some(Change::TerminalFont(terminal))
         }
         Id::UiFont => changed!(c.ui_font, d.ui_font, Change::UiFont),
+        Id::ChatOutputFont => changed!(
+            c.chat_output_font,
+            d.chat_output_font,
+            Change::ChatOutputFont
+        ),
         Id::Density => changed!(c.density, d.density, Change::Density),
         Id::SeparatedPanels => changed!(
             c.separated_panels,

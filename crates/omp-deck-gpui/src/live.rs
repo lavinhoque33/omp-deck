@@ -12,6 +12,7 @@ use std::{
 };
 
 mod cards;
+pub(super) use cards::MONO_SIZE as OUTPUT_SIZE;
 pub(crate) use cards::{spinner, tint};
 mod diff;
 pub(crate) mod directives;
@@ -186,6 +187,7 @@ pub(super) struct Conversation {
     drag_origin: Option<Point<Pixels>>,
     selection_hits: interaction::Hits,
     bash_windows: RefCell<cards::BashWindows>,
+    measured_output_family: std::cell::Cell<Option<&'static str>>,
     diff_modes: HashMap<String, bool>,
     hovered_cards: HashSet<String>,
     finder: RefCell<explorer::Finder>,
@@ -624,6 +626,17 @@ impl Conversation {
         let Some(state) = &self.state else {
             return column().flex_1();
         };
+        // A new face changes row heights and the byte ranges in folded Bash
+        // previews even when the document revision and pane width are unchanged.
+        let family = output_family();
+        if self
+            .measured_output_family
+            .replace(Some(family))
+            .is_some_and(|old| old != family)
+        {
+            *self.bash_windows.borrow_mut() = Default::default();
+            state.remeasure_items(0..state.item_count());
+        }
         let weak = cx.weak_entity();
         let uid = active.or(other);
         let items = list(state.clone(), move |i, _, cx| {

@@ -225,7 +225,7 @@ impl Deck {
                     } else {
                         content
                             .when(foldable, |b| {
-                                b.font_family("JetBrains Mono")
+                                b.font_family(output_family())
                                     .text_size(px(13.))
                                     .p_3()
                                     .rounded_lg()

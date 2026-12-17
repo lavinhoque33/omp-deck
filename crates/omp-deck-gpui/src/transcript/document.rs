@@ -20,7 +20,6 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-const MONO: &str = "JetBrains Mono";
 type Spans = Vec<(Range<usize>, HighlightStyle)>;
 
 /// UI state outlives the parsed-document cache. Its key is the reader's source item, not the
@@ -642,7 +641,7 @@ impl Block {
                     .px_3()
                     .when(first, |b| b.pt_2())
                     .when(last, |b| b.pb_2())
-                    .font_family(MONO)
+                    .font_family(output_family())
                     .text_size(rems(0.88))
                     .line_height(relative(1.55));
                 let spans = draw.syntax(at, text, language, &shown, line);
@@ -676,7 +675,12 @@ impl Block {
                                 .py_1()
                                 .border_b_1()
                                 .border_color(rgb(LINE))
-                                .child(label(title).font_family(MONO).truncate().flex_1())
+                                .child(
+                                    label(title)
+                                        .font_family(output_family())
+                                        .truncate()
+                                        .flex_1(),
+                                )
                                 .child(copy_block(
                                     format!("copy-code-{}-{}", at.row, at.block),
                                     "Copy code",
@@ -856,7 +860,7 @@ impl Draw<'_> {
             .formats
             .iter()
             .filter(|(_, f)| f.has(Format::CODE))
-            .map(|(r, _)| (r.clone(), MONO.into()));
+            .map(|(r, _)| (r.clone(), output_family().into()));
         self.text(el, inline.text.clone(), at, spans, &inline.links, mono)
     }
 
@@ -870,7 +874,7 @@ impl Draw<'_> {
             .formats
             .iter()
             .filter(|(_, f)| f.has(Format::CODE))
-            .filter_map(|(r, _)| Some((relative_range(r, &part)?, MONO.into())));
+            .filter_map(|(r, _)| Some((relative_range(r, &part)?, output_family().into())));
         let links: Vec<_> = inline
             .links
             .iter()

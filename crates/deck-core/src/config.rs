@@ -99,6 +99,8 @@ pub struct AppConfig {
     pub density: Density,
     /// Typeface of the chrome's UI text (`Auto` = the style's own font).
     pub ui_font: UiFont,
+    /// Native chat code and tool output. Auto follows the chosen UI font.
+    pub chat_output_font: UiFont,
     /// Scale of the whole app (egui zoom: 1.0 = 100 %). The terminal compensates so its own
     /// font size stays absolute.
     pub ui_scale: f32,
@@ -378,6 +380,7 @@ impl Default for AppConfig {
             style_rev: STYLE_REV,
             density: Density::default(),
             ui_font: UiFont::default(),
+            chat_output_font: UiFont::JetBrainsMono,
             ui_scale: 1.0,
             separated_panels: true,
             native_decorations: false,

@@ -180,7 +180,7 @@ pub(super) fn current_tool(n: &SNode) -> Option<Div> {
         row()
             .min_w_0()
             .gap_2()
-            .font_family("JetBrains Mono")
+            .font_family(output_family())
             .text_size(px(11.5))
             .child(glyph("\u{e06f}", 11., tint(BLUE)))
             .child(

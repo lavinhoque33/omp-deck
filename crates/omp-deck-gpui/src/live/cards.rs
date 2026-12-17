@@ -32,6 +32,20 @@ pub(super) struct Flow {
 
 // ---- small pieces ------------------------------------------------------------------------------
 
+// Match the Todo phase labels. JetBrains Mono has a larger apparent size
+// than the UI face; use the same adjustment for shaping and painting.
+const BODY_SIZE: f32 = 12.5;
+pub(crate) const MONO_SIZE: f32 = BODY_SIZE - 1.;
+
+fn card_body() -> Div {
+    column()
+        .text_size(px(BODY_SIZE))
+        .line_height(px(19.))
+        .pl(px(15.))
+        .pr(px(12.))
+        .py(px(9.))
+}
+
 fn light() -> bool {
     let p = rgb(PANEL);
     p.r + p.g + p.b > 1.9
@@ -1246,8 +1260,8 @@ impl Conversation {
                         .border_1()
                         .border_color(wash(rgb(LINE), 0.8))
                 })
-                .font_family("JetBrains Mono")
-                .text_size(px(12.5))
+                .font_family(output_family())
+                .text_size(px(MONO_SIZE))
                 .line_height(px(if compact { 17. } else { 19. }))
                 .child(div().flex_none().text_color(tint(TEAL)).child("$"))
                 .child(
@@ -1289,8 +1303,8 @@ impl Conversation {
                     let line = div()
                         .min_w_0()
                         .whitespace_normal()
-                        .font_family("JetBrains Mono")
-                        .text_size(px(12.5))
+                        .font_family(output_family())
+                        .text_size(px(MONO_SIZE))
                         .line_height(px(19.));
                     details = details.child(self.selectable(child, line, p).0);
                 }
@@ -1404,7 +1418,7 @@ impl Conversation {
                         .overflow_hidden()
                         .bg(output_fill())
                         .px_3()
-                        .py_1()
+                        .py(px(7.))
                 });
                 output = Some(block.child(element));
             } else {
@@ -1475,18 +1489,18 @@ impl Conversation {
         let mut line = div().whitespace_normal().min_w_0();
         if mono {
             line = line
-                .font_family("JetBrains Mono")
-                .text_size(px(12.5))
+                .font_family(output_family())
+                .text_size(px(MONO_SIZE))
                 .line_height(px(19.));
-        } else {
+        } else if f.dim {
+            line = line
+                .text_size(px(BODY_SIZE))
+                .line_height(px(media::THINK_LINE))
+                .text_color(rgb(MUTED))
+                .italic();
+        } else if !f.tool {
             line = line.line_height(rems(1.5));
-            if f.dim {
-                line = line
-                    .text_size(px(13.))
-                    .line_height(px(media::THINK_LINE))
-                    .text_color(rgb(MUTED))
-                    .italic();
-            } else if matches!(n.kind.as_str(), "md") {
+            if n.kind == "md" {
                 line = line.text_size(rems(1.));
             }
         }
@@ -1494,7 +1508,11 @@ impl Conversation {
             Some("danger" | "error") => line = line.text_color(rgb(DANGER)),
             Some("success") => line = line.text_color(rgb(TEAL)),
             Some("warning") => line = line.text_color(rgb(GOLD)),
-            Some("muted" | "dim") => line = line.text_color(rgb(MUTED)).text_size(px(12.)),
+            Some("muted" | "dim") => {
+                line = line
+                    .text_color(rgb(MUTED))
+                    .when(!mono && !f.tool && !f.dim, |l| l.text_size(px(12.)));
+            }
             _ => {}
         }
         if n.kind == "md" {
@@ -1654,7 +1672,7 @@ impl Conversation {
             };
         }
         let eval = owner.is_some_and(eval_tool);
-        let body = div().px_3().py(px(if eval { 3. } else { 7. })).child(line);
+        let body = div().px_3().py(px(7.)).child(line);
         let shaded = match n.kind.as_str() {
             // Eval can run shell commands too. Shade results, not the cell source.
             "ansi" | "rows" | "pre" | "json" if eval => true,
@@ -2207,11 +2225,8 @@ impl Conversation {
             ..f
         };
         let body = show_body.then(|| {
-            let mut col = column()
+            let mut col = card_body()
                 .gap(px(if bash_folded { 3. } else { 6. }))
-                .pl(px(11.))
-                .pr_3()
-                .py(px(if bash_folded { 4. } else { 6. }))
                 .border_t_1()
                 .border_color(sep);
             if let Some(intent) = find_source::tool_intent(n) {
@@ -2219,7 +2234,7 @@ impl Conversation {
                     n,
                     1,
                     intent.into_owned(),
-                    div().text_size(px(12.)).text_color(rgb(MUTED)).italic(),
+                    div().text_color(rgb(MUTED)).italic(),
                     p.deck,
                 ));
             }
@@ -2346,13 +2361,13 @@ impl Conversation {
                 .items_center()
                 .gap(px(6.))
                 .overflow_hidden()
-                .font_family("JetBrains Mono")
+                .font_family(output_family())
                 .text_size(px(12.))
                 .child(div().flex_none().text_color(tint(TEAL)).child("$"))
                 .child(body(div().min_w_0().truncate()))
                 .into_any_element(),
             "pattern" | "query" => chip(base)
-                .font_family("JetBrains Mono")
+                .font_family(output_family())
                 .text_size(px(12.))
                 .text_color(accent)
                 .child(body(div().min_w_0().truncate()))
@@ -2433,12 +2448,10 @@ impl Conversation {
             visible = true;
             if block.role() == "omp.agent.out" {
                 stream = stream.child(
-                    column()
-                        .px_2()
-                        .py_1()
+                    card_body()
                         .gap(px(2.))
-                        .font_family("JetBrains Mono")
-                        .text_size(px(12.5))
+                        .font_family(output_family())
+                        .text_size(px(MONO_SIZE))
                         .bg(rgb(0x0b1523))
                         .children(self.snap.kids(block).filter_map(|c| self.node(c, p, flow))),
                 );
@@ -2468,7 +2481,7 @@ impl Conversation {
                     }
                     if i == 0 && child.kind == "text" {
                         let tool = div()
-                            .font_family("JetBrains Mono")
+                            .font_family(output_family())
                             .text_size(px(11.5))
                             .text_color(rgb(BLUE))
                             .px_1()
@@ -2615,13 +2628,11 @@ impl Conversation {
             || progress.is_some()
             || retry.is_some();
         let body = (has_body && !collapsed).then(|| {
-            let col = column()
-                .gap(px(8.))
-                .pl(px(14.))
-                .pr_3()
-                .py(px(9.))
-                .border_t_1()
-                .border_color(mixc(rgb(LINE), accent, 0.22));
+            let col =
+                card_body()
+                    .gap(px(8.))
+                    .border_t_1()
+                    .border_color(mixc(rgb(LINE), accent, 0.22));
             col.children(self.grouped_children(n, p, flow))
         });
         column()
@@ -2866,7 +2877,7 @@ impl Conversation {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(12.5))
+                                        .text_size(px(BODY_SIZE))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(title.unwrap_or_else(|| format!("Phase {}", i + 1))),
                                 )
@@ -2960,7 +2971,7 @@ impl Conversation {
                     .gap(px(1.))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(BODY_SIZE))
                             .line_height(px(19.))
                             .text_color(color)
                             .when(status == "active", |d| d.font_weight(FontWeight::MEDIUM))
