@@ -914,14 +914,8 @@ impl Render for Deck {
             !docked && !self.desktop.detail_open() && inspect && (wide || self.active.is_some());
         self.live.drag_selection(window);
         let header = self.title_strip(window, left, right, wide, cx);
-        if let Some(i) = self.active
-            && self.nav.reveal
-        {
-            self.nav.tabs.scroll_to_item(i);
-            // When visible the sidebar also consumes the reveal to center its row.
-            if !left {
-                self.nav.reveal = false;
-            }
+        if !left {
+            self.nav.reveal = false;
         }
         let gutter = if self.desktop.preferences().separated_panels {
             rem * 0.5
@@ -941,7 +935,7 @@ impl Render for Deck {
         let center = column()
             .flex_1()
             .gap(gutter)
-            .child(self.tab_strip(cx))
+            .child(self.tab_strip(tab_width, cx))
             .child(if self.desktop.detail_open() {
                 self.agent_detail(window, cx)
             } else if self.desktop.dashboard().is_some() {

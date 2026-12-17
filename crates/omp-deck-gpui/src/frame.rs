@@ -96,6 +96,19 @@ pub(super) fn resizable(mut surface: Div, window: &Window) -> Div {
     surface
 }
 
+const TAB_GAP: f32 = 4.;
+const TAB_LIST_WIDTH: f32 = 54.;
+const REOPEN_WIDTH: f32 = 32.;
+
+fn tab_slots(width: f32, count: usize) -> usize {
+    let capacity = |space: f32| ((space + TAB_GAP) / (104. + TAB_GAP)) as usize;
+    if count <= capacity(width) {
+        count
+    } else {
+        capacity(width - TAB_LIST_WIDTH - TAB_GAP).max(1)
+    }
+}
+
 impl Deck {
     pub(super) fn client_frame(&self, window: &Window) -> bool {
         self.frame_override || matches!(window.window_decorations(), Decorations::Client { .. })
@@ -371,20 +384,36 @@ impl Deck {
         header
     }
 
-    pub(super) fn tab_strip(&self, cx: &Context<Self>) -> Div {
-        let mut tabs = row()
-            .id("tabs")
-            .flex_1()
-            .min_w_0()
-            .map(crate::scrollbar::horizontal)
-            .track_scroll(&self.nav.tabs)
-            .gap_2()
-            .h_full();
+    pub(super) fn tab_strip(&self, width: Pixels, cx: &Context<Self>) -> Div {
+        let reopen = self.desktop.can_reopen();
+        let available = f32::from(width) - if reopen { REOPEN_WIDTH + TAB_GAP } else { 0. };
+        let count = self.tabs.len();
+        let slots = tab_slots(available, count);
+        let overflow = count > slots;
+        let space = available
+            - if overflow {
+                TAB_LIST_WIDTH + TAB_GAP
+            } else {
+                0.
+            };
+        let slot_width = (space + TAB_GAP) / slots.max(1) as f32 - TAB_GAP;
+        let compact = slot_width < 180.;
+        let mut tabs = row().flex_1().min_w_0().gap(px(TAB_GAP)).h_full();
         // Select on a completed click: selecting on press would move a hidden
         // tab into the focused pane before the drag even crossed its threshold.
         let owner = cx.entity();
         let review = self.desktop.pending_reviews();
-        for (i, s) in self.tabs.iter().enumerate() {
+        // Keep the leading tabs stable. Only the last slot needs to change
+        // when the user picks a tab beyond the visible prefix.
+        for slot in 0..slots {
+            let i = if slot + 1 == slots {
+                self.active
+                    .filter(|&i| i >= slots && i < count)
+                    .unwrap_or(slot)
+            } else {
+                slot
+            };
+            let s = &self.tabs[i];
             let active = self.active == Some(i);
             let mood = Mood::of(s);
             let project = s.path.as_deref().and_then(|p| self.nav.lookup(p));
@@ -407,14 +436,15 @@ impl Deck {
                 .id(("tab", uid))
                 .group("tab")
                 .cursor_pointer()
-                .flex_shrink_0()
-                .gap_2()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .gap(px(if compact { 2. } else { 5. }))
                 .h(rems(2.72))
                 .min_h(px(34.))
                 .max_h(px(46.))
-                .pl_2()
-                .pr_1()
-                .min_w(px(132.))
+                .pl(px(if compact { 4. } else { 8. }))
+                .pr(px(3.))
                 .max_w(px(272.))
                 .bg(fill)
                 .rounded_xl()
@@ -475,7 +505,7 @@ impl Deck {
                         cx.notify();
                     }
                 }));
-            if let Some((p, _)) = project {
+            if !compact && let Some((p, _)) = project {
                 tab = tab.child(
                     div()
                         .rounded_md()
@@ -523,15 +553,20 @@ impl Deck {
                     |b, i| {
                         b.child(
                             label(format!("{}", i + 1))
+                                .text_size(px(11.))
                                 .text_color(rgb(BLUE))
                                 .bg(rgb(PANEL))
-                                .px_1()
+                                .px(px(if compact { 1. } else { 4. }))
                                 .rounded_sm(),
                         )
                     },
                 )
                 .when(review.contains(&uid), |b| {
-                    b.child(label("Review").text_color(rgb(GOLD)))
+                    b.child(
+                        label(if slot_width < 235. { "!" } else { "Review" })
+                            .text_size(px(11.))
+                            .text_color(rgb(GOLD)),
+                    )
                 })
                 .child(
                     column()
@@ -582,7 +617,7 @@ impl Deck {
                 tab = tab.child(
                     button(("tab-bookmark", uid))
                         .flex_none()
-                        .px(px(3.))
+                        .px(px(if compact { 1. } else { 3. }))
                         .py(px(3.))
                         .text_color(rgb(if e.bookmarked { BLUE } else { MUTED }))
                         .when(!e.bookmarked, |b| {
@@ -609,7 +644,7 @@ impl Deck {
                 tab.child(
                     button(("close", uid))
                         .flex_none()
-                        .px(px(3.))
+                        .px(px(if compact { 1. } else { 3. }))
                         .py(px(3.))
                         .when(!active, |b| {
                             b.invisible().group_hover("tab", |s| s.visible())
@@ -627,15 +662,41 @@ impl Deck {
         }
         row()
             .flex_shrink_0()
+            .gap(px(TAB_GAP))
             .h(rems(3.))
             .min_h(px(38.))
             .max_h(px(50.))
             .child(tabs)
-            .when(self.desktop.can_reopen(), |r| {
+            .when(overflow, |r| {
+                r.child(
+                    button("tab-list")
+                        .flex_none()
+                        .w(px(TAB_LIST_WIDTH))
+                        .px_0()
+                        .gap(px(2.))
+                        .justify_center()
+                        .role(Role::Button)
+                        .aria_label("Show all open tabs")
+                        .tooltip(crate::inventory::tip("Show all open tabs"))
+                        .child(
+                            label(format!("+{}", count - slots))
+                                .text_size(px(11.))
+                                .truncate(),
+                        )
+                        .child(icon(desktop::chat_glyph("down")).text_size(px(14.)))
+                        .on_click(cx.listener(Self::open_tab_list)),
+                )
+            })
+            .when(reopen, |r| {
                 r.child(
                     button("reopen")
+                        .w(px(REOPEN_WIDTH))
+                        .flex_none()
+                        .px_0()
+                        .justify_center()
+                        .aria_label("Reopen closed tab")
+                        .tooltip(crate::inventory::tip("Reopen closed tab (Ctrl+Shift+T)"))
                         .child(icon("\u{e1f5}"))
-                        .child(label("Reopen"))
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.desktop.reopen();
                             cx.notify();

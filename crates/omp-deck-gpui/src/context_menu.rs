@@ -15,6 +15,7 @@ use std::{
 
 pub(super) enum Menu {
     Sidebar(SidebarMenu),
+    Tabs(Popup),
     Orch(crate::fleet::orch::menu::Actions),
     Chat(crate::live::ChatMenu),
     Activity(crate::fleet::ActivityMenu),
@@ -416,10 +417,52 @@ impl Deck {
     pub(super) fn context_menu(&self, m: &Menu, window: &Window, cx: &Context<Self>) -> Div {
         match m {
             Menu::Sidebar(m) => self.sidebar_context_menu(m, window, cx),
+            Menu::Tabs(popup) => {
+                let items = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tab)| {
+                        let glyph = if self.active == Some(i) {
+                            "check"
+                        } else if tab.terminal {
+                            "terminal"
+                        } else {
+                            "chat"
+                        };
+                        Item::new(tab.uid, format!("{}. {}", i + 1, tab.label), glyph)
+                    })
+                    .collect();
+                div().child(popup.render("Open tabs", items, window, cx, Self::pick_tab))
+            }
             Menu::Orch(m) => m.render(window, cx),
             Menu::Chat(m) => div().child(self.chat_context_menu(m, window, cx)),
             Menu::Activity(m) => m.render(window, cx),
         }
+    }
+
+    pub(super) fn open_tab_list(&mut self, e: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let popup = Popup::open(e.position(), w.focused(cx), w, cx, |d, _, _, cx| {
+            if matches!(d.menu, Some(Menu::Tabs(_))) {
+                d.menu = None;
+                cx.notify();
+            }
+        });
+        self.menu = Some(Menu::Tabs(popup));
+        cx.notify();
+    }
+
+    fn pick_tab(&mut self, uid: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Menu::Tabs(popup)) = self.menu.take() else {
+            return;
+        };
+        popup.restore_focus(w, cx);
+        if let Some(uid) = uid
+            && let Some(i) = self.tabs.iter().position(|tab| tab.uid == uid)
+        {
+            self.select(Some(i), cx);
+        }
+        cx.notify();
     }
 
     fn sidebar_context_menu(&self, m: &SidebarMenu, window: &Window, cx: &Context<Self>) -> Div {
