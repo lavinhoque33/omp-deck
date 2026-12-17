@@ -133,7 +133,7 @@ fn rail() -> Rgba {
 fn focusable(b: Stateful<Div>) -> Stateful<Div> {
     b.role(Role::Button)
         .tab_index(0)
-        .focus_visible(|s| lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+        .focus_visible(|s| lift(s).text_color(rgb(INK)))
 }
 
 /// A compact command: runs `action` when it is `Some`, else dims and only explains in its

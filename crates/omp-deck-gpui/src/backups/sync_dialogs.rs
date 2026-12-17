@@ -759,7 +759,8 @@ impl Deck {
                     .id(("sync-rp", pi))
                     .tooltip(crate::inventory::tip(&format!("{}\n{}", p.name, p.path)))
                     .when(!open, |d| {
-                        d.cursor_pointer().hover(|s| s.border_color(rgb(BLUE)))
+                        d.cursor_pointer()
+                            .hover(|s| s.border_color(rgb(crate::chrome::HOVER_LINE)))
                     })
                     .child(marker(open))
                     .child(
@@ -790,7 +791,8 @@ impl Deck {
                             .id(("sync-rv", pi * 1000 + vi))
                             .flex_1()
                             .when(!sel, |d| {
-                                d.cursor_pointer().hover(|s| s.border_color(rgb(BLUE)))
+                                d.cursor_pointer()
+                                    .hover(|s| s.border_color(rgb(crate::chrome::HOVER_LINE)))
                             })
                             .child(marker(sel))
                             .child(

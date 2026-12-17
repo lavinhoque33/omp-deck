@@ -236,7 +236,7 @@ impl Deck {
                 .flex_shrink_0()
                 .w_full()
                 .min_w_0()
-                .when(active, crate::chrome::chosen)
+                .when(active, crate::chrome::chosen_row)
                 .when_some(item.str("aria"), |b, aria| b.aria_label(aria.to_owned()))
                 .when_some(item.str("title"), |b, tip| {
                     b.tooltip(crate::inventory::tip(&data::clean(tip)))
@@ -375,9 +375,9 @@ impl Surface<'_> {
                 let control = if pages {
                     crate::chrome::page_tab((*key, i), current, name)
                 } else {
-                    crate::chrome::raised_button((*key, i))
+                    crate::chrome::choice((*key, i), current)
+                        .flex_shrink_0()
                         .child(name)
-                        .when(current, crate::chrome::chosen)
                 };
                 chips = chips.child(control.map(|b| {
                     if n.flag("disabled") || it.get("disabled") == Some(&Value::Bool(true)) {
@@ -460,7 +460,7 @@ impl Surface<'_> {
                             .children(picker_facts(n, it));
                         let mut item = crate::chrome::raised_button(("picker-option", i))
                             .flex_shrink_0()
-                            .when(active, |b| b.map(crate::chrome::chosen))
+                            .when(active, |b| b.map(crate::chrome::chosen_row))
                             .child(content);
                         count += 1;
                         if n.flag("disabled") || it.get("disabled") == Some(&Value::Bool(true)) {

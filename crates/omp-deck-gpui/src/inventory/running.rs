@@ -515,25 +515,22 @@ fn row_tip(r: &RunRow) -> String {
 
 /// A small text button of a row (the kill button).
 fn small_wide(id: (&'static str, usize), text: &'static str, enabled: bool) -> Stateful<Div> {
-    row()
+    let key = row()
         .id(id)
         .h(px(24.))
         .w(px(KILL_W))
         .justify_center()
         .rounded_md()
         .border_1()
-        .border_color(rgb(0x6e3a44))
-        .bg(rgb(0x2a1a22))
         .text_size(rems(12. / 14.))
-        .text_color(rgb(DANGER))
         .child(icon(ic::CIRCLE_STOP).text_size(rems(13. / 14.)))
-        .child(text)
-        .when(enabled, |b| {
-            b.cursor_pointer().hover(|s| {
-                crate::chrome::lift(s)
-                    .border_color(rgb(DANGER))
-                    .bg(rgb(0x3a2029))
-            })
-        })
-        .when(!enabled, |b| b.opacity(0.4))
+        .child(text);
+    if enabled {
+        crate::chrome::toned(key.cursor_pointer(), DANGER)
+    } else {
+        key.border_color(rgb(0x6e3a44))
+            .bg(rgb(0x2a1a22))
+            .text_color(rgb(DANGER))
+            .opacity(0.4)
+    }
 }

@@ -89,9 +89,8 @@ impl Deck {
         {
             let name = name.map(str::to_owned);
             providers = providers.child(
-                crate::chrome::raised_button(("ext-provider", i))
+                crate::chrome::choice(("ext-provider", i), provider == name.as_deref())
                     .flex_shrink_0()
-                    .when(provider == name.as_deref(), crate::chrome::chosen)
                     .child(name.clone().unwrap_or_else(|| "All".into()))
                     .on_click(cx.listener(move |d, _, _, cx| {
                         d.desktop
@@ -107,8 +106,8 @@ impl Deck {
         if let Some(model) = p.current.as_deref().and_then(|s| catalog.get(s)) {
             for (i, l) in desktop::level_options(Some(model)).into_iter().enumerate() {
                 levels = levels.child(
-                    crate::chrome::raised_button(("ext-level", i))
-                        .when(p.level.as_ref() == Some(&l), crate::chrome::chosen)
+                    crate::chrome::choice(("ext-level", i), p.level.as_ref() == Some(&l))
+                        .flex_shrink_0()
                         .child(l.clone())
                         .on_click(cx.listener(move |d, _, _, cx| {
                             d.extensions_choose(ModelPick::Effort(l.clone()), cx);
@@ -165,12 +164,14 @@ impl Deck {
                                 cx.notify();
                             })),
                     )
-                    .child(button("ext-model-close").child(icon("\u{e1b2}")).on_click(
-                        cx.listener(|d, _, _, cx| {
-                            d.extensions.picker = None;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        crate::chrome::icon_button("ext-model-close", "\u{e1b2}").on_click(
+                            cx.listener(|d, _, _, cx| {
+                                d.extensions.picker = None;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             )
             .child(p.search.clone())
             .child(providers)
@@ -259,7 +260,10 @@ impl Deck {
         line.child(
             button(("ext-pick", i))
                 .flex_1()
-                .when(current == Some(selector.as_str()), crate::chrome::chosen)
+                .when(
+                    current == Some(selector.as_str()),
+                    crate::chrome::chosen_row,
+                )
                 .child(div().truncate().child(name))
                 .on_click(cx.listener(move |d, _, _, cx| {
                     let pick = if selector.is_empty() {

@@ -164,7 +164,7 @@ impl Deck {
                             .flex_1()
                             .p_2()
                             .border_color(rgb(LINE))
-                            .when(active, crate::chrome::chosen)
+                            .when(active, crate::chrome::chosen_row)
                             .child(body)
                             .tooltip(crate::inventory::tip(if active {
                                 "Collapse rollback preview"

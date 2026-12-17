@@ -382,7 +382,7 @@ impl Deck {
                     .when_some(detail, |d, detail| d.child(detail.truncate())),
             )
             .when_some(r.hint, |d, hint| d.child(keycaps(hint)))
-            .when(selected, chosen)
+            .when(selected, crate::chrome::chosen_row)
             .when_some(r.disabled, |d, why| d.tooltip(crate::inventory::tip(why)))
             .on_mouse_move(cx.listener(move |d, _, _, cx| d.hover_row(pos, cx)))
             .when(!disabled, |d| {

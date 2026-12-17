@@ -20,7 +20,6 @@ pub(crate) use activity::ActivityMenu;
 
 const SURFACE: u32 = 0x0b1523;
 const DANGER: u32 = 0xff8f8f;
-const HOVER_LINE: u32 = 0x5282b8;
 const MONO: &str = "JetBrains Mono";
 
 /// Lucide glyphs of the dashboard.
@@ -156,7 +155,7 @@ fn shell(id: impl Into<ElementId>, body: Div, raised: bool) -> Stateful<Div> {
         .rounded_lg()
         .border_1()
         .border_color(blend(LINE, INK, if raised { 0.22 } else { 0.12 }))
-        .hover(lift)
+        .hover(crate::chrome::lift_edge)
         .bg(rgb(PANEL))
         .text_size(px(13.))
         .text_color(rgb(INK))
@@ -238,7 +237,7 @@ fn disclosure(id: impl Into<ElementId>, open: bool) -> Stateful<Div> {
     crate::chrome::raised_button(id)
         .role(Role::Button)
         .tab_index(0)
-        .focus_visible(|s| lift(s).bg(rgb(SELECT)))
+        .focus_visible(lift)
         .min_w_0()
         .gap_1()
         .px(px(5.))
@@ -302,14 +301,11 @@ fn act(id: impl Into<ElementId>, glyph: &'static str, text: &str, danger: bool) 
 
 /// A filter or choice chip.
 fn seg(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    button(id)
+    crate::chrome::choice(id, on)
         .h(px(26.))
         .px(px(10.))
         .flex_shrink_0()
         .text_size(px(12.))
-        .border_color(rgb(if on { CHOSEN_LINE } else { LINE }))
-        .text_color(rgb(if on { INK } else { MUTED }))
-        .when(on, chosen)
         .child(text.into())
 }
 

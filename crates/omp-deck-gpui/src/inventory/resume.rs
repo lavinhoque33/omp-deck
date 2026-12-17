@@ -522,7 +522,7 @@ fn hints(items: &[(&str, &str)]) -> Div {
     r
 }
 
-/// A primary action with the full accent reserved for hover.
+/// A primary action.
 pub(super) fn primary_button(
     id: impl Into<ElementId>,
     glyph: &'static str,
@@ -536,19 +536,13 @@ pub(super) fn primary_button(
         .flex_shrink_0()
         .rounded_lg()
         .border_1()
-        .map(crate::chrome::raised)
+        .map(crate::chrome::accent_face)
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(INK))
         .child(icon(glyph).text_size(px(15.)))
         .child(text.to_owned())
         .when(enabled, |b| {
-            b.cursor_pointer().hover(|s| {
-                crate::chrome::lift(s)
-                    .bg(rgb(0xa6d0ff))
-                    .text_color(rgb(FIELD_INK))
-                    .border_color(rgb(0xa6d0ff))
-            })
+            b.cursor_pointer().hover(crate::chrome::accent_hover)
         })
         .when(!enabled, |b| b.opacity(0.4))
 }
@@ -603,7 +597,7 @@ fn resume_row_frame(
                 .child(icon(slot.glyph).text_size(px(15.)))
                 .when(enabled, |b| {
                     b.cursor_pointer()
-                        .hover(|s| s.border_color(rgb(HOT)))
+                        .hover(|s| s.border_color(rgb(crate::chrome::HOVER_LINE)))
                         .on_click(cx.listener(move |d, _, _, cx| {
                             cx.stop_propagation();
                             d.desktop.inventory_pick(pos);

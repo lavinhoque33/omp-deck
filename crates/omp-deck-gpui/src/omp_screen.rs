@@ -766,7 +766,9 @@ impl Surface<'_> {
             .min_w_0()
             .flex_shrink_0()
             .gap_1()
-            .when(selected || picked, |d| d.map(chosen).rounded_md())
+            .when(selected || picked, |d| {
+                d.map(crate::chrome::chosen_row).rounded_md()
+            })
             .when(picked, |d| {
                 d.border_1()
                     .border_color(rgb(CHOSEN_LINE))

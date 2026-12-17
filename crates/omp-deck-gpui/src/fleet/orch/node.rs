@@ -473,7 +473,7 @@ pub(super) fn ledger(
         .px(px(4.))
         .rounded_md()
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(SELECT)))
+        .hover(|s| s.bg(crate::chrome::hover_wash()))
         .child(chevron(open))
         .child(dot(if n.live { tone(n.status) } else { MUTED }))
         .child(

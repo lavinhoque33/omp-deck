@@ -317,11 +317,11 @@ impl Deck {
             .child(div().flex_1());
         for (name, mode) in [("Unified", false), ("Side by side", true)] {
             header = header.child(
-                control(name)
+                crate::chrome::choice(name, split == mode)
+                    .flex_none()
                     .py_0()
                     .px_2()
                     .child(name)
-                    .when(split == mode, crate::chrome::chosen)
                     .on_click(cx.listener(move |d, _, _, cx| {
                         d.review.diff.change_layout(mode);
                         cx.notify();
@@ -585,7 +585,7 @@ impl Deck {
                         "new-gutter"
                     })
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(SELECT)).text_color(rgb(BLUE)))
+                    .hover(|s| s.bg(crate::chrome::hover_wash()).text_color(rgb(BLUE)))
                     .tooltip(crate::inventory::tip(
                         "Add line comment · Shift+click to extend",
                     ))

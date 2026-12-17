@@ -59,7 +59,6 @@ pub(super) const DANGER: u32 = 0xff8f8f;
 pub(super) const OK: u32 = 0x7ee0a8;
 const FIELD: u32 = 0x0b1523;
 pub(super) const RAISED: u32 = 0x1a2b42;
-pub(super) const HOVER_BG: u32 = 0x16263a;
 pub(super) const HOT: u32 = 0x5282b8;
 const PANE: u32 = 0x0f1a2a;
 pub(super) const ROW_H: f32 = 34.;
@@ -142,22 +141,11 @@ pub(super) fn chip(
     text: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
-    row()
-        .id(id)
+    crate::chrome::choice(id, on)
         .h(px(28.))
         .px_3()
         .flex_shrink_0()
-        .rounded_lg()
-        .border_1()
-        .cursor_pointer()
         .text_size(px(12.5))
-        .hover(|s| crate::chrome::lift(s).text_color(rgb(INK)))
-        .when(on, chosen)
-        .when(!on, |c| {
-            c.bg(crate::chrome::button_face(PANEL))
-                .border_color(rgb(CONTROL_LINE))
-                .text_color(rgb(MUTED))
-        })
         .child(text.into())
 }
 
@@ -194,8 +182,7 @@ pub(super) fn action_button(
             crate::chrome::toned(b.cursor_pointer(), DANGER)
         })
         .when(enabled && !danger, |b| {
-            b.cursor_pointer()
-                .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)))
+            b.cursor_pointer().hover(crate::chrome::lift)
         })
         .when(!enabled, |b| b.opacity(0.4))
 }
@@ -277,8 +264,8 @@ pub(super) fn checkbox(state: u8) -> Div {
         .justify_center()
         .rounded_sm()
         .border_1()
-        .border_color(rgb(if state == 0 { MUTED } else { CHOSEN_LINE }))
-        .when(state > 0, chosen)
+        .border_color(rgb(MUTED))
+        .when(state > 0, crate::chrome::ticked)
         .text_color(rgb(BLUE))
         .child(
             icon(if state == 1 { ic::MINUS } else { ic::CHECK })
@@ -659,22 +646,18 @@ impl Deck {
                     .child(icon(ic::REFRESH).text_size(px(17.)))
                     .into_any_element()
             } else {
-                button("inv-refresh")
+                crate::chrome::icon_button("inv-refresh", ic::REFRESH)
                     .size(px(30.))
-                    .justify_center()
                     .tooltip(tip("Rescan the session store"))
-                    .child(icon(ic::REFRESH).text_size(px(17.)))
                     .on_click(cx.listener(|d, _, _, cx| {
                         d.inventory_do(SessionsAction::Refresh, cx)
                     }))
                     .into_any_element()
             })
             .child(
-                button("inv-close")
+                crate::chrome::icon_button("inv-close", ic::X)
                     .size(px(30.))
-                    .justify_center()
                     .tooltip(tip("Close (Esc)"))
-                    .child(icon(ic::X).text_size(px(17.)))
                     .on_click(cx.listener(|d, _, _, cx| d.inventory_close(cx))),
             )
     }

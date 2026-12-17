@@ -1,7 +1,7 @@
 use super::{
     BLUE, Deck, GOLD, INK, LINE, MUTED, PANEL, SELECT, TEAL, column, icon, label, panel, rgb, row,
 };
-use crate::chrome::{button, family};
+use crate::chrome::family;
 use desktop::PickerAction;
 use gpui::{prelude::*, *};
 use std::{rc::Rc, time::Duration};
@@ -223,16 +223,18 @@ impl Render for DockTip {
                         tone_box()
                             .child(prose(problem.title.clone()).text_color(rgb(GOLD)))
                             .child(note(problem.detail.clone()))
-                            .child(button(("provider-login", i)).child("Log in").on_click(
-                                move |_, _, cx| {
-                                    let _ = target.update(cx, |d, cx| {
-                                        d.desktop.change_model(PickerAction::Login(Some(
-                                            provider.clone(),
-                                        )));
-                                        cx.notify();
-                                    });
-                                },
-                            )),
+                            .child(
+                                crate::chrome::raised_button(("provider-login", i))
+                                    .child("Log in")
+                                    .on_click(move |_, _, cx| {
+                                        let _ = target.update(cx, |d, cx| {
+                                            d.desktop.change_model(PickerAction::Login(Some(
+                                                provider.clone(),
+                                            )));
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
                     );
                 }
                 (Some("Provider accounts"), 338., content, None)
@@ -657,8 +659,8 @@ impl Deck {
                     .child(icon("\u{e06b}").text_color(rgb(BLUE)))
                     .child(crate::chrome::heading("Session insights").flex_1())
                     .child(
-                        crate::chrome::button("close-insights")
-                            .child(icon("\u{e1b2}"))
+                        crate::chrome::icon_button("close-insights", "\u{e1b2}")
+                            .size(px(24.))
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.insights.open = None;
                                 cx.notify();

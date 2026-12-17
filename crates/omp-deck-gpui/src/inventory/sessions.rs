@@ -709,12 +709,11 @@ impl Deck {
                 ]
                 .into_iter()
                 .map(|(id, glyph, hint, delta)| {
-                    button(id)
+                    crate::chrome::raised_button(id)
                         .w(px(29.))
                         .h(px(22.))
                         .p_0()
                         .justify_center()
-                        .border_color(rgb(LINE))
                         .tooltip(tip(hint))
                         .child(icon(glyph).text_size(rems(15. / 14.)))
                         .on_click(cx.listener(move |d, _, _, cx| {
@@ -1428,10 +1427,8 @@ impl Deck {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let path = path.to_path_buf();
-        button(id)
+        crate::chrome::raised_button(id)
             .gap_1()
-            .flex_shrink_0()
-            .border_color(rgb(LINE))
             .text_size(rems(12.5 / 14.))
             .text_color(rgb(BLUE))
             .tooltip(tip(text))
@@ -1833,10 +1830,10 @@ pub(super) fn row_base(id: impl Into<ElementId>, selected: bool, active: bool) -
         .rounded_md()
         .border_1()
         .border_color(rgb(PANE_EDGE))
-        .when(active, crate::chrome::chosen)
+        .when(active, crate::chrome::chosen_row)
         .when(selected && !active, |d| d.bg(rgb(0x182f4a)))
         .cursor_pointer()
-        .hover(|s| crate::chrome::lift(s).bg(rgb(HOVER_BG)))
+        .hover(crate::chrome::lift)
 }
 
 const PANE_EDGE: u32 = 0x0f1a2a;
@@ -1862,8 +1859,8 @@ fn project_row(
         .border_1()
         .cursor_pointer()
         .border_color(rgb(PANE_EDGE))
-        .when(on, crate::chrome::chosen)
-        .hover(|s| crate::chrome::lift(s).bg(rgb(HOVER_BG)))
+        .when(on, crate::chrome::chosen_row)
+        .hover(crate::chrome::lift)
         .child(
             icon(glyph)
                 .text_size(rems(15. / 14.))

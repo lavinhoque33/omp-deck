@@ -98,7 +98,7 @@ fn summary(open: &Open, choice: SummaryChoice, cx: &Context<Deck>) -> Div {
                 .px_3()
                 .py_2()
                 .gap_3()
-                .when(on, crate::chrome::chosen)
+                .when(on, crate::chrome::chosen_row)
                 .child(
                     div()
                         .text_size(px(14.))

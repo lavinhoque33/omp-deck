@@ -221,7 +221,7 @@ impl Conversation {
             let (reset, id, generation) = (self.snap.resets, n.id.clone(), n.gen_);
             frame = frame
                 .cursor(CursorStyle::PointingHand)
-                .hover(|s| s.border_color(rgb(BLUE)))
+                .hover(|s| s.border_color(rgb(crate::chrome::HOVER_LINE)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();

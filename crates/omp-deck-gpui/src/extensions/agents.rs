@@ -260,7 +260,7 @@ impl Deck {
                         .role(Role::Button)
                         .tab_index(0)
                         .tooltip(tip(&r.tip))
-                        .when(r.selected, crate::chrome::chosen)
+                        .when(r.selected, crate::chrome::chosen_row)
                         .when(r.muted && !r.selected, |b| b.opacity(0.6))
                         .child(
                             column()
@@ -385,8 +385,8 @@ impl Deck {
                 .justify_center()
                 .cursor(CursorStyle::ResizeLeftRight)
                 .tab_index(0)
-                .hover(|s| s.bg(rgb(SELECT)))
-                .focus_visible(|s| s.bg(rgb(SELECT)))
+                .hover(|s| s.bg(crate::chrome::hover_wash()))
+                .focus_visible(|s| s.bg(crate::chrome::hover_wash()))
                 .tooltip(tip("Resize agent list and editor · drag or use Left/Right"))
                 .child(div().w(px(1.)).h_full().bg(rgb(if ui.drag.is_some() {
                     BLUE

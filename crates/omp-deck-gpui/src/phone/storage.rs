@@ -410,7 +410,7 @@ fn attachment_row(
         .gap_2()
         .pr_4()
         .aria_selected(picked)
-        .when(picked, chosen)
+        .when(picked, crate::chrome::chosen_row)
         .child(checkbox(if picked { 2 } else { 0 }).flex_shrink_0())
         .child(div().min_w_0().flex_1().truncate().child(file.name.clone()))
         .child(label(age).flex_shrink_0())

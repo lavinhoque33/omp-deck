@@ -257,7 +257,7 @@ impl Surface<'_> {
                     )
                     .child(
                         self.bind_screen_action(
-                            button(("omp-layer-close", n.ord as usize))
+                            crate::chrome::raised_button(("omp-layer-close", n.ord as usize))
                                 .aria_label("Close")
                                 .tooltip(crate::inventory::tip("Close · Esc"))
                                 .child(glyph("x")),

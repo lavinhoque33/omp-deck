@@ -306,7 +306,7 @@ impl Deck {
                                 button(("base", index))
                                     .h(px(32.))
                                     .w_full()
-                                    .when(row == p.cursor, chosen)
+                                    .when(row == p.cursor, crate::chrome::chosen_row)
                                     .child(icon("\u{e0e2}"))
                                     .child(div().truncate().flex_1().child(name.to_owned()))
                                     .tooltip(crate::inventory::tip(name))
@@ -340,8 +340,7 @@ impl Deck {
             .child(list)
             .child(
                 row().justify_end().child(
-                    button("back")
-                        .border_color(rgb(LINE))
+                    crate::chrome::raised_button("back")
                         .child("Back")
                         .on_click(cx.listener(|d, _, w, cx| d.close_bases(None, w, cx))),
                 ),
@@ -373,7 +372,7 @@ impl Deck {
                                     .gap_1()
                                     .h(rems(2.55))
                                     .w_full()
-                                    .when(row == p.cursor, chosen)
+                                    .when(row == p.cursor, crate::chrome::chosen_row)
                                     .child(icon("\u{e247}").flex_none().text_color(rgb(TEAL)))
                                     .child(
                                         column()
@@ -523,9 +522,7 @@ impl Deck {
                         });
                 } else {
                     body = body.child(heading("Start from").mt_1()).child(
-                        button("pick-base")
-                            .border_color(rgb(LINE))
-                            .shadow_sm()
+                        crate::chrome::raised_button("pick-base")
                             .py_2()
                             .child(icon("\u{e0e2}").text_color(rgb(BLUE)))
                             .child(div().flex_1().truncate().child(v.base.to_owned()))
@@ -549,8 +546,7 @@ impl Deck {
                             })
                             .when(tree && !v.automatic && !v.browsing, |r| {
                                 r.child(
-                                    button("auto-folder")
-                                        .border_color(rgb(LINE))
+                                    crate::chrome::raised_button("auto-folder")
                                         .child("Use automatic folder")
                                         .on_click(cx.listener(|d, _, _, cx| {
                                             d.desktop
@@ -572,9 +568,7 @@ impl Deck {
                             )))
                             .when(picker || !tree, |r| {
                                 r.child(
-                                    button("browse-destination")
-                                        .border_color(rgb(LINE))
-                                        .shadow_sm()
+                                    crate::chrome::raised_button("browse-destination")
                                         .child(if v.browsing {
                                             "Waiting…"
                                         } else if tree {
@@ -646,8 +640,7 @@ impl Deck {
                         .border_color(rgb(LINE))
                         .justify_end()
                         .child(
-                            button("cancel-destination")
-                                .border_color(rgb(LINE))
+                            crate::chrome::raised_button("cancel-destination")
                                 .child("Cancel")
                                 .on_click(
                                     cx.listener(|d, _, _, cx| d.finish_destination(false, cx)),

@@ -556,7 +556,7 @@ fn table_row(index: usize) -> Stateful<Div> {
         .py_2()
         .rounded_md()
         .when(index.is_multiple_of(2), |r| r.bg(rgb(SELECT).alpha(0.24)))
-        .hover(|r| r.bg(rgb(SELECT)))
+        .hover(|r| r.bg(crate::chrome::hover_wash()))
 }
 
 fn metric(caption: &'static str, value: &str, tone: u32) -> Div {

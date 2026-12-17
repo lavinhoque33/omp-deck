@@ -307,8 +307,7 @@ fn actions(
                text: &'static str,
                why: Option<&str>,
                hint: &str| {
-        button((id, index))
-            .flex_shrink_0()
+        crate::chrome::raised_button((id, index))
             .gap_1()
             .text_size(rems(0.8))
             .when(why.is_some(), |b| b.opacity(0.58))

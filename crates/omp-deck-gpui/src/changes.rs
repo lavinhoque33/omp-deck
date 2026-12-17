@@ -66,13 +66,10 @@ fn card_surface() -> Div {
 }
 
 fn control(id: impl Into<ElementId>) -> Stateful<Div> {
-    button(id)
+    crate::chrome::raised_button(id)
         .flex_none()
         .px(px(6.))
         .py(px(3.))
-        .border_color(rgb(LINE))
-        .bg(rgb(SURFACE))
-        .shadow_sm()
 }
 
 fn quick(title: &'static str, action: Act, compact: bool, cx: &Context<Deck>) -> Stateful<Div> {

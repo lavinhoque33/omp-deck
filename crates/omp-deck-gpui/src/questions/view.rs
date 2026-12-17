@@ -14,7 +14,6 @@ use std::cell::Cell;
 
 mod form;
 
-const SURFACE: u32 = 0x0b1523;
 const DANGER: u32 = 0xff8f8f;
 
 #[derive(Clone, Copy)]
@@ -46,25 +45,27 @@ fn focusable(control: Stateful<Div>) -> Stateful<Div> {
 }
 
 fn control(id: impl Into<ElementId>, accent: Accent) -> Stateful<Div> {
-    let tint = rgb(accent.token());
-    let neutral = matches!(accent, Accent::Neutral);
-    focusable(button(id))
+    let face = match accent {
+        Accent::Neutral => crate::chrome::raised_button(id),
+        // The accent face needs a focus ring that is not its own colour.
+        Accent::Primary => {
+            return crate::chrome::accent_button(id)
+                .role(Role::Button)
+                .tab_index(0)
+                .focus_visible(|style| style.border_color(rgb(INK)))
+                .min_h(px(31.))
+                .px_3()
+                .py_1()
+                .flex_shrink_0();
+        }
+        tone => crate::chrome::toned_button(id, tone.token()),
+    };
+    focusable(face)
         .min_h(px(31.))
         .px_3()
         .py_1()
         .flex_shrink_0()
-        .bg(if neutral {
-            rgb(SURFACE)
-        } else {
-            tint.alpha(0.12)
-        })
-        .text_color(if neutral { rgb(INK) } else { tint })
-        .border_color(if neutral { rgb(LINE) } else { tint.alpha(0.58) })
         .font_weight(FontWeight::SEMIBOLD)
-        .shadow(vec![
-            BoxShadow::new(px(0.), px(1.), tint.alpha(0.16).into()).inset(),
-            BoxShadow::new(px(0.), px(2.), black().alpha(0.20)).blur_radius(px(4.)),
-        ])
 }
 
 fn badge(text: impl Into<SharedString>, token: u32) -> Div {
@@ -226,7 +227,7 @@ impl Controls<'_> {
             .py(px(5.))
             .border_color(rgb(CONTROL_LINE))
             .bg(button_face(PANEL))
-            .when(selected, chosen)
+            .when(selected, crate::chrome::chosen_row)
             .text_color(rgb(if unavailable { MUTED } else { INK }))
             .child(marker)
             .child(content.flex_1().min_w_0())
@@ -397,7 +398,7 @@ fn queue(
                 .items_start()
                 .when(compact, |b| b.w(px(196.)))
                 .bg(rgb(PANEL))
-                .when(active, chosen)
+                .when(active, crate::chrome::chosen_row)
                 .border_color(rgb(if active { CHOSEN_LINE } else { CONTROL_LINE }))
                 .child(
                     div()

@@ -245,7 +245,7 @@ pub(super) fn render(
             .justify_between()
             .when(!narrow, |b| b.w_full())
             .bg(button_face(PANEL))
-            .when(active, chosen)
+            .when(active, crate::chrome::chosen_row)
             .border_color(rgb(if active { CHOSEN_LINE } else { CONTROL_LINE }))
             .child(heading(p.name.to_owned()).min_w_0())
             .when_some(status, |b, (text, tone)| {

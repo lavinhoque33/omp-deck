@@ -323,7 +323,7 @@ impl Widgets<'_, '_> {
         ))
         .role(Role::Button)
         .tab_index(0)
-        .focus_visible(|s| lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+        .focus_visible(|s| lift(s).text_color(rgb(INK)))
         .py(px(2.))
         .gap_1()
     }

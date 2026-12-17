@@ -2,7 +2,7 @@ use std::{borrow::Cow, ops::Range};
 
 use gpui::{prelude::*, *};
 
-use super::chrome::{BLUE, INK, LINE, MUTED, SELECT, icon};
+use super::chrome::{BLUE, INK, LINE, MUTED, icon};
 use crate::chrome::ink as rgb;
 
 const KEY_CONTEXT: &str = "SessionSearch";
@@ -579,7 +579,7 @@ impl Render for Search {
                         .rounded_sm()
                         .text_color(rgb(MUTED))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(SELECT)).text_color(rgb(INK)))
+                        .hover(|style| style.bg(crate::chrome::hover_wash()).text_color(rgb(INK)))
                         .child(icon("\u{e1b2}").text_size(FONT_SIZE))
                         .on_click(cx.listener(|search, _, window, cx| {
                             search.focus(window, cx);

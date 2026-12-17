@@ -25,24 +25,10 @@ fn focusable(button: Stateful<Div>) -> Stateful<Div> {
 
 fn key(name: &'static str, primary: bool) -> Stateful<Div> {
     let key = if primary {
-        let surface = rgb(PANEL);
-        let accent = rgb(BLUE);
-        toned_button(name, BLUE)
+        accent_button(name)
             .role(Role::Button)
             .tab_index(0)
             .focus_visible(|s| s.border_color(rgb(INK)))
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(surface.blend(accent.alpha(0.36)), 0.),
-                linear_color_stop(surface.blend(accent.alpha(0.18)), 1.),
-            ))
-            .text_color(rgb(INK))
-            .border_color(accent)
-            .font_weight(FontWeight::SEMIBOLD)
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(1.), white().alpha(0.20)).inset(),
-                BoxShadow::new(px(0.), px(2.), accent.alpha(0.36).into()).blur_radius(px(9.)),
-            ])
     } else {
         focusable(button(name))
             .border_color(rgb(CONTROL_LINE))

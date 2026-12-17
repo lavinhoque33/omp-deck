@@ -58,9 +58,8 @@ impl Deck {
                     }),
             )
             .child(
-                button("inbox-settings")
+                crate::chrome::icon_button("inbox-settings", SETTINGS)
                     .tooltip(tip("Notification settings"))
-                    .child(icon(SETTINGS))
                     .on_click(cx.listener(|d, _, _, cx| {
                         d.desktop.inbox_settings();
                         d.commands = None;
@@ -69,8 +68,7 @@ impl Deck {
                     })),
             )
             .child(
-                button("inbox-close")
-                    .child(icon(CLOSE))
+                crate::chrome::icon_button("inbox-close", CLOSE)
                     .on_click(cx.listener(|d, _, _, cx| d.close_commands(cx))),
             );
         let job = self.desktop.backup_badge();
@@ -280,7 +278,7 @@ impl Deck {
             .border_color(rgb(tint).alpha(0.48))
             .bg(rgb(SURFACE))
             .cursor_pointer()
-            .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)))
+            .hover(crate::chrome::lift_edge)
             .child(icon(r.icon).flex_shrink_0().text_color(rgb(tint)))
             .child(
                 column()

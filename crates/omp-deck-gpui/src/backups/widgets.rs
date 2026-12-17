@@ -242,7 +242,7 @@ pub(super) fn item(selected: bool) -> Div {
         .rounded_lg()
         .border_1()
         .border_color(rgb(CONTROL_LINE))
-        .bg(button_face(SURFACE))
+        .bg(rgb(SURFACE))
         .when(selected, chosen)
 }
 
@@ -326,9 +326,7 @@ fn styled_action(
     if enabled && let Some(tone) = primary {
         crate::chrome::toned(base.cursor_pointer(), tone)
     } else if enabled {
-        base.shadow_sm()
-            .cursor_pointer()
-            .hover(|s| crate::chrome::lift(s).bg(rgb(BLUE).alpha(0.23)))
+        base.shadow_sm().cursor_pointer().hover(crate::chrome::lift)
     } else {
         base.opacity(0.4)
     }
@@ -353,8 +351,7 @@ pub(super) fn tool(
         .text_color(rgb(tone))
         .child(icon(glyph));
     if enabled {
-        base.cursor_pointer()
-            .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)))
+        base.cursor_pointer().hover(crate::chrome::lift)
     } else {
         base.opacity(0.4)
     }
@@ -391,7 +388,7 @@ pub(super) fn switch(id: impl Into<ElementId>, on: bool, enabled: bool) -> State
         .border_1()
         .border_color(rgb(CONTROL_LINE))
         .bg(rgb(PANEL))
-        .when(on, chosen)
+        .when(on, crate::chrome::switched)
         .when(on, |d| d.justify_end())
         .child(
             div()
@@ -401,7 +398,9 @@ pub(super) fn switch(id: impl Into<ElementId>, on: bool, enabled: bool) -> State
                 .bg(rgb(if on { BLUE } else { MUTED })),
         );
     if enabled {
-        track.cursor_pointer().hover(|s| s.border_color(rgb(INK)))
+        track
+            .cursor_pointer()
+            .hover(|s| s.border_color(rgb(crate::chrome::HOVER_LINE)))
     } else {
         track.opacity(0.4)
     }
@@ -424,7 +423,7 @@ pub(super) fn check(
         .border_1()
         .border_color(rgb(CONTROL_LINE))
         .bg(rgb(PANEL))
-        .when(on, chosen)
+        .when(on, crate::chrome::ticked)
         .text_color(rgb(BLUE))
         .when(on, |d| d.child(icon("\u{e06c}").text_size(px(12.))));
     let line = row()
@@ -463,26 +462,16 @@ pub(super) fn chip_toned(
             .id(id)
             .px_3()
             .py_1()
-            .rounded_lg()
+            .rounded_sm()
             .border_1()
             .border_color(rgb(if selected { tone } else { LINE }))
             .text_color(rgb(MUTED))
             .opacity(0.4)
             .child(text.into());
     }
-    row()
-        .id(id)
+    crate::chrome::choice(id, selected)
         .px_3()
-        .py_1()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(CONTROL_LINE))
-        .bg(button_face(SURFACE))
-        .text_color(rgb(MUTED))
-        .when(selected, crate::chrome::chosen)
         .when(selected && tone != BLUE, |b| b.text_color(rgb(tone)))
-        .cursor_pointer()
-        .hover(move |s| s.border_color(rgb(tone)).text_color(rgb(INK)))
         .when(selected, |b| {
             b.font_weight(FontWeight::SEMIBOLD)
                 .child(icon(g::OK).text_size(px(12.)).flex_none())

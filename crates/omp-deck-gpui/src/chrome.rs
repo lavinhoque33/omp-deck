@@ -37,18 +37,23 @@ pub(super) fn ink(token: u32) -> gpui::Rgba {
         GOLD => p.warn,
         BLUE | 0xa6cdff | 0xa6d0ff => p.accent,
         LINE => p.stroke,
-        CONTROL_LINE => theme::mix(p.stroke, p.accent, 0.36),
+        // Accent marks state only. A control at rest has a neutral hairline.
+        CONTROL_LINE => theme::mix(p.stroke, p.text_strong, 0.2),
         // Card bodies stay achromatic. Structural rails keep the theme's panel tint.
         PANEL if p.bg.r > 128 => return gpui::rgb(0xffffff),
         PANEL => return gpui::rgb(0),
         0x0e1929 | 0x0d1929 | 0x0f1a2a => p.panel,
         SELECT | 0x182f4a | 0x10223a => p.raised,
-        CHOSEN_LINE => theme::mix(p.stroke, p.accent, 0.65),
+        CHOSEN_LINE => theme::mix(p.stroke, p.accent, 0.55),
         0x1a304a | 0x1b3049 | 0x0b1523 | 0x192a3f | 0x16263a | 0x091221 | 0x142238 | 0x1a2b42
         | 0x101d30 | 0x18283e => p.surface,
         0x09111d => p.window,
         0x0e1724 => p.bg,
-        0x213a55 => p.hover_bg,
+        // A hovered face stays the canvas colour, opaque so its glow never shows through it.
+        HOVER if p.bg.r > 128 => theme::mix(theme::Rgba::rgb(255, 255, 255), p.text_strong, 0.04),
+        HOVER => theme::mix(theme::Rgba::rgb(0, 0, 0), p.text_strong, 0.04),
+        HOVER_LINE => theme::mix(p.stroke, p.text_strong, 0.9),
+        LIFT_LINE => theme::mix(p.stroke, p.text_strong, 0.34),
         0x40658d | 0x527fab | 0x5282b8 | 0x405f80 => p.hover_line,
         0xff8e9e | 0xff8f8f | 0x6e3a44 | 0xff7b86 => p.danger,
         0x3a2029 | 0x2a1a22 => theme::mix(p.panel, p.danger, 0.12),
@@ -113,7 +118,9 @@ pub const PANEL: u32 = 0x131e2d;
 pub const LINE: u32 = 0x30445e;
 pub(super) const CONTROL_LINE: u32 = 0x46759a;
 pub const SELECT: u32 = 0x203b5b;
-// Persistent selections stay quieter than the full hover fill and outline.
+pub const HOVER: u32 = 0x213a55;
+pub(super) const HOVER_LINE: u32 = 0xdfe8f4;
+const LIFT_LINE: u32 = 0x6f86a1;
 pub(super) const CHOSEN_LINE: u32 = 0x53718c;
 pub const GOLD: u32 = 0xffcb78;
 pub fn row() -> Div {
@@ -195,22 +202,53 @@ pub fn panel() -> Div {
         .rounded_xl()
         .overflow_hidden()
 }
-/// Apply the bevel in the same paint as the outline. No extra layout child,
-/// hitbox or animation frames for each control.
-pub(super) fn lift(style: StyleRefinement) -> StyleRefinement {
-    bevel(style, rgb(BLUE))
+/// Hover lifts a control off the canvas: its face barely changes, light pools under it.
+/// One paint, with no extra layout child, hitbox or animation frames for each control.
+pub(super) fn lift<T: Styled>(style: T) -> T {
+    style
+        .border_color(rgb(LIFT_LINE))
+        .bg(rgb(HOVER))
+        .shadow(underglow())
 }
 
+/// A hairline ring and the pool of light under a lifted control.
+pub(super) fn underglow() -> Vec<BoxShadow> {
+    let ink = rgb(INK);
+    let (ring, glow, drop, spread) = if COLORS.get().bg.r > 128 {
+        (0.10, 0.40, 8., -4.)
+    } else {
+        (0.16, 0.42, 7., -3.)
+    };
+    vec![
+        BoxShadow::new(px(0.), px(0.), ink.alpha(ring).into()).spread_radius(px(1.)),
+        BoxShadow::new(px(0.), px(drop), ink.alpha(glow).into())
+            .blur_radius(px(14.))
+            .spread_radius(px(spread)),
+    ]
+}
+
+/// The same lift for a card that keeps its own face.
+pub(super) fn lift_edge<T: Styled>(style: T) -> T {
+    style.border_color(rgb(LIFT_LINE)).shadow(underglow())
+}
+
+/// The quiet hover of a flat row that has no outline of its own.
+pub(crate) fn hover_wash() -> Rgba {
+    rgb(INK).alpha(0.07)
+}
+
+/// A semantic action keeps its hue inside; it lifts like every other hover.
 fn bevel(style: StyleRefinement, accent: Rgba) -> StyleRefinement {
-    style.border_color(accent).shadow(vec![
+    let mut shadows = vec![
         BoxShadow::new(px(0.), px(2.), accent.alpha(0.34).into())
             .blur_radius(px(5.))
             .inset(),
         BoxShadow::new(px(0.), px(-2.), gpui::black().alpha(0.25))
             .blur_radius(px(3.))
             .inset(),
-        BoxShadow::new(px(0.), px(2.), gpui::black().alpha(0.24)).blur_radius(px(4.)),
-    ])
+    ];
+    shadows.extend(underglow());
+    style.border_color(rgb(LIFT_LINE)).shadow(shadows)
 }
 
 /// Reversible navigation responds to the press, not the end of a click.
@@ -234,68 +272,148 @@ pub(super) trait NavigationPress: StatefulInteractiveElement {
 }
 impl NavigationPress for Stateful<Div> {}
 
+/// Headers are structure: a neutral bar carrying the accent on its leading edge only.
 pub(super) fn section_header(id: impl Into<ElementId>) -> Stateful<Div> {
-    let light = COLORS.get().bg.r > 128;
     let accent = rgb(BLUE);
-    let surface = rgb(PANEL);
-    let face = |top, bottom| {
-        linear_gradient(
-            180.,
-            linear_color_stop(surface.blend(accent.alpha(top)), 0.),
-            linear_color_stop(surface.blend(accent.alpha(bottom)), 1.),
-        )
-    };
-    let (rest, hovered) = if light {
-        (face(0.06, 0.20), face(0.10, 0.26))
-    } else {
-        (face(0.26, 0.11), face(0.34, 0.17))
-    };
+    let surface = rgb(0x0b1523);
     button_base(id)
         .flex_shrink_0()
         .rounded_md()
-        .bg(rest)
-        .border_color(rgb(CHOSEN_LINE).blend(accent.alpha(0.32)))
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(surface.blend(accent.alpha(0.12)), 0.),
+            linear_color_stop(surface, 0.45),
+        ))
         .text_color(rgb(INK))
-        .shadow(vec![
-            BoxShadow::new(
-                px(0.),
-                px(1.),
-                gpui::white().alpha(if light { 0.9 } else { 0.22 }),
-            )
-            .inset(),
-            BoxShadow::new(
-                px(0.),
-                px(-2.),
-                gpui::black().alpha(if light { 0.10 } else { 0.30 }),
-            )
-            .inset(),
-            BoxShadow::new(
-                px(0.),
-                px(2.),
-                gpui::black().alpha(if light { 0.18 } else { 0.40 }),
-            )
-            .blur_radius(px(3.)),
-        ])
-        .hover(move |s| lift(s).bg(hovered))
+        .shadow(vec![BoxShadow::new(px(2.), px(0.), accent.into()).inset()])
+        .hover(move |s| {
+            let mut shadows = vec![BoxShadow::new(px(2.), px(0.), accent.into()).inset()];
+            shadows.extend(underglow());
+            lift(s).shadow(shadows)
+        })
 }
 
-/// A flat selection reads as persistent state, not another raised action.
-pub(super) fn chosen<T: Styled>(style: T) -> T {
-    let light = COLORS.get().bg.r > 128;
+fn wash(angle: f32, from: f32, to: f32, end: f32) -> Background {
+    let accent = rgb(BLUE);
+    linear_gradient(
+        angle,
+        linear_color_stop(accent.alpha(from), 0.),
+        linear_color_stop(accent.alpha(to), end),
+    )
+}
+
+/// The selected option of a set: an accent edge below a fading wash.
+pub(super) fn chosen<T: Styled + ParentElement>(style: T) -> T {
+    // No outer glow: GPUI paints shadows under a translucent face, which would flood the wash.
     style
-        .bg(if light {
-            gpui::black().alpha(0.04)
-        } else {
-            gpui::white().alpha(0.04)
-        })
+        .bg(wash(180., 0.02, 0.28, 1.))
         .border_color(rgb(CHOSEN_LINE))
         .text_color(rgb(INK))
-        .shadow(Vec::new())
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(-2.), rgb(BLUE).into()).inset(),
+        ])
+        // A hover style replaces shadows. This copy of the edge keeps the selection visible.
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left(px(3.))
+                .right(px(3.))
+                .h(px(2.))
+                .bg(rgb(BLUE)),
+        )
 }
 
-/// Keep the lower edge close to the surface and let the accent catch the top edge.
+/// The selected row of a list: the same edge on its leading side.
+pub(super) fn chosen_row<T: Styled + ParentElement>(style: T) -> T {
+    style
+        .bg(wash(90., 0.24, 0., 0.85))
+        .text_color(rgb(INK))
+        .shadow(vec![
+            BoxShadow::new(px(2.), px(0.), rgb(BLUE).into()).inset(),
+        ])
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(2.))
+                .bottom(px(2.))
+                .w(px(2.))
+                .bg(rgb(BLUE)),
+        )
+}
+
+/// A switch that is on. Its knob carries the accent.
+pub(super) fn switched<T: Styled>(style: T) -> T {
+    style
+        .bg(wash(90., 0., 0.3, 1.))
+        .border_color(rgb(CHOSEN_LINE))
+}
+
+/// A ticked box.
+pub(super) fn ticked<T: Styled>(style: T) -> T {
+    style
+        .bg(rgb(BLUE).alpha(0.24))
+        .border_color(rgb(BLUE))
+        .text_color(rgb(INK))
+}
+
+/// One option of a set. Flat, so it never reads as a raised action.
+pub(crate) fn choice(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+    if selected {
+        chosen(button_base(id).rounded_sm())
+    } else {
+        button(id).rounded_sm().border_color(rgb(CONTROL_LINE))
+    }
+}
+
+/// The one action a surface asks for: a solid accent face.
+pub(super) fn accent_face<T: Styled>(style: T) -> T {
+    let accent = rgb(BLUE);
+    let on = if COLORS.get().bg.r > 128 {
+        gpui::rgb(0xffffff)
+    } else {
+        accent.blend(gpui::rgba(0x000000db))
+    };
+    style
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(accent.blend(gpui::rgba(0xffffff2e)), 0.),
+            linear_color_stop(accent, 1.),
+        ))
+        .border_color(accent)
+        .text_color(on)
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(1.), gpui::white().alpha(0.3)).inset(),
+            BoxShadow::new(px(0.), px(2.), accent.alpha(0.36).into()).blur_radius(px(9.)),
+        ])
+}
+
+pub(super) fn accent_hover(style: StyleRefinement) -> StyleRefinement {
+    style
+        .border_color(rgb(HOVER_LINE))
+        .bg(rgb(BLUE).blend(gpui::rgba(0xffffff47)))
+}
+
+pub(super) fn accent_button(id: impl Into<ElementId>) -> Stateful<Div> {
+    accent_face(button_base(id))
+        .font_weight(FontWeight::SEMIBOLD)
+        .hover(accent_hover)
+}
+
+/// A neutral raised face. Depth, not accent, says a control can be pressed.
 pub(super) fn button_face(surface: u32) -> Background {
-    gradient(rgb(surface), rgb(BLUE))
+    let (top, bottom) = if COLORS.get().bg.r > 128 {
+        (0., 0.07)
+    } else {
+        (0.11, 0.03)
+    };
+    let (base, ink) = (rgb(surface), rgb(INK));
+    linear_gradient(
+        180.,
+        linear_color_stop(base.blend(ink.alpha(top)), 0.),
+        linear_color_stop(base.blend(ink.alpha(bottom)), 1.),
+    )
 }
 
 fn gradient(base: Rgba, accent: Rgba) -> Background {
@@ -313,6 +431,15 @@ fn gradient(base: Rgba, accent: Rgba) -> Background {
 
 pub(super) fn raised_button(id: impl Into<ElementId>) -> Stateful<Div> {
     raised(button(id).flex_shrink_0())
+}
+
+/// A square glyph action of a header: close, refresh, settings.
+pub(super) fn icon_button(id: impl Into<ElementId>, glyph: &'static str) -> Stateful<Div> {
+    raised_button(id)
+        .size(px(28.))
+        .p_0()
+        .justify_center()
+        .child(icon(glyph).text_size(px(15.)))
 }
 
 pub(super) fn raised<T: Styled>(style: T) -> T {
@@ -460,6 +587,7 @@ pub(crate) fn page_tab(
 ) -> Stateful<Div> {
     column()
         .id(id)
+        .group("page-tab")
         .role(Role::Tab)
         .aria_selected(selected)
         .tab_index(0)
@@ -468,20 +596,47 @@ pub(crate) fn page_tab(
         .text_size(rems(0.9))
         .text_color(rgb(MUTED))
         .when(selected, |s| {
-            s.bg(rgb(BLUE).alpha(0.12))
-                .text_color(rgb(BLUE))
+            s.bg(wash(180., 0., 0.16, 1.))
+                .text_color(rgb(INK))
                 .font_weight(FontWeight::SEMIBOLD)
         })
-        .when(!selected, |s| {
-            s.hover(|s| s.bg(rgb(SELECT)).text_color(rgb(INK)))
-        })
-        .focus_visible(|s| s.bg(rgb(SELECT)).text_color(rgb(INK)))
+        .when(!selected, |s| s.hover(|s| s.text_color(rgb(INK))))
+        .focus_visible(|s| s.bg(rgb(HOVER)).text_color(rgb(INK)))
         .child(div().px(px(10.)).py(px(6.)).child(content))
-        .child(div().h(px(3.)).w_full().when(selected, |s| s.bg(rgb(BLUE))))
+        .child(div().h(px(2.)).w_full().map(|edge| {
+            if selected {
+                edge.bg(rgb(BLUE))
+            } else {
+                edge.group_hover("page-tab", |s| s.bg(rgb(HOVER_LINE)))
+            }
+        }))
+}
+
+/// A page of a vertical rail: the same switch as `page_tab`, with the edge on its leading side.
+pub(crate) fn nav_item(
+    id: impl Into<ElementId>,
+    selected: bool,
+    content: impl IntoElement,
+) -> Stateful<Div> {
+    let item = if selected {
+        chosen_row(button_base(id)).font_weight(FontWeight::SEMIBOLD)
+    } else {
+        button(id)
+    };
+    item.role(Role::Tab)
+        .aria_selected(selected)
+        .tab_index(0)
+        .flex_shrink_0()
+        .rounded_sm()
+        .px(px(10.))
+        .py(px(6.))
+        .text_size(rems(0.9))
+        .focus_visible(|s| s.border_color(rgb(BLUE)))
+        .child(content)
 }
 
 pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
-    button_base(id).hover(|s| lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+    button_base(id).hover(|s| lift(s).text_color(rgb(INK)))
 }
 
 fn button_base(id: impl Into<ElementId>) -> Stateful<Div> {
@@ -759,8 +914,8 @@ impl Deck {
                     .child(icon("\u{e40d}").text_color(rgb(BLUE)))
                     .child(heading("Session details").flex_1())
                     .child(
-                        button("hide-inspector")
-                            .child(icon("\u{e1b2}").text_size(px(14.)))
+                        icon_button("hide-inspector", "\u{e1b2}")
+                            .size(px(24.))
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.inspector = Some(false);
                                 cx.notify();

@@ -54,7 +54,7 @@ fn readout(id: &'static str) -> Stateful<Div> {
         .border_1()
         .border_color(rgb(CONTROL_LINE))
         .bg(button_face(0x0b1523))
-        .hover(|s| lift(s).bg(rgb(SELECT)))
+        .hover(lift)
 }
 
 fn dock_text(text: impl Into<SharedString>) -> Div {
@@ -363,7 +363,7 @@ fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Statefu
         })
         .when(disabled.is_none() && tone != GOLD, |b| {
             b.cursor_pointer()
-                .hover(|s| lift(s).bg(rgb(SELECT)))
+                .hover(lift)
                 .active(|s| s.bg(rgb(0x0b1523)).border_color(rgb(BLUE)))
         })
 }
@@ -805,7 +805,7 @@ impl DockActions {
                 let from = handle.clone();
                 trigger = trigger
                     .track_focus(&handle)
-                    .focus(|s| lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+                    .focus(|s| lift(s).text_color(rgb(INK)))
                     .on_key_down(move |event, window, cx| {
                         match event.keystroke.key.as_str() {
                             "escape" | "tab" => back.focus(window, cx),
@@ -920,9 +920,9 @@ impl DockActions {
                 .rounded_md()
                 .border_1()
                 .border_color(transparent_black())
-                .when(parent == Some(i), chosen)
+                .when(parent == Some(i), crate::chrome::chosen_row)
                 .when(selected == i && pinned, |r| r.border_color(rgb(BLUE)))
-                .when(disabled.is_none(), |r| r.hover(|s| lift(s).bg(rgb(SELECT))))
+                .when(disabled.is_none(), |r| r.hover(lift))
                 .child(
                     dock_glyph(glyph, if nested { INK } else { tone }).text_size(rems(16. / 14.)),
                 )
@@ -1080,16 +1080,12 @@ impl RenderOnce for DockActions {
 }
 
 fn picker_option(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
-    button(id)
+    crate::chrome::choice(id, selected)
         .h(rems(1.86))
         .gap(px(5.))
         .flex_shrink_0()
         .text_size(rems(12. / 14.))
-        .border_color(rgb(CONTROL_LINE))
-        .bg(button_face(0x0b1523))
-        .when(selected, |b| {
-            b.map(chosen).font_weight(FontWeight::SEMIBOLD)
-        })
+        .when(selected, |b| b.font_weight(FontWeight::SEMIBOLD))
 }
 
 fn catalog_heading(
@@ -1841,11 +1837,7 @@ impl Deck {
                             }).truncate()),
                     )
                     .child(
-                        button("close-models")
-                            .flex_shrink_0()
-                            .border_color(rgb(LINE))
-                            .bg(rgb(PANEL))
-                            .child(dock_glyph("\u{e1b2}", MUTED))
+                        crate::chrome::icon_button("close-models", "\u{e1b2}")
                             .on_click(cx.listener(|d, _, _, cx| d.dismiss_models(cx))),
                     ),
             )
@@ -2093,10 +2085,10 @@ impl Deck {
                 .py_0()
                 .border_color(rgb(CONTROL_LINE))
                 .bg(button_face(PANEL))
-                .when(current, chosen)
+                .when(current, crate::chrome::chosen_row)
                 .when(
                     self.picker.as_ref().and_then(|p| p.highlighted) == Some(i),
-                    |b| b.bg(rgb(SELECT)).border_color(rgb(BLUE)).border_l_4(),
+                    lift,
                 )
                 .child(details)
                 .on_click(

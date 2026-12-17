@@ -23,7 +23,7 @@ pub(super) fn switch(id: impl Into<ElementId>, on: bool, enabled: bool) -> State
         .border_1()
         .border_color(rgb(crate::chrome::CONTROL_LINE))
         .bg(rgb(PANEL))
-        .when(on, crate::chrome::chosen)
+        .when(on, crate::chrome::switched)
         .role(Role::Switch)
         .when(enabled, |d| {
             d.tab_index(0).focus_visible(|s| s.border_color(rgb(BLUE)))
@@ -37,7 +37,9 @@ pub(super) fn switch(id: impl Into<ElementId>, on: bool, enabled: bool) -> State
                 .bg(rgb(if on { BLUE } else { MUTED })),
         );
     if enabled {
-        track.cursor_pointer().hover(|s| s.border_color(rgb(INK)))
+        track
+            .cursor_pointer()
+            .hover(|s| s.border_color(rgb(crate::chrome::HOVER_LINE)))
     } else {
         track.opacity(0.4)
     }
@@ -55,22 +57,19 @@ pub(super) fn chip(
             .id(id)
             .px_3()
             .py_1()
-            .rounded_lg()
+            .rounded_sm()
             .border_1()
             .border_color(rgb(LINE))
             .text_color(rgb(MUTED))
             .opacity(0.4)
             .child(text.into());
     }
-    button(id)
+    crate::chrome::choice(id, selected)
         .role(Role::Button)
         .tab_index(0)
         .focus_visible(|s| s.border_color(rgb(BLUE)))
         .px_3()
-        .shadow_sm()
-        .border_color(rgb(crate::chrome::CONTROL_LINE))
-        .bg(crate::chrome::button_face(PANEL))
-        .when(selected, crate::chrome::chosen)
+        .when(selected, |b| b.font_weight(FontWeight::SEMIBOLD))
         .child(text.into())
 }
 

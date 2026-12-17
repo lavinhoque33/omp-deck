@@ -424,7 +424,7 @@ impl Deck {
                         .flex_1(),
                     )
                     .child(
-                        focusable(button("dismiss-phone"))
+                        focusable(crate::chrome::icon_button("dismiss-phone", "\u{e1b2}"))
                             .tooltip(tip(if matches!(form, Some(Form::Pair(_))) {
                                 "Hide pairing (Esc)"
                             } else if confirming {
@@ -434,7 +434,6 @@ impl Deck {
                             } else {
                                 "Close (Esc)"
                             }))
-                            .child(icon("\u{e1b2}"))
                             .when_else(
                                 deleting,
                                 |b| b.tab_stop(false).cursor_default().opacity(0.5),

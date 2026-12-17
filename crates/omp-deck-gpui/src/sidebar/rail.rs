@@ -160,7 +160,7 @@ impl Deck {
                 .gap_0()
                 .flex_shrink_0()
                 .rounded_lg()
-                .when(n.scope == i, crate::chrome::chosen)
+                .when(n.scope == i, crate::chrome::chosen_row)
                 .child(target)
                 .child(self.project_menu_button(i, cx))
                 .child(
@@ -222,7 +222,7 @@ impl Deck {
             top = top
                 .child(div().flex_1().min_w_0().child(n.project_search.clone()))
                 .child(
-                    button("hide-rail")
+                    crate::chrome::raised_button("hide-rail")
                         .px_1()
                         .child(if n.hidden { "Show rail" } else { "Hide rail" })
                         .on_click(cx.listener(|d, _, _, cx| {
@@ -232,9 +232,8 @@ impl Deck {
                         })),
                 )
                 .child(
-                    button("close-picker")
-                        .px_1()
-                        .child(icon("\u{e1b2}"))
+                    crate::chrome::icon_button("close-picker", "\u{e1b2}")
+                        .size(px(24.))
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.nav.dismiss();
                             cx.notify();

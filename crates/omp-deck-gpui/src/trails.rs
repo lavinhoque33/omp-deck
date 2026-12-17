@@ -23,8 +23,7 @@ use super::{
     transcript::{History, Mark},
 };
 use crate::chrome::{
-    BLUE, GOLD, INK, LINE, MUTED, PANEL, TEAL, button, column, heading, icon, ink as rgb, label,
-    row,
+    BLUE, GOLD, INK, LINE, MUTED, PANEL, TEAL, column, heading, icon, ink as rgb, label, row,
 };
 
 const MAX_W: f32 = 1496.;
@@ -1069,8 +1068,7 @@ fn header(open: &Open, input: &TrailsInput, cx: &Context<Deck>) -> Div {
             h.child(badge("● Live".to_owned(), TEAL))
         })
         .child(
-            button("trails-close")
-                .flex_shrink_0()
+            crate::chrome::raised_button("trails-close")
                 .child(icon("\u{e1b2}").text_size(px(15.)))
                 .child("Close")
                 .on_click(cx.listener(|d, _, _, cx| d.trails_close(cx))),
@@ -1103,9 +1101,9 @@ fn toolbar(open: &Open, cx: &Context<Deck>) -> Div {
     let mut tabs = row().gap_1().flex_shrink_0();
     for (i, f) in Filter::ALL.into_iter().enumerate() {
         tabs = tabs.child(
-            crate::chrome::raised_button(("trails-filter", i))
+            crate::chrome::choice(("trails-filter", i), f == active)
+                .flex_shrink_0()
                 .text_size(px(12.))
-                .when(f == active, crate::chrome::chosen)
                 .child(f.title())
                 .on_click(cx.listener(move |d, _, _, cx| d.trails_filter(f, cx))),
         );

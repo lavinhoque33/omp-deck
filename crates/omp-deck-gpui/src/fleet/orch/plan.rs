@@ -288,7 +288,7 @@ fn task_row(
         .px(px(4.))
         .rounded_md()
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(SELECT)))
+        .hover(|s| s.bg(crate::chrome::hover_wash()))
         .child(chevron(open))
         .child(
             div()

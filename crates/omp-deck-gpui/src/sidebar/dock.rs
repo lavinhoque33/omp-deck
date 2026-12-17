@@ -191,7 +191,7 @@ impl Deck {
             .text_size(rems(12. / 14.))
             .when(
                 live.tab.is_some() && live.tab == self.active,
-                crate::chrome::chosen,
+                crate::chrome::chosen_row,
             )
             .child(mark.flex_none())
             .when(entry.is_some_and(|e| e.bookmarked), |b| {

@@ -470,7 +470,7 @@ fn reader_button(
         .role(Role::Button)
         .aria_label(title.clone())
         .tab_index(0)
-        .focus_visible(|s| lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+        .focus_visible(|s| lift(s).text_color(rgb(INK)))
         .flex_shrink_0()
         .gap_1()
         .py_1()

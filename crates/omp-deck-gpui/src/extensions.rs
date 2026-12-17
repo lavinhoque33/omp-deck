@@ -295,11 +295,11 @@ fn chips<T: Clone + 'static>(
     for (i, (text, on, value)) in items.into_iter().enumerate() {
         let pick = pick.clone();
         r = r.child(
-            crate::chrome::raised_button((id.clone(), i))
+            crate::chrome::choice((id.clone(), i), on)
+                .flex_shrink_0()
                 .role(Role::Button)
                 .tab_index(0)
                 .child(text)
-                .when(on, chosen)
                 .on_click(cx.listener(move |d, _, _, cx| {
                     pick(d, value.clone(), cx);
                     cx.notify();

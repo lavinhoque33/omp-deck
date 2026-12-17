@@ -41,7 +41,8 @@ impl Deck {
                     .flex_1()
                     .min_w(px(210.))
                     .when(enabled, |b| {
-                        b.cursor_pointer().hover(|s| s.border_color(rgb(BLUE)))
+                        b.cursor_pointer()
+                            .hover(|s| s.border_color(rgb(crate::chrome::HOVER_LINE)))
                     })
                     .when(!usable, |b| b.opacity(0.55))
                     .child(marker(selected))

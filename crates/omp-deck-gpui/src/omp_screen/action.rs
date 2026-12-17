@@ -102,7 +102,7 @@ impl Dismissal {
 pub(super) fn focusable(b: Stateful<Div>) -> Stateful<Div> {
     b.role(Role::Button)
         .tab_index(0)
-        .focus_visible(|style| lift(style).bg(rgb(SELECT)).text_color(rgb(INK)))
+        .focus_visible(|style| lift(style).text_color(rgb(INK)))
 }
 
 pub(super) fn glyph(name: &str) -> Div {

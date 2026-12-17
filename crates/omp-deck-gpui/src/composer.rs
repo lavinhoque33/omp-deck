@@ -1728,13 +1728,8 @@ fn primary(glyph: &'static str, text: &'static str, active: bool) -> Stateful<Di
         .font_weight(FontWeight::SEMIBOLD);
     if active {
         base.cursor_pointer()
-            .map(crate::chrome::raised)
-            .hover(|style| {
-                crate::chrome::lift(style)
-                    .bg(rgb(BLUE))
-                    .border_color(rgb(INK))
-                    .text_color(rgb(FIELD))
-            })
+            .map(crate::chrome::accent_face)
+            .hover(crate::chrome::accent_hover)
     } else {
         base.bg(rgb(FIELD)).text_color(rgb(MUTED))
     }
@@ -1752,10 +1747,9 @@ fn secondary(
         if accent != INK {
             return crate::chrome::toned(base.cursor_pointer(), accent);
         }
-        base.bg(crate::chrome::button_face(FIELD))
-            .text_color(rgb(INK))
+        crate::chrome::raised(base)
             .cursor_pointer()
-            .hover(|style| crate::chrome::lift(style).bg(rgb(SELECT)))
+            .hover(crate::chrome::lift)
     } else {
         base.text_color(rgb(MUTED)).opacity(0.65)
     }

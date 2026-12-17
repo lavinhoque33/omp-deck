@@ -423,7 +423,7 @@ impl Deck {
             // should look like the theme's running dot or selected tab.
             let alert = matches!(mood, Mood::Attention | Mood::Unread);
             let (fill, edge) = if active {
-                (rgb(SELECT), rgb(BLUE))
+                (rgb(PANEL), rgb(CONTROL_LINE))
             } else {
                 match mood {
                     Mood::Attention => (rgb(0x3a2029), tone),
@@ -451,14 +451,30 @@ impl Deck {
                 .border_1()
                 .border_color(edge)
                 .shadow_sm()
-                .when(active, |t| t.shadow_md())
+                // The active tab wears the accent on its top edge, washing down into the tab.
+                .when(active, |t| {
+                    let accent = rgb(BLUE);
+                    t.bg(linear_gradient(
+                        180.,
+                        linear_color_stop(fill.blend(accent.alpha(0.3)), 0.),
+                        linear_color_stop(fill, 0.9),
+                    ))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(2.), accent.into()).inset(),
+                        BoxShadow::new(px(0.), px(-2.), accent.alpha(0.4).into())
+                            .blur_radius(px(10.))
+                            .spread_radius(px(-3.)),
+                        BoxShadow::new(px(0.), px(3.), black().alpha(0.3)).blur_radius(px(8.)),
+                    ])
+                })
                 .when(mood == Mood::Exited, |t| t.opacity(0.62))
                 .hover(move |s| {
-                    let hover = crate::chrome::lift(s).bg(rgb(0x213a55));
-                    if alert && !active {
-                        hover.border_color(edge)
+                    if active {
+                        s.border_color(rgb(HOVER_LINE))
+                    } else if alert {
+                        crate::chrome::lift(s).border_color(edge)
                     } else {
-                        hover
+                        crate::chrome::lift(s)
                     }
                 })
                 .tooltip({

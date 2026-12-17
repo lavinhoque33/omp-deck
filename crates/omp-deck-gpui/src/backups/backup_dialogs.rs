@@ -167,7 +167,8 @@ impl Deck {
                             .id(("bk-pick-row", i))
                             .flex_1()
                             .when(!p.preparing, |d| {
-                                d.cursor_pointer().hover(|s| s.border_color(rgb(BLUE)))
+                                d.cursor_pointer()
+                                    .hover(|s| s.border_color(rgb(crate::chrome::HOVER_LINE)))
                             })
                             .child(marker(chosen))
                             .child(

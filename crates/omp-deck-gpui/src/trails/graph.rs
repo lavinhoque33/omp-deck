@@ -490,7 +490,7 @@ fn card(ctx: &Ctx<'_>, r: usize, cx: &Context<Deck>) -> Stateful<Div> {
         }))
         .text_size(px(if tool { 12. } else { 13. }))
         .cursor_pointer()
-        .hover(|s| crate::chrome::lift(s).bg(rgb(0x1a304a)))
+        .hover(crate::chrome::lift)
         .when(dim, |c| c.opacity(0.38))
         .child(
             div()

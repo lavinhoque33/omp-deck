@@ -712,7 +712,7 @@ impl Deck {
                 );
             } else {
                 stack = stack.child(
-                    page_tab(
+                    nav_item(
                         ("category", i),
                         on,
                         row()
@@ -868,7 +868,7 @@ impl Deck {
             .px_1()
             .rounded_md()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(SELECT)))
+            .hover(|s| s.bg(crate::chrome::hover_wash()))
             .tooltip(tip("Click to copy the key"))
             .child(label(key.clone()).text_color(rgb(BLUE)))
             .child(

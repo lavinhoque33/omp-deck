@@ -143,6 +143,8 @@ struct Position {
 }
 const MIN_WIDTH: f32 = 252.;
 const MAX_WIDTH: f32 = 600.;
+/// Height of one line of the session list, in rems.
+const LINE_H: f32 = 2.65;
 
 /// A divider drag in progress. The width follows the pointer live and is
 /// persisted once, when the button is released.
@@ -529,26 +531,32 @@ impl Deck {
             );
             let identity = tab.map(|t| (t.uid, t.target.clone()));
             let context = groups.clone();
-            row()
-                .justify_end()
-                .gap(px(2.))
-                .children(actions.into_iter().enumerate().map(|(k, action)| {
-                    self.sidebar_shortcut(("session-shortcut", k), action, identity.clone(), cx)
-                }))
-                .child(
-                    button("session-menu")
-                        .p(px(2.))
-                        .flex_none()
-                        .bg(button_face(0x1a304a))
-                        .border_color(rgb(CONTROL_LINE))
-                        .shadow_sm()
-                        .child(icon("\u{e0b6}").text_size(rems(0.86)))
-                        .tooltip(tip("Session actions"))
-                        .on_navigate(cx.listener(move |d, point, w, cx| {
-                            cx.stop_propagation();
-                            d.entry_menu(&context[p].sessions[i], *point, w, cx);
-                        })),
-                )
+            // The keys are taller than the line they replace. Out of flow they keep the row's
+            // height, so its outline stays inside the list slot.
+            row().relative().child(label("\u{a0}")).child(
+                row()
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .gap(px(2.))
+                    .children(actions.into_iter().enumerate().map(|(k, action)| {
+                        self.sidebar_shortcut(("session-shortcut", k), action, identity.clone(), cx)
+                    }))
+                    .child(
+                        button("session-menu")
+                            .p(px(2.))
+                            .flex_none()
+                            .bg(button_face(0x1a304a))
+                            .border_color(rgb(CONTROL_LINE))
+                            .shadow_sm()
+                            .child(icon("\u{e0b6}").text_size(rems(0.86)))
+                            .tooltip(tip("Session actions"))
+                            .on_navigate(cx.listener(move |d, point, w, cx| {
+                                cx.stop_propagation();
+                                d.entry_menu(&context[p].sessions[i], *point, w, cx);
+                            })),
+                    ),
+            )
         } else if let Some(
             hit @ SearchHit {
                 field: Field::Cwd | Field::Id | Field::Branch,
@@ -617,7 +625,7 @@ impl Deck {
             .px_1()
             .py_0()
             .text_size(rems(12. / 14.))
-            .when(selected, chosen)
+            .when(selected, crate::chrome::chosen_row)
             .child(
                 row()
                     .gap_1()
@@ -655,7 +663,41 @@ impl Deck {
 
     fn sidebar_line(&self, index: usize, cx: &Context<Self>) -> Div {
         let n = &self.nav;
-        let container = column().w_full().h(rems(2.65)).justify_center().py(px(1.));
+        // Session lines paint their own background, which would cover the glow under a hovered
+        // row above. The next line repaints that part, clipped to itself.
+        let lit = index
+            .checked_sub(1)
+            .and_then(|above| n.lines.get(above))
+            .is_some_and(|line| match *line {
+                Line::Session(p, i, _) => {
+                    n.hovered_session.as_ref() == Some(&n.groups[p].sessions[i].session.path)
+                }
+                _ => false,
+            });
+        let glow = lit.then(|| {
+            column()
+                .absolute()
+                .top(rems(-LINE_H))
+                .left_0()
+                .right_0()
+                .h(rems(LINE_H))
+                .py(px(1.))
+                .pl_1()
+                .pr(px(2.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex_1()
+                        .rounded_lg()
+                        .shadow(crate::chrome::underglow()),
+                )
+        });
+        let container = column()
+            .w_full()
+            .h(rems(LINE_H))
+            .justify_center()
+            .py(px(1.))
+            .when(lit, |c| c.relative().overflow_hidden());
         match n.lines[index] {
             Line::Session(p, i, hit) => container
                 .bg(rgb(0x0e1929))
@@ -668,6 +710,7 @@ impl Deck {
                     !matches!(n.lines.get(index + 1), Some(Line::Session(..))),
                     |r| r.rounded_b_lg().border_b_1(),
                 )
+                .children(glow)
                 .child(self.session_button(index, p, i, hit, cx)),
             Line::Section(section, count) => {
                 let collapsed = n.positions[&n.groups[n.scope].path]
@@ -675,7 +718,7 @@ impl Deck {
                     .contains(&section);
                 let project = n.groups.clone();
                 let p = n.scope;
-                container.child(
+                container.children(glow).child(
                     section_header(section.title())
                         .child(
                             icon(if collapsed { "\u{e06f}" } else { "\u{e06d}" })
@@ -699,7 +742,7 @@ impl Deck {
             Line::Project(p, count) => {
                 let collapsed = n.search_folded.contains(&n.groups[p].path);
                 let groups = n.groups.clone();
-                container.child(
+                container.children(glow).child(
                     section_header(("search-project", p))
                         .gap_1()
                         .child(

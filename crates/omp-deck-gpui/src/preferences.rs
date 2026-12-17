@@ -671,7 +671,7 @@ impl Deck {
         for (i, target) in destinations.into_iter().enumerate() {
             let on = target == current && !searching;
             stack = stack.child(
-                page_tab(
+                nav_item(
                     (title, i),
                     on,
                     row()

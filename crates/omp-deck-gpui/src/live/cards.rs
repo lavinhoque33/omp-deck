@@ -393,7 +393,7 @@ fn block_control(ord: u32) -> Stateful<Div> {
         .text_size(px(11.5))
         .text_color(rgb(MUTED))
         .cursor_pointer()
-        .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+        .hover(|s| crate::chrome::lift(s).text_color(rgb(INK)))
 }
 
 fn line_control(ord: u32, hidden: Option<usize>, tail: bool) -> Stateful<Div> {
@@ -750,7 +750,7 @@ impl Conversation {
             .text_color(rgb(MUTED))
             .cursor_pointer()
             .tooltip(crate::inventory::tip(caption.unwrap_or(name)))
-            .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)).text_color(rgb(INK)))
+            .hover(|s| crate::chrome::lift(s).text_color(rgb(INK)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
@@ -880,13 +880,10 @@ impl Conversation {
                         let uid = p.uid;
                         let id = n.id.clone();
                         let stamp = n.gen_;
-                        tile = tile
-                            .cursor_pointer()
-                            .hover(|s| lift(s).bg(rgb(SELECT)))
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                target.update(cx, |d, cx| d.chat_click(uid, &id, stamp, cx))
-                            });
+                        tile = tile.cursor_pointer().hover(lift).on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            target.update(cx, |d, cx| d.chat_click(uid, &id, stamp, cx))
+                        });
                     }
                     for child in self.snap.kids(n) {
                         if let Some(content) = self.node(child, &tile_pass, f) {
@@ -1114,7 +1111,7 @@ impl Conversation {
                                 } else {
                                     "Collapse"
                                 }))
-                                .hover(|s| s.bg(rgb(SELECT)).rounded_sm())
+                                .hover(|s| s.bg(crate::chrome::hover_wash()).rounded_sm())
                                 .on_navigate(toggler(p, &n.id))
                                 .child(chevron(!self.collapsed(n), rgb(MUTED))),
                         )
@@ -1126,7 +1123,7 @@ impl Conversation {
             let card = if generic_click {
                 card.cursor_pointer()
                     .rounded_md()
-                    .hover(|s| s.bg(wash(rgb(BLUE), 0.07)))
+                    .hover(|s| s.bg(wash(rgb(INK), 0.08)))
                     .when_some(
                         if n.role() == "omp.wait.agent" {
                             Some("Open transcript in Agents")
@@ -1440,7 +1437,7 @@ impl Conversation {
                     .border_1()
                     .border_color(rgb(LINE))
                     .cursor_pointer()
-                    .hover(|s| crate::chrome::lift(s).bg(rgb(SELECT)))
+                    .hover(crate::chrome::lift)
                     .children(parts)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |e, w, cx| {
@@ -2127,7 +2124,7 @@ impl Conversation {
             .when(can_fold, |h| {
                 h.on_navigate(toggler(p, &n.id))
                     .cursor_pointer()
-                    .hover(|s| s.bg(wash(accent, 0.07)))
+                    .hover(|s| s.bg(wash(rgb(INK), 0.08)))
             })
             .when(
                 !can_fold
@@ -2136,7 +2133,7 @@ impl Conversation {
                     && !n.flag("disabled"),
                 |h| {
                     h.cursor_pointer()
-                        .hover(|s| s.bg(wash(accent, 0.07)))
+                        .hover(|s| s.bg(wash(rgb(INK), 0.08)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(self.node_click(n, p, false))
                 },
@@ -2271,7 +2268,7 @@ impl Conversation {
             })
             .bg(fill)
             .when(!irc, |card| {
-                card.hover(|s| s.border_color(mixc(rgb(LINE), accent, 0.8)))
+                card.hover(|s| s.border_color(rgb(crate::chrome::HOVER_LINE)))
             })
             .when_some(p.uid, |c, uid| menu::wire_card(c, p.deck, uid, n, can_fold))
             .child(stripe)
@@ -2343,7 +2340,10 @@ impl Conversation {
             return Some(
                 link.when(menu::target_link(n).is_some() && p.uid.is_some(), |d| {
                     d.cursor_pointer()
-                        .hover(|s| s.border_color(wash(accent, 0.8)).bg(wash(accent, 0.2)))
+                        .hover(|s| {
+                            s.border_color(rgb(crate::chrome::HOVER_LINE))
+                                .bg(wash(accent, 0.2))
+                        })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(local_control(p, &self.snap, n, |d, _, id, cx| {
                             if let Some(url) = d.live.snap.get(id).and_then(menu::target_link) {
@@ -2556,7 +2556,7 @@ impl Conversation {
             .when(can_fold, |h| {
                 h.on_navigate(toggler(p, &n.id))
                     .cursor_pointer()
-                    .hover(|s| s.bg(wash(accent, 0.07)))
+                    .hover(|s| s.bg(wash(rgb(INK), 0.08)))
             })
             .when(can_fold, |h| h.child(chevron(!collapsed, rgb(MUTED))))
             .child(
@@ -2646,7 +2646,7 @@ impl Conversation {
             .border_1()
             .border_color(mixc(rgb(LINE), accent, if running { 0.5 } else { 0.28 }))
             .bg(rgb(PANEL))
-            .hover(|s| s.border_color(mixc(rgb(LINE), accent, 0.8)))
+            .hover(|s| s.border_color(rgb(crate::chrome::HOVER_LINE)))
             .when_some(p.uid, |c, uid| menu::wire_card(c, p.deck, uid, n, can_fold))
             .child(
                 div()
@@ -2732,9 +2732,7 @@ impl Conversation {
                     .border_color(wash(tint(accent), 0.45))
                     .rounded_md()
                     .bg(button_face(PANEL))
-                    .when(p.uid.is_some(), |r| {
-                        r.cursor_pointer().hover(|s| lift(s).bg(rgb(SELECT)))
-                    })
+                    .when(p.uid.is_some(), |r| r.cursor_pointer().hover(lift))
                     .child(progress_ring(fraction, tint(accent)))
                     .child(
                         div()
@@ -2865,7 +2863,8 @@ impl Conversation {
                                 .py(px(2.))
                                 .rounded_sm()
                                 .when(p.uid.is_some(), |r| {
-                                    r.cursor_pointer().hover(|s| s.bg(rgb(SELECT)))
+                                    r.cursor_pointer()
+                                        .hover(|s| s.bg(crate::chrome::hover_wash()))
                                 })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(local_control(p, &self.snap, n, move |d, _, id, cx| {

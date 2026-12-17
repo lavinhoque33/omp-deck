@@ -594,7 +594,7 @@ impl Deck {
                     .pr_1()
                     .gap_1()
                     .tooltip(tip(path_tip.as_deref().unwrap_or(&file.path)))
-                    .when(v.selected.as_ref() == Some(&key), crate::chrome::chosen)
+                    .when(v.selected.as_ref() == Some(&key), crate::chrome::chosen_row)
                     .child(
                         label(letter.to_string())
                             .w(px(14.))

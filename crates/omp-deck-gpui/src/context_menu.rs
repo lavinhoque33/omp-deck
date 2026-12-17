@@ -889,7 +889,7 @@ impl Popup {
                         .aria_label(title)
                         .aria_expanded(expanded)
                         .cursor_pointer()
-                        .hover(|s| lift(s).bg(chrome::ink(SELECT)))
+                        .hover(lift)
                         .child(
                             icon(desktop::chat_glyph(glyph))
                                 .text_size(px(14.))
@@ -995,15 +995,14 @@ impl Popup {
                 pick: Some(Pick::Action(item.action)),
             });
             let selection = self.selection.clone();
-            control
-                .cursor_pointer()
-                .hover(|s| lift(s).bg(chrome::ink(SELECT)))
-                .on_click(cx.listener(move |owner, _, window, cx| {
+            control.cursor_pointer().hover(lift).on_click(cx.listener(
+                move |owner, _, window, cx| {
                     if inline {
                         selection.set(Selection::Main(Some(index)));
                     }
                     run(owner, Some(action.clone()), window, cx);
-                }))
+                },
+            ))
         } else {
             choices.push(Choice {
                 row,

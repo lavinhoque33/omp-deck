@@ -255,14 +255,17 @@ impl Conversation {
         let modes = [(false, "Unified"), (true, "Split")].map(|(choice, title)| {
             let deck = deck.clone();
             let node = node.clone();
-            crate::chrome::raised_button((
-                if choice { "diff-split" } else { "diff-unified" },
-                n.ord as usize,
-            ))
+            crate::chrome::choice(
+                (
+                    if choice { "diff-split" } else { "diff-unified" },
+                    n.ord as usize,
+                ),
+                split == choice,
+            )
+            .flex_shrink_0()
             .px_2()
             .py(px(2.))
             .text_size(px(11.5))
-            .when(split == choice, crate::chrome::chosen)
             .child(title)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();

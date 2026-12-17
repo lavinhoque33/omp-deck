@@ -290,7 +290,7 @@ impl Deck {
                             r.agent_id, r.title
                         ))
                         .tab_index(0)
-                        .focus_visible(|s| lift(s).bg(rgb(SELECT)))
+                        .focus_visible(lift)
                         .flex_1()
                         .min_w_0()
                         .h_full()
