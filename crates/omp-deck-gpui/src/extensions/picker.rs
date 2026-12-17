@@ -8,9 +8,9 @@ use super::*;
 use crate::chrome::ink as rgb;
 
 /// Whose model the dropdown sets.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Target {
-    Agent,
+    Agent(std::rc::Rc<desktop::extensions::AgentModelTarget>, usize),
     Advisor(usize),
 }
 
@@ -56,7 +56,10 @@ impl Deck {
     fn extensions_choose(&mut self, pick: ModelPick, cx: &mut Context<Self>) {
         if let Some(open) = self.extensions.picker.take() {
             match open.target {
-                Target::Agent => self.desktop.agents_pick(pick),
+                Target::Agent(target, index) => self.desktop.agents_edit_models(
+                    &target,
+                    desktop::extensions::AgentModelEdit::Pick(index, pick),
+                ),
                 Target::Advisor(i) => self.desktop.advisor_pick(i, pick),
             }
         }
@@ -144,7 +147,14 @@ impl Deck {
             .gap_2()
             .child(
                 row()
-                    .child(heading("Model & effort").flex_1())
+                    .child(
+                        heading(match &p.target {
+                            Target::Agent(_, 0) => "Primary model".to_owned(),
+                            Target::Agent(_, i) => format!("Fallback {i}"),
+                            Target::Advisor(_) => "Model & effort".to_owned(),
+                        })
+                        .flex_1(),
+                    )
                     .child(
                         crate::chrome::raised_button("ext-model-refresh")
                             .child("Refresh")

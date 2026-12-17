@@ -204,6 +204,7 @@ impl Deck {
                     })
                     .child(
                         button("dismiss-usage")
+                            .map(crate::chrome::neutral)
                             .child("Close")
                             .tooltip(tip("Close (Esc)"))
                             .on_click(cx.listener(|d, _, _, cx| d.close_usage(cx))),

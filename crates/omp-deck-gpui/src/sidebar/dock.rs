@@ -118,7 +118,7 @@ impl Deck {
         );
         if !closed {
             dock = dock.child(
-                crate::scrollbar::uniform(
+                crate::scrollbar::uniform_outside(
                     "live-list-scroll",
                     &self.nav.dock,
                     uniform_list(

@@ -36,10 +36,11 @@ use self::create::{CreateDialog, Outcome, Target};
 use crate::badge::{self, Hue};
 use crate::confirm::{self, Confirm};
 use crate::icons::{
-    ICON_BOT, ICON_CHEVRON_DOWN, ICON_CHEVRONS_UP_DOWN, ICON_CIRCLE_ALERT, ICON_CIRCLE_PAUSE,
-    ICON_COPY, ICON_EXTERNAL_LINK, ICON_FILE_PEN_LINE, ICON_FILE_PLUS, ICON_FOLDER,
-    ICON_FOLDER_OPEN, ICON_INFO, ICON_PACKAGE, ICON_PLUS, ICON_REFRESH_CW, ICON_SAVE, ICON_SEARCH,
-    ICON_TRASH_2, ICON_TRIANGLE_ALERT, ICON_UNDO_2, ICON_USER, ICON_X, Icon,
+    ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_BOT, ICON_CHEVRON_DOWN, ICON_CHEVRONS_UP_DOWN,
+    ICON_CIRCLE_ALERT, ICON_CIRCLE_PAUSE, ICON_COPY, ICON_EXTERNAL_LINK, ICON_FILE_PEN_LINE,
+    ICON_FILE_PLUS, ICON_FOLDER, ICON_FOLDER_OPEN, ICON_INFO, ICON_PACKAGE, ICON_PLUS,
+    ICON_REFRESH_CW, ICON_SAVE, ICON_SEARCH, ICON_TRASH_2, ICON_TRIANGLE_ALERT, ICON_UNDO_2,
+    ICON_USER, ICON_X, Icon,
 };
 use crate::model_picker::{self, ModelsCache, PickerAction, PickerInput, PickerState};
 use crate::omp_settings::split_level;
@@ -357,7 +358,7 @@ pub struct AgentsState {
     /// delete gives way to, "Show it") is scrolled into view.
     revealed: Option<PathBuf>,
     drafts: HashMap<PathBuf, Draft>,
-    picker: PickerState,
+    picker: ClassicPicker,
     /// The file with an edit in flight.
     busy: Option<(PathBuf, Part)>,
     /// The last failed edit: file and message.
@@ -542,14 +543,6 @@ fn chip_label(
             current: None,
         };
     };
-    if model.contains(',') {
-        return ChipLabel {
-            name: model.to_owned(),
-            level: None,
-            tip: format!("Fallback list: omp uses the first available of {model}"),
-            current: None,
-        };
-    }
     if model.starts_with('@') || model.starts_with("pi/") {
         let role = model.trim_start_matches('@').trim_start_matches("pi/");
         let role = role.split_once(':').map_or(role, |(r, _)| r);
@@ -575,7 +568,7 @@ fn chip_label(
             }
             None => ChipLabel {
                 name: model.to_owned(),
-                level: thinking.map(str::to_owned),
+                level: split_level(model).1.or(thinking).map(str::to_owned),
                 tip: format!("{model} is an omp model role (Settings → omp → Model)"),
                 current: None,
             },
@@ -619,6 +612,58 @@ fn model_for(
     }
 }
 
+enum ChainEdit {
+    Pick(usize, PickerAction),
+    Remove(usize),
+    Move(usize, usize),
+    Reset,
+}
+
+/// Edit one position, preserving the other patterns (including roles and effort suffixes).
+/// Outer None means no write; inner None removes the field or built-in override.
+fn edit_chain(
+    current: Option<&str>,
+    thinking: Option<&str>,
+    edit: ChainEdit,
+    models: &ModelsCache,
+) -> Option<Option<String>> {
+    let mut entries: Vec<_> = agent_defs::model_patterns(current.unwrap_or_default()).collect();
+    let replacement;
+    match edit {
+        ChainEdit::Reset => return current.map(|_| None),
+        ChainEdit::Pick(index, action) if index <= entries.len() => {
+            let pattern = entries.get(index).copied();
+            let selector = pattern.map(|m| split_level(m).0);
+            let level = pattern.and_then(|m| split_level(m).1).or(thinking);
+            replacement = model_for(&action, selector, level, models)?;
+            if replacement.is_empty() || replacement.contains([',', '\r', '\n']) {
+                return None;
+            }
+            if index == entries.len() {
+                entries.push(&replacement);
+            } else {
+                entries[index] = &replacement;
+            }
+        }
+        ChainEdit::Remove(index) if index < entries.len() => {
+            entries.remove(index);
+        }
+        ChainEdit::Move(from, to) if from < entries.len() && to < entries.len() => {
+            let moved = entries.remove(from);
+            entries.insert(to, moved);
+        }
+        _ => return None,
+    }
+    if entries
+        .iter()
+        .copied()
+        .eq(agent_defs::model_patterns(current.unwrap_or_default()))
+    {
+        return None;
+    }
+    Some((!entries.is_empty()).then(|| entries.join(", ")))
+}
+
 // ------------------------------------------------------------------ page
 
 const LIST_MIN_W: f32 = 230.0;
@@ -632,6 +677,7 @@ pub fn show(ui: &mut Ui, state: &mut AgentsState, input: &AgentsInput<'_>) -> Ve
     let mut actions = Vec::new();
     let first = state.listing.is_none() && state.load_error.is_none();
     if (state.want_load || first) && !state.loading {
+        state.picker.close(ui.ctx());
         state.want_load = false;
         state.loading = true;
         actions.push(AgentsAction::Load);
@@ -751,6 +797,7 @@ pub fn show(ui: &mut Ui, state: &mut AgentsState, input: &AgentsInput<'_>) -> Ve
                 }
             }
             None => {
+                state.picker.close(ui.ctx());
                 card_frame(ui).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     empty_state(
@@ -806,7 +853,7 @@ pub fn show(ui: &mut Ui, state: &mut AgentsState, input: &AgentsInput<'_>) -> Ve
 /// The mutable parts of the state the editor uses (the listing stays borrowed for reading).
 struct EditorParts<'s> {
     drafts: &'s mut HashMap<PathBuf, Draft>,
-    picker: &'s mut PickerState,
+    picker: &'s mut ClassicPicker,
     busy: &'s mut Option<(PathBuf, Part)>,
     failure: &'s mut Option<(PathBuf, String)>,
     setting_busy: &'s mut bool,
@@ -1377,6 +1424,8 @@ fn builtin_pane(
         ui.add_space(4.0);
         if let Some(n) = name {
             builtin_model_row(ui, file, n, settings, picker, input, setting_busy, actions);
+        } else {
+            picker.close(ui.ctx());
         }
         settings_unknown(ui, listing);
 
@@ -1546,185 +1595,344 @@ fn model_row(
     file: &AgentFile,
     listing: &Listing,
     busy_part: Option<Part>,
-    picker: &mut PickerState,
+    picker: &mut ClassicPicker,
     input: &AgentsInput<'_>,
     busy: &mut Option<(PathBuf, Part)>,
     actions: &mut Vec<AgentsAction>,
 ) {
-    let pal = Palette::of_ui(ui);
-    let label = chip_label(
-        file.model.as_deref(),
-        file.thinking_level.as_deref(),
-        input.models,
-        listing.settings(),
-    );
-    let editable = file.frontmatter && busy_part.is_none();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let chip = ui
-            .add_enabled_ui(editable, |ui| model_chip(ui, &label, file.model.is_some()))
-            .inner;
-        let chip = chip.on_hover_text(&label.tip);
-        if busy_part == Some(Part::Model) {
-            ui.add(Spin::new(16.0, pal.accent));
-        }
-        let current_level = file
-            .model
-            .as_deref()
-            .and_then(|m| split_level(m).1)
-            .or(file.thinking_level.as_deref());
-        let mut edit = pick_model(
-            &chip,
-            picker,
-            input,
-            &label,
-            current_level,
-            "Pick a model first; the agent runs on the session's model until then",
-            actions,
-        )
-        .filter(|m| file.model.as_deref() != Some(m.as_str()))
-        .map(Some);
-        if file.model.is_some()
-            && editable
-            && icon_button(
-                ui,
-                ICON_X,
-                "Remove the model: run on the session's model",
-                false,
-            )
-            .clicked()
-        {
-            edit = Some(None);
-        }
-        if let Some(model) = edit {
-            *busy = Some((file.path.clone(), Part::Model));
-            actions.push(AgentsAction::Edit {
-                path: file.path.clone(),
-                revision: file.revision.clone(),
-                edit: Edit::Model(model),
-            });
-        }
-    });
+    let current = file.model.as_deref();
+    let thinking = file.thinking_level.as_deref();
+    let controls = ChainControls {
+        current,
+        settings: listing.settings(),
+        enabled: file.frontmatter && busy_part.is_none(),
+        saving: busy_part == Some(Part::Model),
+        reset: current.map(|_| "Inherit session model"),
+        unset: "Pick a primary model, or leave it unset to use the session's model",
+    };
+    if let Some(model) = controls.show(ui, file, picker, input, actions) {
+        *busy = Some((file.path.clone(), Part::Model));
+        actions.push(AgentsAction::Edit {
+            path: file.path.clone(),
+            revision: file.revision.clone(),
+            edit: Edit::Model(model),
+        });
+    }
     let hint = if !file.frontmatter {
         "Add frontmatter (name, description) to set a model".to_owned()
     } else {
-        match (&file.model, &file.thinking_level) {
-            (Some(m), Some(t)) if split_level(m).1.is_none() => {
-                format!("Written to the file's model field · thinking {t} from thinkingLevel")
-            }
+        match (current, thinking) {
             (None, _) => "Unset: the agent runs on the model of the session that spawns it".into(),
+            (Some(_), Some(t)) => {
+                format!(
+                    "Written to the file's model field · entries without effort use {t} from thinkingLevel"
+                )
+            }
             _ => "Written to the file's model field".into(),
         }
     };
-    ui.label(RichText::new(hint).small().color(pal.weak));
+    ui.label(RichText::new(hint).small().color(Palette::of_ui(ui).weak));
 }
 
-/// A built-in's model: omp's default, or the override in `task.agentModelOverrides` the
-/// dropdown writes.
+/// The first change to a built-in starts from its effective chain and writes an override.
 #[allow(clippy::too_many_arguments)]
 fn builtin_model_row(
     ui: &mut Ui,
     file: &AgentFile,
     name: &str,
     settings: Option<&AgentSettings>,
-    picker: &mut PickerState,
+    picker: &mut ClassicPicker,
     input: &AgentsInput<'_>,
     setting_busy: &mut bool,
     actions: &mut Vec<AgentsAction>,
 ) {
-    let pal = Palette::of_ui(ui);
     let overridden = settings.and_then(|s| s.override_for(name));
-    let effective = overridden.as_deref().or(file.model.as_deref());
-    let label = chip_label(
-        effective,
-        file.thinking_level.as_deref(),
-        input.models,
+    let controls = ChainControls {
+        current: overridden.as_deref().or(file.model.as_deref()),
         settings,
-    );
-    let editable = settings.is_some() && !*setting_busy;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let chip = ui
-            .add_enabled_ui(editable, |ui| model_chip(ui, &label, effective.is_some()))
-            .inner;
-        let chip = chip.on_hover_text(&label.tip);
-        let current_level = effective
-            .and_then(|m| split_level(m).1)
-            .or(file.thinking_level.as_deref());
-        let mut write = pick_model(
-            &chip,
-            picker,
-            input,
-            &label,
-            current_level,
-            "omp's default is a role or a list: pick a model to override it",
-            actions,
-        )
-        .filter(|m| overridden.as_deref() != Some(m.as_str()))
-        .map(Some);
-        if overridden.is_some()
-            && editable
-            && icon_button(ui, ICON_UNDO_2, "Back to omp's default model", false).clicked()
-        {
-            write = Some(None);
-        }
-        if *setting_busy {
-            ui.add(Spin::new(16.0, pal.accent));
-        }
-        if let (Some(model), Some(s)) = (write, settings) {
-            *setting_busy = true;
-            actions.push(AgentsAction::SetSetting {
-                key: OVERRIDES_KEY,
-                value: s.overrides_with(name, model.as_deref()),
-                done: match model {
-                    Some(m) => format!("{name} now runs on {m}"),
-                    None => format!("{name} is back on omp's default model"),
-                },
-            });
-        }
-    });
+        enabled: settings.is_some() && !*setting_busy,
+        saving: *setting_busy,
+        reset: overridden.as_ref().map(|_| "Restore omp default"),
+        unset: "Pick a primary model to override omp's default",
+    };
+    if let Some(model) = controls.show(ui, file, picker, input, actions)
+        && let Some(s) = settings
+    {
+        *setting_busy = true;
+        actions.push(AgentsAction::SetSetting {
+            key: OVERRIDES_KEY,
+            value: s.overrides_with(name, model.as_deref()),
+            done: match model {
+                Some(_) => format!("Updated the model override of {name}"),
+                None => format!("{name} is back on omp's default model"),
+            },
+        });
+    }
     let default = file.model.as_deref().unwrap_or("the session's model");
     let hint = match overridden {
         Some(_) => format!(
             "Overridden in omp's config (task.agentModelOverrides) · omp's default: {default}"
         ),
-        None => "omp's default · picking a model overrides it in omp's config".to_owned(),
+        None => "omp's default · changes are written as an override in omp's config".to_owned(),
     };
-    ui.label(RichText::new(hint).small().color(pal.weak));
+    ui.label(RichText::new(hint).small().color(Palette::of_ui(ui).weak));
 }
 
-/// Runs the model dropdown under `chip`; returns the `model` value a pick asks for and forwards
-/// the dropdown's own controls.
+/// Only the open chip gets to drive the shared picker state.
+#[derive(Default)]
+struct ClassicPicker {
+    state: PickerState,
+    popup: Option<egui::Id>,
+}
+
+struct PickerAnchor {
+    index: usize,
+    chip: egui::Response,
+    label: Option<ChipLabel>,
+}
+
+impl ClassicPicker {
+    fn close(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.popup.take() {
+            egui::Popup::close_id(ctx, id);
+        }
+    }
+
+    fn consider(&self, anchor: &mut Option<PickerAnchor>, candidate: PickerAnchor) {
+        let chip = &candidate.chip;
+        let id = egui::Popup::default_response_id(chip);
+        if chip.enabled()
+            && (chip.clicked()
+                || (anchor.is_none()
+                    && self.popup == Some(id)
+                    && egui::Popup::is_id_open(&chip.ctx, id)))
+        {
+            *anchor = Some(candidate);
+        }
+    }
+}
+
+struct ChainControls<'a> {
+    current: Option<&'a str>,
+    settings: Option<&'a AgentSettings>,
+    enabled: bool,
+    saving: bool,
+    /// Some only when there is a file field or built-in override to clear.
+    reset: Option<&'static str>,
+    unset: &'static str,
+}
+
+impl ChainControls<'_> {
+    fn show(
+        &self,
+        ui: &mut Ui,
+        file: &AgentFile,
+        picker: &mut ClassicPicker,
+        input: &AgentsInput<'_>,
+        actions: &mut Vec<AgentsAction>,
+    ) -> Option<Option<String>> {
+        let patterns = || agent_defs::model_patterns(self.current.unwrap_or_default());
+        let count = patterns().count();
+        let thinking = file.thinking_level.as_deref();
+        // A popup belongs to this exact snapshot, not just to its row number. Changing
+        // selections, reloading a changed file or override, or reordering invalidates its ID.
+        let snapshot = (&file.path, &file.revision, self.current, self.reset);
+        let mut anchor = None;
+        let mut edit = None;
+        ui.add_enabled_ui(self.enabled, |ui| {
+            if count == 0 {
+                ui.push_id(snapshot, |ui| {
+                    let label = chip_label(None, thinking, input.models, self.settings);
+                    let chip = model_chip(ui, &label, false).on_hover_text(&label.tip);
+                    picker.consider(
+                        &mut anchor,
+                        PickerAnchor {
+                            index: 0,
+                            chip,
+                            label: Some(label),
+                        },
+                    );
+                });
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt(("agent-model-chain", &file.path))
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        ui.push_id(snapshot, |ui| {
+                            for (index, pattern) in patterns().enumerate() {
+                                let label = chip_label(
+                                    Some(pattern),
+                                    thinking,
+                                    input.models,
+                                    self.settings,
+                                );
+                                ui.allocate_ui_with_layout(
+                                    vec2(ui.available_width(), 34.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        if let Some(change) = chain_entry_buttons(
+                                            ui,
+                                            index,
+                                            count,
+                                            self.reset.is_some(),
+                                        ) {
+                                            edit = Some(change);
+                                        }
+                                        ui.with_layout(
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                if index == 0 {
+                                                    badge::show(
+                                                        ui,
+                                                        None,
+                                                        "Primary",
+                                                        Hue::Blue,
+                                                        11.5,
+                                                    )
+                                                    .on_hover_text("omp tries this model first");
+                                                } else {
+                                                    badge::show(
+                                                        ui,
+                                                        None,
+                                                        &format!("Fallback {index}"),
+                                                        Hue::Violet,
+                                                        11.5,
+                                                    );
+                                                }
+                                                let chip = model_chip(ui, &label, true)
+                                                    .on_hover_text(&label.tip);
+                                                picker.consider(
+                                                    &mut anchor,
+                                                    PickerAnchor {
+                                                        index,
+                                                        chip,
+                                                        label: Some(label),
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                        });
+                    });
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.push_id(snapshot, |ui| {
+                    if count > 0 {
+                        let chip = DraftButton::new("Add fallback")
+                            .icon(ICON_PLUS)
+                            .show(ui)
+                            .on_hover_text(
+                                "Append another model without changing the existing order",
+                            );
+                        picker.consider(
+                            &mut anchor,
+                            PickerAnchor {
+                                index: count,
+                                chip,
+                                label: None,
+                            },
+                        );
+                    }
+                    if let Some(reset) = self.reset
+                        && DraftButton::new(reset).icon(ICON_UNDO_2).show(ui).clicked()
+                    {
+                        edit = Some(ChainEdit::Reset);
+                    }
+                });
+            });
+        });
+        if self.saving {
+            ui.add(Spin::new(16.0, Palette::of_ui(ui).accent));
+        }
+        let edit = match (edit, anchor) {
+            (None, Some(anchor)) => {
+                let unset = if count == 0 {
+                    self.unset
+                } else if anchor.index == count {
+                    "Pick the next fallback model"
+                } else {
+                    "Pick a replacement model"
+                };
+                pick_model(anchor, picker, input, unset, actions)
+            }
+            (edit, _) => {
+                picker.close(ui.ctx());
+                edit
+            }
+        }?;
+        edit_chain(self.current, thinking, edit, input.models)
+    }
+}
+
+fn chain_entry_buttons(
+    ui: &mut Ui,
+    index: usize,
+    count: usize,
+    can_clear: bool,
+) -> Option<ChainEdit> {
+    let remove = ui
+        .add_enabled_ui(count > 1 || can_clear, |ui| {
+            icon_button(ui, ICON_X, "Remove this model", false)
+        })
+        .inner
+        .on_disabled_hover_text("Replace the only default model instead")
+        .clicked();
+    let down = ui
+        .add_enabled_ui(index + 1 < count, |ui| {
+            icon_button(ui, ICON_ARROW_DOWN, "Move down", false)
+        })
+        .inner
+        .clicked();
+    let up = ui
+        .add_enabled_ui(index > 0, |ui| {
+            icon_button(ui, ICON_ARROW_UP, "Move up", false)
+        })
+        .inner
+        .clicked();
+    if remove {
+        Some(ChainEdit::Remove(index))
+    } else if down {
+        Some(ChainEdit::Move(index, index + 1))
+    } else if up {
+        Some(ChainEdit::Move(index, index - 1))
+    } else {
+        None
+    }
+}
+
+/// Runs the model dropdown for one slot and forwards its catalog and account controls.
 fn pick_model(
-    chip: &egui::Response,
-    picker: &mut PickerState,
+    anchor: PickerAnchor,
+    picker: &mut ClassicPicker,
     input: &AgentsInput<'_>,
-    label: &ChipLabel,
-    current_level: Option<&str>,
     unset: &str,
     actions: &mut Vec<AgentsAction>,
-) -> Option<String> {
+) -> Option<ChainEdit> {
+    let PickerAnchor { index, chip, label } = anchor;
+    let popup = egui::Popup::default_response_id(&chip);
+    if picker.popup != Some(popup) {
+        picker.close(&chip.ctx);
+    }
     let picked = model_picker::show(
-        chip,
-        picker,
+        &chip,
+        &mut picker.state,
         &PickerInput {
             catalog: input.models,
-            current: label.current.as_deref(),
-            level: label.level.as_deref(),
+            current: label.as_ref().and_then(|label| label.current.as_deref()),
+            level: label.as_ref().and_then(|label| label.level.as_deref()),
             favorites: input.favorites,
             provider: input.provider,
             unset,
         },
     );
-    let mut model = None;
+    picker.popup = egui::Popup::is_id_open(&chip.ctx, popup).then_some(popup);
+    let mut edit = None;
     for a in picked {
         match a {
             PickerAction::Switch { .. } | PickerAction::Effort(_) => {
-                if let Some(m) =
-                    model_for(&a, label.current.as_deref(), current_level, input.models)
-                {
-                    model = Some(m);
-                }
+                edit = Some(ChainEdit::Pick(index, a));
             }
             PickerAction::Refresh => actions.push(AgentsAction::ReloadModels),
             PickerAction::ToggleFavorite(s) => actions.push(AgentsAction::ToggleFavorite(s)),
@@ -1732,7 +1940,7 @@ fn pick_model(
             PickerAction::Login(p) => actions.push(AgentsAction::Login(p)),
         }
     }
-    model
+    edit
 }
 
 fn model_chip(ui: &mut Ui, label: &ChipLabel, set: bool) -> egui::Response {
@@ -1754,7 +1962,8 @@ fn model_chip(ui: &mut Ui, label: &ChipLabel, set: bool) -> egui::Response {
     atoms.push(icon_text(ICON_CHEVRONS_UP_DOWN, 15.0, pal.weak).into());
     ui.add(
         egui::Button::new(atoms.into_iter().collect::<egui::Atoms<'_>>())
-            .min_size(vec2(260.0, 34.0))
+            .truncate()
+            .min_size(vec2(0.0, 34.0))
             .corner_radius(theme::rad(6, 10)),
     )
     .on_hover_cursor(CursorIcon::PointingHand)

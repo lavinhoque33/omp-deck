@@ -546,9 +546,7 @@ impl Deck {
                         button("session-menu")
                             .p(px(2.))
                             .flex_none()
-                            .bg(button_face(0x1a304a))
-                            .border_color(rgb(CONTROL_LINE))
-                            .shadow_sm()
+                            .map(crate::chrome::raised)
                             .child(icon("\u{e0b6}").text_size(rems(0.86)))
                             .tooltip(tip("Session actions"))
                             .on_navigate(cx.listener(move |d, point, w, cx| {
@@ -886,9 +884,7 @@ impl Deck {
             .px_1()
             .py_0()
             .flex_none()
-            .border_color(rgb(CONTROL_LINE))
-            .bg(button_face(PANEL))
-            .shadow_sm()
+            .map(crate::chrome::raised)
             .child(icon("\u{e0b6}").text_size(rems(0.9)))
             .tooltip(tip("Project actions"))
             .on_click(cx.listener(move |d, e: &ClickEvent, w, cx| {
@@ -1232,7 +1228,7 @@ impl Deck {
             threads = threads.child(label(status).p_2());
         }
         if let Some(scroll) = scroll {
-            threads = threads.child(crate::scrollbar::uniform(
+            threads = threads.child(crate::scrollbar::uniform_outside(
                 if searching {
                     "session-results-scroll"
                 } else {

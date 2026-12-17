@@ -256,7 +256,7 @@ impl Deck {
                             }))
                             .child(div().flex_1())
                             .child(
-                                crate::chrome::raised_button("cancel-action")
+                                crate::chrome::neutral_button("cancel-action")
                                     .child("Cancel")
                                     .on_click(
                                         cx.listener(|d, _, _, cx| d.finish_action(false, cx)),

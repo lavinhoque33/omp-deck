@@ -9,11 +9,11 @@ use deck_core::sessions::abbreviate_home;
 
 use super::create::{self, CreateDialog};
 use super::{
-    AgentsAction, AgentsState, ChipLabel, Draft, Listing, Part, chip_label, delete_ask, model_for,
+    AgentsAction, AgentsState, ChainEdit, Draft, Listing, Part, chip_label, delete_ask, edit_chain,
     scope_title,
 };
 use crate::model_picker::{ModelsCache, PickerAction};
-use crate::omp_settings::split_level;
+use deck_core::agent_defs::model_patterns;
 
 /// What a model dropdown choice asks for (shared by the agent and advisor editors).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,18 +55,21 @@ pub struct ModelChip {
     pub level: Option<String>,
     pub tip: String,
     pub current: Option<String>,
-    /// A model is set (an override for a built-in).
-    pub set: bool,
 }
 
-fn chip(label: ChipLabel, set: bool) -> ModelChip {
-    ModelChip {
-        name: label.name,
-        level: label.level,
-        tip: label.tip,
-        current: label.current,
-        set,
-    }
+/// A picker can outlive a reload or a selection change. Never apply an index to another list.
+pub struct AgentModelTarget {
+    path: std::path::PathBuf,
+    revision: String,
+    override_value: Option<String>,
+}
+
+#[derive(Clone)]
+pub enum AgentModelEdit {
+    Pick(usize, ModelPick),
+    Move(usize, usize),
+    Remove(usize),
+    Reset,
 }
 
 pub struct AgentRow<'a> {
@@ -144,7 +147,9 @@ pub struct AgentDetail<'a> {
     pub replaced: Option<Replaced<'a>>,
     pub overridden: Option<String>,
     pub settings_error: Option<&'a str>,
-    pub model: ModelChip,
+    pub models: Vec<ModelChip>,
+    pub model_target: std::rc::Rc<AgentModelTarget>,
+    pub inherited_effort: Option<&'a str>,
     pub model_editable: bool,
     pub model_hint: String,
     pub busy: Option<Part>,
@@ -370,42 +375,37 @@ impl AgentsState {
         Some(action)
     }
 
-    /// A model dropdown choice for the selected agent: a definition file's `model`, or a
-    /// built-in's override in omp's config.
-    pub fn native_pick(&mut self, pick: ModelPick, models: &ModelsCache) -> Option<AgentsAction> {
-        let path = self.selected.clone()?;
+    pub fn native_edit_models(
+        &mut self,
+        target: &AgentModelTarget,
+        edit: AgentModelEdit,
+        models: &ModelsCache,
+    ) -> Option<AgentsAction> {
+        let path = self.selected.as_ref()?;
         let listing = self.listing.as_ref()?;
-        let file = listing.file(&path)?;
-        let settings = listing.settings();
-        let builtin = listing
-            .dir_of(&path)
-            .is_some_and(|d| d.scope == Scope::Bundled);
-        if builtin {
+        let file = listing.file(path)?;
+        if *path != target.path || file.revision != target.revision {
+            return None;
+        }
+        let edit = match edit {
+            AgentModelEdit::Pick(i, pick) => ChainEdit::Pick(i, pick.picker_action()?),
+            AgentModelEdit::Move(i, j) => ChainEdit::Move(i, j),
+            AgentModelEdit::Remove(i) => ChainEdit::Remove(i),
+            AgentModelEdit::Reset => ChainEdit::Reset,
+        };
+        let thinking = file.thinking_level.as_deref();
+        if listing.dir_of(path)?.scope == Scope::Bundled {
             let name = file.loaded_name()?;
-            let settings = settings?;
-            if self.setting_busy {
+            let settings = listing.settings()?;
+            let overridden = settings.override_for(name);
+            if self.setting_busy || overridden != target.override_value {
                 return None;
             }
-            let overridden = settings.override_for(name);
             let effective = overridden.as_deref().or(file.model.as_deref());
-            let label = chip_label(
-                effective,
-                file.thinking_level.as_deref(),
-                models,
-                Some(settings),
-            );
-            let level = effective
-                .and_then(|m| split_level(m).1)
-                .or(file.thinking_level.as_deref());
-            let write: Option<Option<String>> = match &pick {
-                ModelPick::Clear => overridden.is_some().then_some(None),
-                other => other
-                    .picker_action()
-                    .and_then(|a| model_for(&a, label.current.as_deref(), level, models))
-                    .filter(|m| overridden.as_deref() != Some(m.as_str()))
-                    .map(Some),
-            };
-            let model = write?;
+            let model = edit_chain(effective, thinking, edit, models)?;
+            if model == overridden {
+                return None;
+            }
             let action = AgentsAction::SetSetting {
                 key: OVERRIDES_KEY,
                 value: settings.overrides_with(name, model.as_deref()),
@@ -417,39 +417,16 @@ impl AgentsState {
             self.setting_busy = true;
             return Some(action);
         }
-        let busy = self.busy.as_ref().is_some_and(|(p, _)| *p == path);
-        if !file.frontmatter || busy {
+        if !file.frontmatter || self.busy.is_some() {
             return None;
         }
-        let label = chip_label(
-            file.model.as_deref(),
-            file.thinking_level.as_deref(),
-            models,
-            settings,
-        );
-        let level = file
-            .model
-            .as_deref()
-            .and_then(|m| split_level(m).1)
-            .or(file.thinking_level.as_deref());
-        let edit: Option<String> = match &pick {
-            ModelPick::Clear => {
-                file.model.as_ref()?;
-                None
-            }
-            other => Some(
-                other
-                    .picker_action()
-                    .and_then(|a| model_for(&a, label.current.as_deref(), level, models))
-                    .filter(|m| file.model.as_deref() != Some(m.as_str()))?,
-            ),
-        };
+        let edit = edit_chain(file.model.as_deref(), thinking, edit, models)?;
         let action = AgentsAction::Edit {
             path: path.clone(),
             revision: file.revision.clone(),
             edit: Edit::Model(edit),
         };
-        self.busy = Some((path, Part::Model));
+        self.busy = Some((path.clone(), Part::Model));
         Some(action)
     }
 
@@ -683,46 +660,45 @@ impl AgentsState {
             .as_ref()
             .filter(|(p, _)| *p == file.path)
             .map(|(_, part)| *part);
-        let (model, model_editable, model_hint) = if builtin {
-            let effective = overridden.as_deref().or(file.model.as_deref());
-            let label = chip_label(effective, file.thinking_level.as_deref(), models, settings);
-            let default = file.model.as_deref().unwrap_or("the session's model");
-            let hint = match &overridden {
-                Some(_) => format!(
-                    "Overridden in omp's config (task.agentModelOverrides) · omp's default: {default}"
-                ),
-                None => "omp's default · picking a model overrides it in omp's config".to_owned(),
-            };
-            (
-                chip(label, overridden.is_some()),
-                settings.is_some() && !self.setting_busy,
-                hint,
-            )
+        let patterns = if builtin {
+            overridden.as_deref().or(file.model.as_deref())
         } else {
-            let label = chip_label(
-                file.model.as_deref(),
-                file.thinking_level.as_deref(),
-                models,
-                settings,
-            );
-            let hint = if !file.frontmatter {
-                "Add frontmatter (name, description) to set a model".to_owned()
-            } else {
-                match (&file.model, &file.thinking_level) {
-                    (Some(m), Some(t)) if split_level(m).1.is_none() => format!(
-                        "Written to the file's model field · thinking {t} from thinkingLevel"
-                    ),
-                    (None, _) => {
-                        "Unset: the agent runs on the model of the session that spawns it".into()
-                    }
-                    _ => "Written to the file's model field".into(),
+            file.model.as_deref()
+        };
+        let inherited_effort = file.thinking_level.as_deref();
+        let models = model_patterns(patterns.unwrap_or_default())
+            .map(|pattern| {
+                let label = chip_label(Some(pattern), inherited_effort, models, settings);
+                ModelChip {
+                    name: label.name,
+                    level: label.level,
+                    tip: label.tip,
+                    current: label.current,
                 }
+            })
+            .collect();
+        let model_target = std::rc::Rc::new(AgentModelTarget {
+            path: file.path.clone(),
+            revision: file.revision.clone(),
+            override_value: if builtin { overridden.clone() } else { None },
+        });
+        let (model_editable, model_hint) = if builtin {
+            let default = file.model.as_deref().unwrap_or("the session's model");
+            let hint = if overridden.is_some() {
+                format!("Overridden in omp’s config · Default: {default}")
+            } else {
+                "Editing creates an override in omp’s config.".into()
             };
-            (
-                chip(label, file.model.is_some()),
-                file.frontmatter && busy.is_none(),
-                hint,
-            )
+            (settings.is_some() && !self.setting_busy, hint)
+        } else {
+            let hint = if !file.frontmatter {
+                "Add frontmatter (name, description) to set a model.".into()
+            } else if patterns.is_none() {
+                "Uses the model of the session that spawns this agent.".into()
+            } else {
+                "Saved in the agent file. omp tries models in order.".into()
+            };
+            (file.frontmatter && self.busy.is_none(), hint)
         };
         let replaced = entry.and_then(|e| {
             let (by, everywhere) = e.replaced_by.as_ref()?;
@@ -817,7 +793,9 @@ impl AgentsState {
                 Some(Err(e)) => Some(e.as_str()),
                 _ => None,
             },
-            model,
+            models,
+            model_target,
+            inherited_effort,
             model_editable,
             model_hint,
             busy,

@@ -190,7 +190,7 @@ impl Deck {
                         row()
                             .justify_end()
                             .child(
-                                crate::chrome::raised_button("ext-secret-no")
+                                crate::chrome::neutral_button("ext-secret-no")
                                     .child("Cancel")
                                     .on_click(cx.listener(|d, _, _, cx| {
                                         d.desktop.plugins_modal_cancel();
@@ -219,7 +219,7 @@ impl Deck {
                             row()
                                 .justify_end()
                                 .child(
-                                    crate::chrome::raised_button("ext-clear-no")
+                                    crate::chrome::neutral_button("ext-clear-no")
                                         .child("Cancel")
                                         .on_click(cx.listener(|d, _, _, cx| {
                                             d.desktop.plugins_modal_cancel();
@@ -420,7 +420,7 @@ impl Deck {
                                 )),
                             )
                             .child(
-                                crate::chrome::raised_button(eid("ext-ps-cancel", pkg, s.key))
+                                crate::chrome::neutral_button(eid("ext-ps-cancel", pkg, s.key))
                                     .child("Cancel")
                                     .on_click(cx.listener(move |d, _, _, cx| {
                                         d.desktop.plugins_field_cancel(&p2, &k2);

@@ -708,7 +708,7 @@ impl Conversation {
                     .filter(|_| !self.snap.ask_pending())
                     .map(|uid| self.explorer_view(uid, cx)),
             )
-            .child(crate::scrollbar::scrollable(
+            .child(crate::scrollbar::conversation(
                 ("chat-scroll", uid.unwrap_or_default()),
                 state,
                 items,

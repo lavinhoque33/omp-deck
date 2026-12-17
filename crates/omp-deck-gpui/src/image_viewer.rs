@@ -240,7 +240,7 @@ impl Viewer {
             );
         }
         toolbar = toolbar.child(
-            raised_button("image-close")
+            crate::chrome::neutral_button("image-close")
                 .child(icon("\u{e1b2}").text_color(ink(BLUE)))
                 .tooltip(crate::inventory::tip("Close preview · Esc"))
                 .on_click(cx.listener(|d, _, _, cx| {

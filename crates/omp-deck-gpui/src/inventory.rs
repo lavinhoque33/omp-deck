@@ -182,7 +182,9 @@ pub(super) fn action_button(
             crate::chrome::toned(b.cursor_pointer(), DANGER)
         })
         .when(enabled && !danger, |b| {
-            b.cursor_pointer().hover(crate::chrome::lift)
+            b.when(glyph != ic::X, crate::chrome::raised)
+                .cursor_pointer()
+                .hover(crate::chrome::lift)
         })
         .when(!enabled, |b| b.opacity(0.4))
 }
@@ -647,6 +649,7 @@ impl Deck {
                     .into_any_element()
             } else {
                 crate::chrome::icon_button("inv-refresh", ic::REFRESH)
+                    .map(crate::chrome::raised)
                     .size(px(30.))
                     .tooltip(tip("Rescan the session store"))
                     .on_click(cx.listener(|d, _, _, cx| {

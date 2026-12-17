@@ -93,9 +93,7 @@ pub(super) fn step(id: impl Into<ElementId>, glyph: &'static str, enabled: bool)
         .focus_visible(|s| s.border_color(rgb(BLUE)))
         .size(px(28.))
         .justify_center()
-        .shadow_sm()
-        .border_color(rgb(crate::chrome::CONTROL_LINE))
-        .bg(crate::chrome::button_face(PANEL))
+        .map(crate::chrome::raised)
         .child(icon(glyph))
 }
 
@@ -127,9 +125,7 @@ pub(crate) fn action(
         .tab_index(0)
         .focus_visible(|s| s.border_color(rgb(BLUE)))
         .px_3()
-        .shadow_sm()
-        .border_color(rgb(crate::chrome::CONTROL_LINE))
-        .bg(crate::chrome::button_face(PANEL))
+        .map(crate::chrome::raised)
         .child(body)
 }
 

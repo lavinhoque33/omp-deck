@@ -1371,15 +1371,17 @@ impl Conversation {
                     }
                 });
             let key = ("chat-action", n.ord as usize);
+            let enabled = !action.is_empty() && !n.flag("disabled") && p.uid.is_some();
             let button = if action.starts_with("tray.kill=")
                 || action.starts_with("tray.stop=")
                 || n.str("variant") == Some("danger")
             {
                 toned_button(key, DANGER)
-            } else {
+            } else if enabled {
                 raised_button(key)
+            } else {
+                crate::chrome::neutral_button(key)
             };
-            let enabled = !action.is_empty() && !n.flag("disabled") && p.uid.is_some();
             return Some(
                 button
                     .child(name)
@@ -2001,6 +2003,20 @@ impl Conversation {
         n.str("command").is_some() && self.snap.find(n, &|c| c.kind == "shell").is_some()
     }
 
+    // Before shell presentation is ready, omp streams the same command as a code block.
+    // Neither representation needs the first line repeated as a header target.
+    pub(super) fn has_command_body(&self, n: &SNode) -> bool {
+        n.str("command").is_some()
+            && self
+                .snap
+                .find(n, &|c| {
+                    !c.hidden()
+                        && (c.kind == "shell"
+                            || c.kind == "code" && c.role() == "omp.tool.bash.command")
+                })
+                .is_some()
+    }
+
     pub(super) fn progress_of(&self, n: &SNode) -> Option<(usize, usize)> {
         if let Some(list) = self.snap.find(n, &|c| c.kind == "checklist") {
             let c = counts(list.arr("phases"));
@@ -2044,7 +2060,7 @@ impl Conversation {
                     && (grouped
                         || self.hides_more(n, preview)
                         || bash::is_bash(n) && bash::can_fold(self, n, preview))));
-        let has_shell = self.has_shell(n);
+        let has_command_body = self.has_command_body(n);
         let identity =
             agent_facts::lone_task_agent(&self.snap, n).map(|agent| self.agent_identity(agent, p));
 
@@ -2164,7 +2180,7 @@ impl Conversation {
                         .tooltip(title_tip),
                     )
                     .children(if progress.is_none() && identity.is_none() {
-                        self.target(n, accent, has_shell, p)
+                        self.target(n, accent, has_command_body, p)
                     } else {
                         None
                     })
@@ -2278,8 +2294,14 @@ impl Conversation {
     }
 
     /// The primary argument of a tool call, styled by its kind.
-    fn target(&self, n: &SNode, accent: Rgba, has_shell: bool, p: &Pass) -> Option<AnyElement> {
-        let (kind, plain) = find_source::tool_target(n, has_shell)?;
+    fn target(
+        &self,
+        n: &SNode,
+        accent: Rgba,
+        has_command_body: bool,
+        p: &Pass,
+    ) -> Option<AnyElement> {
+        let (kind, plain) = find_source::tool_target(n, has_command_body)?;
         let full = if kind == "command" {
             n.str("command").map(clean).map(|s| s.into_owned())
         } else {
@@ -3046,6 +3068,25 @@ mod tests {
             Some("a")
         );
         assert!(agent_facts::lone_task_agent(&live.snap, get("two")).is_none());
+    }
+
+    #[test]
+    fn streaming_bash_header_only_falls_back_to_commands_without_a_body() {
+        let live = conversation(json!([
+            ["add","bash","main",null,{"id":"bash","k":"tool","p":{"name":"bash","command":"echo first\npwd"},
+                "c":[{"id":"run","k":"col","c":[{"id":"cmd","k":"code",
+                    "p":{"role":"omp.tool.bash.command","text":"echo first"}}]}]}],
+            ["add","bare","main",null,{"id":"bare","k":"tool","p":{"name":"bash","command":"echo first\npwd"}}],
+            ["add","named","main",null,{"id":"named","k":"tool","p":{"name":"bash","target":"Check build","command":"cargo check"},
+                "c":[{"id":"sh","k":"shell"}]}]
+        ]));
+        let target = |id: &str| {
+            let n = live.snap.get(id).unwrap();
+            find_source::tool_target(n, live.has_command_body(n)).map(|(_, text)| text)
+        };
+        assert_eq!(target("bash"), None);
+        assert_eq!(target("bare").as_deref(), Some("echo first"));
+        assert_eq!(target("named").as_deref(), Some("Check build"));
     }
 
     #[test]

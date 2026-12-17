@@ -46,7 +46,7 @@ fn focusable(control: Stateful<Div>) -> Stateful<Div> {
 
 fn control(id: impl Into<ElementId>, accent: Accent) -> Stateful<Div> {
     let face = match accent {
-        Accent::Neutral => crate::chrome::raised_button(id),
+        Accent::Neutral => crate::chrome::neutral_button(id),
         // The accent face needs a focus ring that is not its own colour.
         Accent::Primary => {
             return crate::chrome::accent_button(id)
@@ -664,6 +664,7 @@ fn footer(
     let target = ui.key.0.clone();
     actions = actions.child(
         control("show-question-session", Accent::Neutral)
+            .map(crate::chrome::raised)
             .child("Show session")
             .on_click(cx.listener(move |d, _, _, cx| {
                 d.desktop.show_target(target.clone());

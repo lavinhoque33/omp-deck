@@ -66,6 +66,119 @@ fn picking_a_model_keeps_a_level_the_new_model_supports() {
 }
 
 #[test]
+fn chain_edits_preserve_order_roles_and_per_model_effort() {
+    let m = models();
+    let list = Some("@smol:high, a/think:low, b/other:medium");
+    let edit = |change| edit_chain(list, None, change, &m);
+    let pick = |i, selector: &str| {
+        ChainEdit::Pick(
+            i,
+            PickerAction::Switch {
+                selector: selector.into(),
+                level: None,
+            },
+        )
+    };
+    assert_eq!(
+        edit(ChainEdit::Pick(1, PickerAction::Effort("high".into()))),
+        Some(Some("@smol:high, a/think:high, b/other:medium".into()))
+    );
+    assert_eq!(
+        edit(pick(0, "a/think")),
+        Some(Some("a/think:high, a/think:low, b/other:medium".into()))
+    );
+    assert_eq!(
+        edit(pick(3, "a/plain")),
+        Some(Some(
+            "@smol:high, a/think:low, b/other:medium, a/plain".into()
+        ))
+    );
+    assert_eq!(
+        edit(ChainEdit::Move(2, 0)),
+        Some(Some("b/other:medium, @smol:high, a/think:low".into()))
+    );
+    assert_eq!(
+        edit(ChainEdit::Remove(0)),
+        Some(Some("a/think:low, b/other:medium".into()))
+    );
+    assert_eq!(edit(ChainEdit::Reset), Some(None));
+    assert_eq!(
+        edit_chain(Some("a/plain"), None, ChainEdit::Remove(0), &m),
+        Some(None)
+    );
+    assert_eq!(
+        edit_chain(None, Some("low"), pick(0, "a/think"), &m),
+        Some(Some("a/think:low".into()))
+    );
+    assert_eq!(edit(ChainEdit::Move(1, 3)), None);
+    assert_eq!(edit(pick(4, "a/plain")), None);
+}
+
+#[cfg(feature = "gpui-host")]
+#[test]
+fn native_fallback_picker_cannot_edit_a_reloaded_list_or_a_different_agent() {
+    use super::native::{AgentModelEdit, ModelPick};
+    let m = models();
+    let mut s = AgentsState::default();
+    let mut a = file("/u/agents/a.md", "old", "r1");
+    a.model = Some("@smol:high, a/think:low".into());
+    let mut b = file("/u/agents/b.md", "another", "r1");
+    b.name = Some("other".into());
+    s.loaded(Ok(catalog(vec![a.clone(), b.clone()])));
+    let detail = s.native_view(&m).detail.unwrap();
+    assert_eq!(detail.models[0].level.as_deref(), Some("high"));
+    assert_eq!(detail.models[1].current.as_deref(), Some("a/think"));
+    let target = detail.model_target;
+    let pick = AgentModelEdit::Pick(1, ModelPick::Effort("high".into()));
+    s.native_select(&b.path);
+    assert!(s.native_edit_models(&target, pick.clone(), &m).is_none());
+    s.native_select(&a.path);
+    a.revision = "r2".into();
+    a.model = Some("a/think:low, b/other".into());
+    s.loaded(Ok(catalog(vec![a, b])));
+    assert!(s.native_edit_models(&target, pick, &m).is_none());
+    let fresh = s.native_view(&m).detail.unwrap().model_target;
+    assert!(matches!(
+        s.native_edit_models(&fresh, AgentModelEdit::Remove(0), &m),
+        Some(AgentsAction::Edit { edit: Edit::Model(Some(value)), .. }) if value == "b/other"
+    ));
+}
+
+#[cfg(feature = "gpui-host")]
+#[test]
+fn builtin_fallbacks_edit_the_effective_override_and_can_restore_default() {
+    use super::native::AgentModelEdit;
+    let mut s = AgentsState::default();
+    let mut c = catalog(vec![file("omp:bundled/n.md", "default", "v1")]);
+    c.dirs[0].scope = Scope::Bundled;
+    c.dirs[0].agents[0].model = Some("@smol".into());
+    c.settings = Some(Ok(AgentSettings::from_values(
+        &serde_json::json!({"n":["a/think:high","a/plain"],"other":"@fast"}),
+        &serde_json::json!([]),
+        &serde_json::json!({}),
+    )));
+    s.loaded(Ok(c));
+    let m = models();
+    let target = s.native_view(&m).detail.unwrap().model_target;
+    let Some(AgentsAction::SetSetting { value, .. }) =
+        s.native_edit_models(&target, AgentModelEdit::Move(1, 0), &m)
+    else {
+        panic!("expected override edit")
+    };
+    assert_eq!(
+        value,
+        serde_json::json!({"n":["a/plain","a/think:high"],"other":"@fast"})
+    );
+    s.setting_done();
+    let Some(AgentsAction::SetSetting { value, .. }) =
+        s.native_edit_models(&target, AgentModelEdit::Reset, &m)
+    else {
+        panic!("expected override removal")
+    };
+    assert_eq!(value, serde_json::json!({"other":"@fast"}));
+}
+
+#[test]
 fn chip_marks_only_catalog_style_models_current() {
     let m = models();
     let l = chip_label(Some("a/think:high"), None, &m, None);
@@ -76,13 +189,7 @@ fn chip_marks_only_catalog_style_models_current() {
     assert_eq!(l.current.as_deref(), Some("a/think"));
     let l = chip_label(Some("a/think"), Some("low"), &m, None);
     assert_eq!(l.level.as_deref(), Some("low"));
-    for model in ["@smol", "a/think, a/plain"] {
-        assert_eq!(
-            chip_label(Some(model), None, &m, None).current,
-            None,
-            "{model}"
-        );
-    }
+    assert_eq!(chip_label(Some("@smol"), None, &m, None).current, None);
     assert_eq!(chip_label(None, None, &m, None).current, None);
 }
 

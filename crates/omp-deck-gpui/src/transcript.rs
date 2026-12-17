@@ -238,7 +238,7 @@ impl Deck {
             crate::workspace::chat_row(card).py_1().into_any()
         })
         .flex_1();
-        crate::scrollbar::scrollable("reader-scroll", &state, items)
+        crate::scrollbar::conversation("reader-scroll", &state, items)
     }
 
     fn reader_body(&self, content: Div, first: u64, cx: &Context<Self>) -> Div {

@@ -308,6 +308,8 @@ fn styled_action(
     primary: Option<u32>,
 ) -> Stateful<Div> {
     let tone = primary.unwrap_or(CONTROL_LINE);
+    let text = text.into();
+    let dismiss = matches!(text.as_ref(), "Cancel" | "Close" | "Back");
     let base = row()
         .id(id)
         .flex_shrink_0()
@@ -322,11 +324,14 @@ fn styled_action(
         .when_some(glyph, |d, g| {
             d.child(icon(g).text_size(px(14.)).flex_none())
         })
-        .child(text.into());
+        .child(text);
     if enabled && let Some(tone) = primary {
         crate::chrome::toned(base.cursor_pointer(), tone)
     } else if enabled {
-        base.shadow_sm().cursor_pointer().hover(crate::chrome::lift)
+        base.shadow_sm()
+            .when(!dismiss, crate::chrome::raised)
+            .cursor_pointer()
+            .hover(crate::chrome::lift)
     } else {
         base.opacity(0.4)
     }

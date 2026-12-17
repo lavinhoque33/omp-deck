@@ -234,7 +234,7 @@ fn chevron(open: bool) -> Div {
 
 /// A padded, outlined hit area that clearly responds to pointer movement.
 fn disclosure(id: impl Into<ElementId>, open: bool) -> Stateful<Div> {
-    crate::chrome::raised_button(id)
+    crate::chrome::neutral_button(id)
         .role(Role::Button)
         .tab_index(0)
         .focus_visible(lift)
@@ -285,6 +285,8 @@ fn quote(text: &str, color: u32, lines: usize) -> Div {
 fn act(id: impl Into<ElementId>, glyph: &'static str, text: &str, danger: bool) -> Stateful<Div> {
     (if danger {
         toned_button(id, DANGER)
+    } else if glyph == g::X {
+        crate::chrome::neutral_button(id)
     } else {
         raised_button(id)
     })
@@ -294,7 +296,6 @@ fn act(id: impl Into<ElementId>, glyph: &'static str, text: &str, danger: bool) 
     .rounded_md()
     .shadow_sm()
     .text_size(px(12.))
-    .text_color(rgb(if danger { DANGER } else { INK }))
     .child(icon(glyph).text_size(px(13.)))
     .when(!text.is_empty(), |b| b.child(text.to_owned()))
 }

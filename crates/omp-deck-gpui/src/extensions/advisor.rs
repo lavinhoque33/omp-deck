@@ -383,7 +383,7 @@ impl Deck {
                         row()
                             .justify_end()
                             .child(
-                                crate::chrome::raised_button("ext-advisor-del-no")
+                                crate::chrome::neutral_button("ext-advisor-del-no")
                                     .child("Cancel")
                                     .on_click(cx.listener(|d, _, _, cx| {
                                         d.desktop.advisor_cancel_delete();

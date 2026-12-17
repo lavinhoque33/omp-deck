@@ -68,6 +68,40 @@ fn reads_every_model_and_scalar_form() {
 }
 
 #[test]
+fn reads_commented_flow_lists_and_ignores_non_string_items() {
+    let header = "---\nname: n\ndescription: d\n";
+    let trailer = "thinking-level: medium\n---\nB\n";
+    let cases = [
+        (
+            concat!(
+                "model: [ # selection\n",
+                "  \"@smol:low\", # primary\n",
+                "# before fallback\n",
+                "  \"a/quote\\\" # literal\", 'b/it''s',\n",
+                "  null, false, 3, {bad: mapping}, [nested], '',\n",
+                "] # end of list\n",
+            ),
+            Some("@smol:low, a/quote\" # literal, b/it's"),
+        ),
+        (
+            "model:\n- null\n- invalid: mapping\n  nested: value\n- 'p/good:high'\n",
+            Some("p/good:high"),
+        ),
+        ("model: [a/one, b/two\n", None),
+        ("model: {not: a-model}\n", None),
+        ("model: \"unclosed\n", None),
+        ("model: ', ,'\n", None),
+    ];
+    for (entry, expected) in cases {
+        let text = format!("{header}{entry}{trailer}");
+        let parsed = parse(&p("n.md"), text.as_bytes());
+        assert_eq!(parsed.model.as_deref(), expected, "{entry}");
+        assert_eq!(parsed.thinking_level.as_deref(), Some("medium"), "{entry}");
+        assert_eq!(parsed.body, "B");
+    }
+}
+
+#[test]
 fn leading_comments_and_crlf_are_read_like_omp() {
     let text = "<!-- generated -->\r\n---\r\nname: n\r\ndescription: d\r\n---\r\n\r\nBody\r\n";
     let a = parse(&p("n.md"), text.as_bytes());
@@ -143,12 +177,53 @@ fn setting_the_model_touches_only_its_entry() {
 }
 
 #[test]
+fn model_chain_roundtrip_preserves_comments_and_unrelated_settings() {
+    let before = "<!-- generated -->\n---\nname: n\ndescription: d\n# choose models\n";
+    let entry = concat!(
+        "model: # model settings\n",
+        "- '@smol:low' # primary\n",
+        "# before fallback\n",
+        "- 'p/old:high'\n",
+        "  # after fallback\n",
+    );
+    let after = "thinking-level: medium\nspawns: ['scout']\n---\n\nPrompt\n";
+    let original = format!("{before}{entry}{after}").replace('\n', "\r\n");
+    let parsed = parse(&p("n.md"), original.as_bytes());
+    assert_eq!(parsed.model.as_deref(), Some("@smol:low, p/old:high"));
+
+    let new = Edit::Model(Some(
+        " , @smol:high, a/quote\" # literal, , pi/balanced:low ,".into(),
+    ));
+    let edited = apply(&original, &new).unwrap();
+    let comments = "# primary\n# before fallback\n  # after fallback\n";
+    let expected = format!(
+        "{before}model: [\"@smol:high\",\"a/quote\\\" # literal\",\"pi/balanced:low\"] # model settings\n{comments}{after}"
+    );
+    assert_eq!(edited, expected.replace('\n', "\r\n"));
+    let parsed = parse(&p("n.md"), edited.as_bytes());
+    assert_eq!(
+        parsed.model.as_deref(),
+        Some("@smol:high, a/quote\" # literal, pi/balanced:low")
+    );
+    assert_eq!(parsed.thinking_level.as_deref(), Some("medium"));
+
+    let single = apply(&edited, &Edit::Model(Some(" , @smol:high, ".into()))).unwrap();
+    assert!(single.contains("model: \"@smol:high\" # model settings\r\n"));
+    let inherited = apply(&single, &Edit::Model(None)).unwrap();
+    assert_eq!(
+        inherited,
+        format!("{before}# model settings\n{comments}{after}").replace('\n', "\r\n")
+    );
+    assert_eq!(parse(&p("n.md"), inherited.as_bytes()).model, None);
+}
+
+#[test]
 fn model_edits_are_refused_where_they_cannot_apply() {
     assert!(matches!(
         apply("plain prompt", &Edit::Model(Some("a".into()))),
         Err(EditError::NoFrontmatter)
     ));
-    for bad in ["", "  ", "a\nb"] {
+    for bad in ["", "  ", " , , ", "a\nb", "a\rb"] {
         assert!(matches!(
             apply(MEDIUM, &Edit::Model(Some(bad.into()))),
             Err(EditError::BadModel)
@@ -411,6 +486,45 @@ fn settings_writes_change_only_the_agent_they_name() {
     assert_eq!(s.role_model("smol"), None);
 }
 
+#[test]
+fn override_chain_roundtrip_keeps_order_and_unrelated_values() {
+    let disabled = serde_json::json!(["other"]);
+    let roles = serde_json::json!({"smol": "a/one:low"});
+    let existing = serde_json::json!({
+        "legacy": "a/one,b/two",
+        "other": {"unrecognized": true},
+        "reviewer": [null, " @smol:high ", 7, "", "b/two:low"],
+    });
+    let settings = AgentSettings::from_values(&existing, &disabled, &roles);
+    let current = settings.override_for("reviewer").unwrap();
+    assert_eq!(
+        model_patterns(&current).collect::<Vec<_>>(),
+        ["@smol:high", "b/two:low"]
+    );
+    let updated = settings.overrides_with("reviewer", Some(" , pi/smol:low,, b/two:high "));
+    assert_eq!(
+        updated["reviewer"],
+        serde_json::json!(["pi/smol:low", "b/two:high"])
+    );
+    assert_eq!(updated["legacy"], existing["legacy"]);
+    assert_eq!(updated["other"], existing["other"]);
+    let reloaded = AgentSettings::from_values(&updated, &disabled, &roles);
+    assert_eq!(
+        reloaded.override_for("reviewer").as_deref(),
+        Some("pi/smol:low, b/two:high")
+    );
+    assert_eq!(reloaded.role_model("pi/smol:low"), Some("a/one:low"));
+    assert!(reloaded.is_disabled("other"));
+    assert_eq!(
+        reloaded.overrides_with("reviewer", Some(" , b/two ,"))["reviewer"],
+        "b/two"
+    );
+    assert_eq!(
+        reloaded.overrides_with("reviewer", Some(" , , ")),
+        settings.overrides_with("reviewer", None)
+    );
+}
+
 /// What `omp agents unpack` writes for scout (abridged).
 const SCOUT: &str = "---\nname: scout\ndescription: \"Fast read-only scout\"\ntools:\n  - read\n  - grep\nmodel:\n  - \"@smol\"\nthinkingLevel: medium\n---\n\nYou are a scout.\n";
 
@@ -442,18 +556,20 @@ fn new_agents_are_written_once_where_omp_reads_them() {
     let new = NewAgent {
         name: "api-reviewer".into(),
         description: "Reviews \"API\" changes\nacross crates".into(),
-        model: Some("a/b:high".into()),
+        model: Some(" @smol:high, , a/b:low ".into()),
         body: "\n  Review the API.\n".into(),
     };
     // The user dir is created on first use.
-    let made = create(&user, &agent, &new.name, &new.content().unwrap()).unwrap();
+    let content = new.content().unwrap();
+    assert!(content.contains("model: [\"@smol:high\",\"a/b:low\"]\n"));
+    let made = create(&user, &agent, &new.name, &content).unwrap();
     assert_eq!(made.path, user.join("api-reviewer.md"));
     assert_eq!(made.issue, None);
     assert_eq!(
         made.description.as_deref(),
         Some("Reviews \"API\" changes\nacross crates")
     );
-    assert_eq!(made.model.as_deref(), Some("a/b:high"));
+    assert_eq!(made.model.as_deref(), Some("@smol:high, a/b:low"));
     assert_eq!(made.body, "Review the API.");
     assert_eq!(read_file(&made.path), made);
 
@@ -520,10 +636,16 @@ fn new_agent_names_and_fields_are_checked() {
         new("  ", None).content(),
         Err(EditError::NoDescription)
     ));
-    assert!(matches!(
-        new("d", Some(" ")).content(),
-        Err(EditError::BadModel)
-    ));
+    for bad in ["", " ", " , , ", "a\rb"] {
+        assert!(matches!(
+            new("d", Some(bad)).content(),
+            Err(EditError::BadModel)
+        ));
+    }
+    assert_eq!(
+        new("d", Some(" , @smol:high ,")).content().unwrap(),
+        "---\nname: n\ndescription: \"d\"\nmodel: \"@smol:high\"\n---\n"
+    );
     // No prompt yet: the frontmatter alone, which omp loads with an empty prompt.
     let bare = new("d", None).content().unwrap();
     assert_eq!(bare, "---\nname: n\ndescription: \"d\"\n---\n");

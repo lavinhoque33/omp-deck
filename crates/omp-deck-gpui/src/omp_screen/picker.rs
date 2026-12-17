@@ -232,7 +232,7 @@ impl Deck {
                         self.job_identity(uid?, label)
                     })
                 });
-            let mut b = crate::chrome::raised_button(("choice", item.ord as usize))
+            let mut b = crate::chrome::neutral_button(("choice", item.ord as usize))
                 .flex_shrink_0()
                 .w_full()
                 .min_w_0()
@@ -458,7 +458,7 @@ impl Surface<'_> {
                             .child(primary)
                             .when_some(it.get("detail"), |d, v| d.child(label(prop_value(v))))
                             .children(picker_facts(n, it));
-                        let mut item = crate::chrome::raised_button(("picker-option", i))
+                        let mut item = crate::chrome::neutral_button(("picker-option", i))
                             .flex_shrink_0()
                             .when(active, |b| b.map(crate::chrome::chosen_row))
                             .child(content);
@@ -517,7 +517,7 @@ impl Surface<'_> {
                                 )),
                         )
                         .child(
-                            crate::chrome::raised_button("cancel-picker")
+                            crate::chrome::neutral_button("cancel-picker")
                                 .child("Cancel")
                                 .on_click(self.choice(
                                     s,

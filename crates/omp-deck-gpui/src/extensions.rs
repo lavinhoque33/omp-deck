@@ -242,7 +242,7 @@ fn markdown_preview(text: &str) -> Div {
 }
 
 fn switch(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
-    crate::chrome::raised_button(id)
+    crate::chrome::neutral_button(id)
         .child(if on { "On" } else { "Off" })
         .when(on, chosen)
 }

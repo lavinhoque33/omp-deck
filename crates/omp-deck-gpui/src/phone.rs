@@ -121,16 +121,13 @@ fn modal(body: impl IntoElement) -> Div {
 }
 
 fn action(name: &'static str, action: Action, cx: &Context<Deck>) -> Stateful<Div> {
-    let tone = match action {
-        Action::Revoke(_) | Action::ClearRelay => DANGER,
-        Action::Pair | Action::Reconnect => BLUE,
-        _ => INK,
-    };
-    focusable(if tone == DANGER {
-        toned_button(name, tone)
-    } else {
-        raised_button(name).text_color(rgb(tone))
-    })
+    focusable(
+        if matches!(action, Action::Revoke(_) | Action::ClearRelay) {
+            toned_button(name, DANGER)
+        } else {
+            raised_button(name)
+        },
+    )
     .child(name)
     .on_click(cx.listener(move |d, _, _, cx| {
         d.desktop.mobile_action(action.clone());
@@ -670,9 +667,11 @@ impl Deck {
                         .flex_wrap()
                         .justify_end()
                         .child(
-                            focusable(raised_button("phone-no")).child(no).on_click(
-                                cx.listener(|d, _, w, cx| d.phone_reply(Some(false), w, cx)),
-                            ),
+                            focusable(crate::chrome::neutral_button("phone-no"))
+                                .child(no)
+                                .on_click(
+                                    cx.listener(|d, _, w, cx| d.phone_reply(Some(false), w, cx)),
+                                ),
                         )
                         .when(
                             !expired && (yes != "Copy pairing link" || p.value.is_empty()),

@@ -1,8 +1,8 @@
 //! Settings → Agents: the definitions omp knows (built-in, user, project), with the prompt
 //! editor, the model, the enabled switch, creating and deleting.
 
-use deck_core::agent_defs::Scope;
-use desktop::extensions::{AgentDetail, CreateView, Tone};
+use deck_core::agent_defs::{Scope, model_patterns};
+use desktop::extensions::{AgentDetail, AgentModelEdit, CreateView, Tone};
 use gpui::{prelude::*, *};
 
 use super::{picker::Target, *};
@@ -238,6 +238,18 @@ impl Deck {
                 }
                 let path = r.path.to_path_buf();
                 let mut tags = row().flex_wrap().gap_1();
+                let mut patterns = model_patterns(&r.sub);
+                let primary = patterns.next().unwrap_or("session model");
+                let fallbacks = patterns.count();
+                if fallbacks != 0 {
+                    tags = tags.child(tag(
+                        format!(
+                            "{fallbacks} fallback{}",
+                            if fallbacks == 1 { "" } else { "s" }
+                        ),
+                        BLUE,
+                    ));
+                }
                 if r.dirty {
                     tags = tags.child(tag("Unsaved", GOLD));
                 }
@@ -269,12 +281,12 @@ impl Deck {
                                 .gap_1()
                                 .child(div().truncate().child(r.name.to_owned()))
                                 .child(
-                                    label(if r.sub == "session model" {
+                                    label(if primary == "session model" {
                                         "Session model · inherits thinking level".to_owned()
-                                    } else if !r.sub.contains(':') {
-                                        format!("{} · inherits thinking level", r.sub)
+                                    } else if !primary.contains(':') {
+                                        format!("{primary} · inherits thinking level")
                                     } else {
-                                        r.sub.clone()
+                                        primary.to_owned()
                                     })
                                     .truncate(),
                                 )
@@ -363,7 +375,7 @@ impl Deck {
                 root = root
                     .child(
                         row().flex_shrink_0().child(
-                            crate::chrome::raised_button("ext-agent-list-back")
+                            crate::chrome::neutral_button("ext-agent-list-back")
                                 .child("‹ Agent list")
                                 .on_click(cx.listener(|d, _, _, cx| {
                                     d.extensions.agents.compact_editor = false;
@@ -466,7 +478,7 @@ impl Deck {
                         row()
                             .justify_end()
                             .child(
-                                crate::chrome::raised_button("ext-agent-delete-no")
+                                crate::chrome::neutral_button("ext-agent-delete-no")
                                     .child("Cancel")
                                     .on_click(cx.listener(|d, _, _, cx| {
                                         d.desktop.agents_cancel_delete();
@@ -486,6 +498,151 @@ impl Deck {
             ));
         }
         root
+    }
+
+    fn agent_models(&self, d: &AgentDetail, cx: &Context<Self>) -> Div {
+        let count = d.models.len();
+        let picker = |index: usize, title: &'static str| {
+            let target = Target::Agent(d.model_target.clone(), index);
+            let current = d.models.get(index).and_then(|chip| chip.current.clone());
+            let level = d.models.get(index).and_then(|chip| chip.level.clone());
+            crate::chrome::raised_button(("agent-pick", index))
+                .child(title)
+                .on_click(cx.listener(move |deck, _, w, cx| {
+                    deck.extensions_open_picker(
+                        target.clone(),
+                        current.clone(),
+                        level.clone(),
+                        false,
+                        w,
+                        cx,
+                    );
+                }))
+        };
+        let action = |id: &'static str, i: usize, title: &'static str, edit: AgentModelEdit| {
+            let target = d.model_target.clone();
+            crate::chrome::raised_button((id, i))
+                .child(title)
+                .on_click(cx.listener(move |deck, _, _, cx| {
+                    deck.desktop.agents_edit_models(&target, edit.clone());
+                    cx.notify();
+                }))
+        };
+        let mut section = column().gap_2().flex_shrink_0();
+        if !d.builtin
+            && let Some(value) = &d.overridden
+        {
+            let mut info = column().gap_1().child(
+                row().flex_wrap().child(tag("Active override", GOLD)).child(
+                    inactive_when(
+                        d.setting_busy,
+                        crate::chrome::raised_button("ext-agent-unoverride"),
+                    )
+                    .child("Remove override")
+                    .on_click(cx.listener(|dk, _, _, cx| {
+                        dk.desktop.agents_remove_override();
+                        cx.notify();
+                    })),
+                ),
+            );
+            for (i, pattern) in model_patterns(value).enumerate() {
+                info = info.child(
+                    row()
+                        .child(priority(i))
+                        .child(div().min_w_0().child(pattern.to_owned())),
+                );
+            }
+            section = section
+                .child(info.child(label("This override takes precedence over the file below.")));
+        }
+        let mut header = row()
+            .flex_wrap()
+            .child(caption("Models"))
+            .child(div().flex_1());
+        if d.model_editable {
+            if d.builtin && d.overridden.is_some() {
+                header = header.child(action(
+                    "agent-default",
+                    0,
+                    "Restore default",
+                    AgentModelEdit::Reset,
+                ));
+            }
+            header = header.child(picker(
+                count,
+                if count == 0 {
+                    "Choose model…"
+                } else {
+                    "Add fallback…"
+                },
+            ));
+        }
+        section = section.child(header);
+        if count == 0 {
+            section = section.child(row().flex_wrap().child(tag("Session model", TEAL)).child(
+                tag(
+                    d.inherited_effort.unwrap_or("Inherited effort").to_owned(),
+                    BLUE,
+                ),
+            ));
+        }
+        for (i, chip) in d.models.iter().enumerate() {
+            let identity = row()
+                .min_w_0()
+                .flex_grow(1.)
+                .gap_1()
+                .child(priority(i))
+                .child(
+                    div()
+                        .id(("agent-pattern", i))
+                        .min_w_0()
+                        .truncate()
+                        .tooltip(tip(&chip.tip))
+                        .child(chip.name.clone()),
+                )
+                .child(
+                    tag(
+                        chip.level
+                            .as_deref()
+                            .unwrap_or("Inherited effort")
+                            .to_owned(),
+                        BLUE,
+                    )
+                    .flex_none(),
+                );
+            let mut line = row().flex_wrap().gap_1().child(identity);
+            if d.model_editable {
+                let mut actions = row().gap_1().flex_none().child(picker(i, "Change…"));
+                if i > 0 {
+                    actions = actions.child(
+                        action("agent-up", i, "↑", AgentModelEdit::Move(i, i - 1))
+                            .tooltip(tip("Move earlier · first model is primary")),
+                    );
+                }
+                if i + 1 < count {
+                    actions = actions.child(
+                        action("agent-down", i, "↓", AgentModelEdit::Move(i, i + 1))
+                            .tooltip(tip("Move later")),
+                    );
+                }
+                if count > 1 || !d.builtin {
+                    actions = actions.child(
+                        action("agent-remove", i, "Remove", AgentModelEdit::Remove(i)).tooltip(
+                            tip(if count == 1 {
+                                "Inherit the session model"
+                            } else if i == 0 {
+                                "Promote the first fallback to primary"
+                            } else {
+                                "Remove this fallback"
+                            }),
+                        ),
+                    );
+                }
+                line = line.child(actions);
+            }
+            section = section.child(line);
+        }
+        section.child(label(d.model_hint.clone()))
     }
 
     fn agents_detail(&self, d: &AgentDetail, cx: &Context<Self>) -> crate::scrollbar::Area {
@@ -550,7 +707,7 @@ impl Deck {
         if let Some(f) = &d.failure {
             body = body.child(
                 banner(f.clone(), DANGER).child(
-                    crate::chrome::raised_button("ext-agent-dismiss")
+                    crate::chrome::neutral_button("ext-agent-dismiss")
                         .child("Dismiss")
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.desktop.agents_dismiss_failure();
@@ -588,51 +745,7 @@ impl Deck {
                 )),
             ));
         }
-        // Model.
-        let chip = &d.model;
-        let mut model = row().flex_wrap().gap_2().child(label("Model")).child(
-            div()
-                .truncate()
-                .child(chip.name.clone())
-                .text_color(rgb(if chip.set { TEAL } else { INK })),
-        );
-        if let Some(l) = &chip.level {
-            model = model.child(tag(l.clone(), BLUE));
-        } else {
-            model = model.child(tag("Inherited effort", BLUE));
-        }
-        if !chip.set {
-            model = model.child(tag("Inherited model", BLUE));
-        }
-        model = model.child(div().flex_1());
-        if d.model_editable {
-            let (current, level, set) = (chip.current.clone(), chip.level.clone(), chip.set);
-            model = model.child(
-                crate::chrome::raised_button("ext-agent-model")
-                    .child("Change…")
-                    .on_click(cx.listener(move |dk, _, w, cx| {
-                        dk.extensions_open_picker(
-                            Target::Agent,
-                            current.clone(),
-                            level.clone(),
-                            set,
-                            w,
-                            cx,
-                        );
-                    })),
-            );
-        }
-        if let Some(o) = &d.overridden {
-            model = model.child(tag(format!("Overridden · {o}"), BLUE)).child(
-                crate::chrome::raised_button("ext-agent-unoverride")
-                    .child("Remove override")
-                    .on_click(cx.listener(|dk, _, _, cx| {
-                        dk.desktop.agents_remove_override();
-                        cx.notify();
-                    })),
-            );
-        }
-        body = body.child(model).child(label(d.model_hint.clone()));
+        body = body.child(self.agent_models(d, cx));
         // Customize.
         if !d.customize.is_empty() {
             let open = self.extensions.agents.customize;
@@ -821,7 +934,7 @@ impl Deck {
                     .child(
                         inactive_when(
                             c.busy,
-                            crate::chrome::raised_button("ext-agent-create-no").child("Cancel"),
+                            crate::chrome::neutral_button("ext-agent-create-no").child("Cancel"),
                         )
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.desktop.agents_create_cancel();
@@ -855,6 +968,15 @@ impl Deck {
 
 pub(super) fn agent_modified(scope: Scope, row: &desktop::extensions::AgentRow<'_>) -> bool {
     scope != Scope::Bundled || row.dirty || row.overridden || row.disabled || row.replaced
+}
+
+fn priority(index: usize) -> Div {
+    if index == 0 {
+        tag("Primary", TEAL)
+    } else {
+        tag(format!("Fallback {index}"), BLUE)
+    }
+    .flex_none()
 }
 
 fn prompt_key(d: &AgentDetail) -> String {

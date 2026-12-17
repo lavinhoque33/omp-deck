@@ -222,7 +222,7 @@ impl Deck {
             top = top
                 .child(div().flex_1().min_w_0().child(n.project_search.clone()))
                 .child(
-                    crate::chrome::raised_button("hide-rail")
+                    crate::chrome::neutral_button("hide-rail")
                         .px_1()
                         .child(if n.hidden { "Show rail" } else { "Hide rail" })
                         .on_click(cx.listener(|d, _, _, cx| {

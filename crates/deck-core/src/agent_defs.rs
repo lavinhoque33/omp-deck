@@ -106,8 +106,8 @@ pub struct AgentFile {
     pub path: PathBuf,
     pub name: Option<String>,
     pub description: Option<String>,
-    /// `model` as written: one pattern (`provider/id[:level]`, `@role`, a fuzzy name) or a
-    /// comma-joined fallback list. `None`: the agent runs on the session's model.
+    /// One model pattern (`provider/id[:level]`, `@role`, a fuzzy name), or a comma-joined list:
+    /// primary first, then fallbacks in order. `None`: the agent runs on the session's model.
     pub model: Option<String>,
     /// `thinkingLevel` (or `thinking`): applies when `model` carries no `:level`.
     pub thinking_level: Option<String>,
@@ -200,11 +200,11 @@ impl AgentSettings {
         self.model_overrides
             .get(name)
             .map(override_text)
-            .filter(|s| !s.is_empty())
+            .filter(|s| model_patterns(s).next().is_some())
     }
 
-    /// `task.agentModelOverrides` with `name`'s entry set to `model` (`None` removes it), every
-    /// other entry as configured: the value to write.
+    /// `task.agentModelOverrides` with `name`'s entry set to the comma-joined `model` patterns
+    /// (`None` or no patterns removes it), every other entry as configured: the value to write.
     pub fn overrides_with(&self, name: &str, model: Option<&str>) -> serde_json::Value {
         let mut map: serde_json::Map<String, serde_json::Value> = self
             .model_overrides
@@ -212,8 +212,11 @@ impl AgentSettings {
             .filter(|(k, _)| *k != name)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if let Some(m) = model {
-            map.insert(name.to_owned(), serde_json::Value::String(m.to_owned()));
+        if let Some(m) = model.and_then(model_value) {
+            map.insert(
+                name.to_owned(),
+                serde_json::to_value(m).expect("model patterns serialize as strings"),
+            );
         }
         serde_json::Value::Object(map)
     }
@@ -246,6 +249,27 @@ impl AgentSettings {
         let role = role.split_once(':').map_or(role, |(r, _)| r);
         self.roles.get(role).map(String::as_str)
     }
+}
+
+/// Splits comma-joined model patterns in priority order, trimming and skipping empty entries.
+pub fn model_patterns(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim).filter(|p| !p.is_empty())
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ModelValue<'a> {
+    Single(&'a str),
+    Chain(Vec<&'a str>),
+}
+
+fn model_value(value: &str) -> Option<ModelValue<'_>> {
+    let mut patterns = model_patterns(value);
+    let first = patterns.next()?;
+    Some(match patterns.next() {
+        Some(second) => ModelValue::Chain([first, second].into_iter().chain(patterns).collect()),
+        None => ModelValue::Single(first),
+    })
 }
 
 fn override_text(v: &serde_json::Value) -> String {
@@ -465,7 +489,7 @@ pub fn parse(path: &Path, bytes: &[u8]) -> AgentFile {
     let model = get("model")
         .and_then(|e| value_of(&text, e))
         .map(Value::joined)
-        .filter(|m| !m.is_empty());
+        .filter(|m| model_patterns(m).next().is_some());
     let thinking_level = scalar("thinkingLevel")
         .or_else(|| scalar("thinking"))
         .filter(|l| !l.is_empty());
@@ -606,8 +630,19 @@ fn top_level_entries(text: &str, meta: Range<usize>) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     for line in lines(text, meta) {
         let s = &text[line.clone()];
-        let continues =
-            s.trim().is_empty() || s.starts_with([' ', '\t']) || s == "-" || s.starts_with("- ");
+        // A comment at any indentation can appear between sequence items.
+        if s.starts_with('#') {
+            continue;
+        }
+        let continues = s.trim().is_empty()
+            || s.starts_with([' ', '\t'])
+            || block_item(s).is_some()
+            || (s.starts_with(']')
+                && out.last().is_some_and(|e| {
+                    [&text[e.inline.clone()], &text[e.more.clone()]]
+                        .iter()
+                        .any(|s| s.trim_start().starts_with('['))
+                }));
         if continues {
             if let Some(e) = out.last_mut()
                 && !s.trim().is_empty()
@@ -620,9 +655,9 @@ fn top_level_entries(text: &str, meta: Range<usize>) -> Vec<Entry> {
             }
             continue;
         }
-        // A column-0 comment (or a line that is no `key:`) ends the entry before it; a keyless
-        // placeholder keeps the lines under it from joining that entry.
-        let Some(colon) = key_colon(s).filter(|_| !s.starts_with('#')) else {
+        // A line that is no `key:` ends the entry before it; a keyless placeholder keeps
+        // the lines under it from joining that entry.
+        let Some(colon) = key_colon(s) else {
             out.push(Entry {
                 key: String::new(),
                 span: line.clone(),
@@ -714,75 +749,106 @@ impl Value {
 }
 
 fn value_of(text: &str, e: &Entry) -> Option<Value> {
-    let inline = strip_comment(text[e.inline.clone()].trim());
+    let inline = strip_comment(&text[e.inline.clone()]).trim();
     let more = &text[e.more.clone()];
-    let more_lines = || {
-        more.split('\n')
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-    };
-    if inline.is_empty() {
-        if more.trim().is_empty() {
-            return None;
-        }
-        let items: Vec<&str> = more_lines().collect();
-        if items.iter().all(|l| *l == "-" || l.starts_with("- ")) {
-            return Some(Value::List(
-                items
-                    .iter()
-                    .map(|l| scalar(strip_comment(l.trim_start_matches('-').trim())))
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            ));
-        }
-        return Some(Value::Str(scalar(&items.join(" "))));
-    }
     if let Some(style) = inline.chars().next().filter(|c| *c == '|' || *c == '>') {
         return Some(Value::Str(block_scalar(more, style == '|')));
     }
-    if inline.starts_with('[') {
-        let all = format!("{inline} {}", more_lines().collect::<Vec<_>>().join(" "));
-        let inner = all
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim();
-        return Some(Value::List(
-            split_flow(inner)
-                .into_iter()
-                .map(|p| scalar(p.trim()))
-                .filter(|s| !s.is_empty())
-                .collect(),
-        ));
+    let mut more_lines = more
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .peekable();
+    if inline.is_empty() {
+        let first = more_lines.peek()?;
+        let indent = first.len() - first.trim_start().len();
+        if block_item(first.trim_start()).is_some() {
+            return Some(Value::List(
+                more_lines
+                    .filter(|l| l.len() - l.trim_start().len() == indent)
+                    .filter_map(|l| block_item(l.trim_start()))
+                    .filter_map(|s| model_scalar(strip_comment(s)))
+                    .collect(),
+            ));
+        }
     }
-    if inline.starts_with(['"', '\'']) {
-        // A quoted scalar may continue on the next lines (folded with spaces).
-        let joined = std::iter::once(inline)
-            .chain(more.split('\n').map(str::trim))
+    let read = |s: &str| {
+        if s.starts_with('[') {
+            flow_list(s).map(Value::List)
+        } else if e.key == "model" {
+            model_scalar(s).map(Value::Str)
+        } else {
+            Some(Value::Str(scalar(s)))
+        }
+    };
+    if more_lines.peek().is_none() {
+        return read(inline);
+    }
+    if inline.starts_with(['"', '\'']) && closing_quote(inline).is_none() {
+        // In a multiline quoted scalar, a hash on a continuation line can be literal text.
+        let folded = std::iter::once(inline)
+            .chain(more.lines().map(str::trim))
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        return Some(Value::Str(scalar(&joined)));
+        return read(strip_comment(&folded).trim());
     }
+    // Continuation lines, including multiline flow lists, are folded with spaces.
     let folded = std::iter::once(inline)
-        .chain(more_lines())
+        .chain(more_lines.map(|l| strip_comment(l).trim()))
+        .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    Some(Value::Str(scalar(&folded)))
+    read(&folded)
 }
 
-/// Drops a ` # comment` from a plain (unquoted) value.
+fn block_item(s: &str) -> Option<&str> {
+    let tail = s.strip_prefix('-')?;
+    (tail.is_empty() || tail.starts_with(char::is_whitespace)).then(|| tail.trim_start())
+}
+
+/// Drops a YAML comment, leaving hashes inside quoted values or plain words intact.
 fn strip_comment(s: &str) -> &str {
-    if s.starts_with(['"', '\'']) {
-        return s;
+    yaml_comment(s).map_or(s, |i| &s[..i])
+}
+
+fn yaml_comment(s: &str) -> Option<usize> {
+    yaml_indicators(s).find_map(|(i, c)| (c == '#').then_some(i))
+}
+
+fn model_scalar(s: &str) -> Option<String> {
+    let s = s.trim();
+    match s.chars().next()? {
+        '"' | '\'' => {
+            if closing_quote(s)? + 1 != s.len() {
+                return None;
+            }
+        }
+        '[' | '{' | '!' | '&' | '*' => return None,
+        _ if block_item(s).is_some()
+            || key_colon(s).is_some()
+            || matches!(
+                s,
+                "~" | "null"
+                    | "Null"
+                    | "NULL"
+                    | "true"
+                    | "True"
+                    | "TRUE"
+                    | "false"
+                    | "False"
+                    | "FALSE"
+            )
+            || (s
+                .trim_start_matches(['+', '-', '.'])
+                .starts_with(|c: char| c.is_ascii_digit())
+                && s.parse::<f64>().is_ok()) =>
+        {
+            return None;
+        }
+        _ => {}
     }
-    if s.starts_with('#') {
-        return "";
-    }
-    match s.find(" #").or_else(|| s.find("\t#")) {
-        Some(i) => s[..i].trim_end(),
-        None => s,
-    }
+    let value = scalar(s);
+    (!value.trim().is_empty()).then_some(value)
 }
 
 /// A scalar's text: double quotes with JSON-compatible escapes, single quotes with `''`, else
@@ -797,23 +863,10 @@ fn scalar(s: &str) -> String {
         return serde_json::from_str::<String>(quoted)
             .unwrap_or_else(|_| quoted[1..quoted.len() - 1].to_owned());
     }
-    if s.len() >= 2 && s.starts_with('\'') {
-        let inner = &s[1..];
-        let mut out = String::new();
-        let mut chars = inner.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                    out.push('\'');
-                } else {
-                    break;
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return out;
+    if s.starts_with('\'')
+        && let Some(end) = closing_quote(s)
+    {
+        return s[1..end].replace("''", "'");
     }
     s.to_owned()
 }
@@ -831,24 +884,80 @@ fn closing_double_quote(s: &str) -> Option<usize> {
     None
 }
 
-/// Splits a flow sequence's inside at top-level commas (not inside quotes).
-fn split_flow(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (None, '"' | '\'') => quote = Some(c),
-            (None, ',') => {
-                out.push(&s[start..i]);
+fn closing_quote(s: &str) -> Option<usize> {
+    if s.starts_with('"') {
+        return closing_double_quote(s);
+    }
+    let mut quotes = s[1..].match_indices('\'').peekable();
+    while let Some((i, _)) = quotes.next() {
+        if quotes.next_if(|&(next, _)| next == i + 1).is_none() {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// Finds flow delimiters and the first comment outside quoted scalars.
+fn yaml_indicators(s: &str) -> impl Iterator<Item = (usize, char)> {
+    let mut rest = s;
+    let mut token_start = true;
+    let mut separated = true;
+    std::iter::from_fn(move || {
+        while let Some(c) = rest.chars().next() {
+            let i = s.len() - rest.len();
+            if token_start && matches!(c, '"' | '\'') {
+                rest = closing_quote(rest).map_or("", |end| &rest[end + 1..]);
+                token_start = false;
+                separated = false;
+                continue;
+            }
+            rest = &rest[c.len_utf8()..];
+            match c {
+                '#' if separated => {
+                    rest = "";
+                    return Some((i, c));
+                }
+                '[' | '{' | ']' | '}' | ',' => {
+                    token_start = matches!(c, '[' | '{' | ',');
+                    separated = false;
+                    return Some((i, c));
+                }
+                c if c.is_whitespace() => separated = true,
+                _ => {
+                    token_start = c == ':' && rest.starts_with(char::is_whitespace);
+                    separated = false;
+                }
+            }
+        }
+        None
+    })
+}
+
+fn flow_list(s: &str) -> Option<Vec<String>> {
+    let mut closers = vec![']'];
+    let mut items = Vec::new();
+    let mut start = 1;
+    for (i, c) in yaml_indicators(s).skip(1) {
+        match c {
+            '[' => closers.push(']'),
+            '{' => closers.push('}'),
+            ']' | '}' => {
+                if closers.pop() != Some(c) {
+                    return None;
+                }
+                if closers.is_empty() {
+                    items.extend(model_scalar(&s[start..i]));
+                    return s[i + 1..].trim().is_empty().then_some(items);
+                }
+            }
+            ',' if closers.len() == 1 => {
+                items.extend(model_scalar(&s[start..i]));
                 start = i + 1;
             }
             _ => {}
         }
     }
-    out.push(&s[start..]);
-    out
+    None
 }
 
 /// `|` keeps the lines (dedented), `>` folds them with spaces; trailing newlines are clipped.
@@ -886,7 +995,7 @@ fn block_scalar(more: &str, literal: bool) -> String {
 /// One change to a definition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Edit {
-    /// Set the `model` entry (`None` removes it: the agent then runs on the session's model).
+    /// Set the comma-joined `model` patterns (`None` removes the entry and inherits the session model).
     Model(Option<String>),
     /// Replace the system prompt (stored trimmed, like omp reads it).
     Body(String),
@@ -932,19 +1041,22 @@ pub fn apply(content: &str, edit: &Edit) -> Result<String, EditError> {
     let out = match edit {
         Edit::Body(body) => replace_body(&text, &layout, body.trim()),
         Edit::Model(model) => {
-            let line = match model.as_deref().map(str::trim) {
-                Some(m) if m.is_empty() || m.contains('\n') => return Err(EditError::BadModel),
-                Some(m) => Some(format!(
-                    "model: {}",
-                    serde_json::to_string(m).map_err(|_| EditError::BadModel)?
-                )),
-                None => None,
-            };
+            let line = model.as_deref().map(model_line).transpose()?;
             let meta = layout.meta.clone().ok_or(EditError::NoFrontmatter)?;
             set_model_line(&text, &layout, meta, line.as_deref())
         }
     };
     Ok(if crlf { out.replace('\n', "\r\n") } else { out })
+}
+
+fn model_line(model: &str) -> Result<String, EditError> {
+    let model = model.trim();
+    if model.contains(['\n', '\r']) {
+        return Err(EditError::BadModel);
+    }
+    let value = model_value(model).ok_or(EditError::BadModel)?;
+    let yaml = serde_json::to_string(&value).map_err(|_| EditError::BadModel)?;
+    Ok(format!("model: {yaml}"))
 }
 
 fn replace_body(text: &str, layout: &Layout, body: &str) -> String {
@@ -971,8 +1083,10 @@ fn set_model_line(text: &str, layout: &Layout, meta: Range<usize>, line: Option<
     let splice =
         |r: Range<usize>, with: &str| format!("{}{with}{}", &text[..r.start], &text[r.end..]);
     match (entries.iter().find(|e| e.key == "model"), line) {
-        (Some(e), Some(line)) => splice(e.span.clone(), line),
-        (Some(e), None) => {
+        (Some(e), line) => {
+            if let Some(replacement) = model_replacement(text, e, line) {
+                return splice(e.span.clone(), &replacement);
+            }
             // Remove the entry with one adjacent newline.
             let r = if e.span.end < meta.end {
                 e.span.start..e.span.end + 1
@@ -986,8 +1100,13 @@ fn set_model_line(text: &str, layout: &Layout, meta: Range<usize>, line: Option<
         (None, None) => text.to_owned(),
         (None, Some(line)) => {
             if meta.is_empty() {
-                // `---\n---` / `---\n\n---`: rebuild the block around the one entry.
-                return format!("---\n{line}\n---{}", &text[layout.close_end..]);
+                // `---\n---` / `---\n\n---`: insert at the newline before the closing fence.
+                let at = layout.close_end - 4;
+                return if text[..at].ends_with('\n') {
+                    splice(at..at, line)
+                } else {
+                    splice(at..at, &format!("\n{line}"))
+                };
             }
             let after = entries
                 .iter()
@@ -997,6 +1116,43 @@ fn set_model_line(text: &str, layout: &Layout, meta: Range<usize>, line: Option<
             splice(after..after, &format!("\n{line}"))
         }
     }
+}
+
+/// Keep the key's inline comment and retain comments on removed continuation lines as
+/// standalone comments at their original indentation.
+fn model_replacement(text: &str, entry: &Entry, line: Option<&str>) -> Option<String> {
+    let mut out = line.map(str::to_owned);
+    for (i, row) in text[entry.span.clone()].lines().enumerate() {
+        let content = row.trim_start();
+        let value = if i == 0 {
+            &text[entry.inline.clone()]
+        } else {
+            block_item(content).unwrap_or(content)
+        };
+        let comment = yaml_comment(value);
+        if i == 0
+            && let Some(out) = out.as_mut()
+        {
+            if let Some(at) = comment {
+                out.push_str(&value[value[..at].trim_end().len()..]);
+            }
+            continue;
+        }
+        if comment.is_none() && !content.is_empty() {
+            continue;
+        }
+        let indent = &row[..row.len() - content.len()];
+        if let Some(out) = &mut out {
+            out.push('\n');
+            out.push_str(indent);
+            if let Some(at) = comment {
+                out.push_str(&value[at..]);
+            }
+        } else {
+            out = Some(format!("{indent}{}", comment.map_or("", |at| &value[at..])));
+        }
+    }
+    out
 }
 
 /// Whether `dir` is a directory omp reads definitions from: `<agent_dir>/agents` or some
@@ -1055,7 +1211,7 @@ pub struct NewAgent {
     pub name: String,
     /// What the parent model reads to choose the agent.
     pub description: String,
-    /// `None`: the agent runs on the session's model.
+    /// Comma-joined model patterns. `None`: the agent runs on the session's model.
     pub model: Option<String>,
     /// The system prompt.
     pub body: String,
@@ -1076,11 +1232,9 @@ impl NewAgent {
             self.name,
             quote(description)?
         );
-        if let Some(m) = self.model.as_deref().map(str::trim) {
-            if m.is_empty() || m.contains('\n') {
-                return Err(EditError::BadModel);
-            }
-            out.push_str(&format!("model: {}\n", quote(m)?));
+        if let Some(m) = self.model.as_deref() {
+            out.push_str(&model_line(m)?);
+            out.push('\n');
         }
         out.push_str("---\n");
         let body = self.body.trim();

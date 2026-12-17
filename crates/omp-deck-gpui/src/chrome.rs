@@ -37,7 +37,7 @@ pub(super) fn ink(token: u32) -> gpui::Rgba {
         GOLD => p.warn,
         BLUE | 0xa6cdff | 0xa6d0ff => p.accent,
         LINE => p.stroke,
-        // Accent marks state only. A control at rest has a neutral hairline.
+        // Dismissals and unselected choices keep a neutral hairline.
         CONTROL_LINE => theme::mix(p.stroke, p.text_strong, 0.2),
         // Card bodies stay achromatic. Structural rails keep the theme's panel tint.
         PANEL if p.bg.r > 128 => return gpui::rgb(0xffffff),
@@ -401,7 +401,7 @@ pub(super) fn accent_button(id: impl Into<ElementId>) -> Stateful<Div> {
         .hover(accent_hover)
 }
 
-/// A neutral raised face. Depth, not accent, says a control can be pressed.
+/// Neutral surface for dismissals and inactive choices.
 pub(super) fn button_face(surface: u32) -> Background {
     let (top, bottom) = if COLORS.get().bg.r > 128 {
         (0., 0.07)
@@ -433,16 +433,38 @@ pub(super) fn raised_button(id: impl Into<ElementId>) -> Stateful<Div> {
     raised(button(id).flex_shrink_0())
 }
 
+pub(super) fn neutral_button(id: impl Into<ElementId>) -> Stateful<Div> {
+    neutral(button(id).flex_shrink_0())
+}
+
 /// A square glyph action of a header: close, refresh, settings.
 pub(super) fn icon_button(id: impl Into<ElementId>, glyph: &'static str) -> Stateful<Div> {
-    raised_button(id)
+    neutral_button(id)
         .size(px(28.))
         .p_0()
         .justify_center()
         .child(icon(glyph).text_size(px(15.)))
 }
 
+/// Regular actions: accent outline and ink, with a lightly tinted bevel.
 pub(super) fn raised<T: Styled>(style: T) -> T {
+    let accent = rgb(BLUE);
+    let panel = rgb(0x0e1929);
+    style
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(panel.blend(accent.alpha(0.12)), 0.),
+            linear_color_stop(panel.blend(accent.alpha(0.04)), 1.),
+        ))
+        .border_color(accent)
+        .text_color(accent)
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(1.), gpui::white().alpha(0.21)).inset(),
+            BoxShadow::new(px(0.), px(2.), gpui::black().alpha(0.2)).blur_radius(px(4.)),
+        ])
+}
+
+pub(super) fn neutral<T: Styled>(style: T) -> T {
     style
         .bg(button_face(0x0b1523))
         .border_color(rgb(CONTROL_LINE))
@@ -528,8 +550,7 @@ impl RenderOnce for CopyBlock {
             .px_2()
             .py(px(2.))
             .gap_1()
-            .border_color(rgb(CONTROL_LINE))
-            .bg(button_face(PANEL))
+            .map(raised)
             .child(
                 icon(if copied {
                     "\u{e06c}"
@@ -539,7 +560,7 @@ impl RenderOnce for CopyBlock {
                 .text_size(rems(0.86))
                 .when(copied, |d| d.text_color(rgb(TEAL))),
             )
-            .child(label("Copy"))
+            .child(div().text_size(rems(0.8)).child("Copy"))
             .tooltip(crate::inventory::tip(title))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
@@ -1377,7 +1398,7 @@ impl Render for Deck {
                                         .border_color(rgb(LINE))
                                         .justify_end()
                                         .child(
-                                            raised_button("reject")
+                                            neutral_button("reject")
                                                 .child(if draft.is_some() {
                                                     "Keep draft"
                                                 } else {

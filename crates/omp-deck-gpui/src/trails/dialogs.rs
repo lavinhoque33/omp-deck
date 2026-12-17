@@ -148,7 +148,7 @@ fn summary(open: &Open, choice: SummaryChoice, cx: &Context<Deck>) -> Div {
             .border_t_1()
             .border_color(rgb(LINE))
             .child(
-                crate::chrome::raised_button("trails-summary-cancel")
+                crate::chrome::neutral_button("trails-summary-cancel")
                     .shadow_sm()
                     .child("Cancel")
                     .on_click(cx.listener(|d, _, _, cx| d.trails_summary_cancel(cx))),
@@ -197,7 +197,7 @@ fn label_field(open: &Open, cx: &Context<Deck>) -> Div {
             .border_t_1()
             .border_color(rgb(LINE))
             .child(
-                crate::chrome::raised_button("trails-label-cancel")
+                crate::chrome::neutral_button("trails-label-cancel")
                     .shadow_sm()
                     .child("Cancel")
                     .on_click(cx.listener(|d, _, _, cx| d.trails_label_cancel(cx))),

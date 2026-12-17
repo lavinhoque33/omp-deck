@@ -263,7 +263,7 @@ impl Deck {
             let shown = self.inventory.layout.shown(c);
             let active = c == sort.col;
             let enabled = !is_columns || c != Column::Title;
-            crate::chrome::raised_button(("inv-library-option", i))
+            crate::chrome::neutral_button(("inv-library-option", i))
                 .h(rems(1.86))
                 .flex_shrink_0()
                 .text_size(rems(12.5 / 14.))

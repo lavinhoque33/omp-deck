@@ -1,8 +1,18 @@
 //! Overlay the scroll viewport, never its moving contents. Native divs, virtual lists
 //! and editors keep their own wheel, focus, keyboard and scroll-anchor behavior.
-use crate::chrome::{BLUE, MUTED, column, ink};
+use crate::chrome::{BLUE, INK, MUTED, column, ink};
 use gpui::{prelude::*, *};
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+/// A quiet bar stays this long after the pointer left its pane or its content stopped moving,
+const LINGER: Duration = Duration::from_millis(700);
+/// then fades out over this long.
+const FADE: Duration = Duration::from_millis(220);
+/// The free margin a pane keeps beside its list when the bar sits outside the rows.
+const MARGIN: Pixels = px(8.);
 
 struct Drag {
     list: Option<ListState>,
@@ -21,6 +31,22 @@ impl Drop for Drag {
 struct Bar {
     drag: Option<Drag>,
     hinted: Cell<usize>,
+    /// Scroll offset at the last paint. Content that moved shows its bar.
+    offset: Cell<Option<Pixels>>,
+    /// Whether the pointer kept the bar visible at the last paint.
+    held: Cell<bool>,
+    /// When the bar was last held or moved. It lingers and fades from here.
+    released: Cell<Option<Instant>>,
+    wake: Option<Task<()>>,
+}
+
+/// Where a bar sits and whether it hides at rest.
+#[derive(Clone, Copy, Default)]
+struct Look {
+    /// The conversation keeps its bar in view.
+    pinned: bool,
+    /// Distance past the viewport's edge, into the pane's own margin.
+    outset: Pixels,
 }
 
 #[derive(Clone)]
@@ -58,10 +84,14 @@ pub(super) struct Overlay {
     bar: Entity<Bar>,
     track: Track,
     hit: Hitbox,
+    /// The scroll viewport of a bar that hides at rest. The pointer inside it shows the bar.
+    pane: Option<Hitbox>,
     position: Pixels,
+    offset: Pixels,
 }
 
 impl Overlay {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         bounds: Bounds<Pixels>,
         axis: Axis,
@@ -69,6 +99,7 @@ impl Overlay {
         offset: Pixels,
         target: Target,
         bar: Entity<Bar>,
+        look: Look,
         w: &mut Window,
     ) -> Option<Self> {
         let length = bounds.size.along(axis);
@@ -88,22 +119,62 @@ impl Overlay {
         let position = track.start + track.travel * (offset / max).clamp(0., 1.);
         let cross = axis.invert();
         // Full-window pages (Backup & sync) run flush to the resize hitbox.
-        let end = bounds
-            .bottom_right()
-            .along(cross)
+        let end = (bounds.bottom_right().along(cross) + look.outset)
             .min(w.viewport_size().along(cross) - crate::frame::RESIZE_EDGE);
         let rail = Bounds::new(
             bounds.origin.apply_along(cross, |_| end - px(11.)),
             bounds.size.apply_along(cross, |_| px(11.)),
         );
+        // Under the rail, and transparent to everything in the pane.
+        let pane = (!look.pinned).then(|| w.insert_hitbox(bounds, HitboxBehavior::Normal));
         let hit = w.insert_hitbox(rail, HitboxBehavior::BlockMouseExceptScroll);
         Some(Self {
             target,
             bar,
             track,
             hit,
+            pane,
             position,
+            offset,
         })
+    }
+
+    /// Opacity of a bar that hides at rest. Schedules the repaint that takes it away.
+    fn presence(
+        bar: &Entity<Bar>,
+        held: bool,
+        offset: Pixels,
+        view: EntityId,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> f32 {
+        let now = Instant::now();
+        let state = bar.read(cx);
+        let moved = state.offset.replace(Some(offset)) != Some(offset);
+        let was = state.held.replace(held);
+        if held || was || moved {
+            state.released.set(Some(now));
+        }
+        if held {
+            return 1.;
+        }
+        let Some(idle) = state.released.get().map(|at| now - at) else {
+            return 0.;
+        };
+        if idle < LINGER {
+            bar.update(cx, |state, cx| {
+                state.wake = Some(cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(LINGER - idle).await;
+                    cx.update(|cx| cx.notify(view));
+                }));
+            });
+            1.
+        } else if idle < LINGER + FADE {
+            w.request_animation_frame();
+            1. - (idle - LINGER).as_secs_f32() / FADE.as_secs_f32()
+        } else {
+            0.
+        }
     }
 
     pub(super) fn editor(
@@ -124,6 +195,7 @@ impl Overlay {
             offset,
             Target::Editor(editor.clone()),
             w.use_state(cx, |_, _| Bar::default()),
+            Look::default(),
             w,
         )
     }
@@ -134,12 +206,26 @@ impl Overlay {
             bar,
             track,
             hit,
+            pane,
             position,
+            offset,
         } = self;
         let view = w.current_view();
         let hover = hit.is_hovered(w);
-        let active = hover || bar.read(cx).drag.is_some();
-        let width = px(if active { 7. } else { 4. });
+        let dragging = bar.read(cx).drag.is_some();
+        let active = hover || dragging;
+        let pane = pane.map(|pane| (pane.id, pane.is_hovered(w)));
+        let presence = match pane {
+            Some((_, near)) => Self::presence(&bar, near || active, offset, view, w, cx),
+            None => 1.,
+        };
+        let width = px(if active {
+            7.
+        } else if pane.is_some() {
+            3.
+        } else {
+            4.
+        });
         let axis = track.axis;
         let thumb = Bounds::new(
             hit.bounds
@@ -148,12 +234,17 @@ impl Overlay {
                 .apply_along(axis.invert(), |v| v + px(9.) - width),
             size(width, width).apply_along(axis, |_| track.thumb),
         );
-        let color = if active {
+        // Accent marks the drag, a state. Hover stays neutral.
+        let color = if dragging {
             ink(BLUE)
+        } else if hover {
+            ink(INK).alpha(0.62)
         } else {
-            ink(MUTED).alpha(0.56)
+            ink(MUTED).alpha(0.56 * presence)
         };
-        w.paint_quad(fill(thumb, color).corner_radii(width * 0.5));
+        if presence > 0. {
+            w.paint_quad(fill(thumb, color).corner_radii(width * 0.5));
+        }
         w.set_cursor_style(CursorStyle::PointingHand, &hit);
         let down = bar.clone();
         let clicked = target.clone();
@@ -198,7 +289,9 @@ impl Overlay {
                     moved.update(cx, |s, _| s.drag = None);
                 }
                 cx.notify(view);
-            } else if hover != id.is_hovered(w) {
+            } else if hover != id.is_hovered(w)
+                || pane.is_some_and(|(pane, near)| near != pane.is_hovered(w))
+            {
                 cx.notify(view);
             }
         });
@@ -325,6 +418,7 @@ impl Element for Surface {
             -self.handle.offset().along(self.axis),
             Target::Scroll(self.handle.clone()),
             w.use_keyed_state(self.id.clone(), cx, |_, _| Bar::default()),
+            Look::default(),
             w,
         )
     }
@@ -350,6 +444,33 @@ pub(super) fn uniform(
     handle: &UniformListScrollHandle,
     items: impl IntoElement,
 ) -> Stateful<Div> {
+    uniform_at(id, handle, items, Look::default())
+}
+
+/// A list whose rows reach its edge, in a pane that keeps [`MARGIN`] free beside it.
+/// The bar sits in that margin, clear of the rows.
+pub(super) fn uniform_outside(
+    id: impl Into<ElementId>,
+    handle: &UniformListScrollHandle,
+    items: impl IntoElement,
+) -> Stateful<Div> {
+    uniform_at(
+        id,
+        handle,
+        items,
+        Look {
+            pinned: false,
+            outset: MARGIN,
+        },
+    )
+}
+
+fn uniform_at(
+    id: impl Into<ElementId>,
+    handle: &UniformListScrollHandle,
+    items: impl IntoElement,
+    look: Look,
+) -> Stateful<Div> {
     let scroll = handle.0.borrow().base_handle.clone();
     list_panel(id, items, move |bounds, w, cx| {
         let max = scroll.max_offset().y;
@@ -367,6 +488,7 @@ pub(super) fn uniform(
             -scroll.offset().y,
             Target::Scroll(scroll),
             w.use_state(cx, |_, _| Bar::default()),
+            look,
             w,
         )
     })
@@ -376,6 +498,32 @@ pub(super) fn scrollable(
     id: impl Into<ElementId>,
     list: &ListState,
     items: impl IntoElement,
+) -> Stateful<Div> {
+    listed(id, list, items, Look::default())
+}
+
+/// The conversation of a tab. Its bar stays in view.
+pub(super) fn conversation(
+    id: impl Into<ElementId>,
+    list: &ListState,
+    items: impl IntoElement,
+) -> Stateful<Div> {
+    listed(
+        id,
+        list,
+        items,
+        Look {
+            pinned: true,
+            outset: px(0.),
+        },
+    )
+}
+
+fn listed(
+    id: impl Into<ElementId>,
+    list: &ListState,
+    items: impl IntoElement,
+    look: Look,
 ) -> Stateful<Div> {
     let list = list.clone();
     let old_width = list.viewport_bounds().size.width;
@@ -406,6 +554,7 @@ pub(super) fn scrollable(
             -list.scroll_px_offset_for_scrollbar().y,
             Target::List(list),
             bar,
+            look,
             w,
         )
     })

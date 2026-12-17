@@ -59,6 +59,7 @@ impl Deck {
             )
             .child(
                 crate::chrome::icon_button("inbox-settings", SETTINGS)
+                    .map(crate::chrome::raised)
                     .tooltip(tip("Notification settings"))
                     .on_click(cx.listener(|d, _, _, cx| {
                         d.desktop.inbox_settings();

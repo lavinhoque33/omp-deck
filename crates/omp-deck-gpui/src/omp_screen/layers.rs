@@ -257,7 +257,7 @@ impl Surface<'_> {
                     )
                     .child(
                         self.bind_screen_action(
-                            crate::chrome::raised_button(("omp-layer-close", n.ord as usize))
+                            crate::chrome::neutral_button(("omp-layer-close", n.ord as usize))
                                 .aria_label("Close")
                                 .tooltip(crate::inventory::tip("Close · Esc"))
                                 .child(glyph("x")),
@@ -374,7 +374,7 @@ impl Surface<'_> {
         let uid = self.uid;
         let fence = NodeFence::new(s, n);
         let id = n.ord as usize;
-        let mut chip = action::focusable(raised_button(("todo-hud", id)))
+        let mut chip = action::focusable(crate::chrome::neutral_button(("todo-hud", id)))
             .min_w_0()
             .max_w_full()
             .aria_expanded(open)
@@ -442,7 +442,7 @@ impl Surface<'_> {
                 let (done, total) = todo_counts(std::slice::from_ref(phase));
                 let fence = NodeFence::new(s, n);
                 body = body.child(
-                    action::focusable(raised_button(("todo-hud-phase", i)))
+                    action::focusable(crate::chrome::neutral_button(("todo-hud-phase", i)))
                         .w_full()
                         .aria_expanded(expanded)
                         .child(glyph(if expanded {

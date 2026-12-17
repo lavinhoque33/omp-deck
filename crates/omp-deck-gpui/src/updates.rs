@@ -30,10 +30,7 @@ fn key(name: &'static str, primary: bool) -> Stateful<Div> {
             .tab_index(0)
             .focus_visible(|s| s.border_color(rgb(INK)))
     } else {
-        focusable(button(name))
-            .border_color(rgb(CONTROL_LINE))
-            .bg(button_face(PANEL))
-            .shadow_sm()
+        focusable(raised_button(name))
     };
     key.child(name).text_size(rems(0.86)).flex_shrink_0()
 }

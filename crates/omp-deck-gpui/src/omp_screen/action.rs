@@ -420,7 +420,15 @@ impl Surface<'_> {
                         || (semantic.is_none()
                             && (labeled
                                 || (n.kind == "button" && n.str("variant") != Some("quiet"))))),
-                |b| if pressed { chosen(b) } else { raised(b) },
+                |b| {
+                    if pressed {
+                        chosen(b)
+                    } else if enabled {
+                        raised(b)
+                    } else {
+                        crate::chrome::neutral(b)
+                    }
+                },
             )
             .when(n.role() == "omp.composer.send" && enabled, raised)
             .when(toggle, |b| {

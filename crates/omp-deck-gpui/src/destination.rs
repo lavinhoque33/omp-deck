@@ -340,7 +340,7 @@ impl Deck {
             .child(list)
             .child(
                 row().justify_end().child(
-                    crate::chrome::raised_button("back")
+                    crate::chrome::neutral_button("back")
                         .child("Back")
                         .on_click(cx.listener(|d, _, w, cx| d.close_bases(None, w, cx))),
                 ),
@@ -640,7 +640,7 @@ impl Deck {
                         .border_color(rgb(LINE))
                         .justify_end()
                         .child(
-                            crate::chrome::raised_button("cancel-destination")
+                            crate::chrome::neutral_button("cancel-destination")
                                 .child("Cancel")
                                 .on_click(
                                     cx.listener(|d, _, _, cx| d.finish_destination(false, cx)),

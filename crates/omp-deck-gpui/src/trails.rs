@@ -1068,7 +1068,7 @@ fn header(open: &Open, input: &TrailsInput, cx: &Context<Deck>) -> Div {
             h.child(badge("● Live".to_owned(), TEAL))
         })
         .child(
-            crate::chrome::raised_button("trails-close")
+            crate::chrome::neutral_button("trails-close")
                 .child(icon("\u{e1b2}").text_size(px(15.)))
                 .child("Close")
                 .on_click(cx.listener(|d, _, _, cx| d.trails_close(cx))),

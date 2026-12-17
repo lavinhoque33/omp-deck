@@ -25,36 +25,41 @@ fn dock_glyph(glyph: &'static str, color: u32) -> Div {
 }
 
 fn dock_chip(id: impl Into<ElementId>, glyph: &'static str, color: u32) -> Stateful<Div> {
-    button(id)
-        .h(rems(1.86))
-        .flex_shrink_0()
-        .min_w_0()
-        .max_w_full()
-        .px(px(6.))
-        .py_0()
-        .gap(px(4.))
-        .bg(button_face(0x192a3f))
-        .border_color(rgb(CONTROL_LINE))
-        .text_color(rgb(INK))
-        .shadow_sm()
-        .active(|s| s.bg(rgb(0x0b1523)))
-        .child(dock_glyph(glyph, color))
+    readout(id, color).child(dock_glyph(glyph, color))
 }
 
-fn readout(id: &'static str) -> Stateful<Div> {
+fn readout(id: impl Into<ElementId>, color: u32) -> Stateful<Div> {
+    let tone = rgb(color);
     row()
         .id(id)
+        .relative()
+        .cursor_pointer()
         .h(rems(1.86))
         .flex_shrink_0()
         .min_w_0()
         .max_w_full()
-        .px(px(6.))
+        .pl(px(9.))
+        .pr(px(6.))
         .gap(px(4.))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(CONTROL_LINE))
-        .bg(button_face(0x0b1523))
+        .rounded(px(4.))
+        .text_color(rgb(INK))
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(tone.alpha(0.23), 0.),
+            linear_color_stop(tone.alpha(0.04), 1.),
+        ))
         .hover(lift)
+        .active(move |s| s.bg(tone.alpha(0.28)))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .rounded_l(px(4.))
+                .w(px(3.))
+                .bg(tone),
+        )
 }
 
 fn dock_text(text: impl Into<SharedString>) -> Div {
@@ -362,7 +367,8 @@ fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Statefu
             toned(b.cursor_pointer(), tone)
         })
         .when(disabled.is_none() && tone != GOLD, |b| {
-            b.cursor_pointer()
+            raised(b)
+                .cursor_pointer()
                 .hover(lift)
                 .active(|s| s.bg(rgb(0x0b1523)).border_color(rgb(BLUE)))
         })
@@ -1536,8 +1542,7 @@ impl Deck {
         let metric = |id, kind, glyph, color, value: &str| {
             (!value.is_empty()).then(|| {
                 dock_tip(
-                    readout(id)
-                        .cursor_pointer()
+                    readout(id, color)
                         .on_click(cx.listener(move |d, _, _, cx| d.toggle_insights(kind, cx)))
                         .child(dock_glyph(glyph, color))
                         .child(dock_text(value.to_owned())),
@@ -1555,10 +1560,8 @@ impl Deck {
                 _ => BLUE,
             };
             details = details.child(dock_tip(
-                readout("context")
-                    .cursor_pointer()
+                readout("context", tone)
                     .on_click(cx.listener(|d, _, _, cx| d.toggle_insights("Context", cx)))
-                    .relative()
                     .overflow_hidden()
                     .child(dock_glyph("\u{e06b}", tone))
                     .child(dock_text(b.ctx_label.clone()))
@@ -1579,7 +1582,7 @@ impl Deck {
             ));
         }
         if !b.tokens_in.is_empty() || !b.tokens_out.is_empty() {
-            let mut tokens = readout("tokens");
+            let mut tokens = readout("tokens", TEAL);
             for (glyph, value) in [("\u{e04a}", &b.tokens_in), ("\u{e042}", &b.tokens_out)] {
                 if !value.is_empty() {
                     tokens = tokens.child(
@@ -1592,9 +1595,7 @@ impl Deck {
                 }
             }
             details = details.child(dock_tip(
-                tokens
-                    .cursor_pointer()
-                    .on_click(cx.listener(|d, _, _, cx| d.toggle_insights("Tokens", cx))),
+                tokens.on_click(cx.listener(|d, _, _, cx| d.toggle_insights("Tokens", cx))),
                 "Tokens",
                 cx,
                 |_| String::new(),

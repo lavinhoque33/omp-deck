@@ -18,8 +18,9 @@ pub use crate::advisor_page::{ENABLE_KEY, TOOLS};
 use crate::agent_config::AgentsAction;
 pub use crate::agent_config::Part;
 pub use crate::agent_config::native::{
-    AgentDetail, AgentGroup, AgentRow, AgentsView, CreateView, CustomizeTarget,
-    DeleteView as AgentDeleteView, ModelChip, ModelPick, PromptView, Replaced, TargetView, Tone,
+    AgentDetail, AgentGroup, AgentModelEdit, AgentModelTarget, AgentRow, AgentsView, CreateView,
+    CustomizeTarget, DeleteView as AgentDeleteView, ModelChip, ModelPick, PromptView, Replaced,
+    TargetView, Tone,
 };
 use crate::model_picker::{LoadState, PickerAction};
 use crate::plugins_page::PluginsAction;
@@ -95,7 +96,7 @@ impl Desktop {
     }
 
     /// The model dropdown's own controls (reload, star, provider filter, log in): shared by the
-    /// agent and advisor editors. Choosing a model is [`Self::agents_pick`] /
+    /// agent and advisor editors. Choosing a model is [`Self::agents_edit_models`] /
     /// [`Self::advisor_pick`].
     pub fn extensions_model_control(&mut self, action: PickerAction) {
         let a = match action {
@@ -185,10 +186,12 @@ impl Desktop {
         self.run_agents(a);
     }
 
-    /// A model dropdown choice for the selected agent.
-    pub fn agents_pick(&mut self, pick: ModelPick) {
+    pub fn agents_edit_models(&mut self, target: &AgentModelTarget, edit: AgentModelEdit) {
         let app = &mut self.app;
-        let a = app.settings.agents.native_pick(pick, &app.models);
+        let a = app
+            .settings
+            .agents
+            .native_edit_models(target, edit, &app.models);
         self.run_agents(a);
     }
 

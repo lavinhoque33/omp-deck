@@ -81,6 +81,7 @@ fn quick(title: &'static str, action: Act, compact: bool, cx: &Context<Deck>) ->
         _ => "\u{e1f5}",
     };
     control(title)
+        .when(action == Act::Close, crate::chrome::neutral)
         .when(compact, |b| {
             b.child(icon(glyph)).tooltip(crate::inventory::tip(title))
         })

@@ -190,7 +190,7 @@ impl Deck {
                 .child(column().gap_1()
                     .child(heading("Provider sign-in").text_size(rems(1.24)))
                     .child(label("omp stores your credentials. OmpDeck never shows a stored key or token.")))
-                .child(button("close-provider-login").child("Close").tooltip(tip("Close (Esc)")).on_click(
+                .child(button("close-provider-login").map(crate::chrome::neutral).child("Close").tooltip(tip("Close (Esc)")).on_click(
                     cx.listener(|d, _, w, cx| d.close_provider_login(w, cx)),
                 )))
             .child(contents);

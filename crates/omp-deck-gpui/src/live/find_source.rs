@@ -60,14 +60,14 @@ pub(super) fn tool_intent(n: &SNode) -> Option<Cow<'_, str>> {
         .then(|| text::clean(intent))
 }
 
-pub(super) fn tool_target(n: &SNode, has_shell: bool) -> Option<(&str, String)> {
+pub(super) fn tool_target(n: &SNode, has_command_body: bool) -> Option<(&str, String)> {
     let mut kind = n.str("targetKind").unwrap_or("text");
     let plain = n
         .get("target")
         .map(desktop::prop_value)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
-            if has_shell {
+            if has_command_body {
                 return None;
             }
             kind = "command";
@@ -164,8 +164,8 @@ fn index(sources: Vec<Source>, rows: &[usize], needle: Option<&Needle>) -> Vec<I
                             needle,
                         );
                     }
-                    if let Some(has_shell) = argument
-                        && let Some((_, argument)) = tool_target(&node, has_shell)
+                    if let Some(has_command_body) = argument
+                        && let Some((_, argument)) = tool_target(&node, has_command_body)
                     {
                         out.search(
                             Place {
@@ -224,7 +224,7 @@ impl Conversation {
             };
             if is_tool(node) || body(node) || node.kind == "shell" {
                 let argument = (node.kind == "tool" && self.progress_of(node).is_none())
-                    .then(|| self.has_shell(node));
+                    .then(|| self.has_command_body(node));
                 tree.push(SourceNode {
                     block: (node.ord - root.ord) as usize,
                     node: node.clone(),
@@ -291,7 +291,7 @@ impl Conversation {
             }
         }
         if at.piece == TARGET && node.kind == "tool" {
-            tool_target(node, self.has_shell(node))
+            tool_target(node, self.has_command_body(node))
                 .map_or_else(String::new, |(_, text)| explorer::excerpt(&text, at))
         } else {
             explorer::excerpt(&node_text(node, shell, at.piece), at)

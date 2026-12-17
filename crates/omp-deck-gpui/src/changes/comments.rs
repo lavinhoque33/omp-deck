@@ -34,9 +34,7 @@ impl Deck {
         control(title)
             .py_1()
             .px_2()
-            .when(matches!(action, Act::ReturnReview | Act::SendReview), |b| {
-                b.map(crate::chrome::raised)
-            })
+            .when(action == Act::DismissReview, crate::chrome::neutral)
             .child(title)
             .on_click(cx.listener(move |d, _, _, cx| {
                 let Some(v) = d.desktop.changes() else { return };
@@ -264,6 +262,7 @@ impl Deck {
                     )
                     .child(
                         control("cancel-comment")
+                            .map(crate::chrome::neutral)
                             .py_1()
                             .px_2()
                             .child("Cancel")

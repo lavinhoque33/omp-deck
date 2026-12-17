@@ -432,7 +432,7 @@ impl Deck {
                     )
                     .child(heading(name).text_size(rems(0.93)).flex_1().truncate())
                     .child(
-                        action::focusable(crate::chrome::raised_button("omp-back"))
+                        action::focusable(crate::chrome::neutral_button("omp-back"))
                             .child(if page_open {
                                 "Back to chat · Esc"
                             } else {

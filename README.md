@@ -285,12 +285,14 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   Settings → Agents, or "Settings: Agents" in the palette shows omp's built-in agents (task,
   scout, reviewer, …) and every custom one omp finds, yours (`~/.omp/agent/agents`) and each project's
   (`.omp/agents`, including those in its subfolders up to three levels down, which apply to sessions started in that
-  subfolder). Enable or disable any agent (`task.disabledAgents`). Built-ins are read-only: pick a model
-  for one (written to `task.agentModelOverrides`; role aliases such as `@smol` show the model the role is set
+  subfolder). Enable or disable any agent (`task.disabledAgents`). Choose a **Primary** model, then **Add fallback**
+  to give omp alternatives in priority order. Each entry has its own thinking level. Move an entry up or down
+  to change priority; removing the primary promotes the first fallback. Built-ins are read-only: set their models
+  in `task.agentModelOverrides` (role aliases such as `@smol` show the model the role is set
   to) or **Customize** it, which copies it into your agents or a project's, where the copy replaces it. **New
-  agent** creates a custom agent for you or for any project with sessions. For custom agents, pick the model
-  from the same dropdown as the status bar (written to the file's `model` field, with the chosen thinking
-  level), edit the system prompt (Ctrl+S saves) or delete the file (deleting a copy brings the built-in back).
+  agent** creates a custom agent for you or for any project with sessions. For custom agents, the picker saves
+  the ordered list in the file's `model` field. Remove the last model to inherit the session model. You can also
+  edit the system prompt (Ctrl+S saves) or delete the file (deleting a copy brings the built-in back).
   Files omp skips, agents that replace others and model overrides in omp's config are marked. Changes apply
   to the next task an agent runs, in running sessions too.
 
