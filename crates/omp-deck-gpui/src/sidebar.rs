@@ -13,9 +13,18 @@ use desktop::SidebarAction as A;
 use gpui::{prelude::*, *};
 use std::{
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+// GPUI remembers hover and pending clicks by element id. A list slot can change
+// occupants while the pointer stays still (bookmark, open, pin or rescan).
+fn row_key(path: &Path) -> u64 {
+    let mut hash = DefaultHasher::new();
+    path.hash(&mut hash);
+    hash.finish()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Section {
@@ -482,7 +491,6 @@ impl Deck {
 
     fn session_button(
         &self,
-        index: usize,
         p: usize,
         i: usize,
         hit: Option<SearchHit>,
@@ -595,7 +603,7 @@ impl Deck {
         let close = groups.clone();
         let tracked = groups.clone();
         let open = groups.clone();
-        button(("entry", index))
+        button(("entry", row_key(&e.session.path)))
             .tab_index(0)
             .focus_visible(lift)
             .on_key_down(cx.listener(move |d, e: &KeyDownEvent, w, cx| {
@@ -709,7 +717,7 @@ impl Deck {
                     |r| r.rounded_b_lg().border_b_1(),
                 )
                 .children(glow)
-                .child(self.session_button(index, p, i, hit, cx)),
+                .child(self.session_button(p, i, hit, cx)),
             Line::Section(section, count) => {
                 let collapsed = n.positions[&n.groups[n.scope].path]
                     .folded

@@ -15,14 +15,14 @@ use super::{cut, views};
 const MAX_IMAGES: usize = 16;
 
 /// Same two surfaces as the phone's assistant Markdown renderer (including `outReply`).
-fn answer(item: &TranscriptItem) -> Option<&str> {
-    match item {
+fn image_text(item: &TranscriptItem) -> Option<&str> {
+    let text = match item {
         TranscriptItem::Assistant { text, .. } if text.len() > api::MAX_ITEM_TEXT => {
-            // Only complete lines before the truncation mark can be standalone tags.
+            // Never grant a preview for markup truncated by the wire limit.
             let end = text.floor_char_boundary(api::MAX_ITEM_TEXT - api::CUT_MARK.len());
-            Some(text[..end].rsplit_once('\n')?.0)
+            text[..end].rsplit_once('\n')?.0
         }
-        TranscriptItem::Assistant { text, .. } => Some(text),
+        TranscriptItem::Assistant { text, .. } => text.as_str(),
         TranscriptItem::ToolCall {
             name,
             args_value: Some(args),
@@ -32,18 +32,32 @@ fn answer(item: &TranscriptItem) -> Option<&str> {
             if !path.get(..6)?.eq_ignore_ascii_case("out://") {
                 return None;
             }
-            args.get("content")?.as_str()
+            args.get("content")?.as_str()?
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    (text.len() <= api::MAX_ITEM_TEXT
+        && (text.contains("![")
+            || text.contains('<')
+                && text.split('<').skip(1).any(|tail| {
+                    tail.get(..3)
+                        .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+                })))
+    .then_some(text)
 }
 
-fn images(item: &TranscriptItem) -> impl Iterator<Item = (usize, &str, &str, &'static str)> {
-    answer(item)
-        .filter(|text| text.contains("<img"))
-        .into_iter()
-        .flat_map(markup::reply_images)
-        .filter_map(|(line, src, alt)| Some((line, src, alt, platform::project_image_mime(src)?)))
+struct Image<'a> {
+    markup: markup::ReplyImage<'a>,
+    mime: &'static str,
+}
+
+fn images<'a>(text: &'a str, root: &Path) -> impl Iterator<Item = Image<'a>> {
+    markup::reply_images(text)
+        .filter_map(|markup| {
+            let path = platform::project_image_relative(root, &markup.src)?;
+            let mime = platform::project_image_mime(&path)?;
+            Some(Image { markup, mime })
+        })
         .take(MAX_IMAGES)
 }
 
@@ -62,16 +76,33 @@ fn token(item: &TranscriptItem, src: &str) -> String {
     format!("p-{}", views::hex16(&h.finalize()))
 }
 
-pub(super) fn project(item: &TranscriptItem) -> Vec<ReplyImage> {
-    images(item)
-        .map(|(line, src, alt, mime)| ReplyImage {
-            line: line as u32,
-            alt: cut(alt, 512),
-            image: api::ImageRef {
-                blob: token(item, src),
-                mime: mime.into(),
-                bytes: 0,
-            },
+pub(super) fn project(item: &TranscriptItem, root: &Path) -> Vec<ReplyImage> {
+    let Some(text) = image_text(item) else {
+        return Vec::new();
+    };
+    // Count each prefix once. JS slices UTF-16, while Markdown offsets index UTF-8.
+    let (mut at, mut line, mut units) = (0, 0, 0);
+    images(text, root)
+        .map(|Image { markup, mime }| {
+            let before = &text[at..markup.range.start];
+            let raw = &text[markup.range.clone()];
+            let start = units + before.encode_utf16().count();
+            line += before.bytes().filter(|&b| b == b'\n').count();
+            let first_line = line;
+            line += raw.bytes().filter(|&b| b == b'\n').count();
+            at = markup.range.end;
+            units = start + raw.encode_utf16().count();
+            ReplyImage {
+                line: first_line as u32,
+                start: Some(start as u32),
+                end: Some(units as u32),
+                alt: cut(markup.alt, 512),
+                image: api::ImageRef {
+                    blob: token(item, &markup.src),
+                    mime: mime.into(),
+                    bytes: 0,
+                },
+            }
         })
         .collect()
 }
@@ -85,15 +116,21 @@ pub(super) fn read(
     max: u64,
 ) -> io::Result<Option<(String, Vec<u8>)>> {
     for (index, item) in items.iter().enumerate().rev() {
-        for (_, src, _, mime) in images(item) {
-            if token(item, src) == blob {
+        let Some(text) = image_text(item) else {
+            continue;
+        };
+        for Image { markup, mime } in images(text, root) {
+            if token(item, &markup.src) == blob {
                 if let TranscriptItem::ToolCall { call_id, .. } = item
                     && items[index + 1..].iter().any(|result| matches!(result,
                         TranscriptItem::ToolResult { call_id: id, is_error: true, .. } if id == call_id))
                 {
                     return Ok(None);
                 }
-                return platform::read_project_image(root, src, max)
+                let Some(src) = platform::project_image_relative(root, &markup.src) else {
+                    return Ok(None);
+                };
+                return platform::read_project_image(root, &src, max)
                     .map(|data| data.map(|bytes| (mime.to_owned(), bytes)));
             }
         }

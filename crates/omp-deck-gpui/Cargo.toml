@@ -18,6 +18,8 @@ serde_json = "1"
 tempfile = "3"
 gpui = "=0.3.0"
 async-channel = "2"
+base64 = "0.22"
+percent-encoding = "2"
 desktop = { package = "omp-deck", path = "../omp-deck", features = ["gpui-host"] }
 deck-service = { path = "../deck-service" }
 deck-term = { path = "../deck-term" }

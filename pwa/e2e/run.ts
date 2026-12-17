@@ -574,9 +574,10 @@ try {
   const imagesCodeSample = '<img src="sample/in-code.png" alt="code sample">';
   const imagesInline = 'Inline <img src="inline.png"> stays literal text.';
   const imagesRawPath = 'A youtube rvx/work/port-out/yt-163-m160/device/caption-pair.png';
+  const outTag = `<IMG\n SRC = "out/shot.png" alt="${imagesOutAlt}" loading="lazy">`;
   const imagesOutArgs = {
     path: 'out://reply.md',
-    content: `Out reply start\n<img src="out/shot.png" alt="${imagesOutAlt}">\nOut reply **tail** text.`,
+    content: `Out reply start\n\`\`\`html\n<figure>${outTag}<figcaption>Out figure caption</figcaption></figure>\n\`\`\`\nOut reply **tail** text.`,
   };
   const extraBeforeImages = gw.extraItems.get(imagesSession);
   if (only === null || only === 'rich:') {
@@ -652,13 +653,73 @@ try {
       await viewer.getByLabel('Close preview').tap();
       await viewer.waitFor({ state: 'detached' });
     });
+    const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jBuoAAAAASUVORK5CYII=';
+    const heatmap = '<svg width="720" height="172" viewBox="0 0 720 172"><defs><mask id="chart-ink"><rect width="720" height="172" fill="var(--fg)"/></mask></defs><rect width="100" height="20" fill="var(--c1)"/><text fill="var(--surface)" mask="url(#chart-ink)" x="20" y="15">Heatmap cell</text><text fill="var(--muted)" x="10" y="46">Finished</text><circle id="good" cx="10" cy="60" r="4" fill="var(--success)"/><circle id="warn" cx="20" cy="60" r="4" fill="var(--warning)"/></svg>';
+    const embedded = '<svg viewBox="0 0 100 20"><text x="0" y="15">Embedded SVG</text></svg>';
+    const badSvg = '<svg><script>alert(1)</script><image href="/drawing-probe"/></svg>';
+    gw.extraItems.set(imagesSession, [{
+      type: 'assistant', model: 'demo', at_unix_ms: null,
+      text: [
+        'Raw heatmap:', heatmap, 'After the heatmap.',
+        '',
+        'Before <b>inline HTML</b> and **surrounding Markdown**.',
+        '',
+        `<img src="${png}" alt="Raw PNG">`,
+        '',
+        'PNG as Markdown:',
+        `![Markdown PNG](${png})`,
+        '',
+        '```html', `<img src="${png}" alt="Fenced PNG">`, '```',
+        '',
+        `<img src="data:image/svg+xml,${encodeURIComponent(embedded)}" alt="Percent SVG">`,
+        '',
+        'Base64 image:',
+        `![Base64 SVG](data:image/svg+xml;base64,${btoa(embedded)})`,
+        '',
+        `![Unsafe embedded SVG](data:image/svg+xml;base64,${btoa(badSvg)})`,
+        '',
+        `<img src="${png}" srcset="/drawing-probe 2x" alt="Unsafe srcset">`,
+        '',
+        '![Remote Markdown](/drawing-probe) and <img src="/drawing-probe">',
+        '',
+        '`<b>Literal HTML</b>`',
+      ].join('\n'),
+    }]);
+    await scenario('rich: raw HTML, heatmap paint variables and safe inline data images', imagesConversation, async page => {
+      const chart = page.locator('.drawing svg').filter({ hasText: 'Heatmap cell' });
+      await chart.waitFor();
+      await page.getByText('After the heatmap.', { exact: true }).waitFor();
+      await page.locator('.drawing b', { hasText: 'inline HTML' }).waitFor();
+      await page.locator('.tr-md strong', { hasText: 'surrounding Markdown' }).waitFor();
+      const chartPaint = await chart.evaluate(svg => {
+        const fill = (selector: string) => getComputedStyle(svg.querySelector(selector)!).fill;
+        const cell = svg.querySelector('text')!;
+        return { fills: [fill(':scope > rect'), fill('text'), fill('text:nth-of-type(2)'), fill('#good'), fill('#warn')],
+          mask: getComputedStyle(cell).maskImage };
+      });
+      if (chartPaint.fills.some(fill => !fill.startsWith('rgb(') || fill === 'rgb(0, 0, 0)') || !chartPaint.mask.includes('#chart-ink'))
+        throw new Error(`unresolved heatmap paint or fragment mask: ${JSON.stringify(chartPaint)}`);
+      for (const alt of ['Raw PNG', 'Markdown PNG', 'Fenced PNG']) {
+        const img = page.locator(`.drawing img[alt="${alt}"]`);
+        await img.waitFor();
+        await img.evaluate(node => (node as HTMLImageElement).decode());
+      }
+      await page.getByText('Embedded SVG', { exact: true }).first().waitFor();
+      if (await page.locator('.drawing svg text', { hasText: 'Embedded SVG' }).count() !== 2) throw new Error('SVG data did not go through the drawing renderer');
+      await page.locator('pre code', { hasText: 'Unsafe srcset' }).waitFor();
+      await page.locator('code', { hasText: '<b>Literal HTML</b>' }).waitFor();
+      if (await page.locator('.tr-md script, .tr-md img[srcset], .tr-md img[src="/drawing-probe"], .tr-md svg image').count())
+        throw new Error('unsafe media survived');
+      if (await page.evaluate(() => performance.getEntriesByType('resource').some(r => r.name.includes('drawing-probe'))))
+        throw new Error('media requested an external resource');
+    });
     const lines = [
       ':::cards', '::: card A: compute the auto IP directly', '**Local** routing', ':::',
       '::: card B: keep auto through validation', 'Use `auto` at first.', ':::', ':::',
       ':::tip Recommended', 'Keep existing settings.', ':::',
       '::::tabs', ':::tab Local', 'Local panel', ':::',
       ':::tab Remote', ':::details Connection details', 'See [example](https://example.org)',
-      '<img src="demo.png" alt="Remote preview">', 'Remote **tail**', ':::', ':::', '::::',
+      'Remote ![Remote preview](demo.png) **tail**', ':::', ':::', '::::',
       ':::columns', ':::column Before', 'Original', ':::', ':::column After', 'Updated', ':::', ':::',
       ':::steps', '- ✓ Read configuration', '- ✗ Retry', '- ○ Deploy', ':::',
       ':::stats', '- 40 → 20 · Requests', '- 2 ms · Latency', ':::',
@@ -666,10 +727,13 @@ try {
       ':::warning <script>bad()</script>', '[blocked](javascript:alert)', ':::',
       '```md', ':::card Literal code', '```',
     ];
+    const richText = lines.join('\n');
+    const markdownImage = '![Remote preview](demo.png)';
+    const markdownStart = richText.indexOf(markdownImage);
     gw.extraItems.set(imagesSession, [{
-      type: 'assistant', text: lines.join('\n'), model: 'demo', at_unix_ms: null,
-      previews: [{ line: lines.findIndex(line => line.startsWith('<img')), alt: 'Remote preview',
-        image: { blob: 'p-0123456789abcdef', mime: 'image/png', bytes: 0 } }],
+      type: 'assistant', text: richText, model: 'demo', at_unix_ms: null,
+      previews: [{ line: lines.findIndex(line => line.includes(markdownImage)), start: markdownStart, end: markdownStart + markdownImage.length,
+        alt: 'Remote preview', image: { blob: 'p-0123456789abcdef', mime: 'image/png', bytes: 0 } }],
     }]);
     await scenario('rich: phone cards, nested tabs, image folds and responsive layout', imagesConversation, async page => {
       const doc = page.locator('.tr-md').filter({ hasText: 'compute the auto IP' }).last();
@@ -740,7 +804,8 @@ try {
       summary: 'write out://reply.md',
       args: JSON.stringify(imagesOutArgs, null, 2),
       args_value: imagesOutArgs,
-      previews: [{ line: 1, alt: imagesOutAlt, image: { blob: 'p-fedcba9876543210', mime: 'image/png', bytes: 0 } }],
+      previews: [{ line: 2, start: imagesOutArgs.content.indexOf(outTag), end: imagesOutArgs.content.indexOf(outTag) + outTag.length,
+        alt: imagesOutAlt, image: { blob: 'p-fedcba9876543210', mime: 'image/png', bytes: 0 } }],
     },
     { type: 'tool_result', call_id: 'img-out', name: 'write', text: 'Wrote out://reply.md', is_error: false, truncated: false },
   ]);
@@ -775,10 +840,11 @@ try {
       // Raw HTML stays escaped text: an inline tag and a code sample are literal, no <img> is parsed.
       await answer.getByText(imagesInline).waitFor();
       await answer.locator('pre code', { hasText: imagesCodeSample }).waitFor();
-      if ((await page.locator('.tr-md img').count()) !== 0) throw new Error('raw HTML was parsed into an <img>');
+      if ((await answer.locator('.tr-md img:not(.reply-img img)').count()) !== 0) throw new Error('unresolved raw HTML was parsed into an <img>');
 
       // The out:// reply: one answer, its image in place between its Markdown lines.
       await out.getByText('Out reply start').waitFor();
+      await out.locator('.drawing figcaption', { hasText: 'Out figure caption' }).waitFor();
       await out.locator('strong', { hasText: 'tail' }).waitFor();
       if ((await second.locator('.reply-alt').textContent()) !== imagesOutAlt) throw new Error('the out:// caption is not its alt');
       if ((await page.getByText('out/shot.png').count()) !== 0) throw new Error('the out:// <img> line is still shown as text');

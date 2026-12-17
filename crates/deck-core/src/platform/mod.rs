@@ -2,6 +2,7 @@
 //! per-OS convention lives here (or in the `cfg` branches of [`crate::ctl`]). The rest of the
 //! crate calls these functions and never names an OS.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -269,6 +270,30 @@ pub fn is_link(meta: &Metadata) -> bool {
 /// or check the image contents. Both separators and one leading `./` or `.\` are accepted.
 pub fn project_image_mime(relative: &str) -> Option<&'static str> {
     project_image_path(relative).map(|(_, mime)| mime)
+}
+
+/// Turn a reply image destination into an allowed project path, without accessing the disk.
+/// Decode before checking components, so encoded separators cannot bypass the path policy.
+/// An absolute destination must have the session directory as a whole-component prefix.
+pub fn project_image_relative<'a>(root: &Path, src: &'a str) -> Option<Cow<'a, str>> {
+    let decoded = percent_encoding::percent_decode_str(src)
+        .decode_utf8()
+        .ok()?;
+    let path = Path::new(decoded.as_ref());
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root).ok()?.to_str()?
+    } else {
+        decoded.as_ref()
+    };
+    project_image_path(relative)?;
+    let offset = decoded.strip_suffix(relative)?.len();
+    Some(match decoded {
+        Cow::Borrowed(value) => Cow::Borrowed(&value[offset..]),
+        Cow::Owned(mut value) => {
+            value.drain(..offset);
+            Cow::Owned(value)
+        }
+    })
 }
 
 fn project_image_path(relative: &str) -> Option<(&str, &'static str)> {

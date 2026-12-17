@@ -264,30 +264,34 @@ impl Deck {
             A::BackupProject(_) | A::FinishWorktree(_) => TEAL,
             _ => BLUE,
         };
-        button(id)
-            .p(px(2.))
-            .flex_none()
-            .bg(chrome::ink(0x1a304a))
-            .border_color(chrome::ink(LINE))
-            .shadow_sm()
-            .child(icon(desktop::chat_glyph(sidebar_glyph(&action))).text_size(rems(0.86)))
-            .text_color(chrome::ink(tone))
-            .tooltip(crate::inventory::tip(blocked.unwrap_or(title)))
-            .when(blocked.is_some(), |b| b.opacity(0.56).cursor_not_allowed())
-            .on_click(cx.listener(move |d, _, _, cx| {
-                cx.stop_propagation();
-                if blocked.is_some()
-                    || tab.as_ref().is_some_and(|(uid, target)| {
-                        !d.tabs.iter().any(|t| t.uid == *uid && t.target == *target)
-                    })
-                {
-                    return;
-                }
-                if d.desktop.sidebar_blocked(&action).is_none() {
-                    d.desktop.sidebar_action(action.clone());
-                    cx.notify();
-                }
-            }))
+        (if tone == 0xff8e9e {
+            danger_button(id)
+        } else {
+            button(id)
+                .bg(chrome::ink(0x1a304a))
+                .border_color(chrome::ink(LINE))
+                .shadow_sm()
+        })
+        .p(px(2.))
+        .flex_none()
+        .child(icon(desktop::chat_glyph(sidebar_glyph(&action))).text_size(rems(0.86)))
+        .text_color(chrome::ink(tone))
+        .tooltip(crate::inventory::tip(blocked.unwrap_or(title)))
+        .when(blocked.is_some(), |b| b.opacity(0.56).cursor_not_allowed())
+        .on_click(cx.listener(move |d, _, _, cx| {
+            cx.stop_propagation();
+            if blocked.is_some()
+                || tab.as_ref().is_some_and(|(uid, target)| {
+                    !d.tabs.iter().any(|t| t.uid == *uid && t.target == *target)
+                })
+            {
+                return;
+            }
+            if d.desktop.sidebar_blocked(&action).is_none() {
+                d.desktop.sidebar_action(action.clone());
+                cx.notify();
+            }
+        }))
     }
     pub(super) fn entry_menu(
         &mut self,

@@ -186,7 +186,9 @@ pub(super) fn action_button(
                 .cursor_pointer()
                 .hover(crate::chrome::lift)
         })
-        .when(!enabled, |b| b.opacity(0.4))
+        .when(!enabled, |b| {
+            b.when(danger, crate::chrome::danger_face).opacity(0.4)
+        })
 }
 
 /// Compact action for a filter or toolbar.

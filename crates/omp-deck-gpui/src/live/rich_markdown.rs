@@ -5,9 +5,9 @@ use super::{
     text::{Highlights, Links, parse_markdown},
     *,
 };
-use crate::preview::{Drawing, Format, MAX_SOURCE};
+use crate::preview::{Drawing, Format, Input, MAX_SOURCE};
 use pulldown_cmark::Alignment;
-use std::{cell::Cell, ops::Range, sync::Mutex};
+use std::{cell::Cell, ops::Range, path::Path, sync::Mutex};
 
 #[derive(Default, Clone)]
 pub(crate) struct Choices(Arc<Mutex<HashMap<usize, usize>>>);
@@ -35,6 +35,7 @@ pub(crate) struct Controls<'a> {
     pub node: u32,
     pub choices: &'a Choices,
     pub reveal: Option<usize>,
+    project_root: Option<&'a Path>,
     change: Option<Change>,
 }
 
@@ -49,6 +50,7 @@ impl<'a> Controls<'a> {
             node,
             choices,
             reveal,
+            project_root: None,
             change: Some(Rc::new(change)),
         }
     }
@@ -59,8 +61,14 @@ impl<'a> Controls<'a> {
             node,
             choices: &EMPTY,
             reveal: None,
+            project_root: None,
             change: None,
         }
+    }
+
+    pub(crate) fn project_root(mut self, root: Option<&'a Path>) -> Self {
+        self.project_root = root;
+        self
     }
 
     pub(crate) fn action(
@@ -89,11 +97,46 @@ pub(crate) enum Block {
         range: Range<usize>,
         language: String,
     },
+    Preview {
+        range: Range<usize>,
+        media: Media,
+    },
     Table {
         range: Range<usize>,
         alignment: Vec<Alignment>,
         rows: Vec<Vec<Range<usize>>>,
+        previews: Vec<Block>,
     },
+}
+
+#[derive(Clone)]
+pub(crate) enum Media {
+    Markup(Format),
+    ImageTag,
+    ImageLink {
+        src: SharedString,
+        alt: SharedString,
+    },
+}
+
+impl Media {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Markup(format) => format.title(),
+            Self::ImageTag | Self::ImageLink { .. } => "Image",
+        }
+    }
+
+    fn input(&self, source: &SharedString) -> Input {
+        match self {
+            Self::Markup(format) => Input::Markup(*format, source.clone()),
+            Self::ImageTag => Input::ImageTag(source.clone()),
+            Self::ImageLink { src, alt } => Input::ImageLink {
+                src: src.clone(),
+                alt: alt.clone(),
+            },
+        }
+    }
 }
 
 impl Block {
@@ -103,7 +146,8 @@ impl Block {
             Self::Code { language, range } => {
                 range.len() <= MAX_SOURCE && Format::parse(language).is_some()
             }
-            Self::Table { .. } => false,
+            Self::Preview { .. } => true,
+            Self::Table { previews, .. } => !previews.is_empty(),
         }
     }
 
@@ -111,7 +155,9 @@ impl Block {
     // key space so nested tabs and drawings never share a disclosure state.
     pub(super) fn source_key(&self) -> Option<usize> {
         match self {
-            Self::Code { range, .. } if self.interactive() => Some(usize::MAX - range.start),
+            Self::Code { range, .. } | Self::Preview { range, .. } if self.interactive() => {
+                Some(usize::MAX - range.start)
+            }
             _ => None,
         }
     }
@@ -119,6 +165,7 @@ impl Block {
     pub(crate) fn range(&self) -> &Range<usize> {
         match self {
             Self::Code { range, .. }
+            | Self::Preview { range, .. }
             | Self::Table { range, .. }
             | Self::Directive { range, .. } => range,
         }
@@ -217,47 +264,45 @@ impl Markdown {
     }
 
     pub fn new(source: &str) -> Self {
-        Self::parse_rich(source).unwrap_or_else(|| {
-            let mut blocks = Vec::new();
-            let (text, spans, links) = parse_markdown(source, Some(&mut blocks));
-            Self {
-                text,
-                spans,
-                links,
-                blocks,
-                palette: None,
-            }
-        })
+        if let Some(parts) = directives::parse(source) {
+            return Self::structured(source, parts);
+        }
+        let mut blocks = Vec::new();
+        let (text, spans, links) = parse_markdown(source, Some(&mut blocks));
+        Self {
+            text,
+            spans,
+            links,
+            blocks,
+            palette: None,
+        }
     }
 
     pub(crate) fn parse_rich(source: &str) -> Option<Self> {
-        let parts = directives::parse(source).or_else(|| {
-            // History and agent readers normally use a simpler block renderer.
-            // Route visual fences through the same projection as live chat.
-            if !(source.contains("```") || source.contains("~~~")) {
-                return None;
-            }
-            source
-                .lines()
-                .any(|line| {
-                    let lead = line.trim_start_matches([' ', '\t', '>']);
-                    (lead.starts_with("```") || lead.starts_with("~~~"))
-                        && lead
-                            .trim_start_matches(['`', '~'])
-                            .split_whitespace()
-                            .next()
-                            .and_then(Format::parse)
-                            .is_some()
-                })
-                .then(|| vec![Part::Markdown(source.into())])
-        })?;
+        if let Some(parts) = directives::parse(source) {
+            return Some(Self::structured(source, parts));
+        }
+        // Transcript readers only switch to this projection when it has controls.
+        if !(source.contains('<')
+            || source.contains("![")
+            || source.contains("```")
+            || source.contains("~~~"))
+        {
+            return None;
+        }
+        let mut doc = Self::new(source);
+        doc.palette = Some(palette());
+        doc.blocks.iter().any(Block::interactive).then_some(doc)
+    }
+
+    fn structured(source: &str, parts: Vec<Part<'_>>) -> Self {
         let mut doc = Self {
             text: String::with_capacity(source.len()),
             palette: Some(palette()),
             ..Default::default()
         };
         doc.blocks = doc.project(parts, &mut 0);
-        Some(doc)
+        doc
     }
 
     /// One byte space for every nested fragment, including titles. Project to
@@ -449,10 +494,16 @@ fn section(
                     },
                 ));
             }
-            Block::Code { range, language } => {
+            Block::Code { range, .. } | Block::Preview { range, .. } => {
                 let key = block.source_key();
                 let preview = key.is_some_and(|key| controls.choices.get(key) != Some(1))
                     && !controls.reveal.is_some_and(|at| range.contains(&at));
+                let title = match block {
+                    Block::Code { language, .. } if language.is_empty() => "Code",
+                    Block::Code { language, .. } => language,
+                    Block::Preview { media, .. } => media.title(),
+                    _ => unreachable!(),
+                };
                 let header = row()
                     .bg(code_wash())
                     .px_2()
@@ -460,15 +511,7 @@ fn section(
                     .border_b_1()
                     .border_color(rgb(LINE))
                     .child(icon("\u{e181}").text_color(rgb(BLUE)))
-                    .child(
-                        label(if language.is_empty() {
-                            "Code".into()
-                        } else {
-                            language.clone()
-                        })
-                        .truncate()
-                        .flex_1(),
-                    )
+                    .child(label(title.to_owned()).truncate().flex_1())
                     .when_some(key, |h, key| {
                         h.child(
                             button(format!("source-{node}-{i}"))
@@ -483,18 +526,25 @@ fn section(
                     });
                 let copy_id = format!("copy-code-{node}-{i}");
                 let frame = panel().min_w_0();
-                if preview && let Some(format) = Format::parse(language) {
+                if preview {
                     let source: SharedString = text[range.clone()].to_owned().into();
-                    let copy = source.clone();
+                    let input = match block {
+                        Block::Code { language, .. } => Input::Markup(
+                            Format::parse(language).expect("visual fence"),
+                            source.clone(),
+                        ),
+                        Block::Preview { media, .. } => media.input(&source),
+                        _ => unreachable!(),
+                    };
                     body = body.child(
                         frame
                             .child(header.child(copy_block(copy_id, "Copy source", move |_| {
-                                Some(copy.to_string())
+                                Some(source.to_string())
                             })))
                             .child(Drawing {
                                 id: format!("drawing-{node}-{i}"),
-                                format,
-                                source,
+                                input,
+                                root: controls.project_root.map(Path::to_path_buf),
                             }),
                     );
                 } else {
@@ -509,9 +559,15 @@ fn section(
                     );
                     body = body.child(
                         frame
-                            .child(header.child(copy_block(copy_id, "Copy code", move |_| {
-                                Some(layout.text())
-                            })))
+                            .child(header.child(copy_block(
+                                copy_id,
+                                if key.is_some() {
+                                    "Copy source"
+                                } else {
+                                    "Copy code"
+                                },
+                                move |_| Some(layout.text()),
+                            )))
                             .child(
                                 div()
                                     .id(format!("markdown-code-{node}-{i}"))
@@ -522,7 +578,10 @@ fn section(
                 }
             }
             Block::Table {
-                alignment, rows, ..
+                alignment,
+                rows,
+                previews,
+                ..
             } => {
                 let columns = alignment.len();
                 let grid = column().min_w(rems(5.25 * columns as f32)).children(
@@ -549,12 +608,30 @@ fn section(
                                     .when(alignment.get(c) == Some(&Alignment::Center), |d| {
                                         d.text_center()
                                     });
+                                let start =
+                                    previews.partition_point(|b| b.range().end <= range.start);
+                                let end = start
+                                    + previews[start..]
+                                        .partition_point(|b| b.range().start < range.end);
+                                let cell = if start == end {
+                                    fragment(cell, range.clone()).0
+                                } else {
+                                    section(
+                                        cell.flex().flex_col().gap_2(),
+                                        text,
+                                        range.clone(),
+                                        &previews[start..end],
+                                        controls,
+                                        px(0.),
+                                        fragment,
+                                    )
+                                };
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .p_2()
                                     .when(c != 0, |d| d.border_l_1().border_color(rgb(LINE)))
-                                    .child(fragment(cell, range.clone()).0)
+                                    .child(cell)
                             }))
                     }),
                 );
@@ -669,6 +746,54 @@ mod tests {
         assert!(doc.reveal(&choices, doc.text.find('β').unwrap()));
         assert_eq!(doc.hidden_ranges(&choices), &hidden[..1]);
         assert!(Markdown::parse_rich("```rust\nlet s = \"<svg/>\";\n```").is_none());
+    }
+
+    #[test]
+    fn raw_media_keeps_unicode_prose_and_the_exact_searchable_source() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='720' height='172'><defs><mask id='ink'><rect fill='var(--fg)' width='720' height='172'/></mask></defs><g mask='url(#ink)'><text y='20'>Heatmap β</text></g></svg>";
+        let html = "<div class='demo'>\n\n<p>Result</p>\n</div>";
+        let img = "<img\n src='./art/heat.png' alt='Graph > axes'>";
+        let markdown = "![猫](./art/board.png)";
+        let source = format!(
+            "α before {img} between {markdown} after\n\n{svg}\n\n{html}\n\n[tail](https://example.test)"
+        );
+        let doc = Markdown::parse_rich(&source).unwrap();
+        let choices = super::Choices::default();
+        let hidden = doc.hidden_ranges(&choices);
+        assert_eq!(
+            hidden
+                .iter()
+                .map(|r| &doc.text[r.clone()])
+                .collect::<Vec<_>>(),
+            [img, markdown, svg, html]
+        );
+        assert!(doc.reveal(&choices, doc.text.find("Heatmap β").unwrap()));
+        let visible = doc.hidden_ranges(&choices);
+        assert_eq!(
+            visible,
+            [hidden[0].clone(), hidden[1].clone(), hidden[3].clone()]
+        );
+        assert!(doc.text.starts_with("α before "));
+        assert!(doc.text.contains(" between "));
+        assert!(doc.text.contains(" after"));
+        assert_eq!(&doc.text[doc.links[0].0.clone()], "tail");
+        assert_eq!(doc.text, super::super::markdown(&source).0);
+    }
+
+    #[test]
+    fn raw_media_preserves_code_literals_and_renders_images_inside_table_cells() {
+        let literal = "`<svg/>` and `<img src='x.png'>`\n\n    <div>indented</div>\n\n```text\n![no](no.png)\n<div>fenced</div>\n```";
+        assert!(Markdown::parse_rich(literal).is_none());
+        let doc = Markdown::parse_rich("| Image | Description |\n|---|---|\n| <img src='x.png'> | [link](https://example.test) |").unwrap();
+        let choices = super::Choices::default();
+        let [Block::Table { rows, .. }] = &doc.blocks[..] else {
+            panic!("expected a table containing an image");
+        };
+        assert_eq!(rows[1].len(), 2);
+        assert_eq!(&doc.text[rows[1][1].clone()], "link");
+        assert_eq!(doc.hidden_ranges(&choices), [rows[1][0].clone()]);
+        assert!(doc.reveal(&choices, rows[1][0].start));
+        assert!(doc.hidden_ranges(&choices).is_empty());
     }
 
     #[test]

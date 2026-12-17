@@ -466,18 +466,22 @@ fn reader_button(
     title: impl Into<SharedString>,
 ) -> Stateful<Div> {
     let title = title.into();
-    button(id)
-        .role(Role::Button)
-        .aria_label(title.clone())
-        .tab_index(0)
-        .focus_visible(|s| lift(s).text_color(rgb(INK)))
-        .flex_shrink_0()
-        .gap_1()
-        .py_1()
-        .px_2()
-        .text_size(rems(0.78))
-        .child(icon(glyph).flex_shrink_0())
-        .child(div().min_w_0().truncate().child(title))
+    (if glyph == "\u{e1b2}" {
+        crate::chrome::danger_button(id)
+    } else {
+        button(id)
+    })
+    .role(Role::Button)
+    .aria_label(title.clone())
+    .tab_index(0)
+    .focus_visible(|s| lift(s).text_color(rgb(INK)))
+    .flex_shrink_0()
+    .gap_1()
+    .py_1()
+    .px_2()
+    .text_size(rems(0.78))
+    .child(icon(glyph).flex_shrink_0())
+    .child(div().min_w_0().truncate().child(title))
 }
 
 fn unavailable(b: Stateful<Div>, reason: &'static str) -> Stateful<Div> {
@@ -1337,6 +1341,11 @@ impl Deck {
                     state.generation
                 },
                 desktop: &deck.desktop,
+                project_root: if tab == PopupTab::Transcript {
+                    deck.preview_root(&state.path)
+                } else {
+                    None
+                },
             };
             let at = Mark {
                 row: index,

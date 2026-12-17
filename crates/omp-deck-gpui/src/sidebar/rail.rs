@@ -70,7 +70,8 @@ impl Deck {
         }
         let snapshot = n.groups.clone();
         let context = snapshot.clone();
-        let mut target = button(("project", i))
+        let key = super::row_key(&p.path);
+        let mut target = button(("project", key))
             .px(px(3.))
             .py_0()
             .min_h(px(48.))
@@ -147,7 +148,7 @@ impl Deck {
         let tracked = n.groups.clone();
         div().child(
             row()
-                .id(("rail-project", i))
+                .id(("rail-project", key))
                 .on_hover(cx.listener(move |d, inside: &bool, _, cx| {
                     let path = &tracked[i].path;
                     if *inside {

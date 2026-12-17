@@ -2439,7 +2439,7 @@ pub enum Item {
         text: String,
         model: Option<String>,
         at_unix_ms: Option<u64>,
-        /// Standalone image lines in this reply. Older clients keep the original Markdown.
+        /// Project images in this reply. Clients without previews keep the original Markdown.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         previews: Vec<ReplyImage>,
     },
@@ -2776,11 +2776,16 @@ pub struct KillResult {
 
 // ---- slice 4: views (gateway → device) ----------------------------------------------------------
 
-/// A standalone image in a reply. `line` is zero-based in the original text; `alt` is plain
-/// text, not HTML. Fetch the image by opaque id, never by submitting its path.
+/// An image in a reply. `line` is zero-based; older senders only replace whole lines.
+/// `start..end` indexes the exact markup in UTF-16 units of the original text.
+/// `alt` is plain text. Fetch by opaque id, never by submitting a path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyImage {
     pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u32>,
     pub alt: String,
     pub image: ImageRef,
 }

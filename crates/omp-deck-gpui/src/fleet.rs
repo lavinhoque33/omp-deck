@@ -459,7 +459,7 @@ impl Deck {
                 h.child(tag(format!("{attention} need you"), GOLD))
             })
             .child(
-                act("close-fleet", g::X, "Close", false)
+                act("close-fleet", g::X, "Close", true)
                     .on_click(cx.listener(|d, _, _, cx| d.close_fleet(cx))),
             );
         let mut card = panel().size_full().p(px(12.)).gap_2().child(head);

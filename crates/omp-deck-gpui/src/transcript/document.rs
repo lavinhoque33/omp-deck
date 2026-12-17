@@ -764,6 +764,7 @@ pub(super) struct Draw<'a> {
     pub syntax: &'a desktop::SyntaxCache,
     pub generation: u64,
     pub desktop: &'a desktop::Desktop,
+    pub project_root: Option<&'a std::path::Path>,
 }
 
 struct TextFragment {
@@ -800,40 +801,44 @@ impl Draw<'_> {
                 }
             });
         });
-        markdown.render(controls, |el, text, mut spans, links, range| {
-            if !matches.is_empty() {
-                let first = matches.partition_point(|(hit, _)| hit.end <= range.start);
-                let hits = matches[first..]
-                    .iter()
-                    .take_while(|(hit, _)| hit.start < range.end)
-                    .filter_map(|(hit, style)| Some((relative_range(hit, &range)?, *style)));
-                spans = combine_highlights(spans, hits).collect();
-            }
-            if let Some(selection) = selection.as_ref().and_then(|s| relative_range(s, &range)) {
-                spans = selected_spans(spans, selection);
-            }
-            let pending = pending
-                .filter(|(_, (_, at))| range.contains(&at.start))
-                .map(|(scope, (stamp, mut at))| {
-                    at.start -= range.start;
-                    (scope, (stamp, at))
-                });
-            let fragment = TextFragment {
-                control_title: markdown.control_title(&range),
-                at,
-                offset: range.start,
-                len: text_len,
-                pending,
-            };
-            let empty = text.is_empty();
-            let styled = StyledText::new(text).with_highlights(spans);
-            if empty {
-                let layout = styled.layout().clone();
-                (el.child(styled), layout)
-            } else {
-                self.interactive(el, styled, links, fragment)
-            }
-        })
+        markdown.render(
+            controls.project_root(self.project_root),
+            |el, text, mut spans, links, range| {
+                if !matches.is_empty() {
+                    let first = matches.partition_point(|(hit, _)| hit.end <= range.start);
+                    let hits = matches[first..]
+                        .iter()
+                        .take_while(|(hit, _)| hit.start < range.end)
+                        .filter_map(|(hit, style)| Some((relative_range(hit, &range)?, *style)));
+                    spans = combine_highlights(spans, hits).collect();
+                }
+                if let Some(selection) = selection.as_ref().and_then(|s| relative_range(s, &range))
+                {
+                    spans = selected_spans(spans, selection);
+                }
+                let pending = pending
+                    .filter(|(_, (_, at))| range.contains(&at.start))
+                    .map(|(scope, (stamp, mut at))| {
+                        at.start -= range.start;
+                        (scope, (stamp, at))
+                    });
+                let fragment = TextFragment {
+                    control_title: markdown.control_title(&range),
+                    at,
+                    offset: range.start,
+                    len: text_len,
+                    pending,
+                };
+                let empty = text.is_empty();
+                let styled = StyledText::new(text).with_highlights(spans);
+                if empty {
+                    let layout = styled.layout().clone();
+                    (el.child(styled), layout)
+                } else {
+                    self.interactive(el, styled, links, fragment)
+                }
+            },
+        )
     }
 
     fn search(&self, at: Mark) -> Option<(&Finder, Scope, Place)> {

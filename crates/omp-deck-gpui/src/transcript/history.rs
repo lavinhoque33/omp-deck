@@ -264,6 +264,7 @@ impl History {
                         syntax: &reader.syntax,
                         generation: reader.source_revision,
                         desktop: &deck.desktop,
+                        project_root: deck.preview_root(&head.session),
                     };
                     let at = Mark {
                         row: index,

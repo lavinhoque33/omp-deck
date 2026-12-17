@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, LazyLock};
 
 use resvg::{tiny_skia, usvg};
@@ -70,20 +71,33 @@ pub(super) fn render(source: &str, palette: Palette) -> Result<Vec<u8>, &'static
         ..Default::default()
     };
     // from_str would enable DTDs; pass our strictly parsed tree instead.
-    let tree = usvg::Tree::from_xmltree(doc, &options).map_err(|_| INVALID)?;
+    // usvg 0.49 unwraps the object-bounding-box mask region after transforming
+    // it. Author-supplied coordinates can make that rectangle overflow or round
+    // down to zero, even when both input rectangles were valid.
+    let tree = catch_unwind(AssertUnwindSafe(|| usvg::Tree::from_xmltree(doc, &options)))
+        .map_err(|_| INVALID)?
+        .map_err(|_| INVALID)?;
     let (width, height, scale) = raster_size(tree.size());
+    let transform = tiny_skia::Transform::from_scale(scale as f32, scale as f32);
     let raster = RasterBounds {
-        width: f64::from(width),
-        height: f64::from(height),
-        scale,
+        surface: tiny_skia::IntRect::from_xywh(0, 0, width, height).ok_or(TOO_COMPLEX)?,
+        max_layer: tiny_skia::IntRect::from_xywh(
+            -2 * width as i32,
+            -2 * height as i32,
+            5 * width,
+            5 * height,
+        )
+        .ok_or(TOO_COMPLEX)?,
     };
-    inspect_group(tree.root(), raster, 0.0, &mut RasterWork::default())?;
+    inspect_children(
+        tree.root(),
+        raster,
+        transform,
+        0.0,
+        &mut RasterWork::default(),
+    )?;
     let mut pixels = tiny_skia::Pixmap::new(width, height).ok_or(TOO_COMPLEX)?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale as f32, scale as f32),
-        &mut pixels.as_mut(),
-    );
+    resvg::render(&tree, transform, &mut pixels.as_mut());
     pixels
         .encode_png()
         .map_err(|_| "Could not encode SVG preview")
@@ -270,6 +284,7 @@ enum ReferenceKind {
     Use,
     Gradient,
     Clip,
+    Mask,
     TextPath,
     MarkerStart,
     MarkerMid,
@@ -311,7 +326,7 @@ fn reference<'a>(
         };
         return Ok(Some((kind, fragment(value)?)));
     }
-    if (matches!(name, "filter" | "mask") && value != "none")
+    if (name == "filter" && value != "none")
         || (name == "clip-path" && value == "inherit")
         || name.starts_with("animation")
         || name.starts_with("transition")
@@ -319,7 +334,12 @@ fn reference<'a>(
         return Err(UNSUPPORTED);
     }
     let Some(start) = url_offset(value) else {
-        return Ok(None);
+        // Inheriting a mask would create a dependency not in the reference graph.
+        return if name == "mask" && value != "none" {
+            Err(UNSUPPORTED)
+        } else {
+            Ok(None)
+        };
     };
     if start != 0 {
         return Err(UNSUPPORTED);
@@ -330,6 +350,7 @@ fn reference<'a>(
     let kind = match name {
         "fill" | "stroke" => ReferenceKind::Gradient,
         "clip-path" => ReferenceKind::Clip,
+        "mask" => ReferenceKind::Mask,
         "marker-start" => ReferenceKind::MarkerStart,
         "marker-mid" => ReferenceKind::MarkerMid,
         "marker-end" => ReferenceKind::MarkerEnd,
@@ -345,7 +366,7 @@ fn reference<'a>(
         .and_then(|v| v.strip_suffix('\''))
         .or_else(|| inner.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
         .unwrap_or(inner);
-    Ok(Some((kind, fragment(inner)?)))
+    Ok(Some((kind, fragment(inner.trim())?)))
 }
 
 struct CssNode<'a, 'input>(Node<'a, 'input>);
@@ -470,6 +491,7 @@ fn validate(doc: &Document<'_>) -> Result<(), &'static str> {
                         | "style"
                         | "stop"
                         | "clipPath"
+                        | "mask"
                         | "marker"
                 ))
         {
@@ -591,6 +613,7 @@ fn reference_weight(
         }
         ReferenceKind::Gradient if is_gradient(target) => 1,
         ReferenceKind::Clip if target == "clipPath" => 1,
+        ReferenceKind::Mask if target == "mask" => 1,
         ReferenceKind::TextPath if target == "path" => 1,
         kind @ (ReferenceKind::MarkerStart
         | ReferenceKind::MarkerMid
@@ -677,22 +700,55 @@ fn raster_size(size: usvg::Size) -> (u32, u32, f64) {
 
 #[derive(Clone, Copy)]
 struct RasterBounds {
-    width: f64,
-    height: f64,
-    scale: f64,
+    surface: tiny_skia::IntRect,
+    max_layer: tiny_skia::IntRect,
 }
 
 impl RasterBounds {
-    fn area(self, [left, top, right, bottom]: [f32; 4], pad: f64, margin: f64) -> f64 {
-        let l = -margin * self.width;
-        let t = -margin * self.height;
-        let r = (margin + 1.0) * self.width;
-        let b = (margin + 1.0) * self.height;
-        let left = (f64::from(left) * self.scale - pad).clamp(l, r);
-        let top = (f64::from(top) * self.scale - pad).clamp(t, b);
-        let right = (f64::from(right) * self.scale + pad).clamp(l, r);
-        let bottom = (f64::from(bottom) * self.scale + pad).clamp(t, b);
-        (right - left) * (bottom - top)
+    fn area(self) -> f64 {
+        f64::from(self.surface.width()) * f64::from(self.surface.height())
+    }
+
+    fn paint_area(self, bounds: tiny_skia::Rect, transform: tiny_skia::Transform) -> f64 {
+        let Some(bounds) = bounds
+            .transform(transform)
+            .and_then(|rect| rect.outset(1.0, 1.0))
+        else {
+            return self.area();
+        };
+        let width = (bounds.right().ceil().min(self.surface.right() as f32)
+            - bounds.left().floor().max(self.surface.left() as f32))
+        .max(0.0);
+        let height = (bounds.bottom().ceil().min(self.surface.bottom() as f32)
+            - bounds.top().floor().max(self.surface.top() as f32))
+        .max(0.0);
+        f64::from(width) * f64::from(height)
+    }
+
+    fn layer(
+        self,
+        group: &usvg::Group,
+        transform: tiny_skia::Transform,
+    ) -> Option<(Self, tiny_skia::Transform)> {
+        // Mirror resvg's unfiltered layer bounds and rebase. Mask subtrees are
+        // drawn in this layer's coordinates, not the document's abs_transform.
+        let bbox = group.layer_bounding_box().transform(transform)?;
+        let layer = tiny_skia::IntRect::from_xywh(
+            (bbox.x().floor() as i32).checked_sub(2)?,
+            (bbox.y().floor() as i32).checked_sub(2)?,
+            (bbox.width().ceil() as u32).checked_add(4)?,
+            (bbox.height().ceil() as u32).checked_add(4)?,
+        )?
+        .intersect(&self.max_layer)?;
+        let dx = bbox.x() - (bbox.x() - layer.x() as f32);
+        let dy = bbox.y() - (bbox.y() - layer.y() as f32);
+        Some((
+            Self {
+                surface: layer.translate_to(0, 0)?,
+                ..self
+            },
+            tiny_skia::Transform::from_translate(-dx, -dy).pre_concat(transform),
+        ))
     }
 }
 
@@ -714,32 +770,46 @@ impl RasterWork {
 fn inspect_group(
     group: &usvg::Group,
     raster: RasterBounds,
-    mut layers: f64,
+    transform: tiny_skia::Transform,
+    layers: f64,
     work: &mut RasterWork,
 ) -> Result<(), &'static str> {
-    if group.should_isolate() {
-        let b = group.abs_layer_bounding_box();
-        // resvg allows isolated layers to extend two viewports beyond each edge.
-        let area = raster.area([b.left(), b.top(), b.right(), b.bottom()], 3.0, 2.0);
-        layers += area;
-        work.pixels += 2.0 * area;
-        work.check(layers)?;
-        if let Some(clip) = group.clip_path() {
-            inspect_clip(clip, area, layers, work)?;
-        }
+    let transform = transform.pre_concat(group.transform());
+    if !group.should_isolate() {
+        return inspect_children(group, raster, transform, layers, work);
     }
+    let Some((raster, transform)) = raster.layer(group, transform) else {
+        return Ok(()); // resvg will skip this group without allocating a layer.
+    };
+    let area = raster.area();
+    let layers = layers + area;
+    work.pixels += 2.0 * area;
+    work.check(layers)?;
+    inspect_children(group, raster, transform, layers, work)?;
+    if let Some(clip) = group.clip_path() {
+        inspect_clip(clip, area, layers, work)?;
+    }
+    if let Some(mask) = group.mask() {
+        inspect_mask(mask, raster, transform, layers, work)?;
+    }
+    Ok(())
+}
+
+fn inspect_children(
+    group: &usvg::Group,
+    raster: RasterBounds,
+    transform: tiny_skia::Transform,
+    layers: f64,
+    work: &mut RasterWork,
+) -> Result<(), &'static str> {
     for child in group.children() {
         match child {
-            usvg::Node::Group(group) => inspect_group(group, raster, layers, work)?,
-            usvg::Node::Text(text) => inspect_group(text.flattened(), raster, layers, work)?,
+            usvg::Node::Group(group) => inspect_group(group, raster, transform, layers, work)?,
+            usvg::Node::Text(text) => {
+                inspect_group(text.flattened(), raster, transform, layers, work)?;
+            }
             usvg::Node::Path(path) if path.is_visible() => {
-                let b = path.abs_stroke_bounding_box();
-                let bounds = [b.left(), b.top(), b.right(), b.bottom()];
-                work.pixels += if layers > 0.0 {
-                    raster.area(bounds, 1.0, 2.0).min(layers)
-                } else {
-                    raster.area(bounds, 1.0, 0.0)
-                };
+                work.pixels += raster.paint_area(path.stroke_bounding_box(), transform);
                 if let Some(dashes) = path.stroke().and_then(usvg::Stroke::dasharray) {
                     // The control polygon bounds the length of each curve. Double
                     // it to include closing edges not stored in the point list.
@@ -758,10 +828,40 @@ fn inspect_group(
                 }
                 work.check(layers)?;
             }
+            usvg::Node::Image(_) => return Err(UNSUPPORTED),
             _ => {}
         }
     }
     Ok(())
+}
+
+fn inspect_mask(
+    mut mask: &usvg::Mask,
+    raster: RasterBounds,
+    transform: tiny_skia::Transform,
+    mut layers: f64,
+    work: &mut RasterWork,
+) -> Result<(), &'static str> {
+    let area = raster.area();
+    loop {
+        if !mask.root().has_children() {
+            work.pixels += area; // resvg clears the masked layer and returns.
+            return work.check(layers);
+        }
+        // resvg allocates a color pixmap and a one-byte-per-pixel alpha buffer
+        // matching the masked layer, not the (possibly huge) mask region.
+        // Charge the full-layer clears, region clipping, conversion and apply.
+        work.pixels += 6.0 * area;
+        let peak = layers + 1.25 * area;
+        work.check(peak)?;
+        inspect_children(mask.root(), raster, transform, peak, work)?;
+        let Some(next) = mask.mask() else {
+            return Ok(());
+        };
+        // While rendering a linked mask, the preceding color pixmap stays live.
+        layers += area;
+        mask = next;
+    }
 }
 
 fn inspect_clip(
@@ -792,6 +892,7 @@ fn inspect_clip_group(
                 let mut layers = layers;
                 if let Some(clip) = group.clip_path() {
                     layers += area;
+                    work.pixels += 2.0 * area;
                     inspect_clip(clip, area, layers, work)?;
                 }
                 inspect_clip_group(group, area, layers, work)?;
@@ -921,6 +1022,36 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_labels_render_through_a_themed_luminance_mask() {
+        let source = r##"<svg width="100" height="40" font-family="sans-serif">
+          <defs><mask id="chart-ink">
+            <rect x="-10000" y="-10000" width="20000" height="20000" fill="var(--fg)"/>
+          </mask></defs>
+          <g transform="translate(10 5)">
+            <rect width="35" height="30" rx="3" fill="var(--c1)"/>
+            <text mask="url(#chart-ink)" x="17.5" y="22" text-anchor="middle" font-size="22" fill="var(--surface)">9</text>
+          </g>
+        </svg>"##;
+        let pixel_palette = Palette {
+            fg: 0xffffff,
+            surface: 0xf0f0f0,
+            ..THEME
+        };
+        let visible = raster(source, pixel_palette);
+        let hidden = raster(
+            source,
+            Palette {
+                fg: 0,
+                ..pixel_palette
+            },
+        );
+        assert_eq!(rgb(&visible, 70, 40), THEME.series[0]);
+        let label_pixels = || (45..174).flat_map(|y| (80..250).map(move |x| (x, y)));
+        assert!(label_pixels().any(|(x, y)| rgb(&visible, x, y) == pixel_palette.surface));
+        assert!(label_pixels().all(|(x, y)| rgb(&hidden, x, y) == THEME.series[0]));
+    }
+
+    #[test]
     fn rejects_active_expensive_and_recursive_sources() {
         for body in [
             "<script/>",
@@ -936,6 +1067,14 @@ mod tests {
             "<style>.bad { marker-end:url(#m) }</style><marker id='m'><path class='bad' d='M0 0h1'/></marker>",
             "<clipPath id='a'><g clip-path='url(#b)'/></clipPath><clipPath id='b' clip-path='url(#a)'/>",
             "<g clip-path='url(#a)'><clipPath id='a' clip-path='inherit'/></g>",
+            "<rect mask='url(file:///tmp/mask.svg#paint)'/>",
+            "<style>.m { mask:url(https://example.invalid/mask.svg#ink) }</style>",
+            "<rect mask='url(#a) url(#b)'/>",
+            "<defs><rect id='a'/></defs><rect mask='url(#a)'/>",
+            "<defs><mask id='a'/></defs><g mask='url(#a)'><rect mask='inherit'/></g>",
+            "<style>.m { mask:url(#a) }</style><mask id='a'><rect class='m'/></mask>",
+            "<defs><mask id='a' mask='url(#b)'/><mask id='b' mask='url(#c)'/><mask id='c' mask='url(#a)'/></defs>",
+            "<defs><mask id='a'><use href='#shape'/></mask><rect id='shape' mask='url(#a)'/></defs>",
         ] {
             let source = format!("<svg width='10' height='10'>{body}</svg>");
             assert!(render(&source, THEME).is_err(), "rendered {source}");
@@ -943,6 +1082,55 @@ mod tests {
         let dtd = "<!DOCTYPE svg [<!ENTITY x SYSTEM 'file:///tmp/picture.svg'>]><svg>&x;</svg>";
         assert!(render(dtd, THEME).is_err());
         let source = format!("<svg><desc>{}</desc></svg>", "x".repeat(MAX_SOURCE));
+        assert_eq!(render(&source, THEME), Err(TOO_COMPLEX));
+    }
+
+    #[test]
+    fn degenerate_transformed_mask_regions_fall_back() {
+        let source = "<svg width='100' height='10'><defs>\
+                      <mask id='tiny' x='0' y='0' width='.000000001' height='1'>\
+                      <rect width='100' height='10' fill='white'/></mask></defs>\
+                      <rect x='50' width='10' height='10' mask='url(#tiny)'/></svg>";
+        assert_eq!(render(source, THEME), Err(INVALID));
+    }
+
+    #[test]
+    fn mask_expansion_and_intermediate_rasters_obey_existing_limits() {
+        let start = "<svg width='1000' height='1000'><defs>";
+        let mut source = String::from(start);
+        source.push_str("<mask id='m0'><rect width='10' height='10'/></mask>");
+        for level in 1..19 {
+            write!(
+                source,
+                "<mask id='m{level}' mask='url(#m{prev})'><rect mask='url(#m{prev})'/></mask>",
+                prev = level - 1
+            )
+            .unwrap();
+        }
+        source.push_str("</defs><rect width='10' height='10' mask='url(#m18)'/></svg>");
+        assert_eq!(render(&source, THEME), Err(TOO_COMPLEX));
+
+        let masked = "<rect width='1000' height='1000' mask='url(#ink)'/>";
+        let source = format!(
+            "{start}<mask id='ink'><g transform='scale(400)' opacity='.5'>\
+             <rect x='-100' y='-100' width='200' height='200' fill='white'/></g>\
+             </mask></defs>{masked}</svg>"
+        );
+        assert_eq!(render(&source, THEME), Err(TOO_COMPLEX));
+
+        let mask_content = "<rect width='1000' height='1000' fill='white'/>";
+        let source = format!(
+            "{start}<mask id='ink'>{mask_content}</mask></defs>{}</svg>",
+            masked.repeat(5)
+        );
+        assert_eq!(render(&source, THEME), Err(TOO_COMPLEX));
+
+        let source = format!(
+            "{start}<mask id='ink' mask='url(#a)'>{mask_content}</mask>\
+             <mask id='a' mask='url(#b)'>{mask_content}</mask>\
+             <mask id='b' mask='url(#c)'>{mask_content}</mask>\
+             <mask id='c'>{mask_content}</mask></defs>{masked}</svg>"
+        );
         assert_eq!(render(&source, THEME), Err(TOO_COMPLEX));
     }
 

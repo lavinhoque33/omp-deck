@@ -1,14 +1,16 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { parseDrawing, type Drawing } from './drawing.ts';
+import { restoreReplySource, type ReplySlots } from './reply-slots.ts';
 
-export function DrawingPreview({ source, language }: { source: string; language: string }) {
+export function DrawingPreview({ source, language, replySlots }: { source: string; language: string; replySlots?: ReplySlots }) {
+  const original = useMemo(() => replySlots ? restoreReplySource(source, replySlots) : source, [source, replySlots]);
   const result = useMemo(() => {
     try {
-      return parseDrawing(source, language === 'svg');
+      return parseDrawing(source, language === 'svg', replySlots);
     } catch (error) {
       return error instanceof Error ? error.message : 'Cannot preview this drawing.';
     }
-  }, [source, language]);
+  }, [source, language, replySlots]);
   const [showCode, setCode] = useState(false);
   const [copy, setCopy] = useState('Copy');
   const [large, setLarge] = useState(false);
@@ -16,7 +18,7 @@ export function DrawingPreview({ source, language }: { source: string; language:
   const code = showCode || !drawing;
   async function copySource() {
     try {
-      await navigator.clipboard.writeText(source);
+      await navigator.clipboard.writeText(original);
       setCopy('Copied');
     } catch {
       setCode(true);
@@ -31,10 +33,11 @@ export function DrawingPreview({ source, language }: { source: string; language:
       <button type="button" onClick={() => void copySource()}>{copy}</button>
     </div>
     {typeof result === 'string' && <small>{result}</small>}
-    {code ? <pre><code>{source}</code></pre> : <button type="button" className="drawing-thumb" aria-label="Enlarge preview" onClick={() => setLarge(true)}>
+    {code ? <pre><code>{original}</code></pre> : <button type="button" className="drawing-thumb" aria-label="Enlarge preview" onClick={() => setLarge(true)}>
       <Canvas drawing={drawing} />
     </button>}
     {large && drawing && <Viewer drawing={drawing} close={() => setLarge(false)} />}
+    {replySlots && !code && drawing.imageIndices.map(index => <div key={index}>{replySlots.render(index)}</div>)}
   </div>;
 }
 

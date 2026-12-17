@@ -259,6 +259,30 @@ fn path_bytes_round_trip_utf8_names() {
 }
 
 #[test]
+fn reply_destinations_are_decoded_before_confinement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let inside = root.join("dir/a%20b.png");
+    let outside = root.with_file_name("sibling").join("a.png");
+    assert_eq!(
+        project_image_relative(root, inside.to_str().unwrap()).as_deref(),
+        Some(Path::new("dir/a b.png").to_str().unwrap())
+    );
+    for src in [
+        outside.to_str().unwrap(),
+        "../a.png",
+        "%2e%2e%2fa.png",
+        "x%5c..%5ca.jpg",
+        "%2ehidden.png",
+        "https://example.test/p.png",
+        "file:///x.jpg",
+        "bad%00.jpg",
+    ] {
+        assert_eq!(project_image_relative(root, src), None, "{src}");
+    }
+}
+
+#[test]
 fn project_image_mime_rejects_unsafe_references() {
     assert_eq!(
         project_image_mime("./output dir/screens/Captions.JpEg"),

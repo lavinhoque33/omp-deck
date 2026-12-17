@@ -439,11 +439,15 @@ pub(super) fn neutral_button(id: impl Into<ElementId>) -> Stateful<Div> {
 
 /// A square glyph action of a header: close, refresh, settings.
 pub(super) fn icon_button(id: impl Into<ElementId>, glyph: &'static str) -> Stateful<Div> {
-    neutral_button(id)
-        .size(px(28.))
-        .p_0()
-        .justify_center()
-        .child(icon(glyph).text_size(px(15.)))
+    (if glyph == "\u{e1b2}" {
+        danger_button(id)
+    } else {
+        neutral_button(id)
+    })
+    .size(px(28.))
+    .p_0()
+    .justify_center()
+    .child(icon(glyph).text_size(px(15.)))
 }
 
 /// Regular actions: accent outline and ink, with a lightly tinted bevel.
@@ -586,6 +590,9 @@ impl RenderOnce for CopyBlock {
 
 /// Semantic actions keep their own hue in both the face and the hover bevel.
 pub(super) fn toned(style: Stateful<Div>, tone: u32) -> Stateful<Div> {
+    if matches!(tone, 0xff8e9e | 0xff8f8f | 0xff7b86) {
+        return danger(style);
+    }
     let accent = rgb(tone);
     let surface = rgb(0x0b1523);
     style
@@ -594,6 +601,34 @@ pub(super) fn toned(style: Stateful<Div>, tone: u32) -> Stateful<Div> {
         .border_color(rgb(LINE).blend(accent.alpha(0.46)))
         .shadow_sm()
         .hover(move |s| bevel(s, accent).bg(surface.blend(accent.alpha(0.22))))
+}
+
+/// Close and destructive actions leave the host surface visible until hover.
+pub(super) fn danger_face<T: Styled>(style: T) -> T {
+    let red = rgb(0xff8f8f);
+    style
+        .bg(transparent_black())
+        .border_color(red)
+        .text_color(red)
+        .shadow_sm()
+}
+
+fn danger(style: Stateful<Div>) -> Stateful<Div> {
+    danger_face(style).hover(|s| {
+        let red = rgb(0xff8f8f);
+        s.bg(red.alpha(0.10))
+            .border_color(red.blend(rgb(INK).alpha(0.23)))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(0.), red.alpha(0.22).into()).spread_radius(px(1.)),
+                BoxShadow::new(px(0.), px(7.), red.alpha(0.44).into())
+                    .blur_radius(px(14.))
+                    .spread_radius(px(-4.)),
+            ])
+    })
+}
+
+pub(super) fn danger_button(id: impl Into<ElementId>) -> Stateful<Div> {
+    danger(button_base(id).flex_shrink_0())
 }
 
 pub(super) fn toned_button(id: impl Into<ElementId>, tone: u32) -> Stateful<Div> {

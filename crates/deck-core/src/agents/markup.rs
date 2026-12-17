@@ -73,42 +73,8 @@ pub fn segments(text: &str) -> Vec<Segment<'_>> {
     out
 }
 
-/// Standalone `<img>` lines in an assistant reply: zero-based line, source and plain alt
-/// text. This only recognizes markup; it does not grant access to a URL or file.
-pub fn reply_images(text: &str) -> impl Iterator<Item = (usize, &str, &str)> {
-    let mut fence = None;
-    text.lines().enumerate().filter_map(move |(index, line)| {
-        if in_fence(&mut fence, line)
-            || line.starts_with("    ")
-            || line.trim_start_matches(' ').starts_with('\t')
-        {
-            return None;
-        }
-        let line = line.trim();
-        if !line.starts_with("<img") || line.len() > 4096 {
-            return None;
-        }
-        let tag = open_tag(line)?;
-        if tag.name != "img" || matches!(tag.form, Form::Inline(_)) {
-            return None;
-        }
-        let mut src = None;
-        let mut alt = None;
-        for (key, value) in tag.attrs {
-            match key {
-                "src" if src.is_none() => src = Some(value),
-                "alt" if alt.is_none() => alt = Some(value),
-                "width" | "height" => {}
-                _ => return None,
-            }
-        }
-        Some((
-            index,
-            src.filter(|s| !s.is_empty())?,
-            alt.unwrap_or_default(),
-        ))
-    })
-}
+mod images;
+pub use images::{ReplyImage, reply_images};
 
 /// An ATX heading (`## Title`) outside fenced code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -552,21 +518,24 @@ mod tests {
     }
 
     #[test]
-    fn reply_images_ignore_code_prose_and_untrusted_attributes() {
+    fn reply_images_ignore_code_and_untrusted_attributes() {
         let text = concat!(
             "before\r\n<img src=\"A youtube rvx/caption-pair.png\" alt=\"first example\">\r\n",
             "    <img src='indented.png'>\n",
-            "```html\n<img src='in-code.png'>\n```\n",
+            "```text\n<img src='in-code.png'>\n```\n",
             "inline <img src='example.png'>\n",
             "<img src='ok.png' onerror='alert(1)'>\n",
             "<img src='a.png' src='b.png'>\n",
             "<img alt='second' width='50%' src='sample.webp' />",
         );
         assert_eq!(
-            reply_images(text).collect::<Vec<_>>(),
+            reply_images(text)
+                .map(|image| (image.src.into_owned(), image.alt))
+                .collect::<Vec<_>>(),
             [
-                (1, "A youtube rvx/caption-pair.png", "first example"),
-                (9, "sample.webp", "second"),
+                ("A youtube rvx/caption-pair.png".to_owned(), "first example"),
+                ("example.png".to_owned(), ""),
+                ("sample.webp".to_owned(), "second"),
             ]
         );
     }

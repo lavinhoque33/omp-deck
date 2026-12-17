@@ -507,11 +507,16 @@ impl Deck {
                     )
                 },
             )
-            .child(key("Close", false).on_click(cx.listener(|d, _, _, cx| {
-                d.updates = None;
-                d.request_focus = true;
-                cx.notify();
-            })));
+            .child(
+                focusable(danger_button("Close"))
+                    .text_size(rems(0.86))
+                    .child("Close")
+                    .on_click(cx.listener(|d, _, _, cx| {
+                        d.updates = None;
+                        d.request_focus = true;
+                        cx.notify();
+                    })),
+            );
         div()
             .absolute()
             .inset_0()

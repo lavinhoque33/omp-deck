@@ -534,7 +534,15 @@ impl Conversation {
                 });
             },
         );
-        line.child(markdown.render_inset(controls, inset, paint))
+        let root = if self.tool_of(n).is_none() {
+            p.uid
+                .and_then(|uid| p.deck.read(p.cx).tabs.iter().find(|tab| tab.uid == uid))
+                .map(|tab| tab.cwd.as_path())
+                .filter(|root| root.is_absolute() && root.parent().is_some())
+        } else {
+            None
+        };
+        line.child(markdown.render_inset(controls.project_root(root), inset, paint))
     }
 
     pub(super) fn command_text<'a>(&'a self, n: &SNode) -> Option<&'a str> {

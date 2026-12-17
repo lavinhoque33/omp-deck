@@ -1,8 +1,11 @@
 // A drawing is a new, inert tree, not a document or a browsing context. Parse in a
 // template (no resource loads), then copy only supported paint/layout primitives.
 // Shadow DOM scopes IDs and CSS; it is NOT the sanitizer.
+import { MAX_DRAWING_BYTES, rasterDataUri, svgDataSource } from './raster-data.ts';
+import { replySlotPattern, type ReplySlots } from './reply-slots.ts';
+
 const SVG = 'http://www.w3.org/2000/svg';
-const htmlTags = 'div section main header footer article aside nav figure figcaption h1 h2 h3 h4 h5 h6 p span b i em strong a small mark s u sub sup code pre kbd samp br hr blockquote ol ul li dl dt dd table caption colgroup col thead tbody tfoot tr th td button label time address bdi bdo wbr'.split(' ');
+export const DRAWING_HTML_TAGS = new Set('div section main header footer article aside nav figure figcaption h1 h2 h3 h4 h5 h6 p span b i em strong a small mark s u sub sup code pre kbd samp br hr blockquote ol ul li dl dt dd table caption colgroup col thead tbody tfoot tr th td button label time address bdi bdo wbr img'.split(' '));
 const svgTags = 'svg g defs title desc path line polyline polygon rect circle ellipse text tspan linearGradient radialGradient stop clipPath mask marker'.split(' ');
 const svgAttrs = ('viewBox preserveAspectRatio x y x1 y1 x2 y2 cx cy fx fy r rx ry width height d points dx dy rotate transform pathLength ' +
   'fill fill-opacity fill-rule stroke stroke-width stroke-opacity stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset stroke-miterlimit opacity color ' +
@@ -50,45 +53,81 @@ export interface Drawing {
   content: HTMLElement;
   sheets: CSSStyleSheet[];
   width: number | null;
+  imageIndices: number[];
 }
 
-export function parseDrawing(source: string, svg: boolean): Drawing {
-  if (source.length > 131072 || new TextEncoder().encode(source).length > 131072) throw new Error(limit);
+export function parseDrawing(source: string, svg: boolean, replySlots?: ReplySlots, budget = { nodes: 1000, sheets: 16 }): Drawing {
+  if (source.length > MAX_DRAWING_BYTES || new TextEncoder().encode(source).length > MAX_DRAWING_BYTES) throw new Error(limit);
   const template = document.createElement('template');
   template.innerHTML = source;
   const content = document.createElement('div');
   const sheets: CSSStyleSheet[] = [];
-  let remaining = 1000;
+  const imageIndices: number[] = [];
+  const slotPattern = replySlots && source.includes(replySlots.prefix) ? replySlotPattern(replySlots) : null;
   function copy(node: Node, parent: Element, depth: number): void {
-    if (--remaining < 0 || depth > 32) throw new Error(limit);
+    if (--budget.nodes < 0 || depth > 32) throw new Error(limit);
     if (node.nodeType === Node.TEXT_NODE) {
-      parent.append(node.textContent ?? '');
+      let text = node.textContent ?? '';
+      if (slotPattern && replySlots && text.includes(replySlots.prefix)) {
+        const literal = node.parentElement?.closest('pre,code,kbd,samp,svg');
+        text = text.replace(slotPattern, (match, rawIndex) => {
+          const index = Number(rawIndex);
+          const image = replySlots.original.get(index);
+          if (!image) return match;
+          if (literal) return image.source;
+          imageIndices.push(index);
+          return image.alt || 'Image';
+        });
+      }
+      parent.append(text);
       return;
     }
     if (!(node instanceof Element)) return;
     const tag = node.localName;
     if (tag === 'style') {
-      if (sheets.length >= 16) throw new Error(limit);
+      if (--budget.sheets < 0) throw new Error(limit);
       sheets.push(styles(node.textContent ?? ''));
       return;
     }
     if (tag === 'title' && node.namespaceURI !== SVG) return;
     if (tag === 'meta' && !node.hasAttribute('http-equiv')) return;
     const vector = node.namespaceURI === SVG;
-    if (!(vector ? svgTags : htmlTags).includes(tag)) throw new Error(unsupported);
-    const el = vector ? document.createElementNS(SVG, tag) : document.createElement(tag);
+    if (!(vector ? svgTags.includes(tag) : DRAWING_HTML_TAGS.has(tag))) throw new Error(unsupported);
+    const imageSource = tag === 'img' ? node.getAttribute('src') ?? '' : null;
+    const embeddedSvg = imageSource === null ? null : svgDataSource(imageSource);
+    const el = vector ? document.createElementNS(SVG, tag) : document.createElement(embeddedSvg === null ? tag : 'span');
+    if (embeddedSvg !== null) {
+      // SVG data images go through the same sanitizer; no resource URL is created.
+      if (svg) throw new Error(unsupported);
+      const nested = parseDrawing(embeddedSvg, true, undefined, budget);
+      sheets.push(...nested.sheets);
+      el.append(nested.content);
+      el.setAttribute('role', 'img');
+      el.setAttribute('aria-label', node.getAttribute('alt') ?? '');
+      el.style.display = 'block';
+      el.style.maxWidth = `${nested.width ?? 2048}px`;
+    } else if (el instanceof HTMLImageElement) {
+      const src = rasterDataUri(imageSource!);
+      if (src === null) throw new Error(unsupported);
+      el.alt = node.getAttribute('alt') ?? '';
+      el.src = src;
+      el.decoding = 'async';
+      el.style.maxWidth = '100%';
+      el.style.height = 'auto';
+    }
+    if (el instanceof HTMLButtonElement) el.disabled = true;
     for (const { name, value } of node.attributes) {
       if (name === 'style') {
         if (/[\\@]|\/\*/.test(value)) throw new Error(unsupported);
         const style = (node as HTMLElement | SVGElement).style;
         cleanStyle(style);
         el.style.cssText = style.cssText;
-      } else if (name === 'class' || name === 'id' || (!vector && (name === 'colspan' || name === 'rowspan'))) {
+      } else if (name === 'class' || name === 'id' || name === 'aria-label' || name === 'role' || (!vector && (name === 'colspan' || name === 'rowspan'))) {
         el.setAttribute(name, value);
       } else if (vector && svgAttrs.includes(name)) {
         checkValue(name, value);
         el.setAttribute(name, value);
-      } else if (/^(on|src|href|xlink:|background|action|formaction|poster)/i.test(name) && !(tag === 'a' && name === 'href')) {
+      } else if (/^(on|src|href|xlink:|background|action|formaction|poster)/i.test(name) && !(tag === 'a' && name === 'href') && !(tag === 'img' && name === 'src')) {
         throw new Error(unsupported);
       }
     }
@@ -112,5 +151,5 @@ export function parseDrawing(source: string, svg: boolean): Drawing {
   } else if (!content.childElementCount && !content.textContent?.trim()) {
     throw new Error('No visible content. Showing source.');
   }
-  return { content, sheets, width };
+  return { content, sheets, width, imageIndices };
 }

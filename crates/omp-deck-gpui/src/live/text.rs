@@ -897,8 +897,14 @@ pub(super) fn append_markdown(
     spans: &mut Highlights,
     links: &mut Links,
 ) {
+    use crate::preview::markup::{self, MAX_IMAGE_TAG, Raw};
     use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+    use rich_markdown::{Block, Media};
     let base = out.len();
+    let mut raw_until = 0;
+    let mut raw_ends = Vec::new();
+    let mut media_budget = 32;
+    let mut markup_misses = 32;
     let mut bold = 0usize;
     let mut italic = false;
     let mut strike = false;
@@ -915,7 +921,7 @@ pub(super) fn append_markdown(
     // Only unresolved shortcut references qualify. Real links and literal
     // examples inside code never reach this callback.
     let mut inference = None;
-    for e in Parser::new_with_broken_link_callback(
+    let mut events = Parser::new_with_broken_link_callback(
         source,
         pulldown_cmark::Options::ENABLE_TABLES
             | pulldown_cmark::Options::ENABLE_TASKLISTS
@@ -925,7 +931,25 @@ pub(super) fn append_markdown(
                 && broken.reference.eq_ignore_ascii_case("inference"))
             .then(|| ("".into(), "".into()))
         }),
-    ) {
+    )
+    .into_offset_iter();
+    while let Some((e, offset)) = events.next() {
+        let consumed = offset.start < raw_until && offset.end <= raw_until;
+        match &e {
+            Event::Start(tag) if consumed => {
+                raw_ends.push(tag.to_end());
+                continue;
+            }
+            Event::End(tag) if raw_ends.last() == Some(tag) => {
+                raw_ends.pop();
+                continue;
+            }
+            // A structural close (such as a table cell ending immediately
+            // after an image) still has to finish its enclosing projection.
+            Event::End(_) => {}
+            _ if consumed => continue,
+            _ => {}
+        }
         let start = out.len();
         let mut inline_code = false;
         match e {
@@ -1016,7 +1040,7 @@ pub(super) fn append_markdown(
             Event::Start(Tag::Table(alignment)) => {
                 block(out);
                 if blocks.is_some() {
-                    table = Some((out.len(), alignment, Vec::new(), Vec::new()));
+                    table = Some((out.len(), alignment, Vec::new(), Vec::new(), Vec::new()));
                 }
             }
             Event::Start(Tag::TableHead) => bold += 1,
@@ -1029,7 +1053,7 @@ pub(super) fn append_markdown(
                 cell = out.len();
             }
             Event::End(TagEnd::TableCell) => {
-                if let Some((_, _, _, row)) = &mut table {
+                if let Some((_, _, _, row, _)) = &mut table {
                     row.push(cell..out.len());
                 }
             }
@@ -1037,7 +1061,7 @@ pub(super) fn append_markdown(
                 if end == TagEnd::TableHead {
                     bold = bold.saturating_sub(1);
                 }
-                if let Some((_, _, rows, row)) = &mut table {
+                if let Some((_, _, rows, row, _)) = &mut table {
                     rows.push(std::mem::take(row));
                 }
                 cells = 0;
@@ -1045,12 +1069,13 @@ pub(super) fn append_markdown(
             }
             Event::End(TagEnd::Table) => {
                 if let Some(blocks) = &mut blocks
-                    && let Some((start, alignment, rows, _)) = table.take()
+                    && let Some((start, alignment, rows, _, previews)) = table.take()
                 {
                     blocks.push(rich_markdown::Block::Table {
                         range: start..out.len() - 1,
                         alignment,
                         rows,
+                        previews,
                     });
                 }
             }
@@ -1091,6 +1116,88 @@ pub(super) fn append_markdown(
                     links.push((from..out.len(), url));
                 }
             }
+            Event::Start(Tag::Image { dest_url, .. })
+                if blocks.is_some() && media_budget > 0 && offset.len() <= MAX_IMAGE_TAG =>
+            {
+                let mut depth = 1;
+                let mut alt = String::new();
+                for (event, _) in events.by_ref() {
+                    match event {
+                        Event::End(TagEnd::Image) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        Event::Start(Tag::Image { .. }) => depth += 1,
+                        Event::Text(s) | Event::Code(s) if alt.len() < 256 => {
+                            alt.push_str(&s[..s.floor_char_boundary(s.len().min(256 - alt.len()))]);
+                        }
+                        Event::SoftBreak | Event::HardBreak if alt.len() < 256 => alt.push(' '),
+                        _ => {}
+                    }
+                }
+                out.push_str(&source[offset]);
+                let media = Media::ImageLink {
+                    src: dest_url.into_string().into(),
+                    alt: alt.into(),
+                };
+                let list = if let Some((_, _, _, _, previews)) = &mut table {
+                    previews
+                } else {
+                    blocks.as_deref_mut().expect("preview projection")
+                };
+                list.push(Block::Preview {
+                    range: start..out.len(),
+                    media,
+                });
+                media_budget -= 1;
+            }
+            Event::Html(s) | Event::InlineHtml(s)
+                if blocks.is_some() && media_budget > 0 && markup_misses > 0 =>
+            {
+                let mut at = offset.start.max(raw_until);
+                // HTML events are raw bytes. The parser may emit one event per line of a
+                // block or one per inline tag; the same source range works for both.
+                if offset.len() != s.len() && at == offset.start {
+                    out.push_str(&s);
+                } else {
+                    while at < offset.end && media_budget > 0 {
+                        let leading = &source[at..offset.end];
+                        let trim = leading.trim_start();
+                        out.push_str(&leading[..leading.len() - trim.len()]);
+                        at += leading.len() - trim.len();
+                        if at == offset.end {
+                            break;
+                        }
+                        let Some((len, raw)) = markup::at(&source[at..]) else {
+                            markup_misses -= 1;
+                            break;
+                        };
+                        let from = out.len();
+                        out.push_str(&source[at..at + len]);
+                        let media = match raw {
+                            Raw::Drawing(format) => Media::Markup(format),
+                            Raw::Image => Media::ImageTag,
+                        };
+                        let list = if let Some((_, _, _, _, previews)) = &mut table {
+                            previews
+                        } else {
+                            blocks.as_deref_mut().expect("preview projection")
+                        };
+                        list.push(Block::Preview {
+                            range: from..out.len(),
+                            media,
+                        });
+                        at += len;
+                        raw_until = at;
+                        media_budget -= 1;
+                    }
+                    if at < offset.end {
+                        out.push_str(&source[at..offset.end]);
+                    }
+                }
+            }
             Event::HardBreak | Event::SoftBreak => out.push('\n'),
             Event::Code(s) => {
                 out.push_str(&s);
@@ -1114,6 +1221,11 @@ pub(super) fn append_markdown(
                     ));
                 }
                 out.push_str(&s);
+            }
+            Event::Html(s) | Event::InlineHtml(s) if raw_until > offset.start => {
+                if offset.len() == s.len() {
+                    out.push_str(&source[raw_until..offset.end]);
+                }
             }
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => out.push_str(&s),
             _ => {}

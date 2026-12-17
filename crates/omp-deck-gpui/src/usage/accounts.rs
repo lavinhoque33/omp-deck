@@ -247,7 +247,7 @@ pub(super) fn render(
             .bg(button_face(PANEL))
             .when(active, crate::chrome::chosen_row)
             .border_color(rgb(if active { CHOSEN_LINE } else { CONTROL_LINE }))
-            .child(heading(p.name.to_owned()).min_w_0())
+            .child(heading(p.name.to_owned()).min_w_0().text_color(rgb(INK)))
             .when_some(status, |b, (text, tone)| {
                 b.child(reports::badge(text, tone))
             })

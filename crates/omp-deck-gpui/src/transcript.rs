@@ -42,6 +42,7 @@ impl WorkspaceRich {
         &self,
         position: u64,
         source: &str,
+        project_root: Option<&std::path::Path>,
         remeasure: impl Fn(&mut App) + 'static,
     ) -> Option<Div> {
         let mut documents = self.documents.borrow_mut();
@@ -57,7 +58,7 @@ impl WorkspaceRich {
         }
         let markdown = slot.as_ref()?.document.as_ref()?;
         let row = self.rows.row(position);
-        Some(markdown.render_hosted(row.controls(None, remeasure)))
+        Some(markdown.render_hosted(row.controls(None, remeasure).project_root(project_root)))
     }
 }
 
@@ -201,23 +202,33 @@ impl Deck {
                     .text_size(rems(1.))
                     .line_height(rems(1.5));
                 card = card.child(
-                    if matches!(item, Item::Assistant { .. } | Item::Irc { .. }) {
+                    if matches!(
+                        item,
+                        Item::Assistant { .. } | Item::Irc { .. } | Item::User { .. }
+                    ) {
                         let view = view.clone();
-                        if let Some(rich) = reader.rich.render(pos, body, move |cx| {
-                            let _ = view.update(cx, |d, cx| {
-                                let Some(reader) = &d.reader else {
-                                    return;
-                                };
-                                if reader.snapshot.epoch == epoch
-                                    && reader.snapshot.first + i as u64 == pos
-                                    && i < reader.list.item_count()
-                                {
-                                    reader.list.remeasure_items(i..i + 1);
-                                    cx.notify();
-                                }
-                            });
-                        }) {
+                        if let Some(rich) = reader.rich.render(
+                            pos,
+                            body,
+                            reader.project_root.as_deref(),
+                            move |cx| {
+                                let _ = view.update(cx, |d, cx| {
+                                    let Some(reader) = &d.reader else {
+                                        return;
+                                    };
+                                    if reader.snapshot.epoch == epoch
+                                        && reader.snapshot.first + i as u64 == pos
+                                        && i < reader.list.item_count()
+                                    {
+                                        reader.list.remeasure_items(i..i + 1);
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        ) {
                             content.child(rich)
+                        } else if user {
+                            content.child(body.to_owned())
                         } else {
                             let (text, highlights) = crate::live::markdown(body);
                             content.child(StyledText::new(text).with_highlights(highlights))

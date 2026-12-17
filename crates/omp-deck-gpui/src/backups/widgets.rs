@@ -309,7 +309,8 @@ fn styled_action(
 ) -> Stateful<Div> {
     let tone = primary.unwrap_or(CONTROL_LINE);
     let text = text.into();
-    let dismiss = matches!(text.as_ref(), "Cancel" | "Close" | "Back");
+    let dismiss = matches!(text.as_ref(), "Cancel" | "Back");
+    let close = text.as_ref() == "Close";
     let base = row()
         .id(id)
         .flex_shrink_0()
@@ -325,7 +326,9 @@ fn styled_action(
             d.child(icon(g).text_size(px(14.)).flex_none())
         })
         .child(text);
-    if enabled && let Some(tone) = primary {
+    if enabled && close {
+        crate::chrome::toned(base.cursor_pointer(), DANGER)
+    } else if enabled && let Some(tone) = primary {
         crate::chrome::toned(base.cursor_pointer(), tone)
     } else if enabled {
         base.shadow_sm()
@@ -333,7 +336,8 @@ fn styled_action(
             .cursor_pointer()
             .hover(crate::chrome::lift)
     } else {
-        base.opacity(0.4)
+        base.when(close || tone == DANGER, crate::chrome::danger_face)
+            .opacity(0.4)
     }
 }
 
@@ -355,10 +359,13 @@ pub(super) fn tool(
         .bg(button_face(PANEL))
         .text_color(rgb(tone))
         .child(icon(glyph));
-    if enabled {
+    if enabled && (tone == DANGER || glyph == g::X) {
+        crate::chrome::toned(base.cursor_pointer(), DANGER)
+    } else if enabled {
         base.cursor_pointer().hover(crate::chrome::lift)
     } else {
-        base.opacity(0.4)
+        base.when(tone == DANGER, crate::chrome::danger_face)
+            .opacity(0.4)
     }
 }
 

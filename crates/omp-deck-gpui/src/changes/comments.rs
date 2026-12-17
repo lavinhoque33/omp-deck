@@ -151,7 +151,7 @@ impl Deck {
         }
     }
 
-    fn comment_actions(&self, id: u64, inline: bool, deck: &WeakEntity<Deck>) -> Div {
+    fn comment_actions(&self, id: u64, deck: &WeakEntity<Deck>) -> Div {
         let uid = self.desktop.active();
         let root = self.desktop.changes().and_then(|v| v.root.clone());
         row()
@@ -172,11 +172,10 @@ impl Deck {
                     })),
             )
             .child(
-                control("remove-comment")
+                crate::chrome::danger_button("remove-comment")
                     .py_0()
                     .px_1()
                     .child("Remove")
-                    .text_color(rgb(if inline { RED } else { MUTED }))
                     .on_click(listen(deck, move |d, _, _, cx| {
                         if d.review_context_matches(uid, root.as_deref())
                             && !root
@@ -347,7 +346,7 @@ impl Deck {
                                             .min_w_0(),
                                     )
                                     .when(draft.is_none(), |r| {
-                                        r.child(self.comment_actions(id, true, deck))
+                                        r.child(self.comment_actions(id, deck))
                                     }),
                             )
                             .child(div().text_size(rems(0.88)).child(c.body.clone())),
@@ -494,7 +493,7 @@ impl Deck {
                         .border_color(rgb(LINE))
                         .child(entry.child(div().line_clamp(2).child(c.body.clone())))
                         .when(draft.is_none(), |r| {
-                            r.child(self.comment_actions(c.id, false, &deck))
+                            r.child(self.comment_actions(c.id, &deck))
                         }),
                 );
             }

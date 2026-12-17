@@ -503,7 +503,10 @@ impl Deck {
                 )
             })
             .child(
-                widgets::step("studio-close", "\u{e1b2}", true)
+                crate::chrome::icon_button("studio-close", "\u{e1b2}")
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_color(rgb(INK)))
                     .tooltip(tip("Close (Esc)"))
                     .on_click(cx.listener(|d, _, _, cx| d.studio_close_click(cx))),
             );

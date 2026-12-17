@@ -868,14 +868,16 @@ Both phone apps render omp’s Markdown cards, callouts, tabs, columns, steps, s
 and details. Tap a tab to switch panels or a card or details heading to fold it.
 Columns stack when space is tight.
 
-Fenced `html`, `htm` and `svg` drawings open as static previews. Tap **Source** or **Copy** for the markup.
+HTML and SVG drawings open as static previews, with or without `html`, `htm` or `svg` fences.
+Tap **Source** or **Copy** for the markup.
 Tap a drawing to enlarge it, pinch to zoom and drag to pan. **Fit** resets the view. Previews support a
 subset of layout and styling; they never run scripts or fetch external resources. Unsupported blocks show source.
 
-On the phone, tap an image in a reply to enlarge it. For a standalone `<img>` line pointing to
-a PNG, JPEG, GIF or WebP inside the session's project, the desktop sends the current file through
-the encrypted connection. The file must still exist. Links, hidden files and paths outside the
-project are not served. Update both OmpDeck and the phone app to see these previews.
+Tap an image in a reply to enlarge it. Markdown images and `<img>` tags can appear in the middle
+of a sentence or share a line. For PNG, JPEG, GIF or WebP files inside the session's project,
+the desktop sends the current file through the encrypted connection. Relative paths and absolute
+paths inside the project work. The file must still exist. Symlinks, hidden files and paths outside
+the project are not served. Update both OmpDeck and the phone app to see these previews.
 
 Verified end to end on a real Android phone (Chrome): pairing, prompts, attachments, push notifications through
 Google's push service, and reconnects.
@@ -991,7 +993,8 @@ keeping their existing order.
 Chat and agent transcripts render omp’s Markdown cards, callouts, tabs, columns, steps,
 stats, trees and details. Switch tabs or fold a card locally. Find opens the matching tab
 and any enclosing folds. Idle summaries appear separately as **Recap while you were away**.
-Fenced `svg` and `html` blocks open as static previews. Choose **Source** to read the markup,
+SVG and HTML drawings open as static previews, with or without code fences. Local SVG masks
+are supported, including the ones used for heatmap labels. Choose **Source** to read the markup,
 **Preview** to return to the drawing, or **Copy** to copy the code. HTML supports a subset of
 layout and styling, not a browser: previews never run scripts or fetch external resources.
 Click a drawing or chat image to fit it to the window. Scroll or pinch over a detail to zoom,

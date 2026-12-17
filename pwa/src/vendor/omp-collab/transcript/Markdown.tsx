@@ -7,6 +7,8 @@ import type { ReactNode } from "react";
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { DrawingPreview } from "../../../app/transcript/DrawingPreview";
+import { mountReplySlots, type MountedReplySlot, type ReplySlots } from "../../../app/transcript/reply-slots";
+import { drawingSlot, rawDrawingBlock, rawDrawingInline } from "./drawing-markdown";
 import { escapeHtml } from "../lib/format";
 import { alertExtension, detailsExtension, directiveExtension, inlineTagExtension, isDirective } from "./directives";
 import { loadKatex, mathExtension, takeMathPending } from "./math";
@@ -72,13 +74,21 @@ const md = new Marked({
 			// Leave the open tail as code while a response is streaming.
 			const fence = raw.trimStart().match(/^(`{3,}|~{3,})/)?.[1];
 			if (!fence || !new RegExp(`\\n {0,3}${fence[0]}{${fence.length},}[ \\t]*\\n?$`).test(raw)) return false;
-			return `<div data-drawing="${language}">${escapeHtml(text)}</div>\n`;
+			return drawingSlot(language, text) + "\n";
 		},
 		// Raw HTML tokens (block + inline both arrive here) are escaped, never emitted.
 		html({ text }) {
 			const cleaned = text.replace(/<\/?(?:advisory|span|text)\b(?:\s[^>]*)?\s*\/?>/gi, "");
 			if (cleaned === "") return "";
 			return escapeHtml(unescapeHtml(cleaned));
+		},
+		image({ href, text }) {
+			const src = unescapeHtml(href);
+			if (/^data:image\/(?:png|jpeg|gif|webp|svg\+xml)[;,]/i.test(src)) {
+				return drawingSlot("html", `<img src="${escapeHtml(src)}" alt="${escapeHtml(unescapeHtml(text))}">`, true);
+			}
+			// An unresolved Markdown image is a caption, not an automatic URL request.
+			return escapeHtml(unescapeHtml(text));
 		},
 		link({ href, title, tokens }) {
 			const inner = this.parser.parseInline(tokens);
@@ -90,7 +100,7 @@ const md = new Marked({
 	},
 	breaks: true,
 });
-md.use(mathExtension, { extensions: [directiveExtension, alertExtension, detailsExtension, inlineTagExtension] }, richRenderers);
+md.use(mathExtension, { extensions: [directiveExtension, alertExtension, detailsExtension, inlineTagExtension, rawDrawingBlock, rawDrawingInline] }, richRenderers);
 
 function renderMarkdown(text: string): string {
 	try {
@@ -102,13 +112,10 @@ function renderMarkdown(text: string): string {
 
 interface MarkdownProps {
 	text: string;
-	/** Reports the root after HTML changes and null before replacing the callback or cleaning up. */
-	onRendered?: (root: HTMLDivElement | null) => void;
 }
 
 interface SettledMarkdownProps extends MarkdownProps {
-	/** Trusted, per-document alphanumeric prefix of standalone reply-image markers. */
-	slotPrefix?: string;
+	replySlots?: ReplySlots;
 }
 
 export const Markdown = memo(function Markdown(props: SettledMarkdownProps): ReactNode {
@@ -226,12 +233,15 @@ export const StreamingMarkdown = memo(function StreamingMarkdown(props: Markdown
 	return <MarkdownDocument {...props} streaming />;
 });
 
-function MarkdownDocument({ text, onRendered, slotPrefix, streaming }: SettledMarkdownProps & { streaming?: boolean }): ReactNode {
+function MarkdownDocument({ text, replySlots, streaming }: SettledMarkdownProps & { streaming?: boolean }): ReactNode {
 	const root = useRef<HTMLDivElement>(null);
 	const id = useId();
 	const prefixRef = useRef<{ text: string; prefix: FrozenMarkdownPrefix } | null>(null);
 	const [mathLoaded, setMathLoaded] = useState(0);
-	const [drawings, setDrawings] = useState<{ slot: HTMLElement; source: string }[]>([]);
+	const [previews, setPreviews] = useState<{
+		drawings: { slot: HTMLElement; source: string }[];
+		images: MountedReplySlot[];
+	}>({ drawings: [], images: [] });
 	const { html, needsMath, prefix } = useMemo(() => {
 		takeMathPending();
 		const prior = prefixRef.current;
@@ -241,11 +251,8 @@ function MarkdownDocument({ text, onRendered, slotPrefix, streaming }: SettledMa
 		const needsMath = takeMathPending();
 		// Do not freeze fallback math markup while the typesetter is loading.
 		const prefix = needsMath ? NO_PREFIX : rendered.prefix;
-		const html = slotPrefix && !/[^a-z0-9]/i.test(slotPrefix)
-			? rendered.html.replace(new RegExp(`<p>${slotPrefix}([0-9]+)</p>`, "g"), '<div data-reply-slot="$1"></div>')
-			: rendered.html;
-		return { html, needsMath, prefix };
-	}, [text, streaming, mathLoaded, slotPrefix]);
+		return { html: rendered.html, needsMath, prefix };
+	}, [text, streaming, mathLoaded]);
 	useEffect(() => {
 		if (!needsMath) return;
 		let live = true;
@@ -263,21 +270,17 @@ function MarkdownDocument({ text, onRendered, slotPrefix, streaming }: SettledMa
 		// Snapshot the native controls before replacing their generated markup.
 		if (!root.current) return;
 		setRichHtml(root.current, html, id);
-		if (html.includes(" data-drawing=")) {
-			setDrawings(Array.from(root.current.querySelectorAll<HTMLElement>("[data-drawing]"), slot => {
+		const drawings = html.includes(" data-drawing=")
+			? Array.from(root.current.querySelectorAll<HTMLElement>("[data-drawing]"), slot => {
 				const source = slot.textContent ?? "";
 				slot.replaceChildren();
 				return { slot, source };
-			}));
-		} else {
-			setDrawings(previous => previous.length ? [] : previous);
-		}
-	}, [html, id]);
-	useLayoutEffect(() => {
-		if (!onRendered) return;
-		onRendered(root.current);
-		return () => onRendered(null);
-	}, [html, onRendered]);
+			})
+			: [];
+		const images = replySlots ? mountReplySlots(root.current, replySlots) : [];
+		setPreviews(previous => drawings.length || images.length || previous.drawings.length || previous.images.length
+			? { drawings, images } : previous);
+	}, [html, id, replySlots]);
 	return (
 		<div
 			className="tr-md"
@@ -287,8 +290,11 @@ function MarkdownDocument({ text, onRendered, slotPrefix, streaming }: SettledMa
 				if (activateRichTab(event.currentTarget, event.target, event.key)) event.preventDefault();
 			}}
 		>
-			{drawings.map(({ slot, source }, index) =>
-				createPortal(<DrawingPreview language={slot.dataset["drawing"]!} source={source} />, slot, String(index)),
+			{previews.drawings.map(({ slot, source }, index) =>
+				createPortal(<DrawingPreview language={slot.dataset["drawing"]!} source={source} replySlots={replySlots} />, slot, `drawing${index}`),
+			)}
+			{replySlots && previews.images.map(({ slot, index }) =>
+				createPortal(replySlots.render(index), slot, `image${index}`),
 			)}
 		</div>
 	);

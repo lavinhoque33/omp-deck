@@ -100,6 +100,11 @@ pub(crate) fn reveal(block: &Block, choices: &Choices, offset: usize) -> bool {
         choices.set(id, 1);
         return true;
     }
+    if let Block::Table { previews, .. } = block {
+        return previews
+            .iter()
+            .any(|preview| reveal(preview, choices, offset));
+    }
     let Some(d) = Directive::of(block) else {
         return false;
     };
@@ -128,6 +133,12 @@ pub(crate) fn hidden_ranges(block: &Block, choices: &Choices, out: &mut Vec<Rang
         && choices.get(id) != Some(1)
     {
         out.push(block.range().clone());
+        return;
+    }
+    if let Block::Table { previews, .. } = block {
+        for preview in previews {
+            hidden_ranges(preview, choices, out);
+        }
         return;
     }
     let Some(d) = Directive::of(block) else {

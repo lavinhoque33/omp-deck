@@ -2119,6 +2119,39 @@ mod tests {
     }
 
     #[test]
+    fn embedded_svg_renders_a_local_css_mask_over_the_html_background() {
+        use resvg::tiny_skia::Pixmap;
+
+        let source = "<section style='margin:0'><svg width='80' height='40' viewBox='0 0 80 40'>\
+                      <style>.series { mask: url('#ink'); fill: var(--success); }</style>\
+                      <defs><mask id='ink' maskContentUnits='objectBoundingBox' mask-type='alpha'>\
+                      <rect width='.5' height='1' fill='black'/></mask></defs>\
+                      <rect class='series' width='80' height='40'/></svg></section>";
+        let rendered = to_svg(source, PALETTE).unwrap();
+        let png = super::super::svg::render(&rendered, PALETTE).unwrap();
+        let pixmap = Pixmap::decode_png(&png).unwrap();
+        let scale = f64::from(pixmap.width()) / f64::from(WIDTH);
+        let rgb = |x: f64| {
+            let pixel = pixmap
+                .pixel((x * scale) as u32, (20.0 * scale) as u32)
+                .unwrap();
+            assert_eq!(pixel.alpha(), 255);
+            (u32::from(pixel.red()) << 16)
+                | (u32::from(pixel.green()) << 8)
+                | u32::from(pixel.blue())
+        };
+        assert_eq!(rgb(20.0), PALETTE.success);
+        assert_eq!(rgb(60.0), PALETTE.surface);
+
+        let cyclic = source.replace("mask-type='alpha'", "mask-type='alpha' mask='url(#ink)'");
+        let rendered = to_svg(&cyclic, PALETTE).unwrap();
+        assert_eq!(
+            super::super::svg::render(&rendered, PALETTE),
+            Err("Recursive SVG reference")
+        );
+    }
+
+    #[test]
     fn active_resources_invalid_layout_and_excessive_depth_fall_back() {
         for source in [
             "<script>alert(1)</script><p>Visible</p>",
@@ -2127,6 +2160,8 @@ mod tests {
             "<style>@import 'elsewhere.css';</style><p>External CSS</p>",
             "<svg><use href='other.svg#a'/></svg>",
             "<svg><rect fill='url(https://example.com/gradient.svg#paint)' width='10' height='10'/></svg>",
+            "<svg><rect mask='url(file:///tmp/mask.svg#ink)' width='10' height='10'/></svg>",
+            "<svg><style>.series { mask:url(https://example.invalid/mask.svg#ink); }</style></svg>",
             "<svg><foreignObject><div>Unsupported</div></foreignObject></svg>",
             "<p style='position:absolute'>Unsupported layout</p>",
             "<p style='color:'>Malformed style</p>",

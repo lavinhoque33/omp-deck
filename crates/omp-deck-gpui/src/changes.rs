@@ -80,21 +80,24 @@ fn quick(title: &'static str, action: Act, compact: bool, cx: &Context<Deck>) ->
         _ if title == "Files" => "\u{e0c0}",
         _ => "\u{e1f5}",
     };
-    control(title)
-        .when(action == Act::Close, crate::chrome::neutral)
-        .when(compact, |b| {
-            b.child(icon(glyph)).tooltip(crate::inventory::tip(title))
-        })
-        .when(!compact, |b| b.child(title))
-        .on_click(cx.listener(move |d, _, _, cx| {
-            if action == Act::Close {
-                d.close_changes(cx);
-            } else {
-                d.review.end_drag();
-                d.desktop.changes_action(action.clone());
-                cx.notify();
-            }
-        }))
+    (if action == Act::Close {
+        crate::chrome::danger_button(title).px(px(6.)).py(px(3.))
+    } else {
+        control(title)
+    })
+    .when(compact, |b| {
+        b.child(icon(glyph)).tooltip(crate::inventory::tip(title))
+    })
+    .when(!compact, |b| b.child(title))
+    .on_click(cx.listener(move |d, _, _, cx| {
+        if action == Act::Close {
+            d.close_changes(cx);
+        } else {
+            d.review.end_drag();
+            d.desktop.changes_action(action.clone());
+            cx.notify();
+        }
+    }))
 }
 
 // Variable-height GPUI list rows are rendered with an App, not a Context<Deck>.
@@ -357,20 +360,24 @@ impl Deck {
         let revision = v.listing_revision;
         let uid = self.desktop.active();
         let op = |name: &'static str, action: Act| {
-            control(name)
-                .py_1()
-                .px_2()
-                .child(name)
-                .on_click(cx.listener(move |d, _, _, cx| {
-                    if uid == d.desktop.active()
-                        && d.desktop
-                            .changes()
-                            .is_some_and(|v| v.listing_revision == revision && v.busy.is_none())
-                    {
-                        d.desktop.changes_action(action.clone());
-                        cx.notify();
-                    }
-                }))
+            (if matches!(action, Act::Discard(_) | Act::DeleteUntracked(_)) {
+                crate::chrome::danger_button(name)
+            } else {
+                control(name)
+            })
+            .py_1()
+            .px_2()
+            .child(name)
+            .on_click(cx.listener(move |d, _, _, cx| {
+                if uid == d.desktop.active()
+                    && d.desktop
+                        .changes()
+                        .is_some_and(|v| v.listing_revision == revision && v.busy.is_none())
+                {
+                    d.desktop.changes_action(action.clone());
+                    cx.notify();
+                }
+            }))
         };
         let mut ops = row()
             .flex_wrap()
@@ -379,10 +386,7 @@ impl Deck {
             .child(op("Open folder", Act::OpenFolder(i)));
         if v.busy.is_none() {
             for (title, action) in files::file_ops(section) {
-                ops = ops.child(
-                    op(title, action(vec![i]))
-                        .when(title.ends_with('…'), |b| b.text_color(rgb(RED))),
-                );
+                ops = ops.child(op(title, action(vec![i])));
             }
         }
         let name = row()

@@ -642,12 +642,16 @@ impl Finder {
                 let control = if matches!(action, Action::Open(_)) {
                     page_tab(id, selected, text)
                 } else {
-                    crate::chrome::raised_button(id)
-                        .text_size(px(12.))
-                        .px_2()
-                        .py_1()
-                        .flex_shrink_0()
-                        .child(text)
+                    (if matches!(action, Action::Close) {
+                        crate::chrome::danger_button(id)
+                    } else {
+                        crate::chrome::raised_button(id)
+                    })
+                    .text_size(px(12.))
+                    .px_2()
+                    .py_1()
+                    .flex_shrink_0()
+                    .child(text)
                 };
                 control
                     .when(!enabled, |b| b.opacity(0.46).cursor_not_allowed())

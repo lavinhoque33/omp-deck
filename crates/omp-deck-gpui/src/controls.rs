@@ -331,10 +331,10 @@ fn action_hint(
 }
 
 fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Stateful<Div> {
-    let tone = if matches!(action.kind, Some(Kind::Stop | Kind::Retry)) {
-        GOLD
-    } else {
-        BLUE
+    let tone = match action.kind {
+        Some(Kind::Stop) => 0xff8f8f,
+        Some(Kind::Retry) => GOLD,
+        _ => BLUE,
     };
     row()
         .id(action.title)
@@ -362,11 +362,15 @@ fn action_button(action: &DockAction, disabled: Option<&'static str>) -> Statefu
                     .text_color(rgb(MUTED)),
             )
         })
-        .when(disabled.is_some(), |b| b.cursor_not_allowed().opacity(0.48))
-        .when(disabled.is_none() && tone == GOLD, |b| {
+        .when(disabled.is_some(), |b| {
+            b.when(tone == 0xff8f8f, danger_face)
+                .cursor_not_allowed()
+                .opacity(0.48)
+        })
+        .when(disabled.is_none() && tone != BLUE, |b| {
             toned(b.cursor_pointer(), tone)
         })
-        .when(disabled.is_none() && tone != GOLD, |b| {
+        .when(disabled.is_none() && tone == BLUE, |b| {
             raised(b)
                 .cursor_pointer()
                 .hover(lift)

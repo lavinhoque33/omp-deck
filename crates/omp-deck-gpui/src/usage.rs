@@ -38,6 +38,14 @@ fn button(id: impl Into<ElementId>) -> Stateful<Div> {
         .focus_visible(|s| s.border_color(rgb(BLUE)))
 }
 
+fn close_button(id: &'static str) -> Stateful<Div> {
+    crate::chrome::danger_button(id)
+        .tab_index(0)
+        .focus_visible(|s| s.border_color(rgb(INK)))
+        .child("Close")
+        .tooltip(tip("Close (Esc)"))
+}
+
 fn disabled(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -203,10 +211,7 @@ impl Deck {
                         .into_any_element()
                     })
                     .child(
-                        button("dismiss-usage")
-                            .map(crate::chrome::neutral)
-                            .child("Close")
-                            .tooltip(tip("Close (Esc)"))
+                        close_button("dismiss-usage")
                             .on_click(cx.listener(|d, _, _, cx| d.close_usage(cx))),
                     ),
             );

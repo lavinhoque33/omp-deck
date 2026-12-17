@@ -528,9 +528,6 @@ fn small_wide(id: (&'static str, usize), text: &'static str, enabled: bool) -> S
     if enabled {
         crate::chrome::toned(key.cursor_pointer(), DANGER)
     } else {
-        key.border_color(rgb(0x6e3a44))
-            .bg(rgb(0x2a1a22))
-            .text_color(rgb(DANGER))
-            .opacity(0.4)
+        crate::chrome::danger_face(key).opacity(0.4)
     }
 }

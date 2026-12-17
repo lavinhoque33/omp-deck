@@ -1751,7 +1751,9 @@ fn secondary(
             .cursor_pointer()
             .hover(crate::chrome::lift)
     } else {
-        base.text_color(rgb(MUTED)).opacity(0.65)
+        base.text_color(rgb(MUTED))
+            .when(accent == DANGER, crate::chrome::danger_face)
+            .opacity(0.65)
     }
 }
 

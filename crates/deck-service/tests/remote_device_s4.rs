@@ -710,9 +710,12 @@ fn reply_images_are_scoped_to_the_subscribed_transcript() {
     std::fs::write(sb.proj().join("fake.png"), "<html>not a PNG</html>").unwrap();
     let alt = "English and Korean bilingual captions wrapping at sentence boundaries";
     let tag = format!(r#"<img src="{relative}" alt="{alt}">"#);
+    let markdown = format!("![second]({})", relative.replace(' ', "%20"));
+    let nested = format!(r#"<IMG loading="lazy" SRC = "{relative}" alt="third">"#);
     let text = format!(
         "Before\n\n{tag}\n\nAfter\n<img src='fake.png'>\n<img src='missing.jpg'>\n\
-        ```html\n<img src='code.png'>\n```\n<img src='../escape.png'>\n<img src='https://example.org/x.png'>\n<img src='a.svg'>"
+        ```text\n<img src='code.png'>\n```\n<img src='../escape.png'>\n<img src='https://example.org/x.png'>\n<img src='a.svg'>\n\n\
+        \u{1d11e} inline {markdown} and {nested}.\n```html\n<figure>{tag}</figure>\n```"
     );
     let parts = json!([
         {"type":"text","text":text},
@@ -777,10 +780,17 @@ fn reply_images_are_scoped_to_the_subscribed_transcript() {
     };
     assert_eq!(sent, &text);
     assert!(file.is_empty());
-    let [image, fake, missing] = previews.as_slice() else {
+    let [image, fake, missing, second, third, figure] = previews.as_slice() else {
         panic!("{previews:?}")
     };
     assert_eq!((image.line, image.alt.as_str()), (2, alt));
+    let utf16 = text.encode_utf16().collect::<Vec<_>>();
+    for (preview, expected) in [(second, &markdown), (third, &nested), (figure, &tag)] {
+        let span = preview.start.unwrap() as usize..preview.end.unwrap() as usize;
+        assert_eq!(String::from_utf16(&utf16[span]).unwrap(), *expected);
+    }
+    assert_eq!(second.line, third.line);
+    assert_eq!(third.image.blob, image.image.blob);
     assert_eq!(out[0].line, 0);
     assert_ne!(image.image.blob, out[0].image.blob);
     let blob = |session: &str, id: &str| Op::Blob {
@@ -788,7 +798,7 @@ fn reply_images_are_scoped_to_the_subscribed_transcript() {
         agent: None,
         blob: id.into(),
     };
-    for reply in [image, &out[0]] {
+    for reply in [image, second, &out[0]] {
         let id = &reply.image.blob;
         assert!(id.starts_with("p-") && !id.contains(relative));
         let ReplyResult::Ok(Resp::Download {

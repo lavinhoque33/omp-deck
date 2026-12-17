@@ -358,31 +358,33 @@ impl Deck {
         };
         let uid = self.desktop.active();
         let revision = self.desktop.changes().map(|v| v.listing_revision);
-        control(title)
-            .px_1()
-            .py_0()
-            .tooltip(tip(title))
-            .child(icon(glyph).text_color(rgb(color)))
-            .on_click(cx.listener(move |d, _, _, cx| {
-                let Some(v) = d.desktop.changes() else { return };
-                if d.desktop.active() != uid
-                    || Some(v.listing_revision) != revision
-                    || v.busy.is_some()
-                {
-                    return;
-                }
-                let Some(group) = v.groups.iter().find(|g| g.section == section) else {
-                    return;
-                };
-                let action = match (section, destructive) {
-                    (Section::Staged, _) => Act::Unstage(group.files.clone()),
-                    (Section::Changes, true) => Act::Discard(group.files.clone()),
-                    (Section::Untracked, true) => Act::DeleteUntracked(group.files.clone()),
-                    _ => Act::Stage(group.files.clone()),
-                };
-                d.desktop.changes_action(action);
-                cx.notify();
-            }))
+        (if color == RED {
+            crate::chrome::danger_button(title)
+        } else {
+            control(title)
+        })
+        .px_1()
+        .py_0()
+        .tooltip(tip(title))
+        .child(icon(glyph).text_color(rgb(color)))
+        .on_click(cx.listener(move |d, _, _, cx| {
+            let Some(v) = d.desktop.changes() else { return };
+            if d.desktop.active() != uid || Some(v.listing_revision) != revision || v.busy.is_some()
+            {
+                return;
+            }
+            let Some(group) = v.groups.iter().find(|g| g.section == section) else {
+                return;
+            };
+            let action = match (section, destructive) {
+                (Section::Staged, _) => Act::Unstage(group.files.clone()),
+                (Section::Changes, true) => Act::Discard(group.files.clone()),
+                (Section::Untracked, true) => Act::DeleteUntracked(group.files.clone()),
+                _ => Act::Stage(group.files.clone()),
+            };
+            d.desktop.changes_action(action);
+            cx.notify();
+        }))
     }
 
     fn file_row(&self, pos: usize, cx: &Context<Self>) -> Div {
@@ -519,25 +521,26 @@ impl Deck {
                     .when(v.busy.is_none(), |mut actions| {
                         for (title, action) in file_ops(section) {
                             actions = actions.child(
-                                control(title)
-                                    .size(px(23.))
-                                    .justify_center()
-                                    .text_size(px(16.))
-                                    .p_0()
-                                    .text_color(rgb(if title.ends_with('…') {
-                                        RED
-                                    } else {
-                                        TEAL
-                                    }))
-                                    .child(if title.ends_with('…') {
-                                        "×"
-                                    } else if section == Section::Staged {
-                                        "−"
-                                    } else {
-                                        "+"
-                                    })
-                                    .tooltip(tip(title))
-                                    .on_click(cx.listener(move |d, _, _, cx| {
+                                (if title.ends_with('…') {
+                                    crate::chrome::danger_button(title)
+                                } else {
+                                    control(title)
+                                })
+                                .size(px(23.))
+                                .justify_center()
+                                .text_size(px(16.))
+                                .p_0()
+                                .text_color(rgb(if title.ends_with('…') { RED } else { TEAL }))
+                                .child(if title.ends_with('…') {
+                                    "×"
+                                } else if section == Section::Staged {
+                                    "−"
+                                } else {
+                                    "+"
+                                })
+                                .tooltip(tip(title))
+                                .on_click(cx.listener(
+                                    move |d, _, _, cx| {
                                         cx.stop_propagation();
                                         if d.desktop.active() == uid
                                             && d.desktop.changes().is_some_and(|v| {
@@ -547,7 +550,8 @@ impl Deck {
                                             d.desktop.changes_action(action(vec![i]));
                                             cx.notify();
                                         }
-                                    })),
+                                    },
+                                )),
                             );
                         }
                         actions

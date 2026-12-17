@@ -1810,13 +1810,17 @@ pub(super) fn section(text: &str) -> Div {
 
 /// A small icon button with a hover hint.
 pub(super) fn small_button(id: &'static str, glyph: &'static str, hint: &str) -> Stateful<Div> {
-    button(id)
-        .size(px(24.))
-        .p_0()
-        .justify_center()
-        .flex_shrink_0()
-        .tooltip(tip(hint))
-        .child(icon(glyph).text_size(rems(1.)))
+    (if glyph == ic::X {
+        crate::chrome::danger_button(id)
+    } else {
+        button(id)
+    })
+    .size(px(24.))
+    .p_0()
+    .justify_center()
+    .flex_shrink_0()
+    .tooltip(tip(hint))
+    .child(icon(glyph).text_size(rems(1.)))
 }
 
 /// A list row's frame: hover pops the outline, the detail row and checked rows are tinted.

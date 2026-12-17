@@ -785,14 +785,16 @@ export interface ImageRef {
 }
 
 /**
- * A standalone `<img>` line of a reply that the gateway resolved to a project image: `line` is the
- * zero-based line of the reply's exact `text` (an assistant text, or a `write out://` content);
+ * An image the gateway resolved within a project. `start`/`end` cover the image syntax in the
+ * exact reply text (UTF-16, end exclusive). Older gateways only send its standalone `<img>` line.
  * `image.blob` is an opaque reference for the `blob` op, never a path.
  */
 export interface ReplyImage {
   line: number;
   alt: string;
   image: ImageRef;
+  start?: number;
+  end?: number;
 }
 
 export type UiKind = 'select' | 'confirm' | 'input' | 'editor' | 'ask' | 'approve' | 'form';
@@ -1850,7 +1852,14 @@ const syncParts = struct<SyncParts>({ omp: bool, sessions: bool, memory: bool })
 const pushPrefs = struct<PushPrefs>({ turn_finished: bool, attention: bool, ended: bool, show_titles: bool });
 const treeFilter = oneOf<TreeFilter>(['conversation', 'default', 'all', 'labeled']);
 const imageRef = struct<ImageRef>({ blob: str, mime: str, bytes: u64 });
-const replyImage = struct<ReplyImage>({ line: u32, alt: str, image: imageRef });
+const replyImageFields = struct<ReplyImage>({ line: u32, alt: str, image: imageRef, start: optional(u32), end: optional(u32) });
+const replyImage: V<ReplyImage> = (value, path) => {
+  const decoded = replyImageFields(value, path);
+  if (decoded.start === undefined ? decoded.end !== undefined : decoded.end === undefined || decoded.end <= decoded.start) {
+    throw new ApiDecodeError(path, 'expected a pair of increasing image offsets');
+  }
+  return decoded;
+};
 const uiOption = struct<UiOption>({ label: str, description: nullable(str) });
 const uiSpan = struct<UiSpan>({ text: str, style: nullable(oneOf<SpanStyle>(['code', 'strong', 'em'])) });
 const uiSpans = list(uiSpan);

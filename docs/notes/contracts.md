@@ -6017,9 +6017,10 @@ reaches position 0); `pwa` `client.test.ts` (older items in front).
 ## Phone reply image previews
 
 - Assistant text and `write out://` content retain their exact Markdown. Optional `previews`
-  on the existing device items identify up to 16 standalone image lines per block outside
-  code fences. Older clients ignore these fields; without them the phone renders escaped
-  Markdown as before. Both Android and the PWA use the existing thumbnail and zoom viewer.
+  on the existing device items identify up to 16 images per block. `start..end` gives exact
+  UTF-16 offsets in that text for Markdown images and HTML image tags, including in explicit
+  HTML drawings. Ordinary code stays literal. `line` remains for standalone previews on older
+  clients. Both Android and the PWA use the existing thumbnail and zoom viewer.
 - View permission, existing `blob` operation and download limits. No path parameter. The
   gateway matches each `p-` id against the requesting device's current session/subagent
   transcript subscription, not the whole store. Only regular, non-hidden PNG/JPEG/GIF/WebP

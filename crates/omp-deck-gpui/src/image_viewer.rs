@@ -1,21 +1,46 @@
 //! One viewer for chat images, composer attachments and rasterized drawings.
 use crate::{
     Deck,
-    chrome::{BLUE, INK, LINE, MUTED, PANEL, chosen, icon, ink, label, raised_button, row},
+    chrome::{INK, LINE, MUTED, PANEL, chosen, icon, ink, label, raised_button, row},
 };
 use gpui::{prelude::*, *};
 use std::sync::Arc;
 
 const STEP: f32 = 1.25;
 
+#[derive(Clone)]
+pub(crate) enum Picture {
+    Encoded(Arc<Image>),
+    Decoded(Arc<RenderImage>),
+}
+
+impl Picture {
+    pub(crate) fn render_image(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Arc<RenderImage>> {
+        match self {
+            Self::Encoded(image) => image.clone().use_render_image(window, cx),
+            Self::Decoded(image) => Some(image.clone()),
+        }
+    }
+}
+
 pub(super) struct Viewer {
-    image: Arc<Image>,
+    image: Picture,
     view: View,
     drag: Option<Drag>,
 }
 
 impl From<Arc<Image>> for Viewer {
     fn from(image: Arc<Image>) -> Self {
+        Picture::Encoded(image).into()
+    }
+}
+
+impl From<Picture> for Viewer {
+    fn from(image: Picture) -> Self {
         Self {
             image,
             view: View::default(),
@@ -146,7 +171,7 @@ impl Viewer {
             .left_0()
             .right_0()
             .overflow_hidden();
-        if let Some(decoded) = self.image.clone().use_render_image(window, cx) {
+        if let Some(decoded) = self.image.render_image(window, cx) {
             let pixels = decoded.size(0);
             self.view.resize(frame, pixels, window.scale_factor());
             let view = &self.view;
@@ -231,17 +256,17 @@ impl Viewer {
                 .on_pinch(cx.listener(move |d, e: &PinchEvent, _, cx| {
                     Self::gesture(d, 1. + e.delta, e.position - center, cx)
                 }));
-        } else {
+        } else if let Picture::Encoded(image) = &self.image {
             toolbar = toolbar.child(label("Image preview")).child(div().flex_1());
             stage = stage.flex().items_center().justify_center().child(
-                img(self.image.clone())
+                img(image.clone())
                     .with_loading(|| label("Loading image…").into_any_element())
                     .with_fallback(|| label("Could not decode image").into_any_element()),
             );
         }
         toolbar = toolbar.child(
-            crate::chrome::neutral_button("image-close")
-                .child(icon("\u{e1b2}").text_color(ink(BLUE)))
+            crate::chrome::danger_button("image-close")
+                .child(icon("\u{e1b2}"))
                 .tooltip(crate::inventory::tip("Close preview · Esc"))
                 .on_click(cx.listener(|d, _, _, cx| {
                     d.live.zoom = None;

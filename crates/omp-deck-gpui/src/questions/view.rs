@@ -768,7 +768,7 @@ impl Deck {
             .child(badge("NEEDS YOU", BLUE))
             .child(heading("Decision center").flex_1().min_w_0().truncate())
             .child(
-                control("hide-questions", Accent::Neutral)
+                control("hide-questions", Accent::Danger)
                     .child("Close")
                     .on_click(cx.listener(|d, _, _, cx| {
                         d.questions.open = false;

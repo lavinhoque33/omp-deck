@@ -923,7 +923,7 @@ fn project_changes(canon: &Canon, cwd: &Path, changes: &Changes) -> Option<Chang
     })
 }
 
-fn item(t: &TranscriptItem) -> api::Item {
+fn item(t: &TranscriptItem, root: Option<&Path>) -> api::Item {
     let c = |s: &str| cut(s, api::MAX_ITEM_TEXT);
     let at = |t: &Option<SystemTime>| t.map(unix_ms);
     match t {
@@ -944,7 +944,7 @@ fn item(t: &TranscriptItem) -> api::Item {
             at: when,
         } => api::Item::Assistant {
             text: c(text),
-            previews: previews::project(t),
+            previews: root.map_or_else(Vec::new, |root| previews::project(t, root)),
             model: model.clone(),
             at_unix_ms: at(when),
         },
@@ -958,7 +958,7 @@ fn item(t: &TranscriptItem) -> api::Item {
             args_value,
         } => api::Item::ToolCall {
             call_id: call_id.clone(),
-            previews: previews::project(t),
+            previews: root.map_or_else(Vec::new, |root| previews::project(t, root)),
             name: name.clone(),
             intent: intent.as_deref().map(c),
             summary: c(summary),
@@ -1644,8 +1644,8 @@ impl Engine {
                     truncated,
                 })
             }
-            Feed::Transcript { tail, .. } => {
-                self.refresh_transcript(feed, *tail, st, out);
+            Feed::Transcript { session, tail, .. } => {
+                self.refresh_transcript(feed, session, *tail, st, out);
                 return;
             }
             Feed::Changes { .. } => {
@@ -1696,7 +1696,14 @@ impl Engine {
     /// bounded chunk per value (the next one once the link took the previous one). Older items
     /// that come in later (a large file's end is shown before the rest is read) restart the
     /// list from its new start without `reset`.
-    fn refresh_transcript(&self, feed: &Feed, tail: u32, st: &mut FeedState, out: &DeviceOut) {
+    fn refresh_transcript(
+        &self,
+        feed: &Feed,
+        session: &str,
+        tail: u32,
+        st: &mut FeedState,
+        out: &DeviceOut,
+    ) {
         if out.feed_pending(feed) {
             return;
         }
@@ -1715,8 +1722,12 @@ impl Engine {
         let at = |i: u64| &items[(i - first) as usize];
         let mut chunk = Vec::new();
         let mut bytes = 0;
+        let groups = self.groups();
+        let root = resolve_session(&groups, session)
+            .ok()
+            .map(|s| s.cwd.as_path());
         for t in &items[(start - first) as usize..] {
-            let it = item(t);
+            let it = item(t, root);
             let n = serde_json::to_vec(&it).map_or(0, |b| b.len());
             if !chunk.is_empty() && bytes + n > api::MAX_TRANSCRIPT_BYTES {
                 break;
@@ -3348,7 +3359,7 @@ mod tests {
     #[test]
     fn transcript_items_and_diffs_are_cut() {
         let long = "é".repeat(api::MAX_ITEM_TEXT);
-        let it = item(&TranscriptItem::Thinking { text: long });
+        let it = item(&TranscriptItem::Thinking { text: long }, None);
         let api::Item::Thinking { text } = it else {
             panic!("kind");
         };

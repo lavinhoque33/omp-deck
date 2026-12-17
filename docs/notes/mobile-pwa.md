@@ -661,9 +661,10 @@ Gateway (`crates/deck-service`):
       the roots answers `NotFound`.
     - A device-launched session may therefore group under the resolved spelling of a symlinked folder.
   - `blob` serves only when the declared raster type matches the file's signature bytes.
-  - A standalone project image in assistant text or a `write out://` reply has an optional
-    `previews` entry (zero-based line, plain alt, `ImageRef` with unknown size). The phone swaps
-    only that line for a tappable image, never interprets HTML, and keeps code examples literal.
+  - A project image in assistant text or a `write out://` reply has an optional `previews`
+    entry (zero-based line, UTF-16 span, plain alt, `ImageRef` with unknown size). The phone
+    replaces the image markup, not the surrounding prose. Older gateways identify whole lines.
+    Explicit HTML drawings are inert previews; ordinary code examples stay literal.
     The `p-` id is not a path or a grant: `blob` checks the device's current transcript and
     re-derives the reference from the subscribed reply before reading the file. Old clients keep
     the original Markdown. See the "Phone reply image previews" contract.

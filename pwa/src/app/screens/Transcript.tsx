@@ -3,60 +3,46 @@
 // Tool output and diffs render as text nodes inside the renderers; only the vendored Markdown's
 // escaped output and highlighter output use innerHTML.
 
-import { type ReactNode, memo, useCallback, useEffect, useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { type ReactNode, memo, useEffect, useMemo, useState } from 'react';
 import type { ToolRenderHost } from '../../vendor/omp-collab/tool-render/index.ts';
 import { ToolView } from '../../vendor/omp-collab/tool-render/index.ts';
 import { Markdown } from '../../vendor/omp-collab/transcript/Markdown.tsx';
 import '../../vendor/omp-collab/transcript/transcript.css';
 import { highlightReady, loadHighlight, onHighlightReady } from '../highlight.ts';
 import { type ReplyImage, type TranscriptEntry, outReply } from '../transcript/adapter.ts';
-import { type ReplyPart, splitReply } from '../transcript/previews.ts';
+import { splitReply, type ReplyPart } from '../transcript/previews.ts';
+import type { ReplySlots } from '../transcript/reply-slots.ts';
 import { age, tokens } from '../ui/format.ts';
 import { type ImageSource, ImageStrip, ReplyPreview } from './conversation/Images.tsx';
 import { IrcCard, NoticeCard } from './conversation/Notice.tsx';
 
-/**
- * An answer's Markdown, with the image lines the gateway resolved shown in their place (the rest
- * of the text, raw HTML included, renders unchanged; without previews it is just the Markdown).
- */
+/** Keep a single Markdown document so inline images retain their enclosing directives and formatting. */
 function Reply({ text, previews, source }: { text: string; previews: readonly ReplyImage[] | undefined; source: ImageSource | null }): ReactNode {
-  const parts = useMemo(() => source === null || !previews?.length ? null : splitReply(text, previews), [text, previews, source]);
-  if (parts === null) return <Markdown text={text} />;
-  if (/(?:^|\n) {0,3}(?::::|>\s*\[!|<details\b)/i.test(text) && parts.some(part => part.kind === 'image')) {
-    return <RichReply parts={parts} source={source} />;
-  }
-  return (
-    <>
-      {parts.map((part, index) =>
-        part.kind === 'text' ? <Markdown key={index} text={part.text} /> : <ReplyPreview key={`${index}:${part.preview.image.blob}`} preview={part.preview} source={source} />,
-      )}
-    </>
-  );
+  const parts = useMemo(() => source && previews?.length ? splitReply(text, previews) : null, [text, previews, source]);
+  if (source === null || !parts?.some(part => part.kind === 'image')) return <Markdown text={text} />;
+  return <SlottedReply parts={parts} source={source} />;
 }
 
-// Keep one Markdown document across resolved images. A split at the image
-// line would close every ancestor (notably the current tab and details).
-function RichReply({ parts, source }: { parts: readonly ReplyPart[]; source: ImageSource | null }): ReactNode {
-  const [prefix] = useState(() => `ompimage${crypto.randomUUID().replaceAll('-', '')}`);
-  const text = useMemo(() => parts.map((part, index) =>
-    part.kind === 'text' ? part.text : `${prefix}${index}`,
-  ).join('\n\n'), [parts, prefix]);
-  const [slots, setSlots] = useState<HTMLElement[]>([]);
-  const mounted = useCallback((root: HTMLDivElement | null) => {
-    setSlots(root ? Array.from(root.querySelectorAll<HTMLElement>('[data-reply-slot]')) : []);
-  }, []);
-  return (
-    <>
-      <Markdown text={text} slotPrefix={prefix} onRendered={mounted} />
-      {slots.map(slot => {
-        const part = parts[Number(slot.dataset['replySlot'])];
-        return part?.kind === 'image'
-          ? createPortal(<ReplyPreview preview={part.preview} source={source} />, slot, slot.dataset['replySlot'])
-          : null;
-      })}
-    </>
-  );
+function SlottedReply({ parts, source }: { parts: readonly ReplyPart[]; source: ImageSource }): ReactNode {
+  const [prefix] = useState(() => `ompimage${crypto.getRandomValues(new Uint32Array(4)).join('-')}`);
+  const reply = useMemo(() => {
+    const original: Map<number, { source: string; alt: string }> = new Map();
+    const markedText = parts.map((part, index) => {
+      if (part.kind === 'text') return part.text;
+      original.set(index, { source: part.source, alt: part.preview.alt });
+      return `\uE000${prefix}${index}\uE001`;
+    }).join('');
+    const slots: ReplySlots = {
+      prefix,
+      original,
+      render: index => {
+        const part = parts[index];
+        return part?.kind === 'image' ? <ReplyPreview preview={part.preview} source={source} /> : null;
+      },
+    };
+    return { markedText, slots };
+  }, [parts, source, prefix]);
+  return <Markdown text={reply.markedText} replySlots={reply.slots} />;
 }
 
 /** Bumps once highlight.js is installed so code blocks render again, highlighted. */

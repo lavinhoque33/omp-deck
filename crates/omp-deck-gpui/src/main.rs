@@ -55,6 +55,7 @@ struct Reader {
     list: ListState,
     expanded: HashSet<u64>,
     rich: transcript::WorkspaceRich,
+    project_root: Option<std::path::PathBuf>,
 }
 
 struct Deck {
@@ -313,6 +314,19 @@ impl Deck {
         }
     }
 
+    fn preview_root(&self, session: &std::path::Path) -> Option<&std::path::Path> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.path.as_deref() == Some(session))
+            .map(|tab| tab.cwd.as_path())
+            .or_else(|| {
+                self.nav
+                    .lookup(session)
+                    .map(|(_, entry)| entry.session.cwd.as_path())
+            })
+            .filter(|root| root.is_absolute() && root.parent().is_some())
+    }
+
     fn read_path(&mut self, path: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
         if let Some(old) = self.reader.take() {
             // TranscriptWatcher joins its indexer on drop. Never wait for it on the UI thread.
@@ -323,6 +337,7 @@ impl Deck {
                 .detach();
         }
         if let Some(path) = path {
+            let project_root = self.preview_root(&path).map(std::path::Path::to_path_buf);
             let watch = TranscriptWatcher::spawn_window(path, None, PAGE, wake(&self.wake));
             let snapshot = watch.window();
             let list = ListState::new(snapshot.items.len(), ListAlignment::Bottom, px(250.));
@@ -333,6 +348,7 @@ impl Deck {
                 list,
                 expanded: HashSet::new(),
                 rich: transcript::WorkspaceRich::default(),
+                project_root,
             });
         }
     }
