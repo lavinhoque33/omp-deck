@@ -2,6 +2,7 @@ use super::{Deck, chrome::*};
 use crate::{
     chrome::ink as rgb,
     split::drag::{TabDrag, TabPreview},
+    updates::UpdatePick,
 };
 use gpui::{prelude::*, *};
 
@@ -143,7 +144,8 @@ impl Deck {
             }
             window.set_window_title(&format!("{} — OmpDeck", self.caption));
         }
-        let update = self.desktop.update_badge();
+        let app_update = self.desktop.app_update_badge();
+        let omp_update = self.desktop.available_omp();
         let backup = self.desktop.backup_badge();
         let pairing = self.desktop.pairing_badge();
         let span = window.viewport_size().width / window.rem_size();
@@ -152,7 +154,8 @@ impl Deck {
         };
         let roomy = wide
             && span > 76.
-            && update.is_none()
+            && app_update.is_none()
+            && omp_update.is_none()
             && backup.is_none()
             && pairing.is_none()
             && self.questions.count() == 0;
@@ -315,34 +318,79 @@ impl Deck {
                         cx.notify();
                     })),
             );
-        if let Some(name) = update {
-            header = header.child(
-                button("updates")
-                    .text_color(rgb(GOLD))
-                    .tooltip(crate::inventory::tip(&name))
-                    .child(
-                        div()
-                            .max_w(rems(if span > 70. { 9. } else { 3. }))
-                            .truncate()
-                            .child(name),
-                    )
-                    .on_click(cx.listener(|d, _, w, cx| d.open_updates(w, cx))),
-            );
+        let badge = |id, name: String, hint: String, pick: UpdatePick| {
+            button(id)
+                .occlude()
+                .text_color(rgb(GOLD))
+                .tooltip(crate::inventory::tip(&hint))
+                .child(
+                    div()
+                        .max_w(rems(if span > 70. { 9. } else { 4.5 }))
+                        .truncate()
+                        .child(name),
+                )
+                .on_click(cx.listener(move |d, _, w, cx| {
+                    d.apply_update_pick(pick.clone(), w, cx);
+                    cx.notify();
+                }))
+        };
+        if let Some(version) = omp_update {
+            header = header.child(badge(
+                "omp-update",
+                format!("omp {version}"),
+                format!("Update omp to {version} in a new tab"),
+                UpdatePick::Command("omp.update"),
+            ));
+        }
+        if let Some((name, action)) = app_update {
+            let hint = if action.is_some() {
+                format!("Update to {name} and restart OmpDeck")
+            } else {
+                format!("{name} — Open update manager")
+            };
+            header = header.child(badge(
+                "app-update",
+                name,
+                hint,
+                action.map_or(UpdatePick::Manager, UpdatePick::App),
+            ));
         }
         if let Some(chip) = backup {
+            let started = chip.started_unix_ms;
+            let deck = cx.weak_entity();
             header = header.child(
                 button("backup-activity")
+                    .occlude()
                     .text_color(rgb(TEAL))
                     .child(icon("\u{e091}"))
-                    .tooltip(crate::inventory::tip(&chip.label))
                     .when(span > 76., |b| {
                         b.child(div().max_w(px(110.)).truncate().child(chip.label.clone()))
                     })
+                    .child(
+                        crate::backups::activity_bar(chip.fraction).w(px(if span > 62. {
+                            56.
+                        } else {
+                            28.
+                        })),
+                    )
                     .when_some(chip.percent.filter(|_| span > 42.), |b, p| {
                         b.child(format!("{p}%"))
                     })
-                    .on_click(cx.listener(|d, _, _, cx| {
-                        d.command(desktop::NativeAction::Notifications, cx);
+                    .when(!self.was_modal, |b| {
+                        crate::controls::offset_tip(
+                            b,
+                            crate::controls::Side::Below,
+                            move |_, cx| crate::backups::activity_tip(deck.clone(), started, cx),
+                        )
+                    })
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        if d.desktop
+                            .backup_badge()
+                            .is_some_and(|job| job.started_unix_ms == started)
+                        {
+                            d.desktop.open_backup_activity();
+                            cx.notify();
+                        }
                     })),
             );
         }

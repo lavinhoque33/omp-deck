@@ -870,6 +870,114 @@ try {
       await viewer.getByRole('button', { name: 'Close' }).click();
       await viewer.waitFor({ state: 'detached' });
     });
+
+    if (only === null || only === 'images:') {
+      const outside = '../../mockups/backup&activity.png';
+      const blob = 'x-07123456789abcde';
+      const ref = { blob, mime: 'image/png', bytes: 5 * 1024 * 1024 };
+      const markdown = `![External Markdown](${outside})`;
+      const html = `<img src="${outside}" alt="External HTML">`;
+      const unverified = '![Unverified image](../../mockups/unknown.png)';
+      const local = '![Local image](activity.png)';
+      const text = [
+        `Keep **before** ${markdown} and **after**.`,
+        '',
+        '```html', `<figure>${html}<figcaption>HTML figure caption</figcaption></figure>`, '```',
+        '',
+        unverified,
+        '',
+        local,
+      ].join('\n');
+      const range = (syntax: string) => {
+        const start = text.indexOf(syntax);
+        return { line: text.slice(0, start).split('\n').length - 1, start, end: start + syntax.length };
+      };
+      const localBlob = 'p-bbbbaaaa11112222';
+      gw.extraItems.set(imagesSession, [{
+        type: 'assistant', text, model: null, at_unix_ms: null,
+        previews: [
+          { ...range(markdown), alt: 'External Markdown', image: ref, outside },
+          { ...range(html), alt: 'External HTML', image: ref, outside },
+          { ...range(unverified), alt: 'Unverified image', image: { ...ref, bytes: 0 } },
+          { ...range(local), alt: 'Local image', image: { ...ref, blob: localBlob, bytes: 0 } },
+        ],
+      }]);
+      for (const control of [true, false]) {
+        const previousPermissions = gw.permissions;
+        const requestStart = gw.blobRequests.length;
+        // The conversation also contains regular user and tool attachments.
+        const requests = () => gw.blobRequests.slice(requestStart)
+          .map(op => op.blob)
+          .filter(id => id !== fixtures.IMAGE_BLOB && id !== fixtures.TOOL_IMAGE_BLOB);
+        gw.permissions = { control, manage: control };
+        try {
+          await scenario(`images: ${control ? 'outside images require per-preview consent' : 'view-only devices cannot show outside images'}`, imagesConversation, async page => {
+            const localImage = page.locator('.reply-img img[alt="Local image"]');
+            await localImage.waitFor();
+            const preview = (alt: string) => page.locator('.reply-img').filter({ has: page.locator('.reply-alt', { hasText: alt }) });
+            const md = preview('External Markdown');
+            const drawing = page.locator('.answer').filter({ has: md }).locator('.drawing');
+            const inDrawing = preview('External HTML');
+            const unknown = preview('Unverified image');
+            const show = (figure: typeof md) => figure.getByRole('button', { name: 'Show image', exact: true });
+            await md.getByText(outside, { exact: true }).waitFor();
+            await inDrawing.getByText(outside, { exact: true }).waitFor();
+            await unknown.getByText('This image cannot be verified.').waitFor();
+            if (!await show(unknown).isDisabled()) throw new Error('an x- reference without its warning path was enabled');
+            const hidden = async () => {
+              if (await md.locator('img').count() || await drawing.locator('img').count() || await unknown.locator('img').count()) {
+                throw new Error('an outside image opened without its own consent');
+              }
+              if (requests().join(',') !== localBlob) throw new Error(`unexpected image requests before consent: ${requests().join(',')}`);
+            };
+            await hidden();
+            if (!control) {
+              for (const figure of [md, inDrawing]) {
+                await figure.getByText('Showing this image requires Control permission.').waitFor();
+                if (!await show(figure).isDisabled()) throw new Error('view-only device can consent');
+              }
+              return;
+            }
+
+            await page.setViewportSize({ width: 320, height: 720 });
+            await md.evaluate(el => el.scrollIntoView({ behavior: 'instant', block: 'center' }));
+            await page.screenshot({ path: join(OUT, 'reply-image-outside-warning.png'), scale: 'css' });
+            await drawing.getByRole('button', { name: 'Enlarge preview' }).click();
+            const drawingViewer = page.getByRole('dialog', { name: 'Drawing preview' });
+            await drawingViewer.waitFor();
+            if (await drawingViewer.locator('img').count() || await drawingViewer.getByRole('button', { name: 'Show image' }).count()) {
+              throw new Error('the drawing used the outside image in its preview');
+            }
+            await drawingViewer.getByRole('button', { name: 'Close preview' }).click();
+            await hidden();
+
+            await show(md).click();
+            const image = md.locator('img[alt="External Markdown"]');
+            await image.waitFor();
+            await image.evaluate(node => (node as HTMLImageElement).decode());
+            if (requests().join(',') !== `${localBlob},show-${blob}`) throw new Error(`unexpected image requests after consent: ${requests().join(',')}`);
+            if (!await show(inDrawing).isVisible() || await drawing.locator('img').count()) throw new Error('consent leaked into the HTML drawing');
+            const order = await md.locator('xpath=ancestor::p').evaluate(node =>
+              ['<strong>before</strong>', 'reply-img', '<strong>after</strong>'].map(part => node.innerHTML.indexOf(part)));
+            if (order[0]! < 0 || order[0]! >= order[1]! || order[1]! >= order[2]!) throw new Error('the inline image lost its surrounding Markdown');
+            await md.getByRole('button', { name: /Open image: External Markdown/ }).click();
+            const viewer = page.getByRole('dialog', { name: 'Image', exact: true });
+            await viewer.getByRole('img', { name: 'External Markdown' }).waitFor();
+            await viewer.getByRole('button', { name: 'Close' }).click();
+
+            await drawing.getByRole('button', { name: 'Source', exact: true }).click();
+            if ((await drawing.locator('pre code').textContent()) !== `<figure>${html}<figcaption>HTML figure caption</figcaption></figure>`) {
+              throw new Error('source view did not preserve the original image syntax');
+            }
+            await drawing.getByRole('button', { name: 'Preview', exact: true }).click();
+            await show(inDrawing).click();
+            await inDrawing.locator('img[alt="External HTML"]').waitFor();
+          });
+        } finally {
+          gw.permissions = previousPermissions;
+        }
+      }
+    }
   } finally {
     if (extraBeforeImages === undefined) gw.extraItems.delete(imagesSession);
     else gw.extraItems.set(imagesSession, extraBeforeImages);

@@ -102,7 +102,8 @@ struct Fragment {
 #[derive(Default)]
 pub(in crate::live) struct BashWindows {
     // A row can unmount during a drag. Remember its painted byte windows, not its text/layout.
-    // Each entry is checked against the current source and viewport width before using it.
+    // Only selection needs an exact source and viewport match. The header uses the last
+    // measured cut until paint, so a token doesn't flash a chevron and shift the title.
     windows: HashMap<String, CachedWindow>,
 }
 
@@ -114,17 +115,17 @@ struct CachedWindow {
 }
 
 impl BashWindows {
-    /// The header assumes a wrapped preview may clip until it sees the measured result.
+    /// Request a header refresh only when the measured disclosure changes.
     fn remember(&mut self, id: &str, value: CachedWindow) -> bool {
         if let Some(existing) = self.windows.get_mut(id) {
-            let changed = (existing.stamp != value.stamp || existing.cut) != value.cut;
+            let changed = existing.cut != value.cut;
             *existing = value;
             changed
         } else {
             if self.windows.len() >= 4096 {
                 self.windows.clear();
             }
-            let changed = !value.cut;
+            let changed = value.cut;
             self.windows.insert(id.to_owned(), value);
             changed
         }
@@ -620,29 +621,21 @@ pub(super) fn child(live: &Conversation, n: &SNode, p: &Pass) -> Option<AnyEleme
     render(live, [n], n, p, child_quota(n)?, true)
 }
 
-/// Before the first layout we can't know if a single logical line wraps. Keep the Bash
-/// disclosure reachable; unlike a non-text card it can omit content even when `lines()` fits.
+/// Folded previews measure wrapping during layout. Expanded ones have no preview to
+/// measure, so keep the control available to return to the folded view.
 pub(super) fn can_fold(live: &Conversation, tool: &SNode, preview: Preview) -> bool {
     if result_preview(live, tool) {
         return true;
     }
     let cache = live.bash_windows.borrow();
-    let cut = |n: &SNode| {
-        cache
-            .windows
-            .get(&n.id)
-            .filter(|window| window.stamp == tool.sub)
-            .map(|window| window.cut)
-    };
+    let cut = |n: &SNode| cache.windows.get(&n.id).is_some_and(|window| window.cut);
     if let Some(clamp) = quota(preview) {
         let mut nodes = Vec::new();
         if !body_lines(&live.snap, tool, &mut nodes) {
             return false;
         }
-        if live.collapsed(tool)
-            && let Some(cut) = nodes.iter().find_map(|n| cut(n))
-        {
-            return cut;
+        if live.collapsed(tool) {
+            return nodes.into_iter().any(cut);
         }
         let mut rows = 0;
         for n in nodes {
@@ -664,9 +657,7 @@ pub(super) fn can_fold(live: &Conversation, tool: &SNode, preview: Preview) -> b
             .snap
             .find(tool, &|n| {
                 child_quota(n).is_some()
-                    && (live.expanded_blocks.contains(&n.id)
-                        || !live.collapsed(tool)
-                        || cut(n) != Some(false))
+                    && (live.expanded_blocks.contains(&n.id) || !live.collapsed(tool) || cut(n))
             })
             .is_some()
 }
@@ -732,6 +723,46 @@ mod tests {
     use super::*;
     use std::prelude::v1::test;
 
+    #[test]
+    fn streaming_tokens_do_not_toggle_the_header_between_measurements() {
+        use serde_json::json;
+
+        for preview in [json!("children"), json!({"lines": 6})] {
+            let live = super::super::tests::conversation(json!([
+                ["add","bash","main",null,{"id":"bash","k":"tool","p":{
+                    "name":"bash","status":"pending","command":"sed -n","preview":preview,
+                    "collapsible":true,"collapsed":true
+                },"c":[{"id":"cmd","k":"shell","p":{"preview":{"lines":6}}}]}]
+            ]));
+            let tool = live.snap.get("bash").unwrap();
+            let disclosure = || can_fold(&live, tool, preview_of(tool.get("preview")));
+            let paint = |stamp, cut| {
+                live.bash_windows.borrow_mut().remember(
+                    "cmd",
+                    CachedWindow {
+                        stamp,
+                        viewport: px(0.),
+                        bytes: Some(0..3),
+                        cut,
+                    },
+                )
+            };
+            let previous = tool.sub.wrapping_sub(1);
+            assert!(!disclosure());
+            assert!(!paint(previous, false));
+            assert!(!disclosure());
+            assert_eq!(
+                live.bash_selection_window(live.snap.get("cmd").unwrap()),
+                Some(Some(0..6))
+            );
+            assert!(paint(previous, true));
+            assert!(disclosure());
+            assert!(!paint(tool.sub, true));
+            assert!(disclosure());
+            assert!(paint(tool.sub, false));
+            assert!(!disclosure());
+        }
+    }
     #[test]
     fn shared_preview_cuts_at_wrapped_and_hard_boundaries() {
         // Two painted command rows (one hard line), then three output rows. The classic

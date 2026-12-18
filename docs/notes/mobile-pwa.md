@@ -666,8 +666,9 @@ Gateway (`crates/deck-service`):
     replaces the image markup, not the surrounding prose. Older gateways identify whole lines.
     Explicit HTML drawings are inert previews; ordinary code examples stay literal.
     The `p-` id is not a path or a grant: `blob` checks the device's current transcript and
-    re-derives the reference from the subscribed reply before reading the file. Old clients keep
-    the original Markdown. See the "Phone reply image previews" contract.
+    re-derives the reference from the subscribed reply before reading the file. Outside-project
+    images require Control and **Show image**; older clients cannot fetch their `x-` ids.
+    See the "Phone reply image previews" contract.
   - Revocation vs uploads (`attachments::Revocations`): a store that finishes after its owner was revoked removes the
     directory and fails. The marker lives only while that owner's writers or cleanup run, so a fresh pairing with the
     same id uploads again.

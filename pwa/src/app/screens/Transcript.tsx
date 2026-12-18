@@ -37,7 +37,9 @@ function SlottedReply({ parts, source }: { parts: readonly ReplyPart[]; source: 
       original,
       render: index => {
         const part = parts[index];
-        return part?.kind === 'image' ? <ReplyPreview preview={part.preview} source={source} /> : null;
+        return part?.kind === 'image'
+          ? <ReplyPreview key={JSON.stringify([part.preview.line, part.preview.start, part.preview.end, part.source])} preview={part.preview} source={source} />
+          : null;
       },
     };
     return { markedText, slots };

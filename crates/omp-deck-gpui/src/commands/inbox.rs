@@ -142,22 +142,7 @@ impl Deck {
                                 .when_some(job.pass, |p, (i, n)| {
                                     p.child(label(format!("Folder {i} of {n}")))
                                 })
-                                .when_some(job.fraction, |p, f| {
-                                    p.child(
-                                        div()
-                                            .h(px(5.))
-                                            .w_full()
-                                            .rounded_full()
-                                            .bg(rgb(LINE))
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(f.clamp(0., 1.)))
-                                                    .rounded_full()
-                                                    .bg(rgb(TEAL)),
-                                            ),
-                                    )
-                                })
+                                .child(crate::backups::activity_bar(job.fraction))
                                 .child(
                                     row()
                                         .when_some(job.amount.clone(), |r, s| r.child(label(s)))

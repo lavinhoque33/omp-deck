@@ -67,6 +67,8 @@ pub(super) fn random_id(prefix: &str) -> String {
 #[derive(Clone, Debug)]
 pub(crate) enum Source {
     Bytes(Arc<Vec<u8>>),
+    /// A consented outside-project image, requiring Control for every chunk.
+    OutsideImage(Arc<Vec<u8>>),
     /// A file the gateway wrote (an export); read per chunk.
     File(PathBuf),
 }
@@ -109,7 +111,7 @@ impl ChunkJob {
     fn read_chunk(&self) -> Result<api::Resp, ApiError> {
         use base64::Engine;
         let bytes = match &self.source {
-            Source::Bytes(b) => {
+            Source::Bytes(b) | Source::OutsideImage(b) => {
                 let start = usize::try_from(self.offset).unwrap_or(usize::MAX);
                 b.get(start..start.saturating_add(self.len))
                     .ok_or_else(|| bad("offset beyond the end"))?
@@ -257,7 +259,11 @@ impl Transfers {
         if self.downloads.len() >= api::MAX_DOWNLOADS {
             return None;
         }
-        let id = random_id("dl-");
+        let id = random_id(if matches!(source, Source::OutsideImage(_)) {
+            "dl-x-"
+        } else {
+            "dl-"
+        });
         self.downloads.insert(
             id.clone(),
             Download {

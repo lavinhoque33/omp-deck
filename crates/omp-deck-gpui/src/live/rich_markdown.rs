@@ -9,14 +9,22 @@ use crate::preview::{Drawing, Format, Input, MAX_SOURCE};
 use pulldown_cmark::Alignment;
 use std::{cell::Cell, ops::Range, path::Path, sync::Mutex};
 
+#[derive(Default)]
+struct ChoiceState {
+    views: HashMap<usize, usize>,
+    // Scoped to this message, then to a preview block and image within that block.
+    outside_images: HashMap<(usize, usize), Arc<Path>>,
+}
+
 #[derive(Default, Clone)]
-pub(crate) struct Choices(Arc<Mutex<HashMap<usize, usize>>>);
+pub(crate) struct Choices(Arc<Mutex<ChoiceState>>);
 
 impl Choices {
     pub(crate) fn get(&self, id: usize) -> Option<usize> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .views
             .get(&id)
             .copied()
     }
@@ -25,7 +33,25 @@ impl Choices {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .views
             .insert(id, value);
+    }
+
+    pub(crate) fn allows_image(&self, slot: (usize, usize), path: &Path) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outside_images
+            .get(&slot)
+            .is_some_and(|allowed| allowed.as_ref() == path)
+    }
+
+    pub(crate) fn allow_image(&self, slot: (usize, usize), path: Arc<Path>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outside_images
+            .insert(slot, path);
     }
 }
 
@@ -545,6 +571,8 @@ fn section(
                                 id: format!("drawing-{node}-{i}"),
                                 input,
                                 root: controls.project_root.map(Path::to_path_buf),
+                                choices: controls.choices.clone(),
+                                block: i,
                             }),
                     );
                 } else {
@@ -733,7 +761,24 @@ impl Markdown {
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, Markdown};
+    use super::{Block, Choices, Markdown};
+    use std::{path::Path, sync::Arc};
+
+    #[test]
+    fn outside_image_approval_is_scoped_to_message_block_slot_and_path() {
+        let choices = Choices::default();
+        let path = Path::new("outside.png");
+        let slot = (20, 1);
+        assert!(!choices.allows_image(slot, path));
+        choices.allow_image(slot, Arc::from(path));
+
+        // A new render of the same message retains consent, but not another image.
+        assert!(choices.clone().allows_image(slot, path));
+        assert!(!Choices::default().allows_image(slot, path));
+        assert!(!choices.allows_image((21, 1), path));
+        assert!(!choices.allows_image((20, 2), path));
+        assert!(!choices.allows_image(slot, Path::new("changed.png")));
+    }
 
     #[test]
     fn find_reveals_only_the_matching_drawing_and_preserves_its_source() {

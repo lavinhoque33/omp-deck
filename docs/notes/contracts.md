@@ -6024,7 +6024,12 @@ reaches position 0); `pwa` `client.test.ts` (older items in front).
 - View permission, existing `blob` operation and download limits. No path parameter. The
   gateway matches each `p-` id against the requesting device's current session/subagent
   transcript subscription, not the whole store. Only regular, non-hidden PNG/JPEG/GIF/WebP
-  files under the session project are eligible. No links, traversal, URLs or active content.
+  files under the session project are eligible for automatic previews. No links, URLs or active content.
+- For an outside local image (absolute path or leading parent steps), GPUI and the phone show
+  a path warning before reading. `ReplyImage.outside` contains the decoded reply destination,
+  never an expanded private path. The advertised `x-` id cannot be fetched. **Show image**
+  requests `show-x-` plus its hash; this and every `dl-x-` chunk require Control, without
+  journaling. The gateway re-derives the target from the same subscribed window as `p-`.
   File bytes are read on demand (not archived), at most 32 MiB, and must match the type's
   signature. Linux requires `openat2` and procfs; unsupported lookups fail closed.
 

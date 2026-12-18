@@ -4,6 +4,8 @@
 //! also those opened without Settings (the sidebar's Back up / Restore, the palette). The state,
 //! the guards and every action are the app's (`desktop::backups`); this only draws and forwards.
 
+mod activity;
+pub(super) use activity::{activity_bar, activity_tip};
 mod backup_dialogs;
 mod backup_page;
 mod sync_dialogs;

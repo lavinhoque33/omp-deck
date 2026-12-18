@@ -36,7 +36,8 @@ impl Render for StatusTip {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Side {
+pub(crate) enum Side {
+    Below,
     Above,
     AboveSubaction,
     Left(Pixels),
@@ -113,6 +114,7 @@ impl RenderOnce for OffsetTip {
         }
         let mut bounds = state.read(cx).bounds;
         let (corner, target, offset) = match self.side {
+            Side::Below => (Anchor::TopRight, Anchor::BottomRight, point(px(0.), px(6.))),
             Side::Above => (
                 Anchor::BottomCenter,
                 Anchor::TopCenter,
@@ -162,7 +164,7 @@ impl RenderOnce for OffsetTip {
     }
 }
 
-pub(super) fn offset_tip(
+pub(crate) fn offset_tip(
     chip: Stateful<Div>,
     side: Side,
     build: impl Fn(&mut Window, &mut App) -> AnyView + 'static,

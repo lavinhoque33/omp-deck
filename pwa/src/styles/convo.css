@@ -505,6 +505,21 @@
   gap: 4px;
   max-width: 100%;
 }
+.reply-img-warning {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px;
+  border: 1px solid var(--warn-border);
+  border-radius: calc(var(--r) * 0.8);
+  background: var(--bg-inset);
+  overflow-wrap: anywhere;
+}
+.reply-img-warning code {
+  white-space: pre-wrap;
+}
 /* A wide image's intrinsic width must not leave an empty strip inside its button. */
 .reply-img .img-thumb:not(.placeholder) {
   max-width: min(100%, 282px);

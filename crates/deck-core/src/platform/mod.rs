@@ -353,6 +353,92 @@ fn project_image_component(name: &str) -> bool {
         })
 }
 
+/// A local raster reference that requires a separate user gesture. No filesystem access:
+/// preparing a warning must not probe a path supplied by an assistant. The display spelling
+/// stays relative when the reply was relative, so the phone learns no new host paths.
+pub fn outside_image_destination<'a>(root: &Path, src: &'a str) -> Option<(PathBuf, Cow<'a, str>)> {
+    if !root.is_absolute() || src.len() > 4096 {
+        return None;
+    }
+    let decoded = percent_encoding::percent_decode_str(src)
+        .decode_utf8()
+        .ok()?;
+    let display = if decoded.contains('\\') {
+        Cow::Owned(decoded.replace('\\', "/"))
+    } else {
+        decoded
+    };
+    if display.starts_with("//")
+        || display.contains([
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}',
+        ])
+    {
+        return None;
+    }
+    let source = Path::new(display.as_ref());
+    let path = if source.is_absolute() {
+        source.to_owned()
+    } else {
+        // Resolve leading parent steps only. Never simplify a/../b across a possible link.
+        let mut base = root;
+        let mut tail = display.as_ref();
+        while let Some(rest) = tail.strip_prefix("./").or_else(|| tail.strip_prefix("../")) {
+            if tail.starts_with("../") {
+                base = base.parent()?;
+            }
+            tail = rest;
+        }
+        if base == root {
+            return None;
+        }
+        project_image_path(tail)?;
+        base.join(tail)
+    };
+    outside_image_parts(&path)?;
+    (!path.starts_with(root)).then_some((path, display))
+}
+
+/// Desktop version of [`outside_image_destination`], with the full local path for the prompt.
+pub fn outside_image_path(root: &Path, src: &str) -> Option<PathBuf> {
+    outside_image_destination(root, src).map(|(path, _)| path)
+}
+
+fn outside_image_parts(path: &Path) -> Option<(&Path, &str)> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let volume = path.ancestors().last()?;
+    #[cfg(windows)]
+    if !matches!(volume.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return None;
+    }
+    let relative = path.strip_prefix(volume).ok()?.to_str()?;
+    project_image_path(relative)?;
+    // Unix openat2 rejects links in the directory and the leaf independently. Open from
+    // the parent to support projects and screenshots on separate mounted filesystems.
+    #[cfg(unix)]
+    {
+        Some((path.parent()?, path.file_name()?.to_str()?))
+    }
+    #[cfg(windows)]
+    Some((volume, relative))
+}
+
+/// Only after the user explicitly reveals this path. As for project images, the caller
+/// checks the raster signature and performs the bounded read off the UI thread.
+pub fn read_outside_image(path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> {
+    let Some((base, relative)) = outside_image_parts(path) else {
+        return Ok(None);
+    };
+    #[cfg(windows)]
+    if !imp::local_image_volume(base) {
+        return Ok(None);
+    }
+    read_image_at(base, relative, max)
+}
+
 /// Reads an allowed raster image below the trusted project `root`, without following links in
 /// `relative`. Missing or rejected images return `Ok(None)`; unexpected OS failures return an
 /// error. The caller must verify the image signature. Blocking: call off the UI thread.
@@ -364,6 +450,10 @@ pub fn read_project_image(root: &Path, relative: &str, max: u64) -> io::Result<O
     let Some((relative, _)) = project_image_path(relative) else {
         return Ok(None);
     };
+    read_image_at(root, relative, max)
+}
+
+fn read_image_at(root: &Path, relative: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
     let Some(file) = imp::open_project_image(root, relative, max)? else {
         return Ok(None);
     };

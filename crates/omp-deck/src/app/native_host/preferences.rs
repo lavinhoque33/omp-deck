@@ -144,13 +144,17 @@ impl Desktop {
             None
         }
     }
-    pub fn update_badge(&self) -> Option<String> {
-        self.app.app_update_bar().map(|v| v.label()).or_else(|| {
-            self.app
-                .update
-                .available()
-                .map(|(_, latest)| format!("omp {latest}"))
-        })
+    /// Only a fresh, installable offer starts an update. Progress and recovery
+    /// badges lead to the manager instead of retrying or restarting a download.
+    pub fn app_update_badge(&self) -> Option<(String, Option<crate::UpdateAction>)> {
+        let pill = self.app.app_update_bar()?;
+        let install = matches!(pill.phase, Phase::Idle)
+            && !self.app.app_update.tracker.is_checking()
+            && self.app.app_update_blocked().is_none();
+        Some((
+            pill.label(),
+            install.then_some(crate::UpdateAction::Install),
+        ))
     }
     pub fn update_detail(&self) -> crate::UpdateCard<'_> {
         self.app.app_update.card(self.app.cfg.check_app_updates, 0)

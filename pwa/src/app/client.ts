@@ -1183,7 +1183,7 @@ export class Client {
     return promise;
   }
 
-  /** A non-journaled request (View ops, `attach`, `detach`). Refused at once when offline. */
+  /** A non-journaled request, including transfers. Refused at once when offline or not permitted. */
   request(op: api.Op): Promise<api.Resp> {
     try {
       return this.#dispatch(this.#build(op));

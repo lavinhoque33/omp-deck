@@ -118,6 +118,8 @@ describe('slice-4 classes, journaling and bounds', () => {
       { op: 'upload_chunk', upload: 'x', offset: 0, data: '' },
       { op: 'upload_cancel', upload: 'x' },
       { op: 'update_check' },
+      { op: 'blob', session: 's', blob: 'show-x-0123456789abcdef' },
+      { op: 'download', download: 'dl-x-0123456789abcdef', offset: 0 },
     ] satisfies Op[]) {
       expect(opClass(op)).toBe('control');
       expect(opJournaled(op)).toBe(false);

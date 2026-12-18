@@ -568,7 +568,10 @@ impl Engine {
                 agent,
                 blob,
             } => {
-                let preview = blob.strip_prefix("p-");
+                // Raw x- references from old clients must never trigger a file read.
+                let outside = blob.strip_prefix("show-x-");
+                let preview = outside.or_else(|| blob.strip_prefix("p-"));
+                let outside = outside.is_some();
                 if !views::valid_blob(preview.unwrap_or(&blob)) {
                     return Err(bad("not a blob id"));
                 }
@@ -648,7 +651,12 @@ impl Engine {
                         Ok(Some((mime, bytes))) => {
                             let size = bytes.len() as u64;
                             let name = views::blob_name(&blob, &mime);
-                            Ok((Source::Bytes(Arc::new(bytes)), name, mime, size))
+                            let source = if outside {
+                                Source::OutsideImage(Arc::new(bytes))
+                            } else {
+                                Source::Bytes(Arc::new(bytes))
+                            };
+                            Ok((source, name, mime, size))
                         }
                         Ok(None) => Err(not_found("image")),
                         Err(_) => Err(ApiError::Failed {

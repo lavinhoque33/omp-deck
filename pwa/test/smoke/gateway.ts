@@ -82,6 +82,8 @@ export class SmokeGateway {
   readonly pendingUi = new Map<string, api.UiRequestView | null>(fx.LIVE.map((spec) => [spec.session, spec.ui]));
   readonly activity = new Map<string, fx.LiveSpec['state']>(fx.LIVE.map((spec) => [spec.session, spec.state]));
   readonly extraItems = new Map<string, api.Item[]>();
+  permissions: api.Permissions = { control: true, manage: true };
+  readonly blobRequests: Extract<api.Op, { op: 'blob' }>[] = [];
   readonly forks = new Map<string, fx.LiveSpec>();
   readonly liveOverrides = new Map<string, api.LiveSession>();
   forkResumeFailure: string | null = null;
@@ -126,7 +128,7 @@ export class SmokeGateway {
       epoch: this.epoch,
       device,
       name: this.deviceName,
-      permissions: { control: true, manage: true },
+      permissions: this.permissions,
       next_seq: this.nextSeq,
       limits: {
         max_message: api.MAX_REPLY + 5,
@@ -253,7 +255,7 @@ export class SmokeGateway {
         return {
           feed: 'device',
           name: this.deviceName,
-          permissions: { control: true, manage: true },
+          permissions: this.permissions,
           push: this.push,
           gateway_version: this.opts.version ?? (this.opts.s4 ? '0.10.0' : '0.9.2'),
           mode: 'background',
@@ -262,8 +264,8 @@ export class SmokeGateway {
   }
 
   /** Registers a download of `bytes`; answers its handle. */
-  download(name: string, mime: string, bytes: Uint8Array): api.Resp {
-    const download = this.handle('dl');
+  download(name: string, mime: string, bytes: Uint8Array, prefix = 'dl'): api.Resp {
+    const download = this.handle(prefix);
     this.downloads.set(download, { bytes });
     return { type: 'download', download, name, mime, size: bytes.length };
   }
@@ -433,8 +435,12 @@ export class SmokeConnection {
       case 'export':
         return { ok: gw.download(`${op.session}.html`, 'text/html', gw.exportHtml(op.session)) };
       case 'blob':
-        return { ok: gw.download(`${op.blob}.png`, 'image/png', gw.opts.png) };
+        gw.blobRequests.push(op);
+        if (op.blob.startsWith('x-')) return { err: { code: 'not_found', what: 'blob' } };
+        if (!api.opAllowed(op, gw.permissions)) return { err: { code: 'not_allowed', need: 'control' } };
+        return { ok: gw.download(`${op.blob}.png`, 'image/png', gw.opts.png, op.blob.startsWith('show-x-') ? 'dl-x' : 'dl') };
       case 'download': {
+        if (!api.opAllowed(op, gw.permissions)) return { err: { code: 'not_allowed', need: 'control' } };
         const download = gw.downloads.get(op.download);
         if (download === undefined) return { err: { code: 'not_found', what: 'download' } };
         const end = Math.min(download.bytes.length, op.offset + api.MAX_TRANSFER_CHUNK);

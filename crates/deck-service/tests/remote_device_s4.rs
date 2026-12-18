@@ -708,13 +708,15 @@ fn reply_images_are_scoped_to_the_subscribed_transcript() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, &png).unwrap();
     std::fs::write(sb.proj().join("fake.png"), "<html>not a PNG</html>").unwrap();
+    std::fs::write(sb.root.join("proof.png"), &png).unwrap();
+    std::fs::write(sb.root.join("not-an-image.png"), b"<html>").unwrap();
     let alt = "English and Korean bilingual captions wrapping at sentence boundaries";
     let tag = format!(r#"<img src="{relative}" alt="{alt}">"#);
     let markdown = format!("![second]({})", relative.replace(' ', "%20"));
     let nested = format!(r#"<IMG loading="lazy" SRC = "{relative}" alt="third">"#);
     let text = format!(
         "Before\n\n{tag}\n\nAfter\n<img src='fake.png'>\n<img src='missing.jpg'>\n\
-        ```text\n<img src='code.png'>\n```\n<img src='../escape.png'>\n<img src='https://example.org/x.png'>\n<img src='a.svg'>\n\n\
+        ```text\n<img src='code.png'>\n```\n<img src='../../proof.png' width='480'>\n<img src='../../not-an-image.png'>\n<img src='https://example.org/x.png'>\n<img src='a.svg'>\n\n\
         \u{1d11e} inline {markdown} and {nested}.\n```html\n<figure>{tag}</figure>\n```"
     );
     let parts = json!([
@@ -744,7 +746,15 @@ fn reply_images_are_scoped_to_the_subscribed_transcript() {
     )
     .unwrap();
     wait_mobile(&client, "relay", |m| m.link == RelayLink::Up);
-    let phone = pair(&client, &relay, "View phone", Permissions::default());
+    let phone = pair(
+        &client,
+        &relay,
+        "View phone",
+        Permissions {
+            control: false,
+            manage: false,
+        },
+    );
     let mut d = Device::connect_with(&relay, &phone, "View phone", &[api::FEATURE_S4]);
     let feed = Feed::Transcript {
         session: "pictures".into(),
@@ -780,7 +790,17 @@ fn reply_images_are_scoped_to_the_subscribed_transcript() {
     };
     assert_eq!(sent, &text);
     assert!(file.is_empty());
-    let [image, fake, missing, second, third, figure] = previews.as_slice() else {
+    let [
+        image,
+        fake,
+        missing,
+        outside,
+        invalid,
+        second,
+        third,
+        figure,
+    ] = previews.as_slice()
+    else {
         panic!("{previews:?}")
     };
     assert_eq!((image.line, image.alt.as_str()), (2, alt));
@@ -798,6 +818,15 @@ fn reply_images_are_scoped_to_the_subscribed_transcript() {
         agent: None,
         blob: id.into(),
     };
+    assert_eq!(outside.outside.as_deref(), Some("../../proof.png"));
+    assert!(outside.image.blob.starts_with("x-"));
+    let reveal = format!("show-{}", outside.image.blob);
+    assert!(matches!(
+        d.call(&mut [], None, blob("pictures", &reveal)),
+        ReplyResult::Err(ApiError::NotAllowed {
+            need: api::Class::Control
+        })
+    ));
     for reply in [image, second, &out[0]] {
         let id = &reply.image.blob;
         assert!(id.starts_with("p-") && !id.contains(relative));
@@ -824,9 +853,48 @@ fn reply_images_are_scoped_to_the_subscribed_transcript() {
         };
         assert_eq!(STANDARD.decode(data).unwrap(), png);
     }
+    let set_control = |control| {
+        run(
+            &client,
+            Mutation::DeviceSetPermissions {
+                id: phone.id.clone(),
+                permissions: Permissions {
+                    control,
+                    manage: false,
+                },
+            },
+        )
+        .unwrap();
+    };
+    set_control(true);
+    let ReplyResult::Ok(Resp::Download { download, .. }) =
+        d.call(&mut [], None, blob("pictures", &reveal))
+    else {
+        panic!("explicit reveal did not return a download");
+    };
+    let chunk = || Op::Download {
+        download: download.clone(),
+        offset: 0,
+    };
+    set_control(false);
+    assert!(matches!(
+        d.call(&mut [], None, chunk()),
+        ReplyResult::Err(ApiError::NotAllowed {
+            need: api::Class::Control
+        })
+    ));
+    set_control(true);
+    let ReplyResult::Ok(Resp::Chunk { data, eof: true }) = d.call(&mut [], None, chunk()) else {
+        panic!("missing outside preview bytes");
+    };
+    assert_eq!(STANDARD.decode(data).unwrap(), png);
     for op in [
         blob("pictures", relative),
         blob("pictures", "p-0000000000000000"),
+        blob("pictures", &outside.image.blob),
+        blob("pictures", &outside.image.blob.replace("x-", "p-")),
+        blob("unrelated", &reveal),
+        blob("pictures", &format!("show-{}", invalid.image.blob)),
         blob("pictures", &fake.image.blob),
         blob("pictures", &missing.image.blob),
         blob("unrelated", &image.image.blob),
@@ -842,6 +910,10 @@ fn reply_images_are_scoped_to_the_subscribed_transcript() {
     ));
     assert!(matches!(
         d.call(&mut [], None, blob("pictures", &image.image.blob)),
+        ReplyResult::Err(ApiError::NotFound { .. })
+    ));
+    assert!(matches!(
+        d.call(&mut [], None, blob("pictures", &reveal)),
         ReplyResult::Err(ApiError::NotFound { .. })
     ));
     no_paths(&d, &sb.root.to_string_lossy());

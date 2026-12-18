@@ -1759,6 +1759,9 @@ impl Op {
             | Op::InboxClear {}
             | Op::Stage { .. }
             | Op::Unstage { .. } => Class::Control,
+            // Recheck Control on every chunk, including after a permission downgrade.
+            Op::Blob { blob, .. } if blob.starts_with("show-x-") => Class::Control,
+            Op::Download { download, .. } if download.starts_with("dl-x-") => Class::Control,
             Op::LastReply { .. }
             | Op::Export { .. }
             | Op::Blob { .. }
@@ -1829,7 +1832,7 @@ impl Op {
     }
 
     /// Journaled (needs a `seq`): every Control/Manage op except `attach`/`detach`, the
-    /// uploads, `editor_draft` and `update_check`.
+    /// uploads, image reads/downloads, `editor_draft` and `update_check`.
     pub fn journaled(&self) -> bool {
         match self {
             Op::Attach { .. }
@@ -1838,6 +1841,8 @@ impl Op {
             | Op::UploadChunk { .. }
             | Op::UploadCancel { .. }
             | Op::EditorDraft { .. }
+            | Op::Blob { .. }
+            | Op::Download { .. }
             | Op::UpdateCheck {} => false,
             other => other.class() != Class::View,
         }
@@ -2786,6 +2791,10 @@ pub struct ReplyImage {
     pub start: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<u32>,
+    /// Outside the project. Display this destination before offering a one-image reveal.
+    /// The `x-` reference itself is not fetchable; explicit consent uses `show-x-`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<String>,
     pub alt: String,
     pub image: ImageRef,
 }

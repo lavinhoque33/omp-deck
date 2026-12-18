@@ -14,8 +14,8 @@ mod shortcuts;
 mod tips;
 use shortcuts::Shortcut;
 pub(super) use shortcuts::command_overlay;
-pub(super) use tips::Insights;
-use tips::{Side, StatusTip, dock_tip, offset_tip};
+pub(super) use tips::{Insights, Side, offset_tip};
+use tips::{StatusTip, dock_tip};
 
 fn dock_glyph(glyph: &'static str, color: u32) -> Div {
     icon(glyph)

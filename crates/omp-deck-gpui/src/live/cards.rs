@@ -3026,7 +3026,7 @@ mod tests {
     use std::prelude::v1::test;
     use std::time::Instant;
 
-    fn conversation(ops: Value) -> Conversation {
+    pub(super) fn conversation(ops: Value) -> Conversation {
         let now = Instant::now();
         let mut mirror = Mirror::new();
         mirror.feed(

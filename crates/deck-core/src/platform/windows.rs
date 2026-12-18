@@ -562,6 +562,20 @@ pub fn open_regular_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+pub(super) fn local_image_volume(volume: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
+    };
+
+    let root = wide(volume.as_os_str());
+    // SAFETY: `wide` supplies a NUL-terminated drive root, held for the call.
+    matches!(
+        unsafe { GetDriveTypeW(root.as_ptr()) },
+        DRIVE_FIXED | DRIVE_RAMDISK | DRIVE_REMOVABLE
+    )
+}
+
 pub(super) fn open_project_image(
     root: &Path,
     relative: &str,

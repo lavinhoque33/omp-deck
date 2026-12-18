@@ -283,6 +283,66 @@ fn reply_destinations_are_decoded_before_confinement() {
 }
 
 #[test]
+fn outside_image_warning_only_accepts_local_rasters_beyond_the_project() {
+    let dir = tempfile::Builder::new().prefix("images").tempdir().unwrap();
+    let root = dir.path().join("work/project");
+    let path = dir.path().join("proof shot.png");
+    for src in [
+        "../../proof%20shot.png",
+        "..\\..\\proof shot.png",
+        path.to_str().unwrap(),
+    ] {
+        assert_eq!(outside_image_path(&root, src).as_ref(), Some(&path));
+    }
+    for src in [
+        "auto.png",
+        "./auto.png",
+        "../project/auto.png",
+        "../.hidden/secret.png",
+        "../linked/../file.png",
+        "../active.svg",
+        "file:///tmp/test.png",
+        "//host/file.png",
+        "https://example.com/remote.png",
+        "../bidi\u{202e}gnp.png",
+        "../a%00.png",
+        "../CON.png",
+        "../x:stream.png",
+        "../one.png?two.jpg",
+    ] {
+        assert_eq!(outside_image_path(&root, src), None, "{src:?}");
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn outside_image_read_rechecks_file_and_size_after_the_warning() {
+    let dir = tempfile::Builder::new().prefix("images").tempdir().unwrap();
+    let root = dir.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let path = outside_image_path(&root, "../proof.png").unwrap();
+    assert_eq!(read_outside_image(&path, 4).unwrap(), None);
+    fs::write(&path, b"test").unwrap();
+    assert_eq!(
+        read_outside_image(&path, 4).unwrap().as_deref(),
+        Some(&b"test"[..])
+    );
+    assert_eq!(read_outside_image(&path, 3).unwrap(), None);
+    fs::hard_link(&path, root.join("other.png")).unwrap();
+    assert_eq!(read_outside_image(&path, 4).unwrap(), None);
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        fs::write(root.join("inside.png"), b"test").unwrap();
+        assert_eq!(
+            read_outside_image(&link.join("inside.png"), 4).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
 fn project_image_mime_rejects_unsafe_references() {
     assert_eq!(
         project_image_mime("./output dir/screens/Captions.JpEg"),

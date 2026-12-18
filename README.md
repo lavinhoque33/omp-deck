@@ -876,8 +876,10 @@ subset of layout and styling; they never run scripts or fetch external resources
 Tap an image in a reply to enlarge it. Markdown images and `<img>` tags can appear in the middle
 of a sentence or share a line. For PNG, JPEG, GIF or WebP files inside the session's project,
 the desktop sends the current file through the encrypted connection. Relative paths and absolute
-paths inside the project work. The file must still exist. Symlinks, hidden files and paths outside
-the project are not served. Update both OmpDeck and the phone app to see these previews.
+paths inside the project work. For a local image outside the project, desktop chat and the phone
+show a warning with the path instead. Choose **Show image** to load just that image. On the phone
+this requires **Control** permission. The file must still exist. Hidden files, linked files and
+web URLs are not fetched. Update both OmpDeck and the phone app to see these previews.
 
 Verified end to end on a real Android phone (Chrome): pairing, prompts, attachments, push notifications through
 Google's push service, and reconnects.
@@ -1033,6 +1035,8 @@ inspect its work. The session tree (Ctrl+Shift+B) has a resizable reading pane. 
 or expand it for a full-width review. Right-click a file or press Shift+F10 for file actions.
 Search for a file, choose unified or side-by-side review, drag across code to
 copy it, or use line numbers to comment. **Checkpoints** previews what a rollback would change.
+Click the **omp** version badge in the title bar to run the update in a new tab, or the
+**OmpDeck** version badge to update and restart the desktop. If both have updates, both badges appear.
 Use **Tools → Software updates** to check or install updates for omp and OmpDeck separately.
 Open **Settings → Updates → Software updates** to compare versions or track a download,
 or open **Health** for diagnostics.

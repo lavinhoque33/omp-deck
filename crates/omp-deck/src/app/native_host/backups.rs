@@ -30,6 +30,12 @@ pub use deck_core::backup::{ConflictChoice, Destination};
 pub use deck_core::config::SyncInterval;
 pub use deck_service::gateway::protocol::ServerView;
 
+impl crate::backup_chip::ChipView {
+    pub fn elapsed(&self) -> String {
+        crate::backup_chip::elapsed_text(self.started_unix_ms, crate::app::mobile::now_ms())
+    }
+}
+
 /// The Settings page a native host shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackupsPage {

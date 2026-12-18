@@ -498,13 +498,17 @@ export const OP_NAMES: readonly OpName[] = Object.keys(OP_CLASS) as OpName[];
 /** What an op needs beyond the session itself (Rust `Op::class`). */
 export function opClass(op: Op): Class {
   if (op.op === 'attach') return op.mode === 'observe' ? 'view' : 'control';
+  if (op.op === 'blob' && op.blob.startsWith('show-x-')) return 'control';
+  if (op.op === 'download' && op.download.startsWith('dl-x-')) return 'control';
   return OP_CLASS[op.op];
 }
 
-/** Control ops that take no `seq` (Rust `Op::journaled`). */
+/** Ops that never take a `seq`, even when their arguments require Control (Rust `Op::journaled`). */
 const UNJOURNALED: Partial<Record<OpName, true>> = {
   attach: true,
   detach: true,
+  blob: true,
+  download: true,
   upload_begin: true,
   upload_chunk: true,
   upload_cancel: true,
@@ -512,7 +516,7 @@ const UNJOURNALED: Partial<Record<OpName, true>> = {
   editor_draft: true,
 };
 
-/** Journaled (needs a `seq`): every Control/Manage op except `attach`/`detach`, the uploads, `update_check` and `editor_draft`. */
+/** Whether a Control or Manage op needs a `seq` (transfers and other direct requests do not). */
 export function opJournaled(op: Op): boolean {
   return UNJOURNALED[op.op] !== true && opClass(op) !== 'view';
 }
@@ -785,14 +789,17 @@ export interface ImageRef {
 }
 
 /**
- * An image the gateway resolved within a project. `start`/`end` cover the image syntax in the
+ * An image the gateway resolved for a reply. `start`/`end` cover the image syntax in the
  * exact reply text (UTF-16, end exclusive). Older gateways only send its standalone `<img>` line.
- * `image.blob` is an opaque reference for the `blob` op, never a path.
+ * `image.blob` is opaque, never a path. An outside-project image requires an explicit click
+ * before requesting it with `show-` prepended to its `x-` reference.
  */
 export interface ReplyImage {
   line: number;
   alt: string;
   image: ImageRef;
+  /** Outside-project path as supplied in the reply, for display only. */
+  outside?: string;
   start?: number;
   end?: number;
 }
@@ -1852,7 +1859,7 @@ const syncParts = struct<SyncParts>({ omp: bool, sessions: bool, memory: bool })
 const pushPrefs = struct<PushPrefs>({ turn_finished: bool, attention: bool, ended: bool, show_titles: bool });
 const treeFilter = oneOf<TreeFilter>(['conversation', 'default', 'all', 'labeled']);
 const imageRef = struct<ImageRef>({ blob: str, mime: str, bytes: u64 });
-const replyImageFields = struct<ReplyImage>({ line: u32, alt: str, image: imageRef, start: optional(u32), end: optional(u32) });
+const replyImageFields = struct<ReplyImage>({ line: u32, alt: str, image: imageRef, outside: optional(str), start: optional(u32), end: optional(u32) });
 const replyImage: V<ReplyImage> = (value, path) => {
   const decoded = replyImageFields(value, path);
   if (decoded.start === undefined ? decoded.end !== undefined : decoded.end === undefined || decoded.end <= decoded.start) {

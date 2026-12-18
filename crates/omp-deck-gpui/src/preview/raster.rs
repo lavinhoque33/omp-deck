@@ -1,5 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use deck_core::platform::{project_image_mime, project_image_relative, read_project_image};
+use deck_core::platform::{
+    project_image_mime, project_image_relative, read_outside_image, read_project_image,
+};
 use gpui::{RenderImage, SharedString};
 use image::{ImageFormat, ImageReader};
 use scraper::{Html, Selector};
@@ -12,6 +14,11 @@ use std::{
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SIDE: u32 = 8192;
 const MAX_PIXELS: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_PATH: usize = 4096;
+const UNSUPPORTED: &str =
+    "Only PNG, JPEG, GIF and WebP local images or raster data URLs can be previewed";
+const INVALID: &str = "Invalid raster image";
+const LIMITED: &str = "Image exceeds the preview size limit";
 
 pub(super) fn svg_data(data: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
     const BAD: &str = "Invalid SVG data URL";
@@ -55,10 +62,6 @@ pub(super) fn html_img(source: &str) -> Option<(SharedString, SharedString)> {
 }
 
 pub(super) fn load(src: &str, root: Option<&Path>) -> Result<Arc<RenderImage>, &'static str> {
-    const UNSUPPORTED: &str =
-        "Only PNG, JPEG, GIF and WebP project images or raster data URLs can be previewed";
-    const INVALID: &str = "Invalid raster image";
-    const LIMITED: &str = "Image exceeds the preview size limit";
     let (mime, bytes) = if let Some(url) = src.strip_prefix("data:") {
         let (mime, base64) = url.split_once(',').ok_or(INVALID)?;
         let mime = mime.strip_suffix(";base64").ok_or(UNSUPPORTED)?;
@@ -77,7 +80,7 @@ pub(super) fn load(src: &str, root: Option<&Path>) -> Result<Arc<RenderImage>, &
         {
             return Err("Remote images are not loaded");
         }
-        if src.len() > 4096 {
+        if src.len() > MAX_PATH {
             return Err(UNSUPPORTED);
         }
         let root = root.ok_or("The session project directory is unavailable")?;
@@ -89,7 +92,20 @@ pub(super) fn load(src: &str, root: Option<&Path>) -> Result<Arc<RenderImage>, &
             .ok_or("Project image is unavailable or exceeds the preview size limit")?;
         (mime, bytes)
     };
-    decode(mime, &bytes, INVALID, LIMITED)
+    decode(mime, &bytes)
+}
+
+pub(super) fn load_outside(path: &Path) -> Result<Arc<RenderImage>, &'static str> {
+    let mime = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(project_image_mime)
+        .ok_or(UNSUPPORTED)?;
+    let bytes = read_outside_image(path, MAX_BYTES)
+        .ok()
+        .flatten()
+        .ok_or("Outside image is unavailable or exceeds the preview size limit")?;
+    decode(mime, &bytes)
 }
 
 fn format(mime: &str) -> Option<ImageFormat> {
@@ -102,18 +118,13 @@ fn format(mime: &str) -> Option<ImageFormat> {
     })
 }
 
-fn decode(
-    mime: &str,
-    bytes: &[u8],
-    invalid: &'static str,
-    limited: &'static str,
-) -> Result<Arc<RenderImage>, &'static str> {
-    let format = format(mime).ok_or(invalid)?;
+fn decode(mime: &str, bytes: &[u8]) -> Result<Arc<RenderImage>, &'static str> {
+    let format = format(mime).ok_or(INVALID)?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(limited);
+        return Err(LIMITED);
     }
     if image::guess_format(bytes).ok() != Some(format) {
-        return Err(invalid);
+        return Err(INVALID);
     }
     let reader = || {
         let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
@@ -124,12 +135,12 @@ fn decode(
         reader.limits(limits);
         reader
     };
-    let (width, height) = reader().into_dimensions().map_err(|_| invalid)?;
+    let (width, height) = reader().into_dimensions().map_err(|_| INVALID)?;
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(limited);
+        return Err(LIMITED);
     }
     // Decode one static frame, not an animation. The GPUI atlas consumes BGRA.
-    let mut rgba = reader().decode().map_err(|_| invalid)?.into_rgba8();
+    let mut rgba = reader().decode().map_err(|_| INVALID)?.into_rgba8();
     for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -138,7 +149,7 @@ fn decode(
 
 #[cfg(test)]
 mod tests {
-    use super::{STANDARD, load};
+    use super::{STANDARD, load, load_outside};
     use base64::Engine;
     use image::{DynamicImage, ImageFormat, RgbaImage};
     use std::io::Cursor;
@@ -157,7 +168,10 @@ mod tests {
 
     #[test]
     fn raster_support_requires_matching_bytes_and_project_containment() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("ompdeck-")
+            .tempdir()
+            .unwrap();
         let root = dir.path().join("project");
         std::fs::create_dir(&root).unwrap();
         let mut encoded = Cursor::new(Vec::new());
@@ -180,5 +194,17 @@ mod tests {
         assert!(load("small%20image.png", Some(&root)).is_ok());
         assert!(load("%2E%2E/outside.png", Some(&root)).is_err());
         assert!(load("https://example.test/image.png", Some(&root)).is_err());
+
+        assert_eq!(
+            load_outside(&dir.path().join("outside.png"))
+                .unwrap()
+                .size(0)
+                .width
+                .0,
+            2
+        );
+        let mislabeled = dir.path().join("outside.jpg");
+        std::fs::write(&mislabeled, &png).unwrap();
+        assert!(load_outside(&mislabeled).is_err());
     }
 }

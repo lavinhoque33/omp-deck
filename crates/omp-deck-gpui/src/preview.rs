@@ -7,9 +7,11 @@ mod svg;
 
 use crate::{
     Deck,
-    chrome::{BLUE, GOLD, INK, LINE, MUTED, TEAL, ink, label},
+    chrome::{BLUE, GOLD, INK, LINE, MUTED, TEAL, column, ink, label, output_family, toned_button},
     image_viewer::Picture,
+    live::rich_markdown::Choices,
 };
+use deck_core::platform::outside_image_path;
 use gpui::{prelude::*, *};
 use std::{
     path::{Path, PathBuf},
@@ -89,28 +91,38 @@ pub(crate) enum Input {
     },
 }
 
+enum Content {
+    Inline(Result<Picture, &'static str>),
+    Outside(Arc<Path>),
+}
+
 struct Preview {
     alt: SharedString,
-    picture: Result<Picture, &'static str>,
+    content: Content,
 }
 
 fn image(src: &str, alt: SharedString, palette: Palette, root: Option<&Path>) -> Preview {
-    let picture = if let Some(data) = src.strip_prefix("data:image/svg+xml") {
-        raster::svg_data(data).and_then(|svg| drawing(&svg, palette))
+    let content = if let Some(data) = src.strip_prefix("data:image/svg+xml") {
+        Content::Inline(raster::svg_data(data).and_then(|svg| drawing(&svg, palette)))
+    } else if let Some(path) = root
+        .filter(|_| src.len() <= raster::MAX_PATH)
+        .and_then(|root| outside_image_path(root, src))
+    {
+        Content::Outside(path.into())
     } else {
-        raster::load(src, root).map(Picture::Decoded)
+        Content::Inline(raster::load(src, root).map(Picture::Decoded))
     };
-    Preview { alt, picture }
+    Preview { alt, content }
 }
 
 impl Input {
     fn render(&self, palette: Palette, root: Option<&Path>) -> Result<Vec<Preview>, &'static str> {
         let plain = |picture| Preview {
             alt: SharedString::default(),
-            picture,
+            content: Content::Inline(Ok(picture)),
         };
         match self {
-            Self::Markup(Format::Svg, source) => Ok(vec![plain(Ok(drawing(source, palette)?))]),
+            Self::Markup(Format::Svg, source) => Ok(vec![plain(drawing(source, palette)?)]),
             Self::Markup(Format::Html, source) => {
                 let mut refs = Vec::new();
                 let mut clean = String::new();
@@ -146,9 +158,9 @@ impl Input {
                     clean.push_str(&source[from..]);
                     clean.as_str()
                 };
-                // Do not resolve any project path unless the containing HTML passed the static validator.
+                // Do not resolve image paths unless the containing HTML passed the static validator.
                 let svg = html::to_svg(source, palette)?;
-                let mut previews = vec![plain(Ok(drawing(&svg, palette)?))];
+                let mut previews = vec![plain(drawing(&svg, palette)?)];
                 previews.extend(
                     refs.into_iter()
                         .map(|(src, alt)| image(&src, alt, palette, root)),
@@ -169,6 +181,8 @@ pub(crate) struct Drawing {
     pub id: String,
     pub input: Input,
     pub root: Option<PathBuf>,
+    pub choices: Choices,
+    pub block: usize,
 }
 
 struct State {
@@ -183,10 +197,14 @@ impl State {
     fn release(&mut self, cx: &mut App) {
         if let Some(Ok(previews)) = self.result.take() {
             for preview in previews.iter() {
-                match &preview.picture {
-                    Ok(Picture::Encoded(image)) => Arc::clone(image).release_asset(cx),
-                    Ok(Picture::Decoded(image)) => cx.drop_image(image.clone(), None),
-                    Err(_) => {}
+                match &preview.content {
+                    Content::Inline(Ok(Picture::Encoded(image))) => {
+                        Arc::clone(image).release_asset(cx);
+                    }
+                    Content::Inline(Ok(Picture::Decoded(image))) => {
+                        cx.drop_image(image.clone(), None);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -215,7 +233,7 @@ impl State {
             let _ = this.update(cx, |state, cx| {
                 if let Ok(previews) = &result {
                     for preview in previews.iter() {
-                        if let Ok(Picture::Encoded(image)) = &preview.picture {
+                        if let Content::Inline(Ok(Picture::Encoded(image))) = &preview.content {
                             image.claim_asset(cx);
                         }
                     }
@@ -234,6 +252,70 @@ impl State {
     }
 }
 
+// Only instantiated for approved images. Decoded images and jobs stay with the
+// visible element; the message's Choices holds only the approved path.
+struct OutsideState {
+    path: Arc<Path>,
+    _task: Task<()>,
+    result: Option<Result<Arc<RenderImage>, &'static str>>,
+}
+
+impl OutsideState {
+    fn start(path: Arc<Path>, cx: &mut Context<Self>) -> Self {
+        let work = path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { raster::load_outside(&work) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.result = Some(result);
+                cx.notify();
+            });
+        });
+        Self {
+            path,
+            _task: task,
+            result: None,
+        }
+    }
+
+    fn release(&mut self, cx: &mut App) {
+        if let Some(Ok(image)) = self.result.take() {
+            cx.drop_image(image, None);
+        }
+    }
+}
+
+fn outside_warning(
+    id: String,
+    path: &Path,
+    show: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    column()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap_1()
+        .p_2()
+        .child(label("Image is outside this project").text_color(ink(GOLD)))
+        .child(
+            label(path.display().to_string())
+                .font_family(output_family())
+                .whitespace_normal()
+                .max_w_full(),
+        )
+        .child(
+            toned_button(id, GOLD)
+                .role(Role::Button)
+                .tab_index(0)
+                .focus_visible(|style| style.border_color(ink(BLUE)))
+                .child(label("Show image"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(show),
+        )
+}
+
 fn unavailable(reason: &str, alt: &str) -> Div {
     let message = if alt.is_empty() {
         format!("Preview unavailable: {reason}")
@@ -248,7 +330,13 @@ fn unavailable(reason: &str, alt: &str) -> Div {
 
 impl RenderOnce for Drawing {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { id, input, root } = self;
+        let Self {
+            id,
+            input,
+            root,
+            choices,
+            block,
+        } = self;
         let palette = Palette::current();
         let state = window.use_keyed_state(id.clone(), cx, |_, cx| {
             cx.on_release(State::release).detach();
@@ -266,13 +354,52 @@ impl RenderOnce for Drawing {
             Some(Err(reason)) => return unavailable(reason, "").into_any_element(),
             Some(Ok(previews)) => previews.clone(),
         };
-        let mut panel = crate::chrome::column().w_full();
+        let mut panel = column().w_full();
         for (index, preview) in previews.iter().enumerate() {
-            let picture = match &preview.picture {
-                Ok(picture) => picture.clone(),
-                Err(reason) => {
+            let picture = match &preview.content {
+                Content::Inline(Ok(picture)) => picture.clone(),
+                Content::Inline(Err(reason)) => {
                     panel = panel.child(unavailable(reason, &preview.alt));
                     continue;
+                }
+                Content::Outside(path) => {
+                    let slot = (block, index);
+                    if !choices.allows_image(slot, path) {
+                        let (choices, approved, state) =
+                            (choices.clone(), path.clone(), state.clone());
+                        panel = panel.child(outside_warning(
+                            format!("show-{id}-{index}"),
+                            path,
+                            move |_, _, cx| {
+                                cx.stop_propagation();
+                                choices.allow_image(slot, approved.clone());
+                                state.update(cx, |_, cx| cx.notify());
+                            },
+                        ));
+                        continue;
+                    }
+                    let outside =
+                        window.use_keyed_state(format!("outside-{id}-{index}"), cx, |_, cx| {
+                            cx.on_release(OutsideState::release).detach();
+                            OutsideState::start(path.clone(), cx)
+                        });
+                    if outside.read(cx).path != *path {
+                        outside.update(cx, |old, cx| {
+                            old.release(cx);
+                            *old = OutsideState::start(path.clone(), cx);
+                        });
+                    }
+                    match &outside.read(cx).result {
+                        Some(Ok(image)) => Picture::Decoded(image.clone()),
+                        Some(Err(reason)) => {
+                            panel = panel.child(unavailable(reason, &preview.alt));
+                            continue;
+                        }
+                        None => {
+                            panel = panel.child(label("Loading image…").p_3());
+                            continue;
+                        }
+                    }
                 }
             };
             let Some(decoded) = picture.render_image(window, cx) else {
@@ -328,5 +455,60 @@ impl RenderOnce for Drawing {
             );
         }
         panel.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Content, Format, Input, Palette, Picture, Preview};
+
+    #[test]
+    fn relative_outside_images_are_deferred_in_markdown_and_html() {
+        let dir = tempfile::Builder::new()
+            .prefix("ompdeck-")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().join("project");
+        let expected = dir.path().join("outside image.png");
+        let src = "%2e%2e/outside%20image.png";
+        for input in [
+            Input::ImageLink {
+                src: src.into(),
+                alt: "Diagram".into(),
+            },
+            Input::ImageTag(format!("<img src='{src}' alt='Diagram' width='480'>").into()),
+        ] {
+            // Neither the project directory nor the outside file needs to exist to ask.
+            let previews = input.render(Palette::current(), Some(&root)).unwrap();
+            assert!(matches!(
+                &previews[0].content,
+                Content::Outside(path) if path.as_ref() == expected.as_path()
+            ));
+            assert_eq!(previews[0].alt.as_ref(), "Diagram");
+        }
+    }
+
+    #[test]
+    fn outside_images_do_not_replace_other_html_preview_content() {
+        let dir = tempfile::Builder::new()
+            .prefix("ompdeck-")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().join("project");
+        let src = "<p>Before<img src='../one.png'>between<img src='../two.jpg'>\
+                   <img src='https://example.test/remote.png'>after</p>";
+        let previews = Input::Markup(Format::Html, src.into())
+            .render(Palette::current(), Some(&root))
+            .unwrap();
+        assert!(matches!(
+            previews.as_slice(),
+            [
+                Preview { content: Content::Inline(Ok(Picture::Encoded(_))), .. },
+                Preview { content: Content::Outside(one), .. },
+                Preview { content: Content::Outside(two), .. },
+                Preview { content: Content::Inline(Err("Remote images are not loaded")), .. },
+            ] if one.as_ref() == dir.path().join("one.png").as_path()
+                && two.as_ref() == dir.path().join("two.jpg").as_path()
+        ));
     }
 }
