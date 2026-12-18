@@ -698,7 +698,9 @@ fn reply_images_are_scoped_to_the_subscribed_transcript() {
     if !support::isolated_device_test("reply_images_are_scoped_to_the_subscribed_transcript") {
         return;
     }
-    let sb = Sandbox::new("rdimg", OMP_CONFIG);
+    // Windows TEMP is under hidden AppData; keep Unix sockets on their short /tmp paths.
+    let parent = cfg!(windows).then(|| std::env::current_dir().unwrap());
+    let sb = Sandbox::new_in("rdimg", OMP_CONFIG, parent);
     sb.report_failures();
     sb.seed_session("pictures");
     sb.seed_session("unrelated");

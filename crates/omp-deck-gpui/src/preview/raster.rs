@@ -168,9 +168,10 @@ mod tests {
 
     #[test]
     fn raster_support_requires_matching_bytes_and_project_containment() {
+        // Windows TEMP is under hidden AppData, which outside previews must reject.
         let dir = tempfile::Builder::new()
             .prefix("ompdeck-")
-            .tempdir()
+            .tempdir_in(std::env::current_dir().unwrap())
             .unwrap();
         let root = dir.path().join("project");
         std::fs::create_dir(&root).unwrap();

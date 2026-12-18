@@ -317,7 +317,11 @@ fn outside_image_warning_only_accepts_local_rasters_beyond_the_project() {
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn outside_image_read_rechecks_file_and_size_after_the_warning() {
-    let dir = tempfile::Builder::new().prefix("images").tempdir().unwrap();
+    // Windows TEMP normally lives under hidden AppData. Outside reads check every ancestor.
+    let dir = tempfile::Builder::new()
+        .prefix("images")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .unwrap();
     let root = dir.path().join("project");
     fs::create_dir(&root).unwrap();
     let path = outside_image_path(&root, "../proof.png").unwrap();
@@ -461,7 +465,10 @@ fn project_image_read_rejects_junctions_and_windows_hidden_directories() {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
 
-    let d = tempfile::tempdir().unwrap();
+    let d = tempfile::Builder::new()
+        .prefix("images")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .unwrap();
     let project = d.path().join("project");
     let outside = d.path().join("outside");
     let hidden = project.join("marked hidden");
@@ -488,6 +495,10 @@ fn project_image_read_rejects_junctions_and_windows_hidden_directories() {
     );
     assert_eq!(fs::read(project.join("linked/frame.png")).unwrap(), b"x");
     for relative in ["linked/frame.png", "marked hidden/frame.png"] {
+        assert_eq!(
+            read_outside_image(&project.join(relative), 64).unwrap(),
+            None
+        );
         assert_eq!(
             read_project_image(&project, relative, 64).unwrap(),
             None,

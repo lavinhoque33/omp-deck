@@ -47,12 +47,18 @@ impl Sandbox {
     /// `tag` names the namespace (`omp-deck-test-<tag>-<pid>`); `omp_config` is omp's
     /// `config.yml` (see [`OMP_CONFIG`]).
     pub fn new(tag: &str, omp_config: &str) -> Sandbox {
+        Self::new_in(tag, omp_config, None)
+    }
+
+    pub fn new_in(tag: &str, omp_config: &str, parent: Option<PathBuf>) -> Sandbox {
         // Linux uses a 107-byte Unix socket path limit; a UUID-named host socket already
         // contains the namespace and a long name. Do not put the namespace in the root as well.
         let ns = format!("omp-deck-test-{tag}-{}", std::process::id());
         let mut temp = tempfile::Builder::new();
         temp.prefix("od").rand_bytes(5);
-        let root = if cfg!(unix) {
+        let root = if let Some(parent) = parent {
+            temp.tempdir_in(parent)
+        } else if cfg!(unix) {
             temp.tempdir_in("/tmp")
         } else {
             temp.tempdir()
