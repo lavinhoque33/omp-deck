@@ -138,6 +138,77 @@ pub fn label(text: impl Into<SharedString>) -> Div {
         .text_size(rems(0.8))
         .child(text.into())
 }
+/// Pale bronze is reserved for read-only values. Clip the face itself rather than
+/// painting over its corners: the same badge sits on cards, washes and hover panels.
+pub(crate) fn badge_face(tone: u32) -> Div {
+    let (face, text, edge) = if COLORS.get().bg.r > 128 {
+        (0xeee9df, 0x594d39, 0x95856a)
+    } else {
+        (0x22211f, 0xbcb19a, 0x95856a)
+    };
+    row()
+        .relative()
+        .gap_1()
+        .px(px(9.))
+        .py(px(2.))
+        .font_family("JetBrains Mono")
+        .text_size(px(11.5))
+        .line_height(px(17.))
+        .font_weight(FontWeight(550.))
+        .text_color(gpui::rgb(text))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |b, (), window, _| {
+                    let (x, y, r, d) = (b.left(), b.top(), b.right(), b.bottom());
+                    let cut = px(5.).min(b.size.width / 2.).min(b.size.height / 2.);
+                    let stripe = cut * 1.6;
+                    let mut paint = |points: &[Point<Pixels>], color| {
+                        let mut path = PathBuilder::fill();
+                        path.move_to(points[0]);
+                        for &p in &points[1..] {
+                            path.line_to(p);
+                        }
+                        path.close();
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, gpui::rgb(color));
+                        }
+                    };
+                    paint(
+                        &[
+                            point(x + cut, y),
+                            point(r, y),
+                            point(r, d - stripe),
+                            point(r - stripe, d),
+                            point(x, d),
+                            point(x, y + cut),
+                        ],
+                        face,
+                    );
+                    paint(
+                        &[
+                            point(r, d - stripe),
+                            point(r, d - cut),
+                            point(r - cut, d),
+                            point(r - stripe, d),
+                        ],
+                        edge,
+                    );
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        // Warnings and errors retain a signal independent of the label's ink.
+        .when(matches!(tone, GOLD | 0xff8e9e | 0xff8f8f | 0xff7b86), |b| {
+            b.child(div().flex_none().size(px(5.)).rounded_full().bg(rgb(tone)))
+        })
+}
+
+pub(crate) fn info_badge(text: impl Into<SharedString>) -> Div {
+    badge_face(MUTED).child(text.into())
+}
+
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div()
         .font_weight(FontWeight::SEMIBOLD)
@@ -450,7 +521,15 @@ pub(super) fn icon_button(id: impl Into<ElementId>, glyph: &'static str) -> Stat
     .child(icon(glyph).text_size(px(15.)))
 }
 
-/// Regular actions: accent outline and ink, with a lightly tinted bevel.
+fn button_ink() -> Rgba {
+    if COLORS.get().bg.r > 128 {
+        gpui::rgb(0)
+    } else {
+        gpui::rgb(0xffffff)
+    }
+}
+
+/// Regular actions keep the theme accent on the outline and bevel only.
 pub(super) fn raised<T: Styled>(style: T) -> T {
     let accent = rgb(BLUE);
     let panel = rgb(0x0e1929);
@@ -461,7 +540,7 @@ pub(super) fn raised<T: Styled>(style: T) -> T {
             linear_color_stop(panel.blend(accent.alpha(0.04)), 1.),
         ))
         .border_color(accent)
-        .text_color(accent)
+        .text_color(button_ink())
         .shadow(vec![
             BoxShadow::new(px(0.), px(1.), gpui::white().alpha(0.21)).inset(),
             BoxShadow::new(px(0.), px(2.), gpui::black().alpha(0.2)).blur_radius(px(4.)),
@@ -597,7 +676,7 @@ pub(super) fn toned(style: Stateful<Div>, tone: u32) -> Stateful<Div> {
     let surface = rgb(0x0b1523);
     style
         .bg(gradient(surface, accent))
-        .text_color(accent)
+        .text_color(if tone == BLUE { button_ink() } else { accent })
         .border_color(rgb(LINE).blend(accent.alpha(0.46)))
         .shadow_sm()
         .hover(move |s| bevel(s, accent).bg(surface.blend(accent.alpha(0.22))))
@@ -692,7 +771,7 @@ pub(crate) fn nav_item(
 }
 
 pub fn button(id: impl Into<ElementId>) -> Stateful<Div> {
-    button_base(id).hover(|s| lift(s).text_color(rgb(INK)))
+    button_base(id).hover(|s| lift(s).text_color(button_ink()))
 }
 
 fn button_base(id: impl Into<ElementId>) -> Stateful<Div> {

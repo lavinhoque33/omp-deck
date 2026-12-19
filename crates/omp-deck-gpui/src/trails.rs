@@ -1075,18 +1075,9 @@ fn header(open: &Open, input: &TrailsInput, cx: &Context<Deck>) -> Div {
         )
 }
 
-/// A small outlined fact: key figures of the header, tags of the preview.
+/// Key figures of the header and tags of the preview.
 fn badge(text: String, color: u32) -> Div {
-    div()
-        .flex_shrink_0()
-        .px_2()
-        .py(px(1.))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(color))
-        .text_size(px(11.))
-        .text_color(rgb(color))
-        .child(text)
+    crate::chrome::badge_face(color).flex_shrink_0().child(text)
 }
 
 /// Filter tabs, the search box and the match count.

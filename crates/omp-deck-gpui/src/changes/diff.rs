@@ -310,8 +310,8 @@ impl Deck {
             .flex_shrink_0()
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(pill(format!("+{}", shown.added), TEAL))
-            .child(pill(format!("−{}", shown.removed), RED))
+            .child(crate::chrome::info_badge(format!("+{}", shown.added)).text_color(rgb(TEAL)))
+            .child(crate::chrome::info_badge(format!("−{}", shown.removed)).text_color(rgb(RED)))
             .when(shown.binary, |r| r.child(label("Binary file")))
             .when(shown.truncated, |r| r.child(pill("Truncated diff", GOLD)))
             .child(div().flex_1());

@@ -50,15 +50,9 @@ struct Draft {
 }
 
 fn pill(text: impl Into<SharedString>, color: u32) -> Div {
-    label(text)
+    crate::chrome::badge_face(color)
         .flex_none()
-        .px_2()
-        .py(px(2.))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(color).alpha(0.52))
-        .bg(rgb(color).alpha(0.10))
-        .text_color(rgb(color))
+        .child(text.into())
 }
 
 fn card_surface() -> Div {

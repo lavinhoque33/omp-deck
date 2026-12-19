@@ -30,17 +30,8 @@ fn status_label(status: LimitStatus) -> &'static str {
 }
 
 pub(super) fn badge(text: impl Into<SharedString>, tone: u32) -> Div {
-    div()
+    crate::chrome::badge_face(tone)
         .flex_shrink_0()
-        .rounded_md()
-        .px_2()
-        .py(px(2.))
-        .bg(rgb(tone).alpha(0.10))
-        .border_1()
-        .border_color(rgb(tone).alpha(0.34))
-        .text_color(rgb(tone))
-        .text_size(rems(0.74))
-        .font_weight(FontWeight::SEMIBOLD)
         .child(text.into())
 }
 

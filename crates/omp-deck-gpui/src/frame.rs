@@ -159,51 +159,54 @@ impl Deck {
             && backup.is_none()
             && pairing.is_none()
             && self.questions.count() == 0;
-        let drag = row()
-            .id("title-drag")
-            .absolute()
-            .inset_0()
-            .justify_center()
-            .window_control_area(WindowControlArea::Drag)
-            .when(roomy || span > 102., |r| {
-                r.child(
-                    session_heading(title)
-                        .text_size(rems(0.93))
-                        .max_w(relative(if span > 102. { 0.35 } else { 0.28 })),
-                )
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|d, e: &MouseDownEvent, w, _| {
-                    if !cfg!(windows) {
-                        d.title_press = (e.click_count != 2).then_some(e.position);
-                        if e.click_count == 2 {
-                            w.zoom_window();
+        // GPUI returns the first matching native control. An absolute Drag hitbox
+        // behind the buttons makes Windows treat their clicks as HTCAPTION.
+        let drag = |area: Div| {
+            area.h_full()
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|d, e: &MouseDownEvent, w, _| {
+                        if !cfg!(windows) {
+                            d.title_press = (e.click_count != 2).then_some(e.position);
+                            if e.click_count == 2 {
+                                w.zoom_window();
+                            }
                         }
+                    }),
+                )
+                .on_mouse_move(cx.listener(|d, e: &MouseMoveEvent, w, _| {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        d.title_press = None;
+                    } else if let Some(start) = d.title_press
+                        && ((start.x - e.position.x).abs() + (start.y - e.position.y).abs())
+                            > px(3.)
+                    {
+                        d.title_press = None;
+                        w.start_window_move();
                     }
-                }),
-            )
-            .on_mouse_move(cx.listener(|d, e: &MouseMoveEvent, w, _| {
-                if e.pressed_button != Some(MouseButton::Left) {
-                    d.title_press = None;
-                } else if let Some(start) = d.title_press
-                    && ((start.x - e.position.x).abs() + (start.y - e.position.y).abs()) > px(3.)
-                {
-                    d.title_press = None;
-                    w.start_window_move();
-                }
-            }))
-            .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position));
+                }))
+                .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position))
+        };
         let unread = self.desktop.inbox_count();
         let mut header = row()
             .h(rems(2.5))
             .relative()
-            .child(drag)
+            .when(roomy || span > 102., |h| {
+                h.child(
+                    row().absolute().inset_0().justify_center().child(
+                        session_heading(title)
+                            .text_size(rems(0.93))
+                            .max_w(relative(if span > 102. { 0.35 } else { 0.28 })),
+                    ),
+                )
+            })
             .px_1()
             .flex_shrink_0()
             .gap_1()
             .child(
                 row()
+                    .map(drag)
                     .gap_2()
                     .when(span > 44., |r| r.pr_3())
                     .child(
@@ -234,7 +237,7 @@ impl Deck {
                         cx.notify();
                     })),
             )
-            .child(div().flex_1())
+            .child(drag(div().flex_1()))
             .when_some(pairing, |h, p| {
                 h.child(
                     button("pairing-status")
@@ -395,13 +398,17 @@ impl Deck {
             );
         }
         if self.client_frame(window) && !window.is_fullscreen() {
+            // Windows dispatches these native areas itself, including restore and
+            // WM_CLOSE. A second click handler would also request a maximize.
             header = header
                 .child(div().w(px(1.)).h(px(19.)).bg(rgb(LINE)).mx_1())
                 .child(
                     button("minimize")
                         .window_control_area(WindowControlArea::Min)
                         .child(icon("\u{e11c}"))
-                        .on_click(|_, w, _| w.minimize_window()),
+                        .when(!cfg!(windows), |b| {
+                            b.on_click(|_, w, _| w.minimize_window())
+                        }),
                 )
                 .child(
                     button("maximize")
@@ -414,7 +421,7 @@ impl Deck {
                             })
                             .text_size(px(13.5)),
                         )
-                        .on_click(|_, w, _| w.zoom_window()),
+                        .when(!cfg!(windows), |b| b.on_click(|_, w, _| w.zoom_window())),
                 )
                 .child(
                     row()
@@ -426,7 +433,9 @@ impl Deck {
                         .window_control_area(WindowControlArea::Close)
                         .hover(|s| s.bg(rgb(0xb13348)))
                         .child(icon("\u{e1b2}"))
-                        .on_click(cx.listener(|d, _, _, cx| d.request_close(cx))),
+                        .when(!cfg!(windows), |b| {
+                            b.on_click(cx.listener(|d, _, _, cx| d.request_close(cx)))
+                        }),
                 );
         }
         header
@@ -896,18 +905,7 @@ fn fact(key: &'static str, value: impl IntoElement) -> Div {
         .items_start()
         .gap_3()
         .child(label(key).w(px(62.)).flex_none())
-        .child(div().flex_1().min_w_0().whitespace_normal().child(value))
-}
-
-fn chip(text: SharedString, tone: u32) -> Div {
-    div()
-        .px_2()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(tone).alpha(0.45))
-        .bg(rgb(SELECT))
-        .text_color(rgb(tone))
-        .child(text)
+        .child(column().flex_1().whitespace_normal().child(value))
 }
 
 impl Render for TabCard {
@@ -934,27 +932,32 @@ impl Render for TabCard {
                             .whitespace_normal(),
                     ),
             ))
-            .child(fact("Model", chip(self.model.clone(), BLUE)))
+            .child(fact(
+                "Model",
+                info_badge(self.model.clone()).self_start().max_w_full(),
+            ))
             .child(fact(
                 "Activity",
                 div().text_color(tone).child(self.activity.clone()),
             ));
         if let Some(progress) = &self.progress {
-            body = body.child(fact("Progress", chip(progress.clone(), TEAL)));
+            body = body.child(fact(
+                "Progress",
+                info_badge(progress.clone()).self_start().max_w_full(),
+            ));
         }
         if let Some(branch) = &self.branch {
-            body = body.child(fact("Branch", chip(branch.clone(), TEAL)));
+            body = body.child(fact(
+                "Branch",
+                info_badge(branch.clone()).self_start().max_w_full(),
+            ));
         }
         if let Some(id) = &self.session {
             body = body.child(fact(
                 "Session",
                 row()
                     .gap_2()
-                    .child(
-                        chip(id.clone(), MUTED)
-                            .font_family("JetBrains Mono")
-                            .text_size(px(11.)),
-                    )
+                    .child(info_badge(id.clone()))
                     .when(self.bookmarked, |r| {
                         r.child(
                             row()
@@ -1006,12 +1009,7 @@ impl Render for TabCard {
                             .text_size(px(13.))
                             .child(session_title(&self.title)),
                     )
-                    .child(
-                        chip(self.state.into(), self.tone)
-                            .flex_none()
-                            .bg(rgb(PANEL))
-                            .text_size(px(11.)),
-                    ),
+                    .child(info_badge(self.state).flex_none()),
             )
             .child(body)
             .into_any_element()

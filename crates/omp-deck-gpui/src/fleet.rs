@@ -183,27 +183,17 @@ fn dot(color: u32) -> Div {
 }
 
 fn chip(color: u32) -> Div {
-    let tint = if color == MUTED { BLUE } else { color };
-    row()
-        .gap_1()
-        .h(px(19.))
-        .px(px(6.))
+    badge_face(color)
         .max_w(px(240.))
         .min_w_0()
         .overflow_hidden()
-        .rounded_md()
-        .border_1()
-        .border_color(blend(LINE, tint, 0.36))
-        .bg(blend(SURFACE, tint, 0.13))
-        .text_size(px(11.))
-        .text_color(blend(tint, INK, 0.24))
 }
 
 fn tag(text: impl Into<SharedString>, color: u32) -> Div {
     chip(color).child(div().min_w_0().truncate().child(text.into()))
 }
 
-/// A small outlined badge with a glyph.
+/// A compact metadata badge with a glyph.
 fn badge(glyph: &'static str, text: impl Into<SharedString>, color: u32) -> Div {
     chip(color)
         .child(icon(glyph).text_size(px(11.)).flex_shrink_0())

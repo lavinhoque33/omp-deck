@@ -361,7 +361,7 @@ fn card(
                     .child(
                         row()
                             .gap(px(3.))
-                            .children(shortcut.split('+').map(|key| badge(key.to_owned(), INK))),
+                            .children(shortcut.split('+').map(|key| keycap(key.to_owned()))),
                     )
                     .child(note(caption)),
             )
@@ -400,6 +400,15 @@ fn note(text: impl Into<SharedString>) -> Div {
 }
 
 fn badge(text: impl Into<SharedString>, color: u32) -> Div {
+    crate::chrome::badge_face(color)
+        .flex_shrink_0()
+        .px(px(7.))
+        .py(px(1.))
+        .text_size(px(11.))
+        .child(text.into())
+}
+
+fn keycap(text: String) -> Div {
     div()
         .px(px(5.))
         .py(px(1.))
@@ -408,10 +417,10 @@ fn badge(text: impl Into<SharedString>, color: u32) -> Div {
         .bg(rgb(PANEL))
         .border_1()
         .border_color(rgb(LINE))
-        .text_color(rgb(color))
+        .text_color(rgb(INK))
         .text_size(rems(0.72))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(text.into())
+        .child(text)
 }
 
 fn kv(key: impl Into<SharedString>, value: impl Into<SharedString>) -> Div {

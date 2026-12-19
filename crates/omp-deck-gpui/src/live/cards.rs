@@ -97,18 +97,11 @@ fn glyph(code: &'static str, size: f32, color: Rgba) -> Div {
 }
 
 fn pill(text: impl Into<SharedString>, token: u32) -> Div {
-    let c = tint(token);
-    div()
+    crate::chrome::badge_face(token)
         .flex_none()
-        .px(px(6.))
+        .px(px(7.))
         .py(px(1.))
-        .rounded(px(5.))
-        .border_1()
-        .border_color(wash(c, 0.38))
-        .bg(wash(c, 0.14))
-        .text_color(c)
         .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
         .child(text.into())
 }
 

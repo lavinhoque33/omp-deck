@@ -280,7 +280,6 @@ impl Deck {
                 .child(div().flex_1())
                 .child(
                     crate::chrome::raised_button("latest")
-                        .text_color(rgb(BLUE))
                         .child(icon("\u{e042}"))
                         .child("Latest")
                         .on_click(cx.listener(|d, _, _, cx| {

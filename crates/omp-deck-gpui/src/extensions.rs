@@ -195,12 +195,7 @@ impl Fields {
 }
 
 fn tag(text: impl Into<SharedString>, color: u32) -> Div {
-    div()
-        .px_2()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(color))
-        .text_color(rgb(color))
+    crate::chrome::badge_face(color)
         .text_size(px(11.))
         .child(text.into())
 }

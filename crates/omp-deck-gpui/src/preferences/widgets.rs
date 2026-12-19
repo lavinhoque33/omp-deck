@@ -2,8 +2,7 @@
 //! card header, and the key/value badge. Handlers are attached by the caller.
 
 use crate::chrome::{
-    BLUE, GOLD, INK, LINE, MUTED, PANEL, SELECT, TEAL, button, column, heading, icon, ink as rgb,
-    label, row,
+    BLUE, GOLD, INK, LINE, MUTED, PANEL, button, column, heading, icon, ink as rgb, label, row,
 };
 use gpui::{prelude::*, *};
 
@@ -144,29 +143,7 @@ pub(super) fn card_header(
 
 /// The name an agent calls a tool by.
 pub(super) fn tag(text: &'static str) -> Div {
-    div()
-        .px_1()
-        .rounded_sm()
-        .border_1()
-        .border_color(rgb(TEAL))
-        .text_color(rgb(TEAL))
-        .text_size(px(10.5))
-        .font_family("JetBrains Mono")
-        .child(text)
-}
-
-/// An information value: badge-like, against its muted key.
-pub(crate) fn badge(text: impl Into<SharedString>) -> Div {
-    div()
-        .px_2()
-        .py_0p5()
-        .rounded_md()
-        .bg(rgb(SELECT))
-        .border_1()
-        .border_color(rgb(LINE))
-        .text_color(rgb(INK))
-        .text_size(px(12.))
-        .child(text.into())
+    crate::chrome::info_badge(text).text_size(px(10.5))
 }
 
 /// One key/value line of an information block.
@@ -183,7 +160,12 @@ pub(super) fn fact(key: &'static str, value: String) -> Div {
                 .flex_shrink_0()
                 .pt_0p5(),
         )
-        .child(badge(value).min_w_0().max_w_full().whitespace_normal())
+        .child(
+            crate::chrome::info_badge(value)
+                .min_w_0()
+                .max_w_full()
+                .whitespace_normal(),
+        )
 }
 
 /// A row of one setting: its title (with an optional tag), explanation and extra lines on the

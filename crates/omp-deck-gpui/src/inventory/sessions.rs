@@ -1430,7 +1430,6 @@ impl Deck {
         crate::chrome::raised_button(id)
             .gap_1()
             .text_size(rems(12.5 / 14.))
-            .text_color(rgb(BLUE))
             .tooltip(tip(text))
             .child(
                 icon(ic::CORNER_DOWN_RIGHT)

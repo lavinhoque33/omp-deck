@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     Deck,
-    chrome::{BLUE, INK, PANEL, column, ink as rgb, label, row},
+    chrome::{BLUE, INK, PANEL, column, info_badge, ink as rgb, label, row},
 };
 use deck_core::{
     config::{
@@ -128,7 +128,7 @@ impl Deck {
                 .into_any_element(),
             Id::SessionBackend => {
                 if cfg!(windows) {
-                    badge("OmpDeck host").into_any_element()
+                    info_badge("OmpDeck host").into_any_element()
                 } else {
                     let missing = [(!st.tmux, "tmux"), (!st.host, "omp-deck-host")]
                         .into_iter()
@@ -589,7 +589,7 @@ impl Deck {
                 let line = row()
                     .flex_wrap()
                     .gap_2()
-                    .child(badge(format!("v{}", st.app_version)));
+                    .child(info_badge(format!("v{}", st.app_version)));
                 let phase = self.desktop.update_detail().phase;
                 let line = match phase {
                     UpdatePhase::Downloading { .. } => line.child(
@@ -656,12 +656,14 @@ impl Deck {
                 row()
                     .flex_wrap()
                     .gap_2()
-                    .child(badge(match (st.link_up, st.omp_found, st.omp_version) {
-                        (false, _, _) => "Gateway disconnected".to_owned(),
-                        (true, false, _) => "omp not found on PATH".to_owned(),
-                        (true, true, Some(v)) => format!("omp {v}"),
-                        (true, true, None) => "omp".to_owned(),
-                    }))
+                    .child(info_badge(
+                        match (st.link_up, st.omp_found, st.omp_version) {
+                            (false, _, _) => "Gateway disconnected".to_owned(),
+                            (true, false, _) => "omp not found on PATH".to_owned(),
+                            (true, true, Some(v)) => format!("omp {v}"),
+                            (true, true, None) => "omp".to_owned(),
+                        },
+                    ))
                     .child(if enabled {
                         check.on_click(
                             cx.listener(|d, _, _, cx| d.pref(Change::CheckOmpUpdatesNow, cx)),

@@ -447,16 +447,8 @@ fn paper(content: impl IntoElement) -> Div {
 }
 
 fn badge(text: impl Into<SharedString>, tone: u32) -> Div {
-    div()
+    crate::chrome::badge_face(tone)
         .flex_none()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(tone).alpha(0.48))
-        .bg(rgb(tone).alpha(0.10))
-        .text_color(rgb(tone))
-        .text_size(rems(0.8))
-        .px_2()
-        .py_0p5()
         .child(text.into())
 }
 

@@ -243,19 +243,13 @@ pub(super) fn badge_color(b: &Badge) -> u32 {
     }
 }
 
-/// A small coloured pill.
+/// A compact read-only value for dense tables.
 pub(super) fn pill(text: impl Into<SharedString>, color: u32) -> Div {
-    div()
+    crate::chrome::badge_face(color)
         .flex_shrink_0()
-        .px(px(6.))
-        .h(px(18.))
-        .flex()
-        .items_center()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(color))
+        .px(px(7.))
+        .py(px(1.))
         .text_size(px(11.))
-        .text_color(rgb(color))
         .child(text.into())
 }
 

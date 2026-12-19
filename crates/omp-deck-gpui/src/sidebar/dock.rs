@@ -11,12 +11,7 @@ fn clamp(height: Pixels, viewport: Pixels) -> Pixels {
 }
 
 pub(super) fn progress(text: String) -> Div {
-    label(text)
-        .text_size(rems(0.8))
-        .text_color(rgb(BLUE))
-        .px_1()
-        .rounded_md()
-        .bg(rgb(SELECT))
+    crate::chrome::info_badge(text).px(px(6.)).py_0()
 }
 
 impl Navigation {

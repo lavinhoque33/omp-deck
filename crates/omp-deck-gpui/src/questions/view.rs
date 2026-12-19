@@ -69,18 +69,7 @@ fn control(id: impl Into<ElementId>, accent: Accent) -> Stateful<Div> {
 }
 
 fn badge(text: impl Into<SharedString>, token: u32) -> Div {
-    let tint = rgb(token);
-    div()
-        .px_2()
-        .py(px(2.))
-        .rounded_md()
-        .bg(tint.alpha(0.11))
-        .border_1()
-        .border_color(tint.alpha(0.38))
-        .text_color(tint)
-        .text_size(rems(0.7))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(text.into())
+    crate::chrome::badge_face(token).child(text.into())
 }
 
 fn card() -> Div {

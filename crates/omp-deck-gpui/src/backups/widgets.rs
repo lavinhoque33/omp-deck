@@ -491,18 +491,9 @@ pub(super) fn chip_toned(
         .child(text.into())
 }
 
-/// An information value, badge-like, in a tone.
+/// Backup metadata, distinct from the adjacent actions.
 pub(super) fn badge(text: impl Into<SharedString>, tone: u32) -> Div {
-    div()
-        .px_2()
-        .py_0p5()
-        .rounded_md()
-        .bg(rgb(SELECT))
-        .border_1()
-        .border_color(rgb(tone))
-        .text_color(rgb(tone))
-        .text_size(px(12.))
-        .child(text.into())
+    crate::chrome::badge_face(tone).child(text.into())
 }
 
 /// A neutral information value.

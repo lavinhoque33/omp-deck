@@ -131,7 +131,6 @@ impl Deck {
                     actions = actions.child(
                         focusable(crate::chrome::raised_button("health-updates"))
                             .child("Updates")
-                            .text_color(rgb(BLUE))
                             .on_click(cx.listener(|d, _, w, cx| {
                                 d.leave_advanced(cx);
                                 d.open_updates(w, cx);
@@ -151,7 +150,6 @@ impl Deck {
                     actions = actions.child(
                         focusable(crate::chrome::raised_button("health-mobile"))
                             .child("Mobile access")
-                            .text_color(rgb(BLUE))
                             .on_click(cx.listener(|d, _, w, cx| d.open_mobile_access(w, cx))),
                     );
                     let (view, _, up, _) = self.desktop.mobile_state();

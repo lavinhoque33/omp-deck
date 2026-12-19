@@ -55,17 +55,7 @@ pub(super) fn node_text(n: &SNode) -> Option<AnyElement> {
 }
 
 pub(super) fn badge(text: impl IntoElement, tone: u32) -> Div {
-    div()
-        .text_size(rems(0.8))
-        .child(text)
-        .flex_none()
-        .px_1p5()
-        .py_0p5()
-        .rounded_md()
-        .bg(rgb(tone).alpha(0.10))
-        .border_1()
-        .border_color(rgb(tone).alpha(0.35))
-        .text_color(rgb(tone))
+    crate::chrome::badge_face(tone).flex_none().child(text)
 }
 
 fn header(name: impl Into<SharedString>, glyph: &str) -> Div {
@@ -313,7 +303,17 @@ fn key_label(key: &str) -> String {
 }
 
 pub(super) fn keycap(key: &str) -> Div {
-    badge(key_label(key), MUTED).font_family(MONO).py_0()
+    div()
+        .flex_none()
+        .px_1p5()
+        .rounded_md()
+        .bg(rgb(MUTED).alpha(0.10))
+        .border_1()
+        .border_color(rgb(MUTED).alpha(0.35))
+        .text_color(rgb(MUTED))
+        .text_size(rems(0.8))
+        .font_family(MONO)
+        .child(key_label(key))
 }
 
 pub(super) fn keycaps(keys: &[Value]) -> Div {
@@ -599,9 +599,11 @@ pub(super) fn diff(n: &SNode) -> Option<Div> {
         .unwrap_or("Changes")
         .to_owned();
     let head = header(title, "diff")
-        .when(added > 0, |d| d.child(badge(format!("+{added}"), TEAL)))
+        .when(added > 0, |d| {
+            d.child(info_badge(format!("+{added}")).text_color(rgb(TEAL)))
+        })
         .when(removed > 0, |d| {
-            d.child(badge(format!("−{removed}"), crate::live::DANGER))
+            d.child(info_badge(format!("−{removed}")).text_color(rgb(crate::live::DANGER)))
         });
     let gutter = div()
         .flex_none()

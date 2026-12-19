@@ -3,7 +3,7 @@ use crate::{
     Deck,
     chrome::{ink as rgb, *},
     inventory::{checkbox, tip},
-    preferences::widgets::{action, badge, warn},
+    preferences::widgets::{action, warn},
 };
 use deck_service::{
     attachments::{AttachError, AttachmentStore, MobileAttachment, quota_bytes},
@@ -381,7 +381,9 @@ fn device_row(owner: &str, group: &Group, devices: &[DeviceView], limit: u64) ->
         .bg(rgb(SELECT))
         .child(heading(name.to_owned()).min_w_0().flex_1().truncate())
         .child(label(format!("{files} {noun}")).flex_shrink_0())
-        .child(badge(format!("{} used", human_size(group.bytes))).flex_shrink_0())
+        .child(
+            crate::chrome::info_badge(format!("{} used", human_size(group.bytes))).flex_shrink_0(),
+        )
         .child(
             label(format!(
                 "{} free",

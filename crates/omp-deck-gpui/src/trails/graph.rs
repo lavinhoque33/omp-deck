@@ -556,17 +556,11 @@ fn card(ctx: &Ctx<'_>, r: usize, cx: &Context<Deck>) -> Stateful<Div> {
 }
 
 fn tag_pill(text: String, color: u32, bookmark: bool) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
+    crate::chrome::badge_face(color)
         .flex_shrink_0()
-        .px_1()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(color))
+        .px(px(6.))
+        .py_0()
         .text_size(px(10.))
-        .text_color(rgb(color))
         .when(bookmark, |p| p.child(icon("\u{e060}").text_size(px(10.))))
         .child(text)
 }

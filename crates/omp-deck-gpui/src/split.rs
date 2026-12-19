@@ -360,14 +360,7 @@ impl Deck {
             })
             .child(session_heading(title).flex_1().min_w_0().text_size(px(12.)))
             .when(width >= px(235.) && (tab.is_some() || opening), |h| {
-                h.child(
-                    label(status)
-                        .flex_none()
-                        .px_1()
-                        .rounded_md()
-                        .bg(rgb(tone).alpha(0.12))
-                        .text_color(rgb(tone)),
-                )
+                h.child(crate::chrome::info_badge(status).flex_none())
             })
             .child(
                 button(("pane-close", slot.index))
