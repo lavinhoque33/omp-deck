@@ -324,36 +324,68 @@ pub(crate) fn preview_actions(
     source: impl Fn(&App) -> Option<String> + 'static,
     change: impl Fn(&mut App) + 'static,
 ) -> Stateful<Div> {
-    let mode = |label: &'static str, selected| {
-        choice(label, selected)
-            .flex_none()
-            .rounded_full()
-            .px(px(6.))
-            .py(px(1.))
-            .text_size(rems(0.72))
-            .line_height(rems(1.05))
-            .child(label)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    };
-    let toggle = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-        cx.stop_propagation();
-        change(cx);
-    };
-    let stay = |_: &ClickEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
-    let preview = mode("Preview", !raw);
-    let source_mode = mode("Raw", raw);
-    let (preview, source_mode) = if raw {
-        (preview.on_click(toggle), source_mode.on_click(stay))
-    } else {
-        (preview.on_click(stay), source_mode.on_click(toggle))
-    };
+    const LABEL: f32 = 4.25;
+    const THUMB: f32 = 1.1;
+    let thumb = div()
+        .absolute()
+        .top_0()
+        .size(rems(THUMB))
+        .rounded_full()
+        .bg(rgb(BLUE))
+        .shadow_sm()
+        .with_spring(
+            "position",
+            SpringAnimation::new(SpringConfig::new(1024., 64., 1.)).to(if raw {
+                rems(LABEL)
+            } else {
+                rems(0.)
+            }),
+            |thumb, left| thumb.left(left),
+        );
+    let switch = div()
+        .id("document-mode")
+        .role(Role::Switch)
+        .aria_label("Raw source")
+        .aria_toggled(if raw { Toggled::True } else { Toggled::False })
+        .tab_index(0)
+        .flex_none()
+        .cursor_pointer()
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(CONTROL_LINE))
+        .bg(rgb(PANEL))
+        .hover(|s| s.border_color(rgb(HOVER_LINE)))
+        .focus_visible(|s| s.border_color(rgb(BLUE)))
+        .p(px(3.))
+        .child(
+            row()
+                .relative()
+                .w(rems(LABEL + THUMB))
+                .h(rems(THUMB))
+                .when(!raw, |r| r.justify_end())
+                .child(
+                    div()
+                        .w(rems(LABEL))
+                        .text_center()
+                        .text_size(rems(0.75))
+                        .line_height(rems(THUMB))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(INK))
+                        .child(if raw { "Raw" } else { "Preview" }),
+                )
+                .child(thumb),
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            change(cx);
+        });
     row()
         .id(id)
         .w_full()
         .gap_1()
         .justify_end()
-        .child(preview)
-        .child(source_mode)
+        .child(switch)
         .child(copy_block(
             "markdown-source",
             "Copy original source",

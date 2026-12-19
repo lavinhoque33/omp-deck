@@ -25,8 +25,10 @@ export function ProsePreview({ text, maxLines }: { text: string; maxLines?: numb
   return (
     <div className="prose-preview">
       <div className="prose-modes" role="group" aria-label="Document display">
-        <button className="prose-action" type="button" aria-pressed={!raw} onClick={() => setRaw(false)}>Preview</button>
-        <button className="prose-action" type="button" aria-pressed={raw} onClick={() => setRaw(true)}>Raw</button>
+        <button className="prose-switch" type="button" role="switch" aria-label="Raw source"
+          aria-checked={raw} onClick={() => setRaw(value => !value)}>
+          <span>{raw ? 'Raw' : 'Preview'}</span>
+        </button>
         <SourceCopy source={text} onUnavailable={() => { setRaw(true); setExpanded(true); }} />
       </div>
       {raw ? (

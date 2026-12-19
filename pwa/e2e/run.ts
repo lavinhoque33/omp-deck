@@ -413,10 +413,15 @@ try {
       await context.grantPermissions(['clipboard-read', 'clipboard-write']);
       await doc.getByRole('button', { name: 'Copy', exact: true }).tap();
       if (await page.evaluate(() => navigator.clipboard.readText()) !== markdown) throw new Error('document copy lost markup');
-      await doc.getByRole('button', { name: 'Raw', exact: true }).click();
+      const mode = doc.getByRole('switch', { name: 'Raw source' });
+      if (await mode.isChecked() || await mode.innerText() !== 'Preview') throw new Error('Expected only Preview on the switch');
+      await mode.tap();
+      if (!await mode.isChecked() || await mode.innerText() !== 'Raw') throw new Error('Expected only Raw on the switch');
       await doc.locator('pre', { hasText: '**Build**' }).waitFor();
       if (await doc.locator('.prose-source').textContent() !== markdown) throw new Error('Raw changed the source');
-      await doc.getByRole('button', { name: 'Preview', exact: true }).click();
+      await mode.screenshot({ path: join(OUT, 'markdown-raw.png'), animations: 'disabled' });
+      await mode.press('Space');
+      if (await mode.isChecked()) throw new Error('Switch did not return to preview');
       await doc.locator('li', { hasText: 'Test' }).waitFor();
       const range = page.locator('.tv-card', { hasText: 'Literal.md' });
       await range.locator('.tv-head').click();
@@ -430,7 +435,7 @@ try {
     await scenario('rich: first prompt is a document only in the detail sheet', 'route=manager', async page => {
       await page.locator('.inv-card', { hasText: treeTitle }).locator('.inv-title').click();
       await page.locator('.session-prose li strong', { hasText: 'Build' }).waitFor();
-      await page.locator('.session-prose').getByRole('button', { name: 'Raw' }).tap();
+      await page.locator('.session-prose').getByRole('switch', { name: 'Raw source' }).tap();
       if (await page.locator('.session-prose pre').textContent() !== markdown) throw new Error('first prompt was flattened');
     });
     gw.prose = null;
