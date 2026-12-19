@@ -77,6 +77,7 @@ export const FEATURE_BOOKMARKS = 'bookmarks';
  * a device sends the op only when the Welcome lists it. Never carried on a feed.
  */
 export const FEATURE_EDITOR_DRAFT = 'editor_draft';
+export const FEATURE_PROSE = 'prose';
 /** `moved.editor_text` is cut by the gateway to at most this many bytes at a character boundary. */
 export const MAX_MOVED_TEXT = 64 * 1024;
 /**
@@ -322,6 +323,7 @@ export type Op =
   | { op: 'delete_untracked'; project: string; files: string[] }
   // slice 4: view
   | { op: 'last_reply'; session: string }
+  | { op: 'prose'; session: string; entry: string | null }
   | { op: 'export'; session: string }
   | { op: 'blob'; session: string; agent?: string | null; blob: string }
   | { op: 'download'; download: string; offset: number }
@@ -430,6 +432,7 @@ const OP_CLASS: { readonly [K in OpName]: Class } = {
   discard: 'manage',
   delete_untracked: 'manage',
   last_reply: 'view',
+  prose: 'view',
   export: 'view',
   blob: 'view',
   download: 'view',
@@ -945,6 +948,7 @@ export interface InboxItem {
   title: string;
   project: string;
   body: string;
+  agent_message?: boolean;
   at_unix_ms: number;
   armed: boolean;
 }
@@ -2329,6 +2333,7 @@ const inboxItem = struct<InboxItem>({
   title: str,
   project: str,
   body: str,
+  agent_message: optional(bool),
   at_unix_ms: u64,
   armed: bool,
 });
@@ -2652,6 +2657,7 @@ const opV = tagged<Op, 'op'>('op', {
   discard: { project: str, files },
   delete_untracked: { project: str, files },
   last_reply: { session: str },
+  prose: { session: str, entry: nullable(str) },
   export: { session: str },
   blob: { session: str, agent: nullable(str), blob: str },
   download: { download: str, offset: u64 },

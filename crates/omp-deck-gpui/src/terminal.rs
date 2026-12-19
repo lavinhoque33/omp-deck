@@ -2,8 +2,8 @@
 //! grid with keyboard, IME, pointer, selection, links and a context menu.
 //!
 //! Everything about the terminal itself stays in deck-term: [`native::Snapshot`] captures what
-//! to draw, [`native::Keyboard`] and [`native::Pointer`] apply input through the same encoders
-//! and hold checks as the egui widget, and the terminal keeps its own link to the owner. This
+//! to draw, [`native::Keyboard`] and [`native::Pointer`] apply input through its encoders
+//! and input holds, and the terminal keeps its own link to the owner. This
 //! module only draws that state and queues GPUI's input for the next frame.
 
 mod grid;

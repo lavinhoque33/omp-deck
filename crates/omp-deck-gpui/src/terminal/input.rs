@@ -336,6 +336,9 @@ pub(super) fn listen(
         });
         drop(st);
         focus.focus(window, cx);
+        // The grid is a custom element. Don't let a focusable ancestor take
+        // the same mouse press as a request to focus the workspace.
+        window.prevent_default();
         cx.notify(view);
     });
 
@@ -454,7 +457,7 @@ fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-/// Text that is a side effect of a command or a special key is no text (like egui-winit).
+/// Text that is a side effect of a command or a special key must not be inserted twice.
 fn printable(text: &str) -> bool {
     !text.is_empty()
         && text.chars().all(|c| {

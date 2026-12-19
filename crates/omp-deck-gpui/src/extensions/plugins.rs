@@ -286,7 +286,11 @@ impl Deck {
             .border_color(rgb(LINE))
             .child(head);
         if let Some(t) = p.description {
-            card = card.child(div().child(t.to_owned()));
+            card = card.child(
+                div()
+                    .whitespace_normal()
+                    .child(crate::live::rich_markdown::inline(t)),
+            );
         }
         card = card.child(label(match &p.path {
             Some(path) => format!("{} · {path}", p.summary),
@@ -317,7 +321,13 @@ impl Deck {
                             column()
                                 .flex_1()
                                 .child(div().child(f.name.to_owned()))
-                                .when_some(f.description, |c, t| c.child(label(t.to_owned()))),
+                                .when_some(f.description, |c, t| {
+                                    c.child(
+                                        label("")
+                                            .whitespace_normal()
+                                            .child(crate::live::rich_markdown::inline(t)),
+                                    )
+                                }),
                         ),
                 );
             }
@@ -377,7 +387,11 @@ impl Deck {
             .border_color(rgb(LINE));
         cell = cell.child(head);
         if let Some(t) = s.description {
-            cell = cell.child(label(t.to_owned()));
+            cell = cell.child(
+                label("")
+                    .whitespace_normal()
+                    .child(crate::live::rich_markdown::inline(t)),
+            );
         }
         let (package, key) = (pkg.to_owned(), s.key.to_owned());
         let reset = |cx: &Context<Self>| {

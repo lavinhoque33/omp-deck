@@ -1,7 +1,6 @@
 //! The session manager's **Running** view model: every live session of every polled backend with
 //! its memory, uptime and badges, plus sorting, selection and the numbers the kill confirmation
-//! shows. Pure logic (no egui painting, no I/O): [`crate::sessions_view`] paints it and
-//! `app::session_manager` feeds it from the worker.
+//! shows. The session manager feeds it from the worker.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -58,8 +57,6 @@ pub struct RunRow {
     pub ram: String,
     /// Pre-formatted uptime cell.
     pub uptime: String,
-    /// Laid-out cell text, reused across frames (see [`crate::paint_cache`]).
-    pub paint: std::cell::RefCell<crate::paint_cache::PaintCache>,
     /// What the pane title says omp is doing (before a tab's fresher title overrides it).
     pane_activity: Activity,
     title_key: String,
@@ -87,7 +84,6 @@ impl RunRow {
             },
             ram,
             uptime: String::new(),
-            paint: Default::default(),
             pane_activity,
             uptime_secs: None,
             raw,

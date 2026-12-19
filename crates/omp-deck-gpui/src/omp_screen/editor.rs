@@ -2,6 +2,7 @@
 //! only the selection and uncommitted IME preedit are local.
 use super::*;
 use desktop::ComposerSel;
+use serde_json::Value;
 use std::ops::Range;
 
 fn byte(text: &str, at: usize) -> usize {
@@ -311,6 +312,7 @@ impl Deck {
         );
         if !n.flag("readonly") && !n.flag("disabled") {
             let pointer = deck.clone();
+            let drag_view = deck.clone();
             b = b
                 .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
                     let _ = pointer.update(cx, |d, cx| {
@@ -365,7 +367,7 @@ impl Deck {
                     if e.pressed_button != Some(MouseButton::Left) {
                         return;
                     }
-                    let _ = deck.update(cx, |d, cx| {
+                    let _ = drag_view.update(cx, |d, cx| {
                         if d.desktop.active() == Some(uid)
                             && let Some(sel) =
                                 d.live.field_selection.as_mut().filter(|v| v.node == moving)
@@ -380,7 +382,37 @@ impl Deck {
                     });
                 });
         }
-        div().w_full().child(b)
+        let field = div().w_full().child(b);
+        if n.role() != "omp.ask.note.editor"
+            || n.obj("actions")
+                .and_then(|a| a.get("outside"))
+                .and_then(Value::as_str)
+                != Some("save-note")
+            || n.flag("disabled")
+            || n.flag("readonly")
+        {
+            return field;
+        }
+        column()
+            .w_full()
+            .gap_1()
+            .child(label(n.str("title").unwrap_or("Note").to_owned()))
+            .child(field)
+            .child(
+                row().justify_end().child(
+                    action::focusable(raised_button(("save-note", n.ord as usize)))
+                        .child("Save note")
+                        .on_click(Self::choice_action(
+                            Some(uid),
+                            deck,
+                            s,
+                            n,
+                            |doc, field, _| {
+                                Some(chat_events::action(&doc.sf, &field.id, "save-note"))
+                            },
+                        )),
+                ),
+            )
     }
 }
 struct RemoteIme {

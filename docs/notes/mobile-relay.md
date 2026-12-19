@@ -626,6 +626,12 @@ room secret access to content or control.
 
 ## Protocol v1 freeze (R5, 2026-10-29)
 
+`prose` (`api-prose.json`) adds a View request on an `s4` connection that advertises it at both ends.
+`entry: null` reads the session's first user prompt; an entry id reads a user or assistant message,
+compaction or branch summary. The reply is bounded `text`, not raw journal JSON. The existing attention
+inbox shape gains `agent_message: true` for agent-authored notices on opted-in devices. Older phones
+keep the existing attention representation. No change to push delivery.
+
 **Frozen.** Any change to these needs the bump rules below.
 - **Relay:** paths `/v1/gateway` and `/v1/device`, both hello layouts, `HELLO_OK`, every `ToRelay`/`FromRelay` type
   byte and layout, close-code numbers and meanings, the `RoomKey` format.

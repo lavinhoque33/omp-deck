@@ -102,7 +102,7 @@ pub struct GatewayOptions {
     pub autostart: bool,
     /// The gateway executable to launch; `None` = [`super::gateway_program`].
     pub gateway_exe: Option<PathBuf>,
-    /// Called after any cache, event or result change (egui: `request_repaint`).
+    /// Called after any cache, event or result change to wake the client.
     pub wake: Wake,
 }
 

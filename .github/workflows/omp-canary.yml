@@ -97,11 +97,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Desktop keyboard through the native chat window (latest omp)
-        run: |
-          cargo build --locked -p deck-service -p omp-deck
-          OMPDECK_TEST_OMP="$HOME/.local/bin/omp" cargo test --locked -p omp-deck --test desktop_canary -- --ignored 2>&1 | tee -a "$RUNNER_TEMP/canary.log"
-
       - name: GPUI composer handoff and remote editing (latest omp)
         run: |
           cargo build --locked --bins --manifest-path crates/omp-deck-gpui/Cargo.toml

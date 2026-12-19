@@ -1,6 +1,6 @@
 //! Pure model of removing subagents from the agents dashboard: which agents a "Clean up" or a
 //! selection deletes, the multi-select state, the confirmation wording and the summary of omp's
-//! answer. No egui and no app state here.
+//! answer. Independent of window state.
 //!
 //! A subagent's files live in its parent's directory, so deleting an agent takes its whole
 //! subtree with it. Requests therefore carry only the top-most targets, and "not running" always
@@ -224,16 +224,8 @@ pub struct Select {
 }
 
 impl Select {
-    pub fn len(&self) -> usize {
-        self.set.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.set.is_empty()
-    }
-
-    pub fn contains(&self, id: &str) -> bool {
-        self.set.contains(id)
     }
 
     pub fn ids(&self) -> &HashSet<String> {
@@ -642,19 +634,19 @@ mod tests {
         let mut s = Select::default();
         s.click(&order, "b", false);
         s.click(&order, "d", true);
-        assert_eq!(s.len(), 3);
-        assert!(["b", "c", "d"].iter().all(|i| s.contains(i)));
+        assert_eq!(s.ids().len(), 3);
+        assert!(["b", "c", "d"].iter().all(|i| s.ids().contains(*i)));
         // Without an anchor in view Shift just toggles.
         let mut t = Select::default();
         t.click(&order, "c", true);
-        assert!(t.contains("c") && t.len() == 1);
+        assert!(t.ids().contains("c") && t.ids().len() == 1);
         t.click(&order, "c", false);
         assert!(t.is_empty());
         // Backwards ranges work too.
         let mut u = Select::default();
         u.click(&order, "e", false);
         u.click(&order, "c", true);
-        assert_eq!(u.len(), 3);
+        assert_eq!(u.ids().len(), 3);
     }
 
     #[test]
@@ -678,7 +670,7 @@ mod tests {
         s.click(&["A", "ghost", "adv"], "A", false);
         s.click(&["A", "ghost", "adv"], "ghost", true);
         s.click(&["A", "ghost", "adv"], "adv", false);
-        assert_eq!(s.len(), 3);
+        assert_eq!(s.ids().len(), 3);
         s.prune(&a);
         assert_eq!(s.ids().iter().collect::<Vec<_>>(), [&"A".to_owned()]);
         s.remove(&["A".to_owned()]);

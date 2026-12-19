@@ -1,13 +1,17 @@
 // OmpDeck's own renderers (not vendored): the `ompdeck_*` tools OmpDeck's live-control extension gives
 // the main agent (crates/deck-core/assets/ompdeck-ctl.ts). The card says who a call goes to and shows
-// the message or prompt as soft-wrapped text; results are plain text from the gateway.
+// prompts, messages, and replies as prose while keeping operation metadata literal.
 import type { ReactNode } from "react";
+import { fanOutReplies, forwardedReply } from "../../../../app/transcript/prose";
+import { InlineProse } from "../../../../app/ui/Prose";
 import { Badge, Kv, KvGrid, Output, PathText, ResultText, Row, type Tone } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { isRecord, normalizeWs, num, resultTextOf, shortenPath, str, truncate } from "../util";
 
-function snippet(text: string | null, max = 96): ReactNode {
-	return text ? <span className="tv-muted">{truncate(normalizeWs(text), max)}</span> : null;
+function snippet(text: string | null, max = 96, prose = true): ReactNode {
+	if (!text) return null;
+	const label = truncate(normalizeWs(text), max);
+	return <span className="tv-muted">{prose ? <InlineProse text={label} /> : label}</span>;
 }
 
 /** The session a call addresses: a handle from open_session/fan_out or a ref from sessions. */
@@ -31,8 +35,8 @@ function Inline({ items }: { items: ReadonlyArray<ReactNode> }): ReactNode {
 	);
 }
 
-function Message({ text, title }: { text: string | null; title: string }): ReactNode {
-	return text ? <Output text={text} maxLines={24} title={title} /> : null;
+function Message({ text, title, complete }: { text: string | null; title: string; complete: boolean | undefined }): ReactNode {
+	return text ? <Output text={text} maxLines={24} title={title} format={complete === false ? undefined : "prose"} /> : null;
 }
 
 function seconds(value: unknown): string | null {
@@ -53,13 +57,13 @@ const messageSessionRenderer: ToolRenderer = {
 	Summary: ({ args }: ToolRenderProps) => (
 		<Inline items={[<Target args={args} />, args.wake === false && <Badge>no wake</Badge>, snippet(str(args.text))]} />
 	),
-	Body: ({ args, result }: ToolRenderProps) => (
+	Body: ({ args, argsComplete, result }: ToolRenderProps) => (
 		<>
 			<KvGrid>
 				<Kv k="to">{str(args.session)}</Kv>
 				<Kv k="wake">{args.wake === false ? "no, delivered with its next turn" : null}</Kv>
 			</KvGrid>
-			<Message text={str(args.text)} title="message" />
+			<Message text={str(args.text)} title="message" complete={argsComplete} />
 			<ResultText result={result} />
 		</>
 	),
@@ -70,13 +74,13 @@ const sendPromptRenderer: ToolRenderer = {
 		const m = mode(args);
 		return <Inline items={[<Badge tone={m.tone}>{m.label}</Badge>, <Target args={args} />, snippet(str(args.prompt))]} />;
 	},
-	Body: ({ args, result }: ToolRenderProps) => (
+	Body: ({ args, argsComplete, result }: ToolRenderProps) => (
 		<>
 			<KvGrid>
 				<Kv k="to">{str(args.session)}</Kv>
 				<Kv k="mode">{mode(args).label}</Kv>
 			</KvGrid>
-			<Message text={str(args.prompt)} title="prompt" />
+			<Message text={str(args.prompt)} title="prompt" complete={argsComplete} />
 			<ResultText result={result} />
 		</>
 	),
@@ -103,7 +107,7 @@ const openSessionRenderer: ToolRenderer = {
 			/>
 		);
 	},
-	Body: ({ args, result }: ToolRenderProps) => {
+	Body: ({ args, argsComplete, result }: ToolRenderProps) => {
 		const wt = worktreeOf(args);
 		const cwd = str(args.cwd);
 		return (
@@ -117,7 +121,7 @@ const openSessionRenderer: ToolRenderer = {
 					<Kv k="placement">{str(args.placement)?.replace("_", " ")}</Kv>
 					<Kv k="questions">{args.forward_questions === false ? "not forwarded" : null}</Kv>
 				</KvGrid>
-				<Message text={str(args.prompt)} title="prompt" />
+				<Message text={str(args.prompt)} title="prompt" complete={argsComplete} />
 				<ResultText result={result} />
 			</>
 		);
@@ -144,7 +148,7 @@ const fanOutRenderer: ToolRenderer = {
 			/>
 		);
 	},
-	Body: ({ args, result }: ToolRenderProps) => {
+	Body: ({ args, argsComplete, result }: ToolRenderProps) => {
 		const cwd = str(args.cwd);
 		const tasks = Array.isArray(args.tasks) ? args.tasks.filter(isRecord) : [];
 		return (
@@ -169,11 +173,11 @@ const fanOutRenderer: ToolRenderer = {
 									]}
 								/>
 							</Row>
-							<Message text={str(t.prompt)} title="prompt" />
+							<Message text={str(t.prompt)} title="prompt" complete={argsComplete} />
 						</div>
 					))}
 				</div>
-				<ResultText result={result} />
+				<FanOutResult result={result} />
 			</>
 		);
 	},
@@ -181,8 +185,30 @@ const fanOutRenderer: ToolRenderer = {
 
 // ---- wait_session / watch_session / finish_worktree ----
 
-/** The reply these calls return is the point of the card. */
+function FanOutResult({ result }: Pick<ToolRenderProps, "result">): ReactNode {
+	const replies = result?.isError || result?.truncated ? [] : fanOutReplies(resultTextOf(result));
+	if (!replies.length) return <ResultText result={result} maxLines={24} />;
+	return replies.map(({ header, body, prose }, index) => (
+		<div key={index}>
+			<Output text={header} />
+			{body && <Output text={body} maxLines={24} format={prose ? "prose" : undefined} />}
+		</div>
+	));
+}
+
+/** Waiting/watching return a literal status envelope around the agent's last reply. */
 function ReplyBody({ result }: ToolRenderProps): ReactNode {
+	const reply = result?.isError || result?.truncated ? null : forwardedReply(resultTextOf(result));
+	if (!reply) return <RawBody result={result} />;
+	return (
+		<>
+			<Output text={reply.header} />
+			<Output text={reply.body} maxLines={24} format="prose" />
+		</>
+	);
+}
+
+function RawBody({ result }: Pick<ToolRenderProps, "result">): ReactNode {
 	return <ResultText result={result} maxLines={24} />;
 }
 
@@ -215,7 +241,7 @@ const watchSessionRenderer: ToolRenderer = {
 
 const childWorktreeRenderer: ToolRenderer = {
 	Summary: ({ args }: ToolRenderProps) => <Target args={args} />,
-	Body: ReplyBody,
+	Body: RawBody,
 };
 
 // ---- answer_question ----
@@ -246,12 +272,13 @@ function answerDigest(args: Record<string, unknown>): string | null {
 
 const answerQuestionRenderer: ToolRenderer = {
 	Summary: ({ args }: ToolRenderProps) => (
-		<Inline items={[<Target args={args} />, snippet(answerDigest(args), 72)]} />
+		<Inline items={[<Target args={args} />, snippet(answerDigest(args), 72, false)]} />
 	),
 	Body: ({ args, result }: ToolRenderProps) => {
 		const fields = Array.isArray(args.fields) ? args.fields : [];
 		const cards = Array.isArray(args.cards) ? args.cards : [];
 		const decision = str(args.decision);
+		const answer = str(args.text);
 		return (
 			<>
 				<KvGrid>
@@ -264,7 +291,7 @@ const answerQuestionRenderer: ToolRenderer = {
 					<Kv k="choices">{strings(args.choices).join(", ")}</Kv>
 					<Kv k="cards">{cards.map(c => (c === true ? "yes" : c === false ? "no" : "skip")).join(", ")}</Kv>
 				</KvGrid>
-				<Message text={str(args.text)} title="text" />
+				{answer && <Output text={answer} title="text" maxLines={24} />}
 				{fields.length > 0 && (
 					<div className="tv-list">
 						{fields.map((f, i) => {
@@ -296,9 +323,9 @@ const reportRenderer: ToolRenderer = {
 		const kind = str(args.kind) ?? "progress";
 		return <Inline items={[<Badge tone={REPORT_TONE[kind]}>{kind}</Badge>, snippet(str(args.text))]} />;
 	},
-	Body: ({ args, result }: ToolRenderProps) => (
+	Body: ({ args, argsComplete, result }: ToolRenderProps) => (
 		<>
-			<Message text={str(args.text)} title="report" />
+			<Message text={str(args.text)} title="report" complete={argsComplete} />
 			<ResultText result={result} />
 		</>
 	),
@@ -313,15 +340,19 @@ const notifyRenderer: ToolRenderer = {
 			<Inline items={[level && level !== "info" && <Badge tone={NOTIFY_TONE[level]}>{level}</Badge>, snippet(str(args.title))]} />
 		);
 	},
-	Body: ({ args, result }: ToolRenderProps) => (
-		<>
-			<KvGrid>
-				<Kv k="title">{str(args.title)}</Kv>
-			</KvGrid>
-			<Message text={str(args.body)} title="body" />
-			<ResultText result={result} />
-		</>
-	),
+	Body: ({ args, argsComplete, result }: ToolRenderProps) => {
+		const body = str(args.body);
+		return (
+			<>
+				<KvGrid>
+					<Kv k="title">{str(args.title)}</Kv>
+				</KvGrid>
+				{body && <Output text={body} title="body" maxLines={24}
+					format={args.level === "error" || argsComplete === false ? undefined : "prose"} />}
+				<ResultText result={result} />
+			</>
+		);
+	},
 };
 
 // ---- request_review / show_changes / sessions ----
@@ -338,11 +369,11 @@ const requestReviewRenderer: ToolRenderer = {
 			/>
 		);
 	},
-	Body: ({ args, result }: ToolRenderProps) => {
+	Body: ({ args, argsComplete, result }: ToolRenderProps) => {
 		const paths = strings(args.paths);
 		return (
 			<>
-				<Message text={str(args.summary)} title="summary" />
+				<Message text={str(args.summary)} title="summary" complete={argsComplete} />
 				{paths.length > 0 && (
 					<div className="tv-list">
 						{paths.map(path => (
@@ -363,7 +394,7 @@ const followWorktreeRenderer: ToolRenderer = {
 		const path = str(args.path);
 		return path ? <PathText path={path} /> : <span className="tv-muted">own folder</span>;
 	},
-	Body: ReplyBody,
+	Body: RawBody,
 };
 
 const showChangesRenderer: ToolRenderer = {
@@ -371,7 +402,7 @@ const showChangesRenderer: ToolRenderer = {
 		const path = str(args.path);
 		return path ? <PathText path={path} /> : <span className="tv-muted">Changes panel</span>;
 	},
-	Body: ReplyBody,
+	Body: RawBody,
 };
 
 const sessionsRenderer: ToolRenderer = {
@@ -381,7 +412,7 @@ const sessionsRenderer: ToolRenderer = {
 		const rows = text.split("\n").length;
 		return <Badge>{rows === 1 ? "1 session" : `${rows} sessions`}</Badge>;
 	},
-	Body: ReplyBody,
+	Body: RawBody,
 };
 
 export const ompdeckRenderers: Record<string, ToolRenderer> = {

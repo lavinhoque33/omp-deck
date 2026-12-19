@@ -10,19 +10,15 @@ use deck_service::controller::Delivery;
 use deck_service::gateway::protocol::{
     Answer, Done, Mutation, Query, ReviewItem, ReviewReply, Topic, TopicValue,
 };
-use egui::Margin;
 
 use super::{App, PendingConfirm};
 use crate::changes_view::{
-    self, ChangesAction, DiffModel, DiffPane, FileKey, LoadState, ShownDiff, ViewState,
+    ChangesAction, DiffModel, DiffPane, FileKey, LoadState, ShownDiff, ViewState,
 };
 use crate::confirm::Confirm;
 use crate::review;
 use crate::tabs::TabRole;
-use crate::theme::{self, Palette};
 
-/// Panel width until the user resizes it.
-const DEFAULT_WIDTH: f32 = 460.0;
 /// Paths listed in a confirmation before "and N more".
 const CONFIRM_PATHS: usize = 12;
 /// Shown while the gateway cannot be reached: the listing is the last one received.
@@ -163,7 +159,6 @@ impl App {
     pub(super) fn toggle_changes_panel(&mut self) {
         if self.changes.open {
             self.changes.open = false;
-            self.focus_pending = true;
             self.ctx.request_repaint();
         } else {
             self.open_changes_panel();
@@ -178,7 +173,6 @@ impl App {
             self.changes.seen_rev = 0;
         }
         self.close_dashboard();
-        self.focus_pending = true;
         self.ctx.request_repaint();
     }
 
@@ -441,7 +435,7 @@ impl App {
 
     /// Per frame while the panel is open: follow the active tab's folder and show the newest
     /// listing the gateway published.
-    pub(super) fn drive_changes(&mut self, _ctx: &egui::Context) {
+    pub(super) fn drive_changes(&mut self, _ctx: &crate::runtime::Runtime) {
         if !self.changes.open {
             self.unfollow_changes();
             return;
@@ -749,7 +743,6 @@ impl App {
             ChangesAction::RollBack(seq) => self.ask_rollback(seq),
             ChangesAction::Close => {
                 self.changes.open = false;
-                self.focus_pending = true;
             }
         }
     }
@@ -958,38 +951,6 @@ impl App {
                 }
             },
         );
-    }
-
-    pub(super) fn show_changes_panel(&mut self, ui: &mut egui::Ui) {
-        if !self.changes.open || !self.changes_available() || self.dash.open {
-            return;
-        }
-        let pal = Palette::of_ui(ui);
-        let stored = self.cfg.changes_panel_width;
-        let width = if stored > 0.0 { stored } else { DEFAULT_WIDTH };
-        let shown = egui::Panel::right("changes")
-            .resizable(true)
-            .default_size(width)
-            .size_range(320.0..=900.0)
-            .show_separator_line(theme::skin::right_panel_separator_line())
-            .frame(theme::skin::right_panel_frame(
-                pal,
-                Margin::symmetric(12, 12),
-            ))
-            .show(ui, |ui| changes_view::show(ui, &mut self.changes.view));
-        // A comment editor owns the keyboard: the terminal must not take it back while the user
-        // types (every other place that asks for terminal focus runs before this, or on a click).
-        if self.changes.view.editor.as_ref().is_some_and(|e| e.active) {
-            self.focus_pending = false;
-        }
-        for a in shown.inner {
-            self.apply_changes_action(a);
-        }
-        let now = shown.response.rect.width();
-        if (now - width).abs() > 1.0 && !ui.input(|i| i.pointer.any_down()) {
-            self.cfg.changes_panel_width = now;
-            self.dirty = true;
-        }
     }
 }
 

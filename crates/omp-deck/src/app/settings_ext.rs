@@ -1,7 +1,6 @@
 //! Settings → Plugins and Advisor over the gateway, the project settings file behind the
 //! "overridden by" badges, and the follow-up of `defaultThinkingLevel` on the open session.
 
-#[cfg(feature = "gpui-host")]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -42,7 +41,6 @@ impl App {
     /// What the Agents, Plugins and Advisor pages know of the app around them: the folder of the
     /// active session tab and whether an omp session is open to apply changes to (the page
     /// inputs `project` and `live_tab`).
-    #[cfg(feature = "gpui-host")]
     pub(super) fn settings_context(&self) -> (Option<&Path>, bool) {
         match self.tabs.get(self.active) {
             Some(t) if t.role == TabRole::Session => {

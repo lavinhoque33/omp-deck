@@ -202,6 +202,8 @@ pub const FEATURE_UPDATES_V2: &str = "updates_v2";
 pub const FEATURE_BOOKMARKS: &str = "bookmarks";
 /// On-demand, read-only copy of the desktop draft, including a withdrawn turn.
 pub const FEATURE_EDITOR_DRAFT: &str = "editor_draft";
+/// Read a selected message or first prompt as prose; distinguish agent-authored inbox text.
+pub const FEATURE_PROSE: &str = "prose";
 /// Fields of a [`UiFormView`] at most.
 pub const MAX_FORM_FIELDS: usize = 40;
 /// Cards of a [`UiFormView`] at most.
@@ -1258,6 +1260,11 @@ pub enum Op {
     LastReply {
         session: String,
     },
+    /// View-only Markdown source. Null entry requests the first prompt, never the editor.
+    Prose {
+        session: String,
+        entry: Option<String>,
+    },
     /// omp `--export` HTML of the session: [`Resp::Download`].
     Export {
         session: String,
@@ -1571,6 +1578,7 @@ impl Op {
         "discard",
         "delete_untracked",
         "last_reply",
+        "prose",
         "export",
         "blob",
         "download",
@@ -1666,6 +1674,7 @@ impl Op {
             Op::Discard { .. } => "discard",
             Op::DeleteUntracked { .. } => "delete_untracked",
             Op::LastReply { .. } => "last_reply",
+            Op::Prose { .. } => "prose",
             Op::Export { .. } => "export",
             Op::Blob { .. } => "blob",
             Op::Download { .. } => "download",
@@ -1763,6 +1772,7 @@ impl Op {
             Op::Blob { blob, .. } if blob.starts_with("show-x-") => Class::Control,
             Op::Download { download, .. } if download.starts_with("dl-x-") => Class::Control,
             Op::LastReply { .. }
+            | Op::Prose { .. }
             | Op::Export { .. }
             | Op::Blob { .. }
             | Op::Download { .. }
@@ -2379,6 +2389,8 @@ pub struct InboxItem {
     pub title: String,
     pub project: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_message: bool,
     pub at_unix_ms: u64,
     pub armed: bool,
 }

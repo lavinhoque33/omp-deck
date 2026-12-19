@@ -742,16 +742,25 @@ impl Conversation {
                 hidden,
             };
         }
-        match n.kind.as_str() {
-            "md" => {
-                let (text, spans, links) = markdown_links(n.text());
-                Shown {
-                    text,
-                    spans,
-                    links,
-                    hidden: 0,
-                }
+        if let Some(prose) = self.prose(n) {
+            if self.prose_uses_raw(n, &prose) {
+                let (range, _, hidden) = window(&prose.source, clamp);
+                return Shown {
+                    text: prose.source[range].to_owned(),
+                    spans: Vec::new(),
+                    links: Vec::new(),
+                    hidden,
+                };
             }
+            let doc = prose.project();
+            return Shown {
+                text: doc.text,
+                spans: doc.spans,
+                links: doc.links,
+                hidden: 0,
+            };
+        }
+        match n.kind.as_str() {
             "diff" => DiffInput::of(n).shown(clamp, false).0,
             kind if line_kind(kind) => self.shown_lines(n, syn, clamp),
             _ => {

@@ -218,13 +218,19 @@ impl Detail {
             self.tool_runs.open(at.row, &list);
             let entry = Entry::new(item);
             let expanded = entry.foldable() && self.expanded.insert(at.row);
+            let preview = at.block != 0 && self.rich.is_raw(at.row as u64);
+            if preview {
+                self.rich.set_raw(at.row as u64, false);
+                self.rows.get_mut()[at.row % DOC_SLOTS] = None;
+                self.selection.clear();
+            }
             let revealed = at.block.checked_sub(1).is_some_and(|block| {
                 self.row(at.row, &entry)
                     .0
                     .get(block)
                     .is_some_and(|block| block.reveal(&self.rich, at.row, at.start))
             });
-            if expanded || revealed {
+            if expanded || revealed || preview {
                 list.remeasure_items(at.row..at.row + 1);
             }
             // Do not let an older externally requested anchor steal the reader back.
@@ -375,7 +381,12 @@ impl Detail {
         if let Some(document) = self.cached(index) {
             return document;
         }
-        let document = Rc::new(parsed(entry));
+        let raw = self.rich.is_raw(index as u64);
+        let document = Rc::new(if raw {
+            Document::literal(entry.body, "")
+        } else {
+            parsed(entry)
+        });
         self.rows.borrow_mut()[index % DOC_SLOTS] = Some(CachedRow {
             index,
             document: document.clone(),
@@ -409,7 +420,8 @@ impl Detail {
                 if let Some(doc) = self.cached(row) {
                     doc.copy(&mut copy, row, start, end, choices.as_ref());
                 } else {
-                    parsed(&entry).copy(&mut copy, row, start, end, choices.as_ref());
+                    self.row(row, &entry)
+                        .copy(&mut copy, row, start, end, choices.as_ref());
                 }
             }
         } else {
@@ -430,11 +442,23 @@ impl Detail {
 }
 
 pub(super) fn parsed(entry: &Entry<'_>) -> Document {
-    match entry.item {
-        Item::ToolCall { .. } => Document::literal(entry.body, "json"),
-        Item::ToolResult { .. } => Document::literal(entry.body, ""),
-        _ => Document::markdown(entry.body),
+    if let Some(prefix) = entry.preview() {
+        let source = entry.preview_source();
+        if prefix == 0 {
+            return Document::markdown(source);
+        }
+        let mut doc = Document::literal(source[..prefix].trim_end(), "");
+        doc.0.extend(Document::markdown(&source[prefix..]).0);
+        return doc;
     }
+    Document::literal(
+        entry.body,
+        if matches!(entry.item, Item::ToolCall { .. }) {
+            "json"
+        } else {
+            ""
+        },
+    )
 }
 
 fn paper(content: impl IntoElement) -> Div {
@@ -1333,7 +1357,9 @@ impl Deck {
                     state.generation
                 },
                 desktop: &deck.desktop,
-                project_root: if tab == PopupTab::Transcript {
+                project_root: if tab == PopupTab::Transcript
+                    && !matches!(state.items.get(index), Some(Item::ToolResult { .. }))
+                {
                     deck.preview_root(&state.path)
                 } else {
                     None
@@ -1534,6 +1560,36 @@ fn render_entry(
             .gap_2()
             .text_size(rems(1.0))
             .when(foldable, |b| b.px_3().pb_3());
+        if entry.switchable() {
+            let deck = draw.view.clone();
+            let generation = state.generation;
+            let row = at.row;
+            let raw = state.rich.is_raw(row as u64);
+            let source = Arc::clone(&state.items);
+            let controls = super::preview_actions(
+                ("agent-markdown", row),
+                raw,
+                move |_| Some(Entry::new(source.get(row)?).body.to_owned()),
+                move |cx| {
+                    let _ = deck.update(cx, |d, cx| {
+                        let Some(detail) = d
+                            .fleet
+                            .detail
+                            .as_mut()
+                            .filter(|detail| detail.generation == generation)
+                        else {
+                            return;
+                        };
+                        detail.rich.set_raw(row as u64, !raw);
+                        detail.rows.get_mut()[row % DOC_SLOTS] = None;
+                        detail.selection.clear();
+                        detail.list.remeasure_items(row..row + 1);
+                        cx.notify();
+                    });
+                },
+            );
+            body = body.child(controls);
+        }
         if let Item::Irc {
             note: Some(note), ..
         } = entry.item

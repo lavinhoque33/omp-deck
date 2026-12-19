@@ -1,5 +1,5 @@
 //! What a native host shows and does for Settings → Advisor: the same draft, validation, save and
-//! delete rules as the egui page (`super::show`), without any egui.
+//! delete rules of the editor.
 
 use std::path::{Path, PathBuf};
 

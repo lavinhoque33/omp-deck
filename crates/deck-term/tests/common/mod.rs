@@ -18,7 +18,7 @@ pub fn spawn_sh(script: &str, tmux_client: bool) -> Terminal {
 }
 
 pub fn spawn(spec: SpawnSpec) -> Terminal {
-    Terminal::spawn(spec, TermOptions::default(), egui::Context::default())
+    Terminal::spawn_headless(spec, TermOptions::default(), std::sync::Arc::new(|_| {}))
         .expect("spawn pty child")
 }
 

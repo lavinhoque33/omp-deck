@@ -3,15 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::icons::{ICON_COPY, ICON_FOLDER_INPUT, ICON_FOLDER_OPEN, ICON_TRIANGLE_ALERT};
-use deck_core::sessions::{ProjectGroup, SessionEntry, abbreviate_home};
-use egui::{Id, RichText, TextEdit, Ui};
-
-use crate::badge::{self, Hue};
-use crate::card;
-use crate::confirm::{Dialog, show_dialog};
-use crate::theme::Palette;
-use crate::widgets::{DraftButton, icon_text};
+use deck_core::sessions::SessionEntry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferKind {
@@ -26,13 +18,6 @@ impl TransferKind {
             TransferKind::Move => "Move",
         }
     }
-}
-
-/// Every project except `src_cwd`, newest activity first.
-pub fn targets<'a>(groups: &'a [ProjectGroup], src_cwd: &Path) -> Vec<&'a ProjectGroup> {
-    let mut out: Vec<&ProjectGroup> = groups.iter().filter(|g| g.cwd != src_cwd).collect();
-    out.sort_by_key(|g| std::cmp::Reverse(g.sessions.iter().map(|s| s.modified).max()));
-    out
 }
 
 /// `~` / `~/x` → under `home`; anything else is taken as typed (trimmed).
@@ -76,31 +61,6 @@ pub fn check_dest_dir(path: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err("That folder does not exist".to_owned())
-    }
-}
-
-/// What a "Choose folder…" dialog moves or copies.
-pub enum Subject {
-    One(SessionEntry),
-    Many {
-        paths: Vec<PathBuf>,
-        cwd: Option<PathBuf>,
-    },
-}
-
-impl Subject {
-    pub(crate) fn label(&self) -> String {
-        match self {
-            Subject::One(e) => format!("“{}”", e.label()),
-            Subject::Many { paths, .. } => format!("the {} selected sessions", paths.len()),
-        }
-    }
-
-    pub(crate) fn cwd(&self) -> Option<&Path> {
-        match self {
-            Subject::One(e) => Some(&e.cwd),
-            Subject::Many { cwd, .. } => cwd.as_deref(),
-        }
     }
 }
 
@@ -228,25 +188,22 @@ enum Checked {
 /// State of the "Choose folder…" dialog.
 pub struct FolderDialog {
     pub kind: TransferKind,
-    pub subject: Subject,
+    pub subject: SessionEntry,
     text: String,
     checked: Checked,
     /// Bumped with every text change; stale worker answers are dropped.
     generation: u64,
     request: Option<DestCheck>,
     pub browsing: bool,
-    focus_first: bool,
 }
 
 pub enum FolderOutcome {
-    Open,
     Cancel,
     Confirm(PathBuf),
     Browse,
 }
 
 impl FolderDialog {
-    #[cfg(feature = "gpui-host")]
     pub(crate) fn native(&self) -> (&str, Result<&Path, &str>) {
         (
             &self.text,
@@ -259,24 +216,14 @@ impl FolderDialog {
     }
 
     pub fn new(kind: TransferKind, src: SessionEntry) -> FolderDialog {
-        Self::with_subject(kind, Subject::One(src))
-    }
-
-    /// A dialog for the session manager's selection (`cwd` = the project they all share, if any).
-    pub fn many(kind: TransferKind, paths: Vec<PathBuf>, cwd: Option<PathBuf>) -> FolderDialog {
-        Self::with_subject(kind, Subject::Many { paths, cwd })
-    }
-
-    fn with_subject(kind: TransferKind, subject: Subject) -> FolderDialog {
         FolderDialog {
             kind,
-            subject,
+            subject: src,
             text: String::new(),
             checked: Checked::Invalid("Enter the destination folder".to_owned()),
             generation: 0,
             request: None,
             browsing: false,
-            focus_first: true,
         }
     }
 
@@ -300,7 +247,7 @@ impl FolderDialog {
                 self.request = Some(DestCheck {
                     generation: self.generation,
                     path,
-                    src_cwd: self.subject.cwd().map(Path::to_path_buf),
+                    src_cwd: Some(self.subject.cwd.clone()),
                 });
                 Checked::Pending
             }
@@ -323,171 +270,13 @@ impl FolderDialog {
             };
         }
     }
-
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        home: Option<&Path>,
-        has_picker: bool,
-    ) -> FolderOutcome {
-        let pal = Palette::of_ctx(ctx);
-        let mut outcome = FolderOutcome::Open;
-        let mut new_text = None;
-        let title = format!("{} to folder", self.kind.verb());
-        let confirm_label = self.kind.verb();
-        let ok = matches!(self.checked, Checked::Valid(_));
-        let subtitle = self.subject.label();
-        let answer = show_dialog(
-            ctx,
-            &Dialog {
-                id: "folder",
-                title: &title,
-                width: 460.0,
-                confirm_label,
-                confirm_enabled: ok,
-                danger: false,
-                enter_confirms: true,
-                icon: Some(match self.kind {
-                    TransferKind::Copy => ICON_COPY,
-                    TransferKind::Move => ICON_FOLDER_INPUT,
-                }),
-                subtitle: Some(&subtitle),
-                ..Default::default()
-            },
-            |ui: &mut Ui| {
-                match &self.subject {
-                    Subject::One(e) => {
-                        card::kv(ui, 84.0, "Session", |ui| {
-                            ui.label(RichText::new(e.label()).color(pal.text_strong));
-                        });
-                        card::kv(ui, 84.0, "From", |ui| {
-                            ui.label(RichText::new(abbreviate_home(&e.cwd)).monospace().small());
-                        });
-                    }
-                    Subject::Many { paths, cwd } => {
-                        card::kv(ui, 84.0, "Sessions", |ui| {
-                            badge::show(
-                                ui,
-                                None,
-                                &format!("{} selected", paths.len()),
-                                Hue::Amber,
-                                11.0,
-                            );
-                        });
-                        if let Some(cwd) = cwd {
-                            card::kv(ui, 84.0, "From", |ui| {
-                                ui.label(RichText::new(abbreviate_home(cwd)).monospace().small());
-                            });
-                        }
-                    }
-                }
-                ui.add_space(8.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("Choose the project folder to receive them.").color(pal.weak),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let browse_w = if has_picker { 108.0 } else { 0.0 };
-                    let mut text = self.text.clone();
-                    let resp = ui.add(
-                        TextEdit::singleline(&mut text)
-                            .id(Id::unique("omp-deck-folder-path"))
-                            .hint_text("~/projects/app")
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(ui.available_width() - browse_w - 8.0)
-                            .margin(egui::Margin::symmetric(10, 8)),
-                    );
-                    if self.focus_first {
-                        resp.request_focus();
-                        self.focus_first = false;
-                    }
-                    if resp.changed() {
-                        new_text = Some(text);
-                    }
-                    if has_picker {
-                        let text = if self.browsing {
-                            "Waiting…"
-                        } else {
-                            "Browse…"
-                        };
-                        if DraftButton::new(text)
-                            .icon(ICON_FOLDER_OPEN)
-                            .enabled(!self.browsing)
-                            .min_width(browse_w)
-                            .show(ui)
-                            .clicked()
-                        {
-                            outcome = FolderOutcome::Browse;
-                        }
-                    }
-                });
-                match &self.checked {
-                    Checked::Invalid(msg) if !self.text.trim().is_empty() => {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(icon_text(ICON_TRIANGLE_ALERT, 16.0, pal.danger));
-                            ui.label(RichText::new(msg).small().color(pal.danger));
-                        });
-                    }
-                    Checked::Pending => {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Checking folder…").small().color(pal.weak));
-                    }
-                    _ => {}
-                }
-            },
-        );
-        if let Some(text) = new_text {
-            self.set_text(text, home);
-        }
-        match answer {
-            Some(true) => match &self.checked {
-                Checked::Valid(p) => FolderOutcome::Confirm(p.clone()),
-                _ => FolderOutcome::Open,
-            },
-            Some(false) => FolderOutcome::Cancel,
-            None => outcome,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
 
     use super::*;
-
-    fn group(cwd: &str, age_secs: u64) -> ProjectGroup {
-        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 - age_secs);
-        ProjectGroup {
-            cwd: PathBuf::from(cwd),
-            display: cwd.into(),
-            sessions: vec![SessionEntry {
-                id: "i".into(),
-                path: PathBuf::from("/s/i.jsonl"),
-                cwd: PathBuf::from(cwd),
-                title: None,
-                first_prompt: None,
-                modified,
-            }],
-            worktree: None,
-        }
-    }
-
-    #[test]
-    fn targets_exclude_source_and_sort_newest_first() {
-        let groups = [group("/a", 500), group("/b", 10), group("/c", 100)];
-        let t: Vec<&Path> = targets(&groups, Path::new("/a"))
-            .iter()
-            .map(|g| g.cwd.as_path())
-            .collect();
-        assert_eq!(t, [Path::new("/b"), Path::new("/c")]);
-    }
 
     #[test]
     fn tilde_expansion() {

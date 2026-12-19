@@ -1,6 +1,6 @@
 //! What a native host shows and does for Settings → Agents: the same state, drafts, guards and
-//! [`AgentsAction`]s as the egui page (`super::show`), without any egui. Views borrow the state;
-//! every change returns the action the app runs over the gateway (or changes only the state).
+//! [`AgentsAction`]s. Views borrow the state; every change returns the action the app runs over
+//! the gateway (or changes only the state).
 
 use std::path::Path;
 
@@ -224,7 +224,7 @@ impl AgentsState {
         }
     }
 
-    /// The selected definition file gets its prompt draft (as the egui editor does on draw).
+    /// Prepare the selected definition file's prompt draft.
     pub fn native_ensure_draft(&mut self) {
         let (Some(path), Some(listing)) = (&self.selected, &self.listing) else {
             return;

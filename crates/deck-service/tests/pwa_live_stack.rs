@@ -328,7 +328,7 @@ type ApproveAsk = (String, mpsc::Sender<Result<(), String>>);
 /// A relay restart asked for; answered once the relay serves again.
 type RestartAsk = mpsc::Sender<()>;
 
-/// Opens/closes a real GUI frontend, without launching egui; also reports its old model facts.
+/// Opens/closes a real GUI frontend, without launching a desktop window; also reports its old model facts.
 type DesktopAsk = (bool, mpsc::Sender<Result<(), String>>);
 
 #[derive(serde::Deserialize)]

@@ -15,7 +15,6 @@ ARGS:
 
 OPTIONS:
     --folder <dir>          Same as the FOLDER argument
-    --egui                  Use the classic desktop renderer (GPUI recovery mode)
     --sessions-root <dir>   Read omp sessions from <dir> instead of the default store
     --activate <file>       Used by the OmpDeck gateway: open the session of a clicked
                             notification (the file is a private one-use ticket)
@@ -34,14 +33,9 @@ ENVIRONMENT:
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cli {
-    pub egui: bool,
     pub sessions_root: Option<PathBuf>,
     /// Per-folder mode requested on the command line.
     pub folder: Option<PathBuf>,
-    /// Hidden: write a PNG screenshot of the window, then exit.
-    pub screenshot: Option<PathBuf>,
-    /// Hidden: seconds to wait before taking the screenshot.
-    pub screenshot_after: f64,
     /// Set by the gateway when a notification was clicked with no window open: the private
     /// activation ticket to consume (see `deck_service::gateway::activation`).
     pub activate: Option<PathBuf>,
@@ -60,10 +54,7 @@ pub enum Parsed {
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
-    let mut cli = Cli {
-        screenshot_after: 5.0,
-        ..Cli::default()
-    };
+    let mut cli = Cli::default();
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -78,10 +69,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
         };
         match flag.as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
-            "--egui" if inline.is_none() => cli.egui = true,
             "--sessions-root" => cli.sessions_root = Some(PathBuf::from(value("--sessions-root")?)),
             "--folder" => cli.folder = Some(PathBuf::from(value("--folder")?)),
-            "--screenshot" => cli.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--activate" => cli.activate = Some(PathBuf::from(value("--activate")?)),
             "--open" => cli.open = Some(PathBuf::from(value("--open")?)),
             "--open-url" => cli.open_url = Some(value("--open-url")?),
@@ -93,14 +82,6 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
                     "down" => Split::Down,
                     _ => return Err(format!("invalid --split value: {v} (none, right or down)")),
                 });
-            }
-            "--screenshot-after" => {
-                let v = value("--screenshot-after")?;
-                cli.screenshot_after = v
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|s| s.is_finite() && *s >= 0.0)
-                    .ok_or_else(|| format!("invalid --screenshot-after value: {v}"))?;
             }
             _ if !arg.starts_with('-') => {
                 if cli.folder.is_some() {
@@ -149,18 +130,6 @@ mod tests {
         assert_eq!(p(&["--help"]), Ok(Parsed::Help));
         assert!(p(&["--sessions-root"]).is_err());
         assert!(p(&["--bogus"]).is_err());
-        assert!(p(&["--screenshot-after", "nope"]).is_err());
-    }
-
-    #[test]
-    fn screenshot_flags() {
-        match p(&["--screenshot", "a.png", "--screenshot-after", "2.5"]) {
-            Ok(Parsed::Run(c)) => {
-                assert_eq!(c.screenshot, Some(PathBuf::from("a.png")));
-                assert_eq!(c.screenshot_after, 2.5);
-            }
-            other => panic!("{other:?}"),
-        }
     }
 
     #[test]

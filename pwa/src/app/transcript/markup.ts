@@ -25,6 +25,7 @@ interface Open {
 }
 
 const NAME = /^[a-z][a-z0-9_-]*$/;
+const MARKDOWN_TAGS = /^(?:details|summary|advisory|span|text|svg|img)$/;
 
 /** A trimmed line that is an opening tag. */
 function openTag(line: string): Open | null {
@@ -32,7 +33,7 @@ function openTag(line: string): Open | null {
   const rest = line.slice(1);
   const nameEnd = rest.search(/[\s>/]/);
   const name = nameEnd < 0 ? rest : rest.slice(0, nameEnd);
-  if (!NAME.test(name)) return null;
+  if (!NAME.test(name) || MARKDOWN_TAGS.test(name)) return null;
   let s = rest.slice(name.length);
   const attrs: [string, string][] = [];
   for (;;) {
@@ -47,6 +48,7 @@ function openTag(line: string): Open | null {
     const keyEnd = s.search(/[\s='"<>/]/);
     if (keyEnd === 0) return null;
     const key = keyEnd < 0 ? s : s.slice(0, keyEnd);
+    if (key === '') return null;
     s = s.slice(key.length);
     let value = '';
     if (s.startsWith('=')) {
@@ -166,11 +168,30 @@ export function segments(text: string): Segment[] {
   return out;
 }
 
-/** The text a notice shows: the body of a notice that is one wrapper block as a whole (its caption is the card's title). */
-export function noticeBody(text: string): string {
+/** Tool diagnostics and approvals always preserve literal source, even inside a notice. */
+export function isLiteralNoticeTag(name: string): boolean {
+  return /^(?:output|stdout|stderr|(?:command|shell|bash)(?:-output)?|logs?|errors?|diagnostics?|code|json|diff|patch|approval)$/.test(name);
+}
+
+function noticeWrapper(text: string): Tagged | null {
   const all = segments(text);
   const only = all[0];
-  return all.length === 1 && only !== undefined && only.type === 'tag' ? only.body : text;
+  return all.length === 1 && only?.type === 'tag' ? only : null;
+}
+
+/** The text a notice shows: the body of a notice that is one wrapper block as a whole (its caption is the card's title). */
+export function noticeBody(text: string): string {
+  return noticeWrapper(text)?.body ?? text;
+}
+
+export function noticePresentation(kind: string, text: string): { head: NoticeHead; body: string; literal: boolean } {
+  const wrapper = noticeWrapper(text);
+  const body = wrapper?.body ?? text;
+  const head = headline(kind, body);
+  const literal = (wrapper !== null && isLiteralNoticeTag(wrapper.name)) || isLiteralNoticeTag(kind)
+    || /^(?:async-result|background-job(?:-result)?)$/.test(kind)
+    || body.trimStart().startsWith('Background job ');
+  return { head, body, literal };
 }
 
 export interface NoticeHead {
@@ -193,7 +214,10 @@ function humanize(kind: string): string {
 
 /** A notice's headline: a background job's id, command and exit code, else its kind and first line. */
 export function noticeHead(kind: string, text: string): NoticeHead {
-  const body = noticeBody(text);
+  return headline(kind, noticeBody(text));
+}
+
+function headline(kind: string, body: string): NoticeHead {
   const lines = body.split('\n');
   const first = lines.find((line) => line.trim() !== '' && openTag(line.trim()) === null && closingName(line.trim()) === null)?.trim() ?? null;
   const job = first === null ? null : BACKGROUND_JOB.exec(first);

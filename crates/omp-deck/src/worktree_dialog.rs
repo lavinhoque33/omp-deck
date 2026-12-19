@@ -7,16 +7,7 @@ use std::time::{Duration, Instant};
 use deck_core::worktree::{self, RepoInfo};
 use deck_service::controller::SessionTarget;
 use deck_service::gateway::protocol::DestinationView;
-use egui::{Id, RichText, TextEdit, Ui};
 
-use crate::badge::{self, Hue};
-use crate::card;
-use crate::confirm::{Dialog as Chrome, show_dialog};
-use crate::icons::{
-    ICON_FOLDER_OPEN, ICON_GIT_BRANCH, ICON_GIT_BRANCH_PLUS, ICON_GIT_FORK, ICON_TRIANGLE_ALERT,
-};
-use crate::theme::Palette;
-use crate::widgets::{DraftButton, icon_text};
 use crate::worktree_ui::branch_stamp;
 
 /// Typing is checked this long after the last key stroke (each check runs git).
@@ -189,7 +180,6 @@ pub enum Plan {
 }
 
 pub enum Outcome {
-    Open,
     Cancel,
     Confirm(Plan),
     Browse,
@@ -210,7 +200,6 @@ pub struct WorktreeDialog {
     needs_check: bool,
     edited_at: Instant,
     pub browsing: bool,
-    focus_first: bool,
 }
 
 impl WorktreeDialog {
@@ -228,7 +217,6 @@ impl WorktreeDialog {
             needs_check: false,
             edited_at: Instant::now(),
             browsing: false,
-            focus_first: true,
         }
     }
 
@@ -239,7 +227,6 @@ impl WorktreeDialog {
         }
     }
 
-    #[cfg(feature = "gpui-host")]
     pub(crate) fn native(&self) -> crate::app::native_host::Destination<'_> {
         use crate::app::native_host::Destination;
         fn status<T>(check: &Check<T>) -> Option<Result<(), &str>> {
@@ -277,7 +264,6 @@ impl WorktreeDialog {
         }
     }
 
-    #[cfg(feature = "gpui-host")]
     pub(crate) fn edit_native(
         &mut self,
         key: crate::app::native_host::DestinationField,
@@ -298,7 +284,6 @@ impl WorktreeDialog {
         self.edited();
     }
 
-    #[cfg(feature = "gpui-host")]
     pub(crate) fn bases(&self) -> impl Iterator<Item = &str> {
         let (head, names) = match &self.repo {
             Repo::Ready(repo) => (
@@ -310,7 +295,6 @@ impl WorktreeDialog {
         head.into_iter().chain(names.iter().map(String::as_str))
     }
 
-    #[cfg(feature = "gpui-host")]
     pub(crate) fn select_base(&mut self, index: usize) {
         let selected = self.bases().nth(index).map(str::to_owned);
         if let Some(name) = selected {
@@ -469,224 +453,6 @@ impl WorktreeDialog {
             _ => None,
         }
     }
-
-    pub fn show(&mut self, ctx: &egui::Context, has_picker: bool) -> Outcome {
-        let pal = Palette::of_ctx(ctx);
-        let mut outcome = Outcome::Open;
-        let (title, label, icon, subtitle) = match &self.kind {
-            Kind::New { dir } => (
-                "New session in worktree",
-                "Create",
-                ICON_GIT_BRANCH_PLUS,
-                format!(
-                    "Clean checkout of {}",
-                    crate::folder_scope::folder_name(dir)
-                ),
-            ),
-            Kind::Move { title, .. } => (
-                "Move to a new worktree",
-                "Move",
-                ICON_GIT_FORK,
-                format!("Moves “{title}”"),
-            ),
-        };
-        let enabled = self.confirmable();
-        let mut branch_edited = false;
-        let mut loc_edited = false;
-        let answer = show_dialog(
-            ctx,
-            &Chrome {
-                id: "worktree",
-                title,
-                width: 480.0,
-                confirm_label: label,
-                confirm_enabled: enabled,
-                danger: false,
-                enter_confirms: true,
-                icon: Some(icon),
-                subtitle: Some(&subtitle),
-                ..Default::default()
-            },
-            |ui: &mut Ui| {
-                self.intro(ui, pal);
-                match &self.repo {
-                    Repo::Loading => {
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.add(crate::widgets::Spin::new(16.0, pal.accent));
-                            ui.label(RichText::new("Reading the repository…").color(pal.weak));
-                        });
-                        return;
-                    }
-                    Repo::Failed(msg) => {
-                        ui.add_space(10.0);
-                        problem(ui, pal, msg);
-                        return;
-                    }
-                    Repo::Ready(info) if !info.has_commits => {
-                        ui.add_space(10.0);
-                        problem(
-                            ui,
-                            pal,
-                            "This repository has no commits yet — make one first, git cannot branch from nothing.",
-                        );
-                        return;
-                    }
-                    Repo::Ready(_) => {}
-                }
-                ui.add_space(12.0);
-                card::section(ui, "Branch");
-                let resp = ui.add(
-                    TextEdit::singleline(&mut self.branch)
-                        .id(Id::unique("omp-deck-worktree-branch"))
-                        .hint_text("wt/my-feature")
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY)
-                        .margin(egui::Margin::symmetric(10, 8)),
-                );
-                if self.focus_first {
-                    resp.request_focus();
-                    self.focus_first = false;
-                }
-                branch_edited = resp.changed();
-                verdict(ui, pal, &self.branch_v, "Checking the name…");
-                if self.is_move() {
-                    self.move_details(ui, pal);
-                    return;
-                }
-                ui.add_space(10.0);
-                card::section(ui, "Based on");
-                self.base_picker(ui);
-                ui.add_space(10.0);
-                card::section(ui, "Folder");
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let browse_w = if has_picker { 108.0 } else { 0.0 };
-                    let resp = ui.add(
-                        TextEdit::singleline(&mut self.location)
-                            .id(Id::unique("omp-deck-worktree-folder"))
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(ui.available_width() - browse_w - 8.0)
-                            .margin(egui::Margin::symmetric(10, 8)),
-                    );
-                    loc_edited = resp.changed();
-                    if has_picker {
-                        let text = if self.browsing {
-                            "Waiting…"
-                        } else {
-                            "Browse…"
-                        };
-                        if DraftButton::new(text)
-                            .icon(ICON_FOLDER_OPEN)
-                            .enabled(!self.browsing)
-                            .min_width(browse_w)
-                            .show(ui)
-                            .on_hover_text("Choose the folder to create the worktree in")
-                            .clicked()
-                        {
-                            outcome = Outcome::Browse;
-                        }
-                    }
-                });
-                verdict(ui, pal, &self.loc_v, "Checking the folder…");
-            },
-        );
-        if branch_edited {
-            self.edited();
-        }
-        if loc_edited {
-            self.loc_auto = false;
-            self.edited();
-        }
-        match answer {
-            Some(true) => self.plan().map_or(Outcome::Open, Outcome::Confirm),
-            Some(false) => Outcome::Cancel,
-            None => outcome,
-        }
-    }
-
-    fn intro(&self, ui: &mut Ui, pal: &Palette) {
-        let text = match &self.kind {
-            Kind::New { dir } => format!(
-                "Creates a git worktree of “{}” on a new branch and starts an omp session in it. The worktree is a clean checkout.",
-                crate::folder_scope::folder_name(dir)
-            ),
-            Kind::Move { title, .. } => format!(
-                "Moves “{title}” into a new worktree: omp creates it, carries your uncommitted changes along and the session continues there."
-            ),
-        };
-        ui.add(
-            egui::Label::new(RichText::new(text).color(pal.weak))
-                .wrap_mode(egui::TextWrapMode::Wrap),
-        );
-    }
-
-    fn move_details(&self, ui: &mut Ui, pal: &Palette) {
-        let Repo::Ready(info) = &self.repo else {
-            return;
-        };
-        ui.add_space(8.0);
-        card::kv(ui, 92.0, "Merges into", |ui| match &info.current_branch {
-            Some(b) => {
-                badge::show(ui, Some(ICON_GIT_BRANCH), b, Hue::Teal, 11.0);
-            }
-            None => {
-                badge::show(ui, None, "detached HEAD", Hue::Amber, 11.0);
-            }
-        });
-        ui.add_space(4.0);
-        let text = match &info.current_branch {
-            Some(b) => format!("Based on the current branch “{b}”, which is also where it is merged back."),
-            None => "The repository is on a detached HEAD: OmpDeck will look for the merge target when you finish the worktree.".to_owned(),
-        };
-        ui.add(
-            egui::Label::new(RichText::new(text).small().color(pal.weak))
-                .wrap_mode(egui::TextWrapMode::Wrap),
-        );
-    }
-
-    fn base_picker(&mut self, ui: &mut Ui) {
-        let Repo::Ready(info) = &self.repo else {
-            return;
-        };
-        egui::ComboBox::from_id_salt("omp-deck-worktree-base")
-            .selected_text(self.base_ref.as_str())
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        if info.current_branch.is_none() {
-                            ui.selectable_value(&mut self.base_ref, "HEAD".to_owned(), "HEAD");
-                        }
-                        for b in &info.branches {
-                            ui.selectable_value(&mut self.base_ref, b.clone(), b);
-                        }
-                    });
-            });
-    }
-}
-
-fn problem(ui: &mut Ui, pal: &Palette, msg: &str) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(icon_text(ICON_TRIANGLE_ALERT, 16.0, pal.danger));
-        ui.label(RichText::new(msg).small().color(pal.danger));
-    });
-}
-
-fn verdict<T>(ui: &mut Ui, pal: &Palette, check: &Check<T>, pending: &str) {
-    match check {
-        Check::Bad(msg) => {
-            ui.add_space(4.0);
-            problem(ui, pal, msg);
-        }
-        Check::Pending => {
-            ui.add_space(4.0);
-            ui.label(RichText::new(pending).small().color(pal.weak));
-        }
-        Check::Idle | Check::Ok(_) => {}
-    }
 }
 
 #[cfg(test)]
@@ -816,7 +582,6 @@ mod tests {
         assert!(empty.plan().is_none());
     }
 
-    #[cfg(feature = "gpui-host")]
     #[test]
     fn detached_base_can_be_reselected_and_automatic_location_rechecks() {
         use crate::app::native_host::DestinationField;

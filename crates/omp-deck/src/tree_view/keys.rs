@@ -2,10 +2,8 @@
 //! `[`/`]` branch jumps, Enter go, Shift+Enter summarize, F fork, L/Shift+L label, `/` search,
 //! Alt filter letters, Ctrl+O cycling, Ctrl+C close).
 
-use egui::{Key, Modifiers};
-
-use crate::tree_layout::{self, Filter, Layout};
-use crate::tree_view::{TreeState, step_row};
+use crate::tree_layout::{self, Layout};
+use crate::tree_view::step_row;
 use deck_core::tree::SessionTree;
 
 /// One selection move.
@@ -44,17 +42,6 @@ pub fn move_target(
         Move::Turn { forward } => tree_layout::turn_jump(tree, layout, cur?, forward),
         Move::Branch { forward } => tree_layout::branch_jump(tree, layout, cur?, forward),
     }
-}
-
-/// The per-row match flags of an active query that matches something (`None` otherwise: no
-/// query, or nothing matches and the list is left as it is).
-pub fn search_rows(st: &TreeState) -> Option<&[bool]> {
-    st.hits.as_ref().and_then(|h| matching(&h.rows))
-}
-
-/// Whether a query is active and row `r` is not among its matches.
-pub fn excluded_by_search(st: &TreeState, r: usize) -> bool {
-    st.hits.as_ref().is_some_and(|h| excluded(&h.rows, r))
 }
 
 /// `rows` (the per-row flags of a query) when something matches.
@@ -110,97 +97,4 @@ pub fn match_target(rows: &[bool], cur: Option<usize>, mv: Move, page: usize) ->
 /// The label key is a command only while no search is typed and the box is not being typed in.
 pub fn label_ok(searching: bool, search: &str) -> bool {
     !searching && search.is_empty()
-}
-
-/// What the keyboard asked for this frame.
-#[derive(Default)]
-pub struct Keys {
-    pub esc: bool,
-    pub enter: bool,
-    /// Shift+Enter: go there with a summary of the branch left (omp pre-answers "Summarize").
-    pub summarize: bool,
-    pub fork: bool,
-    /// `L` / Shift+L: edit the selected entry's label.
-    pub label: bool,
-    pub slash: bool,
-    /// Ctrl+C: close the tree (omp: `ctrl+c` closes).
-    pub close: bool,
-    /// Ctrl+C while something is selected would copy — reserved: preview Copy only.
-    pub copy: bool,
-    pub mv: Option<Move>,
-    /// Alt+C / D / T / U / L / A.
-    pub filter: Option<Filter>,
-    /// Ctrl+O (+1) / Ctrl+Shift+O (-1).
-    pub cycle: Option<isize>,
-}
-
-/// Consume the tree's keys. omp's chords go first because egui ignores extra Shift / Alt when it
-/// matches a key: a plain `ArrowUp` pattern would also take Alt+Up, Ctrl+O would take Ctrl+Shift+O.
-/// Letters and ← → belong to the search box while it has focus.
-pub fn read(i: &mut egui::InputState, searching: bool, menu_open: bool, label_ok: bool) -> Keys {
-    let n = Modifiers::NONE;
-    let mut k = Keys::default();
-    let mut alt = false;
-    for (letter, key) in [
-        (Filter::Conversation, Key::C),
-        (Filter::Default, Key::D),
-        (Filter::NoTools, Key::T),
-        (Filter::UserOnly, Key::U),
-        (Filter::Labeled, Key::L),
-        (Filter::All, Key::A),
-    ] {
-        if !menu_open && i.consume_key(Modifiers::ALT, key) {
-            k.filter = Some(letter);
-            alt = true;
-        }
-    }
-    if !menu_open {
-        if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O) {
-            k.cycle = Some(-1);
-        } else if i.consume_key(Modifiers::COMMAND, Key::O) {
-            k.cycle = Some(1);
-        }
-        for (key, forward) in [(Key::ArrowUp, false), (Key::ArrowDown, true)] {
-            if i.consume_key(Modifiers::ALT, key) {
-                k.mv = Some(Move::Turn { forward });
-                alt = true;
-            }
-        }
-    }
-    if alt {
-        // Linux delivers Alt+D as the text "d" as well; the search box must not type it.
-        i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
-    }
-    k.esc = !menu_open && i.consume_key(n, Key::Escape);
-    // Ctrl+C closes (unless a popup/menu is open); plain C keeps its filter meaning via Alt only.
-    k.close = !menu_open && !searching && i.consume_key(Modifiers::COMMAND, Key::C);
-    // Shift+Enter first: a plain Enter pattern would take it too.
-    k.summarize = !menu_open && i.consume_key(Modifiers::SHIFT, Key::Enter);
-    k.enter = !menu_open && (k.summarize || i.consume_key(n, Key::Enter));
-    k.fork = !searching && !menu_open && i.consume_key(n, Key::F);
-    // Shift+L first (plain L would take it too: egui ignores the extra Shift).
-    let shift_l = label_ok && !menu_open && i.consume_key(Modifiers::SHIFT, Key::L);
-    k.label = shift_l || (label_ok && !menu_open && i.consume_key(n, Key::L));
-    k.slash = !searching && !menu_open && i.consume_key(n, Key::Slash)
-        || i.consume_key(Modifiers::COMMAND, Key::F);
-    let mut plain = |key: Key, mv: Move| {
-        if i.consume_key(n, key) && k.mv.is_none() {
-            k.mv = Some(mv);
-        }
-    };
-    plain(Key::ArrowUp, Move::Step(-1));
-    plain(Key::ArrowDown, Move::Step(1));
-    plain(Key::PageUp, Move::Page(-1));
-    plain(Key::PageDown, Move::Page(1));
-    if !searching {
-        plain(Key::ArrowLeft, Move::Page(-1));
-        plain(Key::ArrowRight, Move::Page(1));
-        plain(Key::Home, Move::Home);
-        plain(Key::End, Move::End);
-        if !menu_open {
-            plain(Key::OpenBracket, Move::Branch { forward: false });
-            plain(Key::CloseBracket, Move::Branch { forward: true });
-        }
-    }
-    k
 }

@@ -888,7 +888,11 @@ impl Deck {
             .child(title)
             .child(row().child(keyline))
             .when(!s.description.is_empty(), |c| {
-                c.child(label(s.description.clone()).whitespace_normal())
+                c.child(
+                    label("")
+                        .whitespace_normal()
+                        .child(crate::live::rich_markdown::inline(&s.description)),
+                )
             });
 
         let mut ctrl = row()
@@ -1235,9 +1239,9 @@ mod tests {
             count: 1,
         };
         collect(&m, 0, &[], false, true, &HashSet::new(), &mut items);
-        assert!(items.as_slice() == &[title, row(1)]);
+        assert!(items.as_slice() == [title, row(1)]);
         items.clear();
         collect(&m, 0, &[], true, true, &HashSet::new(), &mut items);
-        assert!(items.as_slice() == &[title, row(0)]);
+        assert!(items.as_slice() == [title, row(0)]);
     }
 }

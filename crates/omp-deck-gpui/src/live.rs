@@ -20,6 +20,7 @@ pub(crate) mod explorer;
 mod find_source;
 mod interaction;
 mod menu;
+pub(crate) mod prose;
 pub(crate) mod rich_markdown;
 mod rich_widgets;
 mod side;
@@ -194,37 +195,6 @@ pub(super) struct Conversation {
     tool_runs: explorer::ToolRuns,
     nested_tools: HashSet<String>,
     pub(super) dragging: bool,
-}
-#[cfg(test)]
-mod idle {
-    use super::Conversation;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn pressure_shortens_the_original_deadline_without_losing_fold_choices() {
-        let seen = Instant::now();
-        let mut reader = Conversation {
-            last_visible: Some(seen),
-            ..Default::default()
-        };
-        reader.snap.stamp = Some((5, 17));
-        reader.rows.push(("tool".into(), 3));
-        reader.folds.insert("tool".into(), (true, false));
-        reader.nested_tools.insert("item".into());
-        let now = seen + Duration::from_secs(40);
-        assert_eq!(
-            reader.trim_if_idle(now, Duration::from_secs(120)),
-            Some(Duration::from_secs(80))
-        );
-        assert!(!reader.rows.is_empty());
-        assert!(reader.trim_if_idle(now, Duration::from_secs(30)).is_none());
-        assert!(reader.rows.is_empty() && reader.snap.stamp.is_none());
-        assert_eq!(reader.cold.as_ref().unwrap().epoch, 17);
-        assert_eq!(reader.folds["tool"], (true, false));
-        assert!(reader.nested_tools.contains("item"));
-        assert!(reader.trim_if_idle(now, Duration::ZERO).is_none());
-        assert_eq!(reader.cold.as_ref().unwrap().epoch, 17);
-    }
 }
 impl Conversation {
     pub(super) fn deactivate(&mut self) {
@@ -790,5 +760,37 @@ impl Conversation {
         let s = desktop::node_plain(name);
         let s = s.trim();
         (!s.is_empty()).then(|| s.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod idle {
+    use super::Conversation;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pressure_shortens_the_original_deadline_without_losing_fold_choices() {
+        let seen = Instant::now();
+        let mut reader = Conversation {
+            last_visible: Some(seen),
+            ..Default::default()
+        };
+        reader.snap.stamp = Some((5, 17));
+        reader.rows.push(("tool".into(), 3));
+        reader.folds.insert("tool".into(), (true, false));
+        reader.nested_tools.insert("item".into());
+        let now = seen + Duration::from_secs(40);
+        assert_eq!(
+            reader.trim_if_idle(now, Duration::from_secs(120)),
+            Some(Duration::from_secs(80))
+        );
+        assert!(!reader.rows.is_empty());
+        assert!(reader.trim_if_idle(now, Duration::from_secs(30)).is_none());
+        assert!(reader.rows.is_empty() && reader.snap.stamp.is_none());
+        assert_eq!(reader.cold.as_ref().unwrap().epoch, 17);
+        assert_eq!(reader.folds["tool"], (true, false));
+        assert!(reader.nested_tools.contains("item"));
+        assert!(reader.trim_if_idle(now, Duration::ZERO).is_none());
+        assert_eq!(reader.cold.as_ref().unwrap().epoch, 17);
     }
 }

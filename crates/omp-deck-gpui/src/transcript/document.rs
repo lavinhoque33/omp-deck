@@ -51,6 +51,18 @@ impl RichRows {
         self.0.borrow().get(&key).map(|row| row.choices.clone())
     }
 
+    pub fn is_raw(&self, key: u64) -> bool {
+        self.choices(key)
+            .and_then(|choices| choices.get(crate::live::prose::RAW_VIEW))
+            == Some(1)
+    }
+
+    pub fn set_raw(&self, key: u64, raw: bool) {
+        self.row(key)
+            .choices
+            .set(crate::live::prose::RAW_VIEW, usize::from(raw));
+    }
+
     pub fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) {
         self.0.get_mut().retain(|&key, _| keep(key));
     }

@@ -209,7 +209,7 @@ describe('connection', () => {
     expect(client.getState().conn.phase).toBe('connecting');
     expect(last().target.hello.ts).toBe(11);
     expect(store.value?.last).toBe(11);
-    expect(last().target.hello.features).toEqual(['s4', 'form', 'progress', 'tree_nav', 'form_cards', 'bookmarks', 'editor_draft']);
+    expect(last().target.hello.features).toEqual(['s4', 'form', 'progress', 'tree_nav', 'form_cards', 'bookmarks', 'editor_draft', 'prose']);
     welcome(last());
     expect(client.getState().conn.phase).toBe('online');
     expect(client.getState().welcome?.next_seq).toBe(28);
@@ -753,6 +753,15 @@ describe('slice 4', () => {
     client.follow({ feed: 'live' });
     client.setVisible(false);
     expect(requests(entry).map((request) => request.op.op)).toEqual(['subscribe']);
+  });
+
+  test('unflattened preview requests stay local on older tree-capable gateways', async () => {
+    await client.start();
+    await settle();
+    const entry = last();
+    welcome(entry, { features: ['s4', 'tree_nav'] });
+    await expect(client.request({ op: 'prose', session: 's', entry: 'e' })).rejects.toMatchObject({ kind: 'unsupported' });
+    expect(requests(entry).map((request) => request.op.op)).not.toContain('prose');
   });
 
   test('an older form-capable desktop does not receive card answers or declines', async () => {

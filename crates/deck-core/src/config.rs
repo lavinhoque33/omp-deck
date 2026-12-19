@@ -101,7 +101,7 @@ pub struct AppConfig {
     pub ui_font: UiFont,
     /// Native chat code and tool output. Auto follows the chosen UI font.
     pub chat_output_font: UiFont,
-    /// Scale of the whole app (egui zoom: 1.0 = 100 %). The terminal compensates so its own
+    /// Scale of the whole app (1.0 = 100 %). The terminal compensates so its own
     /// font size stays absolute.
     pub ui_scale: f32,
     /// Sidebar and main area as separate rounded, bordered panels on the window backdrop

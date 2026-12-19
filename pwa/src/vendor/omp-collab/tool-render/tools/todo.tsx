@@ -1,6 +1,7 @@
 // Vendored from oh-my-pi packages/collab-web/src/tool-render/tools/todo.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
 /** `todo` — phased task-list ops and the resulting board. */
 import type { ReactNode } from "react";
+import { InlineProse } from "../../../../app/ui/Prose";
 import { Badges, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { detailsRecord, isRecord, normalizeWs, str, truncate } from "../util";
@@ -79,7 +80,7 @@ function Summary({ args }: ToolRenderProps): ReactNode {
 	return (
 		<>
 			<Badges items={labels.length > 0 ? labels : ["update"]} />
-			{firstTask !== null && <span> {truncate(normalizeWs(firstTask), 60)}</span>}
+			{firstTask !== null && <span> <InlineProse text={truncate(normalizeWs(firstTask), 60)} /></span>}
 		</>
 	);
 }
@@ -104,7 +105,7 @@ function opRow(entry: unknown, key: number): ReactNode {
 	}
 	return (
 		<Row key={key} k={str(entry.op) ?? "update"}>
-			{truncate(normalizeWs(parts.join(" · ")), 160)}
+			<InlineProse text={truncate(normalizeWs(parts.join(" · ")), 160)} />
 		</Row>
 	);
 }
@@ -116,7 +117,7 @@ function Board({ phases }: { phases: unknown[] }): ReactNode {
 		if (!isRecord(phase)) continue;
 		rendered.push(
 			<div key={`p${i}`} className="tv-todo-phase">
-				{roman(i + 1)}. {str(phase.name) ?? ""}
+				{roman(i + 1)}. <InlineProse text={str(phase.name) ?? ""} />
 			</div>,
 		);
 		if (!Array.isArray(phase.tasks)) continue;
@@ -129,7 +130,7 @@ function Board({ phases }: { phases: unknown[] }): ReactNode {
 			rendered.push(
 				<div key={`p${i}t${t}`} className={`tv-task tv-task--${status}`}>
 					<span className="tv-task-icon">{TASK_ICONS[status]}</span>
-					<span>{str(task.content) ?? ""}</span>
+					<InlineProse text={str(task.content) ?? ""} />
 				</div>,
 			);
 		}

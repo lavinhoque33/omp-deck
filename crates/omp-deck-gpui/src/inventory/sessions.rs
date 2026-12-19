@@ -1118,18 +1118,17 @@ impl Deck {
         let expanded = preview.is_some_and(|p| p.expanded);
         let response_open = preview.is_none_or(|p| p.response_open);
         let reply_text = match ready {
-            Some(Reply::Ready { text, excerpt, .. }) => div()
+            Some(Reply::Ready { text, excerpt, .. }) if response_open => div()
                 .whitespace_normal()
                 .text_size(rems(12.5 / 14.))
                 .text_color(rgb(INK))
-                .child(
-                    if expanded {
-                        text
-                    } else {
-                        excerpt.as_ref().unwrap_or(text)
-                    }
-                    .clone(),
-                ),
+                .map(|d| match excerpt {
+                    Some(excerpt) if !expanded => d.child(excerpt.clone()),
+                    _ => d.child(crate::live::rich_markdown::document(
+                        "inv-reply-markdown",
+                        text.clone(),
+                    )),
+                }),
             Some(Reply::Empty) => label("No assistant response found in the recent transcript."),
             _ => label("Reading the latest response…"),
         };

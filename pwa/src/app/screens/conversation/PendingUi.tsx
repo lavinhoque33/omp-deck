@@ -7,6 +7,7 @@ import { Fragment, type ReactNode, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
 import { describeResult, perform } from '../../ui/format.ts';
 import { useCan, useClient, useNow } from '../../ui/hooks.ts';
+import { InlineProse } from '../../ui/Prose.tsx';
 import {
   type AskDraft,
   type FormDraft,
@@ -83,8 +84,8 @@ export function PendingUiCard({
         {request.timeout_ms !== null && <Countdown timeoutMs={request.timeout_ms} seenMs={seenMs} />}
       </header>
       <div className="approval-body">
-        {request.title.length > 0 && request.title !== CTL_TITLE[request.kind] && <p className="ui-title">{request.title}</p>}
-        {request.message !== null && request.kind !== 'input' && <p className="ui-message">{request.message}</p>}
+        {request.title.length > 0 && request.title !== CTL_TITLE[request.kind] && <p className="ui-title"><RequestText request={request} text={request.title} /></p>}
+        {request.message !== null && request.kind !== 'input' && <p className="ui-message"><RequestText request={request} text={request.message} /></p>}
         <Editor request={request} allowed={allowed} onAnswer={(value) => void answer(value)} />
         {error !== null && (
           <p className="notice error ui-error" role="alert">
@@ -109,6 +110,12 @@ export function PendingUiCard({
       </div>
     </section>
   );
+}
+
+function RequestText({ request, text }: { request: api.UiRequestView; text: string }): ReactNode {
+  return request.kind === 'ask' || request.kind === 'select' || request.kind === 'confirm'
+    ? <InlineProse text={text} />
+    : text;
 }
 
 function Countdown({ timeoutMs, seenMs }: { timeoutMs: number; seenMs: number }): ReactNode {
@@ -189,8 +196,8 @@ function SelectEditor({
               {!request.multi && choice === index ? '●' : ''}
             </span>
             <span className="grow">
-              {option.label}
-              {option.description !== null && <small>{option.description}</small>}
+              <InlineProse text={option.label} />
+              {option.description !== null && <small><InlineProse text={option.description} /></small>}
             </span>
             {request.multi && <span className="chip">toggle</span>}
           </button>
@@ -269,10 +276,10 @@ function AskEditor({
         return (
           <fieldset key={question.id} className="ui-question">
             <legend>
-              <span className="chip accent">{question.header ?? `Q${number + 1}`}</span>
+              <span className="chip accent"><InlineProse text={question.header ?? `Q${number + 1}`} /></span>
               {question.multi && <span className="chip">multiple</span>}
             </legend>
-            <p className="ui-question-text">{question.question}</p>
+            <p className="ui-question-text"><InlineProse text={question.question} /></p>
             <div className="option-list ui-options">
               {question.options.map((option, index) => {
                 const on = draft.selected.includes(index);
@@ -289,8 +296,8 @@ function AskEditor({
                       {on ? (question.multi ? '✓' : '●') : ''}
                     </span>
                     <span className="grow">
-                      {option.label}
-                      {option.description !== null && <small>{option.description}</small>}
+                      <InlineProse text={option.label} />
+                      {option.description !== null && <small><InlineProse text={option.description} /></small>}
                     </span>
                     {question.recommended === index && <span className="chip ok">recommended</span>}
                   </button>
@@ -715,7 +722,7 @@ export function GoneCard({ gone, onDismiss }: { gone: GoneRequest; onDismiss: ()
         </button>
       </header>
       <div className="approval-body">
-        <p className="ui-title">{gone.request.title}</p>
+        <p className="ui-title"><RequestText request={gone.request} text={gone.request.title} /></p>
         <p className="muted small">It was answered in the desktop terminal (or timed out) before this phone’s answer arrived.</p>
       </div>
     </section>

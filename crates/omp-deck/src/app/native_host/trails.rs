@@ -6,7 +6,7 @@
 //! The decisions (why Go here / Fork / Re-answer are unavailable, what Go here does about a
 //! branch summary, how a label edit ends, which rows a query leaves selectable) come from
 //! [`crate::tree_view::shared`], [`crate::tree_view::keys`] and [`crate::tree_layout`], the same
-//! functions the egui window calls; the host only draws.
+//! application handlers; GPUI owns presentation.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -788,7 +788,7 @@ impl Desktop {
         self.app.trails_input()
     }
 
-    /// Run what the tree view asked for through the legacy window's handlers.
+    /// Run what the tree view asked for through the application handlers.
     pub fn trails_apply(&mut self, action: TreeAction) {
         self.app.tree_apply(action);
     }

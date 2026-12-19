@@ -6,6 +6,7 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
 import { ClientError } from '../../client.ts';
+import { InlineProse } from '../../ui/Prose.tsx';
 import { describeResult } from '../../ui/format.ts';
 import { useClient, useOnline } from '../../ui/hooks.ts';
 import { Card, ConfirmSheet, Empty, NeedsS4, Sheet, Switch } from '../../ui/kit.tsx';
@@ -192,7 +193,7 @@ function SettingRow({
           </button>
         )}
       </div>
-      {setting.description.length > 0 && <p className="omp-desc">{setting.description}</p>}
+      {setting.description.length > 0 && <p className="omp-desc"><InlineProse text={setting.description} /></p>}
       <div className="omp-editor">
         <Editor setting={setting} editable={editable} onSet={onSet} onEdit={onEdit} />
       </div>

@@ -270,11 +270,9 @@ impl App {
 
     pub(in crate::app) fn hub_rename_cancel(&mut self) {
         self.sessions.rename = None;
-        self.focus_pending = true;
     }
 
     // -------------------------------------------------------------- dest
-
     pub(in crate::app) fn hub_dest_text(&mut self, text: String) {
         let home = self.home.clone();
         let Some(d) = self.sessions.dest.as_mut() else {

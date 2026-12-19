@@ -13,6 +13,7 @@ import { type ReplyImage, type TranscriptEntry, outReply } from '../transcript/a
 import { splitReply, type ReplyPart } from '../transcript/previews.ts';
 import type { ReplySlots } from '../transcript/reply-slots.ts';
 import { age, tokens } from '../ui/format.ts';
+import { Prose } from '../ui/Prose.tsx';
 import { type ImageSource, ImageStrip, ReplyPreview } from './conversation/Images.tsx';
 import { IrcCard, NoticeCard } from './conversation/Notice.tsx';
 
@@ -85,6 +86,16 @@ export function TranscriptList({
   );
 }
 
+function FoldedProse({ text, className, label }: { text: string; className: string; label: ReactNode }): ReactNode {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className={className} onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary className={className === 'notice' ? 'marker' : undefined}>{label}</summary>
+      {open && <Prose text={text} />}
+    </details>
+  );
+}
+
 const Entry = memo(function Entry({
   entry,
   running,
@@ -130,14 +141,12 @@ const Entry = memo(function Entry({
                 );
               case 'thinking':
                 return (
-                  <details className="thinking" key={index}>
-                    <summary>Thinking</summary>
-                    {block.thinking}
-                  </details>
+                  <FoldedProse className="thinking" key={index} label="Thinking" text={block.thinking} />
                 );
               case 'toolCall': {
                 const result = entry.results.get(block.id);
-                const reply = outReply(block, result);
+                const info = entry.calls.get(block.id);
+                const reply = info?.complete === false ? null : outReply(block, result);
                 if (reply !== null) {
                   return (
                     <div className="answer" key={index}>
@@ -145,12 +154,12 @@ const Entry = memo(function Entry({
                     </div>
                   );
                 }
-                const info = entry.calls.get(block.id);
                 return (
                   <div key={index}>
                     <ToolView
                       name={block.name}
                       args={block.arguments}
+                      argsComplete={info?.complete}
                       result={result}
                       running={result === undefined && running}
                       intent={block.intent}
@@ -171,7 +180,7 @@ const Entry = memo(function Entry({
     case 'tool_result':
       return (
         <>
-          <ToolView name={entry.result.toolName} args={{}} result={entry.result} host={host} />
+          <ToolView name={entry.result.toolName} argsComplete={false} result={entry.result} host={host} />
           <ImageStrip images={entry.images} source={source} />
         </>
       );
@@ -181,14 +190,13 @@ const Entry = memo(function Entry({
       return <IrcCard from={entry.from} agent={entry.agent} text={entry.text} note={entry.note} />;
     case 'compaction':
       return (
-        <details className="notice">
-          <summary className="marker">
+        <FoldedProse className="notice" text={entry.summary} label={
+          <>
             Context compacted
             {entry.tokensBefore !== null ? ` · ${tokens(entry.tokensBefore)}` : ''}
             {entry.tokensAfter !== null ? ` → ${tokens(entry.tokensAfter)}` : ''}
-          </summary>
-          <Markdown text={entry.summary} />
-        </details>
+          </>
+        } />
       );
     case 'model_change':
       return <div className="marker">Model → {entry.model}</div>;

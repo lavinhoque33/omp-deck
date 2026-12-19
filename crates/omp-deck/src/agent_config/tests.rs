@@ -114,7 +114,6 @@ fn chain_edits_preserve_order_roles_and_per_model_effort() {
     assert_eq!(edit(pick(4, "a/plain")), None);
 }
 
-#[cfg(feature = "gpui-host")]
 #[test]
 fn native_fallback_picker_cannot_edit_a_reloaded_list_or_a_different_agent() {
     use super::native::{AgentModelEdit, ModelPick};
@@ -144,7 +143,6 @@ fn native_fallback_picker_cannot_edit_a_reloaded_list_or_a_different_agent() {
     ));
 }
 
-#[cfg(feature = "gpui-host")]
 #[test]
 fn builtin_fallbacks_edit_the_effective_override_and_can_restore_default() {
     use super::native::AgentModelEdit;

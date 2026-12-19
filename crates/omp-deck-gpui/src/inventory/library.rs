@@ -369,7 +369,7 @@ impl Deck {
                 Some((mut text, model)) => {
                     text.truncate(text.trim_end().len());
                     Reply::Ready {
-                        excerpt: reply_excerpt(&text),
+                        excerpt: reply_excerpt(&crate::live::markdown(&text).0),
                         text: text.into(),
                         model: model.map(Into::into),
                     }

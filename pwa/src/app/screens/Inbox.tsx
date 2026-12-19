@@ -4,6 +4,7 @@
 import { type ReactNode, useState } from 'react';
 import type { api } from '../../remote/index.ts';
 import { isFinal } from '../client.ts';
+import { InlineProse } from '../ui/Prose.tsx';
 import { useNav } from '../nav.ts';
 import { age, describeResult, perform, requestStatusText } from '../ui/format.ts';
 import { useCan, useClient, useClientState, useFeed, useNow } from '../ui/hooks.ts';
@@ -63,7 +64,7 @@ export function InboxScreen(): ReactNode {
           <Empty title="All caught up">Finished turns and questions from omp show up here.</Empty>
         ) : (
           entries.map((entry) => {
-            const kind = kindLabel(entry.kind);
+            const kind = entry.agent_message ? { icon: '↳', text: 'Agent message', tone: 'accent' } : kindLabel(entry.kind);
             return (
               <article key={`${entry.live.key}:${entry.at_unix_ms}`} className={`session${entry.kind.type === 'attention' ? ' attention' : ''}`}>
                 <span className={`chip ${kind.tone}`} aria-hidden="true">
@@ -74,7 +75,7 @@ export function InboxScreen(): ReactNode {
                   <small>
                     {kind.text} · {entry.project}
                   </small>
-                  {entry.body.length > 0 && <small>{entry.body}</small>}
+                  {entry.body.length > 0 && <small>{entry.agent_message ? <InlineProse text={entry.body} /> : entry.body}</small>}
                 </button>
                 <span className="age">{age(entry.at_unix_ms, now)}</span>
                 <button

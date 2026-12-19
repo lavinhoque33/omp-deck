@@ -356,6 +356,7 @@ impl Deck {
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use desktop::WindowEffect as E;
         let mut close = std::mem::take(&mut self.closing);
+        let mut needs_you = false;
         let hidden = !window.visibility().is_visible();
         // A minimized X11 window reports is_maximized() == false. Never let an
         // off-screen update replace its last visible geometry with that value.
@@ -365,32 +366,23 @@ impl Deck {
         }
         self.desktop.tick(
             window.is_window_active() && !hidden,
-            hidden,
             close,
             |effect| match effect {
                 E::Title(title) => window.set_window_title(&title),
-                E::Minimize => window.minimize_window(),
                 E::Restore => {
                     cx.activate(true);
                     window.activate_window();
                 }
                 E::Attention => window.request_attention(),
-                E::Maximize(want) => {
-                    if want != window.is_maximized() {
-                        window.zoom_window();
-                    }
-                }
-                E::Fullscreen(want) => {
-                    if want != window.is_fullscreen() {
-                        window.toggle_fullscreen();
-                    }
-                }
+                E::NeedsYou => needs_you = true,
                 E::Focus => window.activate_window(),
                 E::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-                E::OpenUrl(url) => cx.open_url(&url),
                 E::Close(want) => close = want,
             },
         );
+        if needs_you {
+            self.command(desktop::NativeAction::NeedsYou, cx);
+        }
         if let Some(uid) = self.active.and_then(|i| self.tabs.get(i)).map(|t| t.uid)
             && (hidden || self.desktop.active() != Some(uid))
         {
@@ -484,53 +476,6 @@ fn desktop_fonts() -> Vec<Cow<'static, [u8]>> {
         .collect()
 }
 
-#[cfg(test)]
-mod font_tests {
-    use gpui::{FontRun, font, px};
-
-    #[test]
-    fn window_controls_and_toolbar_icons_shape_as_standalone_lines() -> anyhow::Result<()> {
-        #[cfg(target_os = "linux")]
-        let platform = gpui_platform_linux::current_platform(true);
-        // Windows' headless platform uses NoopTextSystem, not DirectWrite.
-        #[cfg(windows)]
-        use gpui::Platform;
-        #[cfg(windows)]
-        let platform = gpui_platform_windows::WindowsPlatform::new(false)?;
-        let text = platform.text_system();
-        text.add_fonts(super::desktop_fonts())?;
-        let font_id = text.font_id(&font("lucide"))?;
-        let space = text
-            .glyph_for_char(font_id, ' ')
-            .expect("missing Lucide space");
-        assert_ne!(space.0, 0, "space must not resolve to .notdef");
-        assert!(text.advance(font_id, space)?.width > 0.);
-
-        // Each control starts its own run. A text prefix would mask a broken icon font.
-        for ch in [
-            '\u{e11c}', '\u{e167}', '\u{e09e}', '\u{e1b2}', '\u{e059}', '\u{e154}', '\u{e151}',
-            '\u{e13d}', '\u{e3dd}', // Lucide's existing "space" icon is not U+0020.
-        ] {
-            let glyph = text.glyph_for_char(font_id, ch).expect("missing icon");
-            assert_ne!(glyph.0, 0, "{ch:?}");
-            assert_ne!(glyph, space, "blank icon for {ch:?}");
-            let run = FontRun {
-                font_id,
-                len: ch.len_utf8(),
-            };
-            let line = text.layout_line(ch.encode_utf8(&mut [0; 4]), px(13.5), &[run]);
-            assert!(line.width > px(0.), "empty icon layout for {ch:?}");
-            assert!(
-                line.runs
-                    .iter()
-                    .any(|r| r.font_id == font_id && r.glyphs.iter().any(|g| g.id == glyph)),
-                "wrong glyph for {ch:?}"
-            );
-        }
-        Ok(())
-    }
-}
-
 fn run() -> anyhow::Result<()> {
     deck_host::configure_allocator();
     let mut args = std::env::args().skip(1);
@@ -540,15 +485,12 @@ fn run() -> anyhow::Result<()> {
     let Some(init) = desktop::startup()? else {
         return Ok(());
     };
-    if init.cli.egui {
-        return desktop::run_egui(init);
-    }
     #[cfg(target_os = "linux")]
     let platform = gpui_platform_linux::current_platform(false);
     #[cfg(windows)]
     let platform = match gpui_platform_windows::WindowsPlatform::new(false) {
         Ok(platform) => std::rc::Rc::new(platform),
-        Err(error) => return recover_renderer(error),
+        Err(error) => anyhow::bail!("GPUI platform initialization failed: {error:#}"),
     };
     let failure = std::rc::Rc::new(std::cell::Cell::new(None));
     let window_error = failure.clone();
@@ -633,29 +575,55 @@ fn run() -> anyhow::Result<()> {
         cx.activate(true);
     });
     if let Some(error) = failure.take() {
-        return recover_renderer(error);
+        anyhow::bail!("GPUI could not open a window: {error:#}");
     }
     desktop::finish();
     Ok(())
 }
 
-/// A fresh process avoids reusing a failed graphics device or platform event loop.
-/// The explicit flag bypasses GPUI entirely, so there is at most one attempt.
-fn recover_renderer(error: impl std::fmt::Display) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    eprintln!("GPUI could not open a window: {error:#}. Trying the classic renderer.");
-    let mut command = std::process::Command::new(std::env::current_exe()?);
-    command.arg("--egui").args(std::env::args_os().skip(1));
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(command.exec()).context("could not start the classic renderer")
-    }
-    #[cfg(windows)]
-    {
-        command
-            .spawn()
-            .context("could not start the classic renderer")?;
+#[cfg(test)]
+mod font_tests {
+    use gpui::{FontRun, font, px};
+
+    #[test]
+    fn window_controls_and_toolbar_icons_shape_as_standalone_lines() -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        let platform = gpui_platform_linux::current_platform(true);
+        // Windows' headless platform uses NoopTextSystem, not DirectWrite.
+        #[cfg(windows)]
+        use gpui::Platform;
+        #[cfg(windows)]
+        let platform = gpui_platform_windows::WindowsPlatform::new(false)?;
+        let text = platform.text_system();
+        text.add_fonts(super::desktop_fonts())?;
+        let font_id = text.font_id(&font("lucide"))?;
+        let space = text
+            .glyph_for_char(font_id, ' ')
+            .expect("missing Lucide space");
+        assert_ne!(space.0, 0, "space must not resolve to .notdef");
+        assert!(text.advance(font_id, space)?.width > 0.);
+
+        // Each control starts its own run. A text prefix would mask a broken icon font.
+        for ch in [
+            '\u{e11c}', '\u{e167}', '\u{e09e}', '\u{e1b2}', '\u{e059}', '\u{e154}', '\u{e151}',
+            '\u{e13d}', '\u{e3dd}', // Lucide's existing "space" icon is not U+0020.
+        ] {
+            let glyph = text.glyph_for_char(font_id, ch).expect("missing icon");
+            assert_ne!(glyph.0, 0, "{ch:?}");
+            assert_ne!(glyph, space, "blank icon for {ch:?}");
+            let run = FontRun {
+                font_id,
+                len: ch.len_utf8(),
+            };
+            let line = text.layout_line(ch.encode_utf8(&mut [0; 4]), px(13.5), &[run]);
+            assert!(line.width > px(0.), "empty icon layout for {ch:?}");
+            assert!(
+                line.runs
+                    .iter()
+                    .any(|r| r.font_id == font_id && r.glyphs.iter().any(|g| g.id == glyph)),
+                "wrong glyph for {ch:?}"
+            );
+        }
         Ok(())
     }
 }

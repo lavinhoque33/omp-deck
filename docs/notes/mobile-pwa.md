@@ -116,6 +116,7 @@ Types not defined here are v1 types. `Id`s are strings. The class determines the
 | Op | Fields | Class | J | Answer |
 |---|---|---|---|---|
 | `last_reply` | `session` | View | | `text { text, truncated }` (≤ 256 KiB) |
+| `prose` (feature `prose`) | `session`, `entry` (null for first prompt) | View | | `text { text, truncated }` (≤ 256 KiB); selected user/assistant text or a summary, never tool payloads |
 | `export` | `session` | View | | `download { download, name, mime, size }` (omp `--export` HTML into OmpDeck's exports dir) |
 | `blob` | `session`, `agent?: String`, `blob: String` | View | | `download {…}` (an image referenced by an `ImageRef`) |
 | `download` | `download`, `offset: u64` | View | | `chunk { data: base64, eof: bool }` |

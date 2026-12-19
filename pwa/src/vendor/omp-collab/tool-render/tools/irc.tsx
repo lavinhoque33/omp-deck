@@ -1,8 +1,9 @@
 // Vendored from oh-my-pi packages/collab-web/src/tool-render/tools/irc.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
 /** `irc` — inter-agent messaging: send/wait/inbox/list ops with delivery receipts. */
 import type { ReactNode } from "react";
+import { InlineProse } from "../../../../app/ui/Prose";
 import type { Tone } from "../parts";
-import { Badge, Badges, Note, ResultText, Row } from "../parts";
+import { Badge, Badges, Note, Output, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { detailsRecord, isRecord, normalizeWs, str, truncate } from "../util";
 
@@ -116,7 +117,7 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 		return (
 			<>
 				{opBadge} {to && <span className="tv-pattern">→ {to}</span>}{" "}
-				{message && <span className="tv-muted">{truncate(normalizeWs(message), 80)}</span>}
+				{message && <span className="tv-muted"><InlineProse text={truncate(normalizeWs(message), 80)} /></span>}
 			</>
 		);
 	}
@@ -126,7 +127,7 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 			return (
 				<>
 					{opBadge} <span className="tv-pattern">← {waited.from}</span>{" "}
-					<span className="tv-muted">{truncate(normalizeWs(waited.body), 80)}</span>
+					<span className="tv-muted"><InlineProse text={truncate(normalizeWs(waited.body), 80)} /></span>
 				</>
 			);
 		}
@@ -200,7 +201,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 					args.peek === true && "peek",
 				]}
 			/>
-			{message && <Note>{message}</Note>}
+			{message && <Output text={message} title="message" format="prose" />}
 			{receipts.length > 0 && (
 				<div className="tv-list">
 					{receipts.map((receipt, i) => (
@@ -214,7 +215,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 			{waited && (
 				<div className="tv-list">
 					<Row k={`← ${waited.from}`}>
-						{waited.body}
+						<Output text={waited.body} format="prose" />
 						{waited.replyTo && (
 							<>
 								{" "}
@@ -229,7 +230,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 				<div className="tv-list">
 					{inbox.map((msg, i) => (
 						<Row key={i} k={msg.from}>
-							{msg.body}
+							<Output text={msg.body} format="prose" />
 							{msg.replyTo && (
 								<>
 									{" "}

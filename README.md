@@ -236,14 +236,17 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   view" in the sidebar menus open one on demand. In the chat view omp describes its UI to
   OmpDeck (omp's Tern Surface Protocol), which draws it natively: your messages as bubbles, replies as formatted
   text, tool calls as cards with output, thinking, todos, approvals, questions, the model picker and slash
-  commands, in the colors of the active style. You still type into omp's own composer. "Switch to chat / terminal
+  commands, in the colors of the active style. Chat uses a local draft until you send or insert it into omp.
+  In an omp question, choose **Note** beside an answer to add a multiline note without selecting that answer.
+  Choose **Save note** to return to the form. "Switch to chat / terminal
   view" on an open tab restarts that session in the other view, only while omp is idle. Chat sessions always run in
   the OmpDeck session host (not tmux), which keeps the conversation while no window shows it and restores it when you
   reopen the tab.
 
   In the chat view, omp's own screens for settings (`/settings`, `/advisor configure`), the session model picker
   (Alt+P, `/switch`), usage (`/usage`, `/usage reset`), resuming (`/resume`, `/resume @claude`/`@codex`) and the
-  session tree (`/tree`) open OmpDeck's versions instead, which cover everything omp's do: plugins (enable, features,
+  session tree (`/tree`) open OmpDeck's versions instead. `/resume @agy` stays in omp's import picker.
+  OmpDeck's screens cover plugins (enable, features,
   settings), advisors (WATCHDOG.yml), model roles and the task-agent model, saved rate-limit resets, resume in place,
   pins, renames, Claude Code / Codex imports, branch summaries, labels and re-answering an ask. omp's agent hub (Alt+A,
   Ctrl+S, `/hub`, the agents status segment) opens the agents dashboard. omp's background jobs sheet (`/jobs`) stays
@@ -506,9 +509,8 @@ scheduled to park. Parking does not change the gateway’s lifetime.
 
 ## Install
 
-The first release after 0.37.1 switches the desktop to **GPUI**. Already using the classic
-desktop? Choose **Update and restart**. No reinstall or new shortcut is needed. To use the
-classic renderer for one launch, run `omp-deck --egui` (`omp-deck.exe --egui` on Windows).
+OmpDeck uses **GPUI** on Linux and Windows. To upgrade an older desktop, choose
+**Update and restart**. Your sessions, settings and shortcuts carry over.
 
 **Linux one-liner** (installs the latest release into `~/.local`, no root):
 
@@ -928,8 +930,6 @@ Google Drive sign-in and other desktop-only steps are handed to the desktop ("Si
 The Rust workspace includes the native desktop, persistent session host, shared service, gateway and relay.
 The phone UI lives in `pwa/`; `android/` bundles it in the native Android shell.
 
-The standard Linux and Windows packages include both renderers. If GPUI cannot create a window,
-OmpDeck tries the classic renderer once. Both renderers use the same gateway, sessions and settings.
 If you used the separate 0.37.1 portable preview, switch to the standard package.
 
 To build the default desktop from source, build all three binaries together, then run the desktop:
@@ -1068,7 +1068,7 @@ The workspace separates native presentation (`omp-deck`), terminal rendering/enc
 PTY/ConPTY persistence (`deck-host`), OS/session/project operations (`deck-core`), and executable
 application policy (`deck-service`). The desktop uses the shared service for composer-safe commands,
 model tracking, input ownership, transactional settings and notification policy. Headless owners use
-wake callbacks rather than an eframe loop; host observers can follow output without taking control.
+wake callbacks independent of the desktop event loop; host observers can follow output without taking control.
 
 The [mobile companion contract](docs/notes/mobile-companion.md) records command parity and remaining
 slices. The shared service, per-user **gateway** (`omp-deck-gateway`), relay, pairing, device protocol

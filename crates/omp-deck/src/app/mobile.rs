@@ -12,24 +12,17 @@ use deck_core::config::GatewayMode;
 use deck_service::gateway::protocol::{
     DeviceView, MobileView, PairingState, PairingView, Permissions, SecretText,
 };
-use egui::{Context, Id, Label, Margin, RichText, TextEdit};
+
 use zeroize::Zeroize;
 
 use super::App;
-use crate::badge::{self, Hue};
-use crate::card;
-use crate::confirm::{self, Confirm, Dialog, Reply, show_dialog, show_dialog_reply};
-use crate::gw::PairingStarted;
-use crate::icons::{ICON_GLOBE, ICON_KEY_ROUND, ICON_LOCK, ICON_PENCIL};
-use crate::mobile_view::{
-    LocalEnd, MobileAction, PairingEnd, PairingSeen, QrGrid, can_reconnect, countdown, paint_qr,
-    pair_block, pairing_end, permission_badges, qr_side,
-};
-use crate::theme::Palette;
-use crate::widgets::{setting_row, toggle};
 
-/// Key column of the dialogs' key/value rows.
-const KEY_W: f32 = 92.0;
+use crate::confirm::Confirm;
+use crate::gw::PairingStarted;
+use crate::mobile_view::{
+    LocalEnd, MobileAction, PairingEnd, PairingSeen, QrGrid, can_reconnect, countdown, pair_block,
+    pairing_end,
+};
 
 /// Permission explanations shared by the approval dialog and the device editor. Control is
 /// arbitrary code execution as the desktop user (omp's `!` shell, terminal typing); say so.
@@ -67,9 +60,6 @@ struct RelayForm {
     key: String,
     error: Option<String>,
     busy: bool,
-    focus: bool,
-    /// A relay is configured already ("Change relay").
-    change: bool,
 }
 
 impl Drop for RelayForm {
@@ -84,7 +74,6 @@ struct RenameForm {
     original: String,
     error: Option<String>,
     busy: bool,
-    focus: bool,
 }
 
 struct PermForm {
@@ -250,7 +239,6 @@ impl App {
                         name: d.name,
                         error: None,
                         busy: false,
-                        focus: true,
                     });
                 }
             }
@@ -311,8 +299,6 @@ impl App {
             key: String::new(),
             error: None,
             busy: false,
-            focus: true,
-            change: current.is_some(),
         });
     }
 
@@ -350,20 +336,6 @@ impl App {
                     .error(&app.ctx, format!("Could not start pairing: {e}")),
             }
         });
-    }
-
-    /// Every frame: the mobile-access dialogs.
-    pub(super) fn show_mobile_dialogs(&mut self, ctx: &Context) {
-        let view = self.gw.mobile();
-        self.track_pairing(view.as_deref());
-        if let Some(p) = view.as_deref().and_then(|v| v.pairing.as_ref()) {
-            self.show_pairing_dialog(ctx, p);
-        }
-        self.show_relay_form(ctx);
-        self.show_rename_form(ctx);
-        self.show_perm_form(ctx);
-        self.show_revoke(ctx);
-        self.show_clear(ctx);
     }
 
     /// Follows the topic's pairing: remembers what it showed and, once it is gone, says how it
@@ -440,215 +412,6 @@ impl App {
         }
     }
 
-    fn show_pairing_dialog(&mut self, ctx: &Context, p: &PairingView) {
-        if !self.mobile.shows(p) {
-            return;
-        }
-        ctx.request_repaint_after(Duration::from_millis(250));
-        let pal = Palette::of_ctx(ctx);
-        let left = countdown(p.expires_unix_ms, now_ms());
-        match &p.state {
-            PairingState::Waiting => {
-                let mine = self
-                    .mobile
-                    .started
-                    .as_ref()
-                    .filter(|s| s.pairing == p.pairing);
-                if mine.is_none() && !self.mobile.beginning {
-                    let answer = show_dialog_reply(
-                        ctx,
-                        &Dialog {
-                            id: "mobile-pairing-other",
-                            title: "Pairing in progress",
-                            width: 440.0,
-                            confirm_label: "Cancel pairing",
-                            confirm_enabled: !self.mobile.deciding,
-                            icon: Some(ICON_GLOBE),
-                            subtitle: Some("Started in another window"),
-                            esc_hint: Some("hides"),
-                            ..Dialog::default()
-                        },
-                        "Close",
-                        |ui| {
-                            card::kv(ui, KEY_W, "Expires in", |ui| {
-                                badge::show(ui, None, &left, Hue::Amber, 11.0);
-                            });
-                            ui.add_space(6.0);
-                            ui.add(
-                                Label::new(
-                                    RichText::new(
-                                        "Another OmpDeck window opened a pairing window. The \
-                                         device's request shows up here once it scans the code.",
-                                    )
-                                    .color(pal.weak),
-                                )
-                                .wrap(),
-                            );
-                        },
-                    );
-                    match answer {
-                        Some(Reply::Confirmed) => self.cancel_pairing(),
-                        Some(Reply::Cancelled | Reply::Dismissed) => self.mobile.hide(p),
-                        None => {}
-                    }
-                    return;
-                }
-                let side = mine
-                    .and_then(|s| s.qr.as_ref().ok())
-                    .map_or(240.0, |g| qr_side(g, ctx.pixels_per_point()));
-                let answer = show_dialog_reply(
-                    ctx,
-                    &Dialog {
-                        id: "mobile-pairing",
-                        title: "Pair a device",
-                        width: (side + 72.0).max(440.0),
-                        confirm_label: "Copy link",
-                        confirm_enabled: mine.is_some(),
-                        icon: Some(ICON_GLOBE),
-                        subtitle: Some("Scan with OmpDeck on your phone"),
-                        esc_hint: Some("hides"),
-                        ..Dialog::default()
-                    },
-                    "Cancel",
-                    |ui| {
-                        match mine.map(|s| &s.qr) {
-                            Some(Ok(grid)) => {
-                                ui.vertical_centered(|ui| {
-                                    paint_qr(ui, grid);
-                                });
-                            }
-                            Some(Err(e)) => {
-                                ui.add(Label::new(RichText::new(e).color(pal.danger)).wrap());
-                            }
-                            None => {
-                                ui.horizontal(|ui| {
-                                    ui.add(crate::widgets::Spin::new(18.0, pal.accent_b));
-                                    ui.label(RichText::new("Starting…").color(pal.weak));
-                                });
-                            }
-                        }
-                        ui.add_space(10.0);
-                        card::kv(ui, KEY_W, "Expires in", |ui| {
-                            badge::show(ui, None, &left, Hue::Amber, 11.0);
-                        });
-                        ui.add_space(6.0);
-                        ui.add(
-                            Label::new(
-                                RichText::new(
-                                    "Scan the code, or copy the link and open it on your phone. \
-                                     The phone will show a fingerprint to compare before \
-                                     anything is allowed.",
-                                )
-                                .small()
-                                .color(pal.weak),
-                            )
-                            .wrap(),
-                        );
-                    },
-                );
-                match answer {
-                    Some(Reply::Confirmed) => {
-                        if let Some(s) = &self.mobile.started {
-                            self.clipboard.set_text(s.link.expose());
-                            self.toasts.success(&self.ctx, "Copied pairing link");
-                        }
-                    }
-                    Some(Reply::Cancelled) => self.cancel_pairing(),
-                    Some(Reply::Dismissed) => self.mobile.hide(p),
-                    None => {}
-                }
-            }
-            PairingState::Approval {
-                name,
-                platform,
-                fingerprint,
-            } => {
-                let deciding = self.mobile.deciding;
-                let approve = &mut self.mobile.approve;
-                let answer = show_dialog_reply(
-                    ctx,
-                    &Dialog {
-                        id: "mobile-approval",
-                        title: "Approve this device?",
-                        width: 480.0,
-                        confirm_label: "Approve",
-                        confirm_enabled: !deciding,
-                        icon: Some(ICON_KEY_ROUND),
-                        subtitle: Some("Compare the fingerprint with your phone"),
-                        esc_hint: Some("hides"),
-                        ..Dialog::default()
-                    },
-                    "Deny",
-                    |ui| {
-                        card::kv(ui, KEY_W, "Device", |ui| {
-                            ui.add(
-                                Label::new(RichText::new(name).strong().color(pal.text_strong))
-                                    .truncate(),
-                            );
-                        });
-                        card::kv(ui, KEY_W, "Platform", |ui| {
-                            badge::show(ui, None, platform, Hue::Teal, 11.0);
-                        });
-                        card::kv(ui, KEY_W, "Expires in", |ui| {
-                            badge::show(ui, None, &left, Hue::Amber, 11.0);
-                        });
-                        ui.add_space(8.0);
-                        card::section(ui, "Fingerprint");
-                        ui.add_space(4.0);
-                        egui::Frame::NONE
-                            .fill(pal.bg)
-                            .stroke(egui::Stroke::new(1.0, pal.stroke))
-                            .corner_radius(crate::theme::ui_rad(8))
-                            .inner_margin(Margin::symmetric(14, 12))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.vertical_centered(|ui| {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(fingerprint)
-                                                .monospace()
-                                                .size(20.0)
-                                                .color(pal.text_strong),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                            });
-                        ui.add_space(4.0);
-                        ui.add(
-                            Label::new(
-                                RichText::new(
-                                    "Compare with the phone: approve only if it shows exactly \
-                                     this.",
-                                )
-                                .small()
-                                .color(pal.warn),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(8.0);
-                        card::section(ui, "Permissions");
-                        setting_row(ui, "View", VIEW_TEXT, |ui| {
-                            badge::show(ui, None, "always", Hue::Blue, 11.0);
-                        });
-                        setting_row(ui, "Control", CONTROL_TEXT, |ui| {
-                            toggle(ui, &mut approve.control);
-                        });
-                        setting_row(ui, "Manage", MANAGE_TEXT, |ui| {
-                            toggle(ui, &mut approve.manage);
-                        });
-                    },
-                );
-                match answer {
-                    Some(Reply::Confirmed) if !deciding => self.decide_pairing(&p.pairing, true),
-                    Some(Reply::Cancelled) if !deciding => self.decide_pairing(&p.pairing, false),
-                    Some(Reply::Dismissed) => self.mobile.hide(p),
-                    _ => {}
-                }
-            }
-        }
-    }
-
     fn cancel_pairing(&mut self) {
         if self.mobile.deciding {
             return;
@@ -686,89 +449,6 @@ impl App {
         }
     }
 
-    fn show_relay_form(&mut self, ctx: &Context) {
-        let Some(f) = &mut self.mobile.relay else {
-            return;
-        };
-        let pal = Palette::of_ctx(ctx);
-        let title = if f.change {
-            "Change relay"
-        } else {
-            "Set relay"
-        };
-        let ok = !f.busy && !f.url.trim().is_empty() && !f.key.trim().is_empty();
-        let answer = show_dialog(
-            ctx,
-            &Dialog {
-                id: "mobile-relay",
-                title,
-                width: 460.0,
-                confirm_label: "Save",
-                confirm_enabled: ok,
-                enter_confirms: true,
-                icon: Some(ICON_GLOBE),
-                subtitle: Some("Where your phone and this computer meet"),
-                ..Dialog::default()
-            },
-            |ui| {
-                card::section(ui, "Relay address");
-                ui.add_space(4.0);
-                let url = ui.add(
-                    TextEdit::singleline(&mut f.url)
-                        .id(Id::unique("mobile-relay-url"))
-                        .hint_text("wss://relay.example.com")
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(10, 8)),
-                );
-                if url.changed() {
-                    f.error = None;
-                }
-                if f.focus {
-                    url.request_focus();
-                    f.focus = false;
-                }
-                ui.add_space(10.0);
-                card::section(ui, "Room key");
-                ui.add_space(4.0);
-                card::kv(ui, KEY_W, "Storage", |ui| {
-                    badge::show(ui, Some(ICON_LOCK), "write-only", Hue::Amber, 11.0);
-                });
-                ui.add_space(4.0);
-                let key = ui.add(
-                    TextEdit::singleline(&mut f.key)
-                        .id(Id::unique("mobile-relay-key"))
-                        .password(true)
-                        .hint_text(if f.change {
-                            "Paste the room key again to change the relay"
-                        } else {
-                            "Paste the room key"
-                        })
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(10, 8)),
-                );
-                if key.changed() {
-                    f.error = None;
-                }
-                ui.add_space(4.0);
-                ui.add(
-                    Label::new(
-                        RichText::new(
-                            "The key stays on this computer and is never shown again. Plain \
-                             ws:// works only for a relay on this machine.",
-                        )
-                        .small()
-                        .color(pal.weak),
-                    )
-                    .wrap(),
-                );
-                if let Some(e) = &f.error {
-                    ui.add_space(6.0);
-                    ui.add(Label::new(RichText::new(e).small().color(pal.danger)).wrap());
-                }
-            },
-        );
-        self.relay_reply(answer);
-    }
     fn relay_reply(&mut self, answer: Option<bool>) {
         let Some(f) = &mut self.mobile.relay else {
             return;
@@ -797,52 +477,6 @@ impl App {
         }
     }
 
-    fn show_rename_form(&mut self, ctx: &Context) {
-        let Some(f) = &mut self.mobile.rename else {
-            return;
-        };
-        let pal = Palette::of_ctx(ctx);
-        let name = f.name.trim().to_owned();
-        let ok = !f.busy && !name.is_empty() && name != f.original;
-        let answer = show_dialog(
-            ctx,
-            &Dialog {
-                id: "mobile-rename",
-                title: "Rename device",
-                width: 420.0,
-                confirm_label: "Save",
-                confirm_enabled: ok,
-                enter_confirms: true,
-                icon: Some(ICON_PENCIL),
-                ..Dialog::default()
-            },
-            |ui| {
-                card::kv(ui, KEY_W, "Device", |ui| {
-                    ui.label(RichText::new(&f.original).color(pal.text_strong));
-                });
-                ui.add_space(8.0);
-                let edit = ui.add(
-                    TextEdit::singleline(&mut f.name)
-                        .id(Id::unique("mobile-rename-name"))
-                        .hint_text("Device name")
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(10, 8)),
-                );
-                if edit.changed() {
-                    f.error = None;
-                }
-                if f.focus {
-                    edit.request_focus();
-                    f.focus = false;
-                }
-                if let Some(e) = &f.error {
-                    ui.add_space(6.0);
-                    ui.add(Label::new(RichText::new(e).small().color(pal.danger)).wrap());
-                }
-            },
-        );
-        self.rename_reply(answer);
-    }
     fn rename_reply(&mut self, answer: Option<bool>) {
         let Some(f) = &mut self.mobile.rename else {
             return;
@@ -870,51 +504,6 @@ impl App {
         }
     }
 
-    fn show_perm_form(&mut self, ctx: &Context) {
-        let Some(f) = &mut self.mobile.perms else {
-            return;
-        };
-        let pal = Palette::of_ctx(ctx);
-        let ok = !f.busy && f.perms != f.original;
-        let answer = show_dialog(
-            ctx,
-            &Dialog {
-                id: "mobile-permissions",
-                title: "Device permissions",
-                width: 460.0,
-                confirm_label: "Save",
-                confirm_enabled: ok,
-                enter_confirms: true,
-                icon: Some(ICON_KEY_ROUND),
-                ..Dialog::default()
-            },
-            |ui| {
-                card::kv(ui, KEY_W, "Device", |ui| {
-                    ui.label(RichText::new(&f.name).strong().color(pal.text_strong));
-                });
-                card::kv(ui, KEY_W, "Allowed", |ui| permission_badges(ui, f.perms));
-                ui.add_space(6.0);
-                setting_row(ui, "View", VIEW_TEXT, |ui| {
-                    badge::show(ui, None, "always", Hue::Blue, 11.0);
-                });
-                setting_row(ui, "Control", CONTROL_TEXT, |ui| {
-                    if toggle(ui, &mut f.perms.control).changed() {
-                        f.error = None;
-                    }
-                });
-                setting_row(ui, "Manage", MANAGE_TEXT, |ui| {
-                    if toggle(ui, &mut f.perms.manage).changed() {
-                        f.error = None;
-                    }
-                });
-                if let Some(e) = &f.error {
-                    ui.add_space(6.0);
-                    ui.add(Label::new(RichText::new(e).small().color(pal.danger)).wrap());
-                }
-            },
-        );
-        self.perm_reply(answer);
-    }
     fn perm_reply(&mut self, answer: Option<bool>) {
         let Some(f) = &mut self.mobile.perms else {
             return;
@@ -941,12 +530,6 @@ impl App {
         }
     }
 
-    fn show_revoke(&mut self, ctx: &Context) {
-        let Some((_, ask)) = &self.mobile.revoke else {
-            return;
-        };
-        self.revoke_reply(confirm::show(ctx, "mobile-revoke", ask));
-    }
     fn revoke_reply(&mut self, answer: Option<bool>) {
         let Some((id, _)) = &self.mobile.revoke else {
             return;
@@ -967,12 +550,6 @@ impl App {
         }
     }
 
-    fn show_clear(&mut self, ctx: &Context) {
-        let Some(ask) = &self.mobile.clear else {
-            return;
-        };
-        self.clear_reply(confirm::show(ctx, "mobile-relay-clear", ask));
-    }
     fn clear_reply(&mut self, answer: Option<bool>) {
         match answer {
             Some(true) => {
@@ -990,7 +567,6 @@ impl App {
     }
 }
 
-#[cfg(feature = "gpui-host")]
 pub mod native;
 
 #[cfg(test)]

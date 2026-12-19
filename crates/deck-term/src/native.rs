@@ -1,16 +1,6 @@
-//! A toolkit-neutral face of [`Terminal`] for native frontends that draw the grid and read
-//! input themselves (no egui widget).
+//! Toolkit-neutral grid snapshots, procedural glyphs, keyboard and pointer input.
 //!
-//! The pieces reuse the egui widget's machinery instead of duplicating it:
-//! [`Snapshot`] is the widget's own frame capture (colors resolved, selection, cursor, links),
-//! [`procedural`] turns its box/block/braille/powerline drawing into plain primitives, and
-//! [`Pointer`] ports the widget's pointer rules (mouse reports, selection gestures, wheel,
-//! links) onto the same encoders in [`crate::input`]. [`Keyboard`] feeds toolkit key events
-//! through [`Terminal::route_keyboard`], the shared, hold-aware path, so the caller never
-//! touches egui types.
-//!
-//! Nothing in this module paints, allocates per cell or keeps a second copy of the terminal's
-//! text: [`Snapshot`] reuses its buffers across frames.
+//! A snapshot reuses its buffers and is read without holding the terminal lock.
 
 use std::path::Path;
 
@@ -20,13 +10,12 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::CursorShape;
-use egui::epaint::{Color32, Mesh};
 
 use crate::core::Terminal;
-use crate::input::{self, KeyRules, Mods, MouseAction, MouseButton};
+use crate::graphics::ImagePixels;
+use crate::input::{self, Key, KeyAction, KeyInput, KeyRules, Mods, MouseAction, MouseButton};
 use crate::links;
-use crate::render::{CellPx, Frame, UrlSpan, draw_procedural};
-use crate::widget::link_at;
+use crate::render::Frame;
 
 /// Box drawing, block, braille and powerline glyphs, drawn as shapes by [`procedural`].
 pub fn is_procedural(c: char) -> bool {
@@ -93,10 +82,6 @@ pub struct Cursor {
     pub wide: bool,
 }
 
-fn color(c: Color32) -> Color {
-    c.to_array()
-}
-
 fn style_bits(flags: Flags) -> u16 {
     const MAP: [(Flags, u16); 10] = [
         (Flags::BOLD, style::BOLD),
@@ -136,16 +121,15 @@ pub struct ImageRun {
     pub key: (u32, u64),
     pub image: [f32; 4],
     pub clip: [f32; 4],
-    pixels: std::sync::Arc<egui::ColorImage>,
+    pixels: std::sync::Arc<ImagePixels>,
 }
 impl ImageRun {
     pub fn size(&self) -> [usize; 2] {
         self.pixels.size
     }
     pub fn bgra(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.pixels.pixels.len() * 4);
-        for c in &self.pixels.pixels {
-            let [r, g, b, a] = c.to_srgba_unmultiplied();
+        let mut out = Vec::with_capacity(self.pixels.rgba.len());
+        for &[r, g, b, a] in self.pixels.rgba.as_chunks::<4>().0 {
             out.extend_from_slice(&[b, g, r, a]);
         }
         out
@@ -236,11 +220,11 @@ impl Snapshot {
 
     /// Default background of the grid.
     pub fn background(&self) -> Color {
-        color(self.frame.bg)
+        self.frame.bg
     }
 
     pub fn cursor_color(&self) -> Color {
-        color(self.frame.cursor_color)
+        self.frame.cursor_color
     }
 
     /// Lines the view is scrolled above the bottom.
@@ -273,9 +257,9 @@ impl Snapshot {
         match self.frame.cell(row, col) {
             Some(c) => Cell {
                 ch: c.c,
-                fg: color(c.fg),
-                bg: color(c.bg),
-                underline: color(c.underline),
+                fg: c.fg,
+                bg: c.bg,
+                underline: c.underline,
                 flags: style_bits(c.flags),
                 link: c.link,
             },
@@ -316,123 +300,66 @@ pub enum KeyEvent<'a> {
     Commit(&'a str),
 }
 
-fn egui_mods(m: Mods) -> egui::Modifiers {
-    egui::Modifiers {
-        alt: m.alt,
-        ctrl: m.ctrl,
-        shift: m.shift,
-        mac_cmd: false,
-        command: m.ctrl,
-    }
-}
-
-fn key_of_char(c: char) -> Option<egui::Key> {
-    use egui::Key as K;
-    Some(match c {
-        'a' => K::A,
-        'b' => K::B,
-        'c' => K::C,
-        'd' => K::D,
-        'e' => K::E,
-        'f' => K::F,
-        'g' => K::G,
-        'h' => K::H,
-        'i' => K::I,
-        'j' => K::J,
-        'k' => K::K,
-        'l' => K::L,
-        'm' => K::M,
-        'n' => K::N,
-        'o' => K::O,
-        'p' => K::P,
-        'q' => K::Q,
-        'r' => K::R,
-        's' => K::S,
-        't' => K::T,
-        'u' => K::U,
-        'v' => K::V,
-        'w' => K::W,
-        'x' => K::X,
-        'y' => K::Y,
-        'z' => K::Z,
-        '0' => K::Num0,
-        '1' => K::Num1,
-        '2' => K::Num2,
-        '3' => K::Num3,
-        '4' => K::Num4,
-        '5' => K::Num5,
-        '6' => K::Num6,
-        '7' => K::Num7,
-        '8' => K::Num8,
-        '9' => K::Num9,
-        ':' => K::Colon,
-        ',' => K::Comma,
-        '\\' => K::Backslash,
-        '/' => K::Slash,
-        '|' => K::Pipe,
-        '?' => K::Questionmark,
-        '!' => K::Exclamationmark,
-        '[' => K::OpenBracket,
-        ']' => K::CloseBracket,
-        '{' => K::OpenCurlyBracket,
-        '}' => K::CloseCurlyBracket,
-        '`' => K::Backtick,
-        '-' => K::Minus,
-        '.' => K::Period,
-        '+' => K::Plus,
-        '=' => K::Equals,
-        ';' => K::Semicolon,
-        '\'' => K::Quote,
-        _ => return None,
-    })
-}
-
-fn egui_key(name: &str) -> Option<egui::Key> {
-    use egui::Key as K;
+fn key_named(name: &str) -> Option<Key> {
     Some(match name {
-        "enter" => K::Enter,
-        "escape" => K::Escape,
-        "tab" => K::Tab,
-        "backspace" => K::Backspace,
-        "delete" => K::Delete,
-        "insert" => K::Insert,
-        "home" => K::Home,
-        "end" => K::End,
-        "pageup" => K::PageUp,
-        "pagedown" => K::PageDown,
-        "left" => K::ArrowLeft,
-        "right" => K::ArrowRight,
-        "up" => K::ArrowUp,
-        "down" => K::ArrowDown,
-        "space" => K::Space,
+        "enter" => Key::Enter,
+        "escape" => Key::Escape,
+        "tab" => Key::Tab,
+        "backspace" => Key::Backspace,
+        "delete" => Key::Delete,
+        "insert" => Key::Insert,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        "left" => Key::ArrowLeft,
+        "right" => Key::ArrowRight,
+        "up" => Key::ArrowUp,
+        "down" => Key::ArrowDown,
+        "space" => Key::Char(' '),
         _ => {
-            if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
-                return K::from_name(&format!("F{n}"));
-            }
             let mut chars = name.chars();
-            return match (chars.next(), chars.next()) {
-                (Some(c), None) => key_of_char(c),
-                _ => None,
-            };
+            match (chars.next(), chars.next()) {
+                (Some(c), None)
+                    if c.is_ascii_alphanumeric() || ":,\\/|?![]{}`-.+=;'".contains(c) =>
+                {
+                    Key::Char(c)
+                }
+                (Some('f'), Some(_)) => Key::F(
+                    name[1..]
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| (1..=35).contains(n))?,
+                ),
+                _ => return None,
+            }
         }
     })
 }
 
-/// Routes toolkit key events into a [`Terminal`] exactly as the egui widget does while
-/// focused: held input, win32 modifier records, kitty press/repeat/release, the Ctrl+Shift+C/V
-/// and Shift+Insert clipboard shortcuts, IME preedit and commits.
+/// Routes toolkit key events through the child's key protocol, clipboard shortcuts, input
+/// hold and IME composition.
 #[derive(Default)]
 pub struct Keyboard {
-    scratch: Vec<egui::Event>,
-    held_chars: Vec<char>,
+    /// A local clipboard shortcut consumes both the press and its matching release.
+    shortcut_key: Option<Key>,
+    /// Fresh presses dropped during input hold. Do not send their repeats or releases.
+    held_keys: Vec<Key>,
 }
 
 impl Keyboard {
-    /// `mods` is the modifier state after the last of `events` (it drives win32-input-mode's
-    /// modifier records); an empty `events` just syncs it.
+    /// `mods` is the modifier state after the last event. An empty slice just synchronizes
+    /// modifier records when the child uses win32-input-mode.
     pub fn route(&mut self, term: &mut Terminal, events: &[KeyEvent<'_>], mods: Mods) {
-        for event in events {
-            match *event {
+        let mode = term.mode();
+        let rules = term.key_rules();
+        let win32 = rules == KeyRules::Win32;
+        if !win32 {
+            term.win32_mods = Mods::NONE;
+        }
+        let held = term.input_held();
+        for &event in events {
+            match event {
                 KeyEvent::Key {
                     name,
                     physical,
@@ -441,107 +368,138 @@ impl Keyboard {
                     mods,
                     text,
                 } => {
-                    let modifiers = egui_mods(mods);
-                    // XF86 clipboard keys act as the terminal's own Ctrl+Shift shortcuts.
-                    let shortcut = match name {
-                        "copy" => Some(egui::Key::C),
-                        "paste" => Some(egui::Key::V),
-                        _ => None,
-                    };
-                    if let Some(key) = shortcut {
-                        if pressed {
-                            let modifiers = egui::Modifiers {
-                                ctrl: true,
-                                shift: true,
-                                alt: false,
-                                mac_cmd: false,
-                                command: true,
-                            };
-                            for pressed in [true, false] {
-                                self.scratch.push(egui::Event::Key {
-                                    key,
-                                    physical_key: None,
-                                    pressed,
-                                    repeat: false,
-                                    modifiers,
-                                });
+                    if matches!(name, "copy" | "paste") {
+                        // The native clipboard keys use the same local actions as Ctrl+Shift+C/V.
+                        if pressed && !held {
+                            if name == "copy" {
+                                term.copy_selection();
+                            } else {
+                                term.paste_clipboard();
                             }
                         }
                         continue;
                     }
+                    let physical = physical.and_then(key_named);
                     let text = text.filter(|t| pressed && !mods.ctrl && !t.is_empty());
-                    let physical_key = physical.and_then(egui_key);
-                    match egui_key(name).or(physical_key) {
-                        Some(key) => {
-                            self.scratch.push(egui::Event::Key {
-                                key,
-                                physical_key,
-                                pressed,
-                                repeat,
-                                modifiers,
-                            });
-                            if let Some(t) = text {
-                                self.scratch.push(egui::Event::Text(t.to_owned()));
-                            }
+                    let key = key_named(name).or(physical).or_else(|| {
+                        let mut chars = name.chars();
+                        match (chars.next(), chars.next()) {
+                            (Some(c), None) => Some(Key::Char(c)),
+                            _ => None,
                         }
-                        None => {
-                            let mut chars = name.chars();
-                            if let (Some(c), None) = (chars.next(), chars.next()) {
-                                // Unicode keys not in egui's finite Key enum still have a
-                                // release and a repeat in Kitty and Win32 input modes.
-                                term.route_keyboard(&self.scratch, modifiers);
-                                self.scratch.clear();
-                                if let Some(i) = self.held_chars.iter().position(|ch| *ch == c) {
-                                    if !pressed {
-                                        self.held_chars.swap_remove(i);
-                                    }
-                                    continue;
-                                }
-                                if term.input_held() {
-                                    if pressed && !repeat {
-                                        self.held_chars.push(c);
-                                    }
-                                    continue;
-                                }
-                                let action = match (pressed, repeat) {
-                                    (false, _) => input::KeyAction::Release,
-                                    (true, true) => input::KeyAction::Repeat,
-                                    (true, false) => input::KeyAction::Press,
-                                };
-                                let bytes = input::encode_key(
-                                    &input::KeyInput {
-                                        key: input::Key::Char(c),
-                                        mods,
-                                        text,
-                                        action,
-                                    },
-                                    term.mode(),
-                                    term.key_rules(),
-                                );
-                                if !bytes.is_empty() {
-                                    term.write(&bytes);
-                                    crate::widget::after_input(term);
-                                }
-                            } else if let Some(t) = text {
-                                self.scratch.push(egui::Event::Text(t.to_owned()));
-                            }
+                    });
+                    let Some(key) = key else {
+                        if let Some(text) = text.filter(|_| !held) {
+                            send_text(term, text);
+                        }
+                        continue;
+                    };
+                    let dropped = self.held_keys.iter().position(|k| *k == key);
+                    if let Some(pos) = dropped {
+                        if !pressed || (!repeat && !held) {
+                            self.held_keys.swap_remove(pos);
+                        }
+                        if !pressed || repeat {
+                            continue;
                         }
                     }
+                    if held {
+                        if pressed && !repeat && dropped.is_none() {
+                            self.held_keys.push(key);
+                        }
+                        continue;
+                    }
+                    if win32 {
+                        sync_win32_mods(term, mods);
+                    }
+                    let copy = mods.ctrl && mods.shift && !mods.alt && key == Key::Char('c');
+                    let paste_key = mods.shift
+                        && !mods.alt
+                        && key
+                            == if mods.ctrl {
+                                Key::Char('v')
+                            } else {
+                                Key::Insert
+                            };
+                    if pressed && (copy || paste_key) {
+                        self.shortcut_key = Some(key);
+                        if copy {
+                            term.copy_selection();
+                        } else {
+                            term.paste_clipboard();
+                        }
+                        continue;
+                    }
+                    if !pressed && (copy || paste_key || self.shortcut_key == Some(key)) {
+                        if self.shortcut_key == Some(key) {
+                            self.shortcut_key = None;
+                        }
+                        continue;
+                    }
+                    let key = if mods.shift
+                        && matches!(key, Key::Char(':' | '|' | '?' | '!' | '{' | '}' | '+'))
+                        && let Some(base @ Key::Char(_)) = physical
+                    {
+                        base
+                    } else {
+                        key
+                    };
+                    let action = match (pressed, repeat) {
+                        (false, _) => KeyAction::Release,
+                        (true, true) => KeyAction::Repeat,
+                        (true, false) => KeyAction::Press,
+                    };
+                    let bytes = input::encode_key(
+                        &KeyInput {
+                            key,
+                            mods,
+                            text,
+                            action,
+                        },
+                        mode,
+                        rules,
+                    );
+                    if !bytes.is_empty() {
+                        // Kitty CSI-u and win32 encode Ctrl+C without a 0x03 byte.
+                        term.write_input(
+                            &bytes,
+                            key == Key::Char('c') && mods == Mods::CTRL && pressed,
+                        );
+                        term.return_to_live();
+                    }
                 }
-                KeyEvent::Text(t) => self.scratch.push(egui::Event::Text(t.to_owned())),
-                KeyEvent::Preedit(t) => {
-                    self.scratch.push(egui::Event::Ime(egui::ImeEvent::Preedit {
-                        text: t.to_owned(),
-                        active_range_chars: None,
-                    }))
+                KeyEvent::Text(text) if !held => send_text(term, text),
+                KeyEvent::Preedit(text) => {
+                    term.preedit.clear();
+                    term.preedit.push_str(text);
                 }
-                KeyEvent::Commit(t) => self
-                    .scratch
-                    .push(egui::Event::Ime(egui::ImeEvent::Commit(t.to_owned()))),
+                KeyEvent::Commit(text) => {
+                    term.preedit.clear();
+                    if !held && !text.is_empty() {
+                        send_text(term, text);
+                    }
+                }
+                KeyEvent::Text(_) => {}
             }
         }
-        term.route_keyboard(&self.scratch, egui_mods(mods));
-        self.scratch.clear();
+        if win32 && !held {
+            sync_win32_mods(term, mods);
+        }
+    }
+}
+
+fn send_text(term: &mut Terminal, text: &str) {
+    term.write(&input::encode_text(text));
+    term.return_to_live();
+}
+
+/// win32-input-mode: sends modifier key records for the changes since the child last saw
+/// the modifiers.
+fn sync_win32_mods(term: &mut Terminal, now: Mods) {
+    let bytes = input::encode_win32_modifiers(term.win32_mods, now);
+    term.win32_mods = now;
+    if !bytes.is_empty() {
+        term.write(&bytes);
     }
 }
 
@@ -581,6 +539,13 @@ pub enum Edge {
     Above,
     /// Below the grid: the drag scrolls towards the live screen.
     Below,
+}
+
+/// Inclusive viewport cells of a URL; a scrolled-out start row may be negative.
+#[derive(Clone, Copy)]
+struct UrlSpan {
+    start: (i32, usize),
+    end: (i32, usize),
 }
 
 /// A hovered link to underline (Ctrl held over it).
@@ -637,7 +602,7 @@ struct Pressed {
 }
 
 /// The pointer gesture state of one native view: what is held, the selection being dragged,
-/// the wheel remainder. The rules are the egui widget's.
+/// and the wheel remainder.
 #[derive(Default)]
 pub struct Pointer {
     pressed: Option<Pressed>,
@@ -778,7 +743,7 @@ impl Pointer {
             // A paste, held like keyboard input (no clipboard read either).
             MouseButton::Middle if !term.input_held() => {
                 if let Some(text) = term.clipboard().get_primary() {
-                    paste(term, &text);
+                    term.paste_text(&text);
                 }
             }
             _ => {}
@@ -955,31 +920,100 @@ fn pointer_mode(term: &Terminal) -> TermMode {
     }
 }
 
-/// The same input the widget's own paste sends: bracketed, filtered like ConPTY's paste
-/// under win32-input-mode, held like keyboard input.
-fn paste(term: &mut Terminal, text: &str) {
-    if text.is_empty() || term.input_held() {
-        return;
+/// Link under viewport cell (`row`, `col`): its OSC 8 target, else a plain URL in the text.
+fn link_at(term: &Terminal, row: usize, col: usize) -> Option<String> {
+    let t = term.term.lock();
+    // The gateway may have resized the live grid since the presented frame.
+    if row >= t.screen_lines() || col >= t.columns() {
+        return None;
     }
-    let mode = term.mode();
-    let bytes = if term.key_rules() == KeyRules::Win32 {
-        input::encode_paste_win32(text, mode)
-    } else {
-        input::encode_paste(text, mode)
-    };
-    if !bytes.is_empty() {
-        term.write(&bytes);
-        term.scroll_keep.cancel();
-        let mut t = term.term.lock();
-        if t.grid().display_offset() != 0 {
-            t.scroll_display(Scroll::Bottom);
-        }
-    }
+    let point = viewport_to_point(t.grid().display_offset(), Point::new(row, Column(col)));
+    t.grid()[point]
+        .hyperlink()
+        .map(|h| h.uri().to_owned())
+        .or_else(|| links::url_at(&*t, point).map(|hit| hit.uri))
 }
 
 impl Terminal {
+    fn paste_text(&mut self, text: &str) {
+        let bytes = self.paste_encoding(text, self.mode());
+        if !bytes.is_empty() {
+            self.write(&bytes);
+            self.return_to_live();
+        }
+    }
+
+    /// The IME composition in progress (shown at the caret by whoever draws the input).
+    pub fn preedit(&self) -> &str {
+        &self.preedit
+    }
+
+    /// A local (alacritty) selection exists: Shift+drag, or any drag without mouse reporting.
+    pub fn has_selection(&self) -> bool {
+        self.term
+            .lock()
+            .selection
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Copies the local selection to the clipboard; false when there is nothing to copy.
+    pub fn copy_selection(&self) -> bool {
+        let text = self.term.lock().selection_to_string();
+        match text.filter(|t| !t.is_empty()) {
+            Some(text) => {
+                self.clipboard().set_text(&text);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Pastes the clipboard as input (bracketed when the app enabled bracketed paste).
+    pub fn paste_clipboard(&mut self) {
+        if self.input_held() {
+            return;
+        }
+        if let Some(text) = self.clipboard().get_text() {
+            self.paste_text(&text);
+        }
+    }
+
+    /// The exact bytes a clipboard paste sends for `text` under the current modes
+    /// (bracketed; filtered like ConPTY's paste while the child speaks win32-input-mode);
+    /// `None` while the application has not enabled bracketed paste (?2004). Empty text
+    /// sends nothing (`Some` of no bytes).
+    pub fn paste_bytes(&self, text: &str) -> Option<Vec<u8>> {
+        let mode = self.mode();
+        (!self.is_read_only() && mode.contains(TermMode::BRACKETED_PASTE))
+            .then(|| self.paste_encoding(text, mode))
+    }
+
+    /// Paste encoding shared by every paste path: the active key rules pick the encoder.
+    fn paste_encoding(&self, text: &str, mode: TermMode) -> Vec<u8> {
+        if text.is_empty() {
+            Vec::new()
+        } else if self.key_rules() == KeyRules::Win32 {
+            input::encode_paste_win32(text, mode)
+        } else {
+            input::encode_paste(text, mode)
+        }
+    }
+
+    /// Injects one complete key stroke encoded exactly as the same key typed by the user under
+    /// the child's current key protocol (kitty CSI-u, win32-input-mode records, tmux,
+    /// modifyOtherKeys, legacy), see [`input::encode_stroke`]. Sent at once like
+    /// [`Self::write`], never held. Apps must inject keys this way, not as raw VT bytes: once
+    /// the outer side has spoken win32-input-mode, ConPTY keeps a trailing raw `ESC` as the
+    /// start of a sequence and merges it with the next write (`ESC` + `\r` = Alt+Enter).
+    pub fn send_key(&self, key: Key, mods: Mods) {
+        let bytes = input::encode_stroke(key, mods, self.mode(), self.key_rules(), self.win32_mods);
+        // Kitty CSI-u and win32 records encode Ctrl+C without a 0x03 byte; omp still sees it.
+        self.write_input(&bytes, key == Key::Char('c') && mods == Mods::CTRL);
+    }
+
     /// Asks for a `cols` x `rows` grid of `cell_w` x `cell_h` pixel cells (as
-    /// [`Terminal::resize`], with the widget's clamps) and returns the grid actually shown:
+    /// [`Terminal::resize`], with layout clamps) and returns the grid actually shown:
     /// an observer or frontend follows its owner's geometry, which may differ.
     pub fn native_resize(
         &mut self,
@@ -1022,11 +1056,12 @@ impl Terminal {
         t.selection = Some(sel);
     }
 
-    /// Pastes the paths of files dropped on the view like the widget does: escaped, space
+    /// Pastes the paths of files dropped on the view as escaped, space
     /// separated, bracketed like any paste, held like keyboard input.
     pub fn paste_dropped<'p>(&mut self, paths: impl IntoIterator<Item = &'p Path>) {
-        let text = input::encode_dropped_paths(paths);
-        paste(self, &text);
+        if !self.input_held() {
+            self.paste_text(&input::encode_dropped_paths(paths));
+        }
     }
 }
 
@@ -1046,60 +1081,7 @@ pub struct Prim {
 /// `w` x `h` pixels (in the unit the caller paints in). Does nothing unless
 /// [`is_procedural`].
 pub fn procedural(c: char, w: f32, h: f32, out: &mut Vec<Prim>) {
-    if !crate::render::is_procedural(c) {
-        return;
-    }
-    let mut mesh = Mesh::default();
-    let mut cp = CellPx {
-        mesh: &mut mesh,
-        x0: 0.0,
-        y0: 0.0,
-        w,
-        h,
-        ppp: 1.0,
-        color: Color32::WHITE,
-    };
-    draw_procedural(&mut cp, c);
-    let (v, idx) = (&mesh.vertices, &mesh.indices);
-    let mut t = 0;
-    while t + 3 <= idx.len() {
-        let base = idx[t..t + 3].iter().copied().min().unwrap_or(0) as usize;
-        // Rects and lines are two triangles over four vertices; a triangle has three.
-        let quad = idx.get(t + 3..t + 6).is_some_and(|n| {
-            let (lo, hi) = (
-                n.iter().copied().min().unwrap_or(0) as usize,
-                n.iter().copied().max().unwrap_or(0) as usize,
-            );
-            lo >= base && hi == base + 3
-        });
-        let corners = if quad { 4 } else { 3 };
-        let mut points = [[0.0; 2]; 4];
-        for (i, p) in points.iter_mut().enumerate().take(corners) {
-            let pos = v[base + i].pos;
-            *p = [pos.x, pos.y];
-        }
-        let (min_x, max_x) = bounds(&points[..corners], 0);
-        let (min_y, max_y) = bounds(&points[..corners], 1);
-        let rect = quad
-            && points[..corners]
-                .iter()
-                .all(|p| (p[0] == min_x || p[0] == max_x) && (p[1] == min_y || p[1] == max_y))
-            && points[0] != points[3]
-            && points[1] != points[2];
-        out.push(Prim {
-            points,
-            corners: corners as u8,
-            rect,
-            alpha: v[base].color.a(),
-        });
-        t += if quad { 6 } else { 3 };
-    }
-}
-
-fn bounds(points: &[[f32; 2]], axis: usize) -> (f32, f32) {
-    points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
-        (lo.min(p[axis]), hi.max(p[axis]))
-    })
+    crate::render::procedural(c, w, h, out);
 }
 
 #[cfg(test)]
@@ -1134,10 +1116,10 @@ mod tests {
             key: (1, 1),
             image: [0.; 4],
             clip: [0.; 4],
-            pixels: std::sync::Arc::new(egui::ColorImage::filled(
-                [1, 1],
-                Color32::from_rgba_unmultiplied(255, 0, 0, 128),
-            )),
+            pixels: std::sync::Arc::new(ImagePixels {
+                size: [1, 1],
+                rgba: vec![255, 0, 0, 128],
+            }),
         };
         assert_eq!(run.bgra(), [0, 0, 255, 128]);
     }

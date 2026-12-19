@@ -1,9 +1,6 @@
-//! The native renderer canary: does the chat view still draw and operate what the newest omp
-//! sends? A real omp (`OMPDECK_TEST_OMP=<omp>`, sandboxed HOME / `PI_*` / `XDG_*`, scripted model
-//! on loopback, no network, the real store untouched) is driven through the session host exactly
-//! as the app drives it. After each scripted step the host's TSP replay (what a freshly attached
-//! chat view receives) is captured. `mod tests` in `mod.rs` renders those very bytes through the
-//! egui harness and operates them; this module classifies the captured documents.
+//! A protocol canary for the native chat view. A real omp (`OMPDECK_TEST_OMP=<omp>`,
+//! sandboxed HOME / `PI_*` / `XDG_*`, scripted model on loopback) is driven through the
+//! session host. Each scripted step captures the TSP document from a fresh attach.
 //!
 //! **Interactive controls** are what a reader can operate: a node of an inherently interactive
 //! kind (`editor`, `list`, `button`, ...), every gesture of its `actions` (click, hold, menu, ...)
@@ -22,11 +19,11 @@
 //! `native-canary.json`.
 
 #[path = "../../../deck-core/tests/support/mod.rs"]
-pub(super) mod support;
+mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+
 use std::time::Instant;
 
 use deck_host::{AttachParams, HostEvent, Namespace, Palette};
@@ -50,7 +47,7 @@ const ASK: &str = "canary-ask";
 
 /// What a set of documents offers, without ids or text.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct Fingerprint {
+struct Fingerprint {
     /// `kind|role|channel` of every interactive control.
     pub controls: BTreeSet<String>,
     pub kinds: BTreeSet<String>,
@@ -155,13 +152,13 @@ fn action_name(entry: &Value) -> String {
 
 /// What one scenario must keep offering.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub(super) struct Scenario {
+struct Scenario {
     pub required: BTreeSet<String>,
 }
 
 /// The reviewed baseline (`native-canary.json`).
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub(super) struct Contract {
+struct Contract {
     /// The omp the contract was last reviewed against (informational).
     pub reviewed_with: String,
     #[serde(default)]
@@ -175,7 +172,7 @@ pub(super) struct Contract {
 
 /// The verdict on one scenario's document.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Verdict {
+struct Verdict {
     /// Unreviewed controls and lost requirements: the canary fails.
     pub fatal: Vec<String>,
     /// New kinds, roles and props: reported only.
@@ -251,7 +248,7 @@ const SECRET_KEYS: [&str; 8] = [
 
 /// Removes what must not leave the sandbox from diagnostics: the sandbox location, the real home
 /// directory and user name, any user path, secret-looking keys and tokens.
-pub(super) struct Scrub {
+struct Scrub {
     literals: Vec<(String, &'static str)>,
 }
 
@@ -394,56 +391,21 @@ fn redact_tokens(text: &str) -> String {
 // ---- capturing real omp ---------------------------------------------------------------------
 
 /// One scripted step of real omp: the host's replay for a fresh chat view, and its document.
-pub(super) struct Capture {
-    pub name: &'static str,
-    /// What a freshly attached terminal receives (after omp's hello, which the harness replays).
-    pub wire: Vec<u8>,
+struct Capture {
+    name: &'static str,
     /// The document those bytes build (`deck_tsp::document::Document`'s JSON).
-    pub doc: Value,
-}
-
-impl Capture {
-    /// Id of the open inline surface (`sf` of every event).
-    pub fn surface_id(&self) -> String {
-        self.doc["surfaces"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|s| s["mode"] == "inline" && s["open"] == true)
-            .and_then(|s| s["id"].as_str())
-            .expect("an open inline surface")
-            .to_owned()
-    }
-
-    /// Every node of the open inline surface as `(id, kind, props)`.
-    pub fn nodes(&self) -> Vec<(String, String, Value)> {
-        support::nodes(&self.doc)
-    }
+    doc: Value,
 }
 
 /// Everything the live scenarios captured.
-pub(super) struct Canary {
+struct Canary {
     /// `omp --version` of the omp under test.
-    pub omp_version: String,
-    pub captures: Vec<Capture>,
+    omp_version: String,
+    captures: Vec<Capture>,
     scrub: Scrub,
 }
 
-/// The captures of this process, taken once (every live test shares them). `None` without
-/// `OMPDECK_TEST_OMP`.
-pub(super) fn shared() -> Option<&'static Canary> {
-    static CAPTURED: LazyLock<Option<Canary>> = LazyLock::new(capture_scenarios);
-    (*CAPTURED).as_ref()
-}
-
 impl Canary {
-    pub fn scenario(&self, name: &str) -> &Capture {
-        self.captures
-            .iter()
-            .find(|c| c.name == name)
-            .unwrap_or_else(|| panic!("no capture of scenario `{name}`"))
-    }
-
     /// Classifies every capture against `contract`; prints the cosmetic drift and writes the
     /// diagnostics when `OMPDECK_CANARY_DIR` is set. Returns the fatal findings.
     pub fn check_contract(&self, contract: &Contract) -> Vec<String> {
@@ -589,10 +551,9 @@ fn document_of(wire: &[u8]) -> Value {
 fn capture(live: &Live, name: &'static str) -> Capture {
     let wire = replay(live);
     let doc = document_of(&wire);
-    let capture = Capture { name, wire, doc };
+    let capture = Capture { name, doc };
     assert!(
-        capture
-            .nodes()
+        support::nodes(&capture.doc)
             .iter()
             .any(|(_, kind, props)| kind == "editor" && props["sendable"] == true),
         "{name}: the replay holds no session surface with a composer"
@@ -680,7 +641,59 @@ fn capture_scenarios() -> Option<Canary> {
         let doc = live.peek().to_string();
         (doc.contains("omp.ask.card") && doc.contains("omp.actions")).then_some(())
     });
-    captures.push(capture(&live, "ask"));
+    let ask = capture(&live, "ask");
+    // Before 19.7 the same menu opened a separate dialog with a Note button.
+    // Newer omp puts a multiline editor beneath the targeted answer instead.
+    if !Fingerprint::of(&ask.doc)
+        .controls
+        .contains("button|omp.btn|click:note")
+    {
+        let (sf, _) = live.composer().expect("ask surface");
+        let (option, _, _) = support::nodes(&ask.doc)
+            .into_iter()
+            .find(|(_, _, p)| {
+                p["role"] == "omp.ask.option"
+                    && p["tone"] != "accent"
+                    && p["actions"]["menu"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == "note"))
+            })
+            .expect("unselected answer with a note action");
+        live.events(&[super::events::action(&sf, &option, "note")]);
+        let input = wait_for("inline answer note", TURN, || {
+            support::nodes(&live.peek())
+                .into_iter()
+                .find(|(_, _, p)| p["role"] == "omp.ask.note.editor")
+                .map(|(id, _, _)| id)
+        });
+        captures.push(capture(&live, "ask-note"));
+        let text = "first\nsecond";
+        live.events(&[Event::Edit {
+            sf: sf.clone(),
+            id: input.clone(),
+            from: 0,
+            to: 0,
+            text: text.into(),
+            cursor: text.len() as u32,
+            len: 0,
+        }]);
+        wait_for("multiline note text", TURN, || {
+            support::nodes(&live.peek())
+                .iter()
+                .any(|(id, _, p)| id == &input && p["text"] == text)
+                .then_some(())
+        });
+        live.events(&[super::events::action(&sf, &input, "save-note")]);
+        wait_for("note saved without selecting its answer", TURN, || {
+            support::nodes(&live.peek())
+                .iter()
+                .any(|(id, _, p)| {
+                    id == &option && p["tone"] != "accent" && p["detail"][0]["t"] == text
+                })
+                .then_some(())
+        });
+    }
+    captures.push(ask);
 
     let omp_version = std::process::Command::new(
         std::env::var_os("OMPDECK_TEST_OMP").expect("OMPDECK_TEST_OMP, set for Live"),
@@ -703,6 +716,21 @@ fn capture_scenarios() -> Option<Canary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_canary_real_omp_documents_match_the_reviewed_contract() {
+        let Some(canary) = capture_scenarios() else {
+            eprintln!("skipping: OMPDECK_TEST_OMP is not set");
+            return;
+        };
+        let fatal = canary.check_contract(&Contract::reviewed());
+        assert!(
+            fatal.is_empty(),
+            "the native renderer meets unreviewed omp ({}):\n{}",
+            canary.omp_version,
+            fatal.join("\n")
+        );
+    }
 
     /// A contract that has reviewed exactly what `reviewed` offers.
     fn contract(reviewed: &Value, required: &[&str]) -> Contract {

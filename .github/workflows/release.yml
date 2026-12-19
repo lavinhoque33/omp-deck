@@ -130,7 +130,7 @@ jobs:
           prefix="$RUNNER_TEMP/desktop"
           dist/omp-deck-"$VERSION"-x86_64-linux/install.sh --prefix "$prefix" --no-omp
           test ! -L "$prefix/bin/omp-deck"
-          "$prefix/bin/omp-deck" --help | grep -F -- --egui
+          "$prefix/bin/omp-deck" --help | grep -F -- --sessions-root
           packaging/install.sh --prefix "$prefix" --uninstall
           test ! -e "$prefix/bin/omp-deck"
 
@@ -495,8 +495,6 @@ jobs:
             dist/OmpDeck-*.apk
             dist/OmpDeck-*.apk.sha256
             dist/SHA256SUMS
-          body: |
-            **GPUI is now the default desktop.** Update and restart to switch automatically, keeping your sessions and settings. For recovery, launch the same executable with `--egui`.
           generate_release_notes: true
 
       - name: Publish complete release

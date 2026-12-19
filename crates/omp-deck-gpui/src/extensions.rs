@@ -220,10 +220,7 @@ fn markdown_preview(text: &str) -> Div {
     let content = if text.trim().is_empty() {
         label("No instructions.").into_any_element()
     } else {
-        let (text, highlights) = crate::live::markdown(text);
-        div()
-            .whitespace_normal()
-            .child(StyledText::new(text).with_highlights(highlights))
+        crate::live::rich_markdown::document("extension-instructions-preview", text.to_owned())
             .into_any_element()
     };
     column()

@@ -12,25 +12,15 @@ export function DrawingPreview({ source, language, replySlots }: { source: strin
     }
   }, [source, language, replySlots]);
   const [showCode, setCode] = useState(false);
-  const [copy, setCopy] = useState('Copy');
   const [large, setLarge] = useState(false);
   const drawing = typeof result === 'string' ? null : result;
   const code = showCode || !drawing;
-  async function copySource() {
-    try {
-      await navigator.clipboard.writeText(original);
-      setCopy('Copied');
-    } catch {
-      setCode(true);
-      setCopy('Select text');
-    }
-  }
   return <div className="drawing">
     <div className="drawing-tools">
       <strong>{language.toUpperCase()}</strong>
       <button type="button" aria-pressed={!code} disabled={!drawing} onClick={() => setCode(false)}>Preview</button>
       <button type="button" aria-pressed={code} onClick={() => setCode(true)}>Source</button>
-      <button type="button" onClick={() => void copySource()}>{copy}</button>
+      <SourceCopy source={original} onUnavailable={() => setCode(true)} />
     </div>
     {typeof result === 'string' && <small>{result}</small>}
     {code ? <pre><code>{original}</code></pre> : <button type="button" className="drawing-thumb" aria-label="Enlarge preview" onClick={() => setLarge(true)}>
@@ -39,6 +29,20 @@ export function DrawingPreview({ source, language, replySlots }: { source: strin
     {large && drawing && <Viewer drawing={drawing} close={() => setLarge(false)} />}
     {replySlots && !code && drawing.imageIndices.map(index => <div key={index}>{replySlots.render(index)}</div>)}
   </div>;
+}
+
+export function SourceCopy({ source, onUnavailable }: { source: string; onUnavailable: () => void }) {
+  const [copy, setCopy] = useState('Copy');
+  async function copySource() {
+    try {
+      await navigator.clipboard.writeText(source);
+      setCopy('Copied');
+    } catch {
+      onUnavailable();
+      setCopy('Select text');
+    }
+  }
+  return <button type="button" title="Copy original source" onClick={() => void copySource()}>{copy}</button>;
 }
 
 // Only the preview host is in the transcript. Its inert contents cannot focus,

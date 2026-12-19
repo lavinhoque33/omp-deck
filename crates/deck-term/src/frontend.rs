@@ -191,7 +191,6 @@ mod tests {
     use alacritty_terminal::term::test::TermSize;
     use alacritty_terminal::term::{Config, Term};
     use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
-    use egui::Color32;
 
     use super::*;
     use crate::engine::{OutputEvent, OutputSubscription};
@@ -344,11 +343,8 @@ mod tests {
                 },
                 tx: Tx(cmd_tx),
             };
-            let front = Terminal::frontend(
-                Box::new(link),
-                TermOptions::default(),
-                egui::Context::default(),
-            );
+            let front =
+                Terminal::frontend(Box::new(link), TermOptions::default(), Arc::new(|_| {}));
             Pair {
                 owner,
                 front,
@@ -467,7 +463,7 @@ mod tests {
 
     #[cfg(unix)]
     fn owner_sh(script: &str) -> Terminal {
-        Terminal::spawn(
+        Terminal::spawn_headless(
             crate::SpawnSpec {
                 program: "sh".into(),
                 args: vec!["-c".into(), script.into()],
@@ -476,7 +472,7 @@ mod tests {
                 tmux_client: false,
             },
             TermOptions::default(),
-            egui::Context::default(),
+            Arc::new(|_| {}),
         )
         .expect("spawn sh")
     }
@@ -671,12 +667,15 @@ mod tests {
     #[test]
     fn kitty_images_uploaded_before_the_join_reach_the_frontend() {
         let (mut owner, host, _log) = connect();
-        // Image 11 complete and placed; image 12 still mid-upload; then a marker.
+        // Image 11 complete and placed; image 12 still mid-upload. Show image 11 in two
+        // adjacent cells by setting the foreground image id and underline placement id.
         output(
             &host,
-            b"\x1b_Ga=t,q=2,i=11,f=24,s=2,v=1;/wAAAP8A\x1b\\\
-              \x1b_Ga=p,q=2,i=11,p=7,U=1,c=2,r=1\x1b\\\
-              \x1b_Ga=t,q=2,i=12,f=24,s=2,v=1,m=1;/wAA\x1b\\M",
+            "\x1b_Ga=t,q=2,i=11,f=24,s=2,v=1;/wAAAP8A\x1b\\\
+             \x1b_Ga=p,q=2,i=11,p=7,U=1,c=2,r=1\x1b\\\
+             \x1b_Ga=t,q=2,i=12,f=24,s=2,v=1,m=1;/wAA\x1b\\M\
+             \x1b[38;2;0;0;11;58;2;0;0;7m\u{10EEEE}\u{10EEEE}\x1b[0m"
+                .as_bytes(),
         );
         until_owner(&mut owner, "marker", |t| screen(t).starts_with('M'));
         let mut pair = Pair::new(owner);
@@ -685,9 +684,18 @@ mod tests {
         });
         assert_eq!(
             pair.front.graphics.ready_pixels(11),
-            Some(vec![Color32::RED, Color32::GREEN])
+            Some(vec![[255, 0, 0, 255], [0, 255, 0, 255]])
         );
-        assert!(pair.front.graphics.has_placement(11, 7));
+        let mut snapshot = crate::native::Snapshot::default();
+        snapshot.capture(&pair.front);
+        let mut images = Vec::new();
+        snapshot.images(&pair.front, [10., 20.], &mut images);
+        let [image] = images.as_slice() else {
+            panic!("expected a single run for both placeholder cells");
+        };
+        assert_eq!(image.image, [10., 5., 20., 10.]); // Aspect fit, centered vertically.
+        assert_eq!(image.clip, [10., 0., 20., 20.]);
+        assert_eq!(image.bgra(), [0, 0, 255, 255, 0, 255, 0, 255]);
         // The rest of the pending upload arrives live.
         output(&host, b"\x1b_Gm=0;AP8A\x1b\\");
         pair.until("image 12 decoded", |p| {
@@ -695,7 +703,7 @@ mod tests {
         });
         assert_eq!(
             pair.front.graphics.ready_pixels(12),
-            Some(vec![Color32::RED, Color32::GREEN])
+            Some(vec![[255, 0, 0, 255], [0, 255, 0, 255]])
         );
     }
 

@@ -26,25 +26,22 @@ use deck_service::gateway::protocol::{
 };
 use deck_service::inject::Requires;
 use deck_service::session_actions::{self, Action, ActionCtx, CompactMode};
-use egui::{RichText, TextEdit, Ui};
 
 use super::{App, PendingConfirm};
-use crate::card;
-use crate::confirm::{self, Confirm, Dialog};
-use crate::icons::{ICON_FOLD_VERTICAL, ICON_HANDSHAKE, ICON_PENCIL};
-use crate::model_picker::{self, PickerAction, SessionExtras};
-use crate::statusbar::{self, BarAction, BarInput};
+
+use crate::confirm::Confirm;
+use crate::model_picker::PickerAction;
+use crate::statusbar;
 use crate::tabs::{Tab, TabRole};
-use crate::theme::Palette;
 
 /// Terminal input is dropped for this long (renewed every frame) while a dialog is open.
 const MODAL_HOLD: Duration = Duration::from_millis(250);
 
 /// A text prompt opened from the bar's menus.
 pub enum ActionDialog {
-    Handoff { focus: String, first: bool },
-    CompactFocus { focus: String, first: bool },
-    Rename { title: String, first: bool },
+    Handoff { focus: String },
+    CompactFocus { focus: String },
+    Rename { title: String },
 }
 
 /// The status the gateway follows for this client's active session, unwrapped once per gateway
@@ -161,9 +158,7 @@ impl App {
             || self.usage_open
             || self.accounts.wizard.is_some()
             || self.sessions.open
-            || self.palette.is_some()
             || self.mobile_modal_open()
-            || egui::Popup::is_any_open(&self.ctx)
         {
             let visible = self.visible_uids();
             for t in self.tabs.iter() {
@@ -318,77 +313,23 @@ impl App {
         })
     }
 
-    pub(super) fn show_status_bar(&mut self, ui: &mut Ui) {
-        let Some(tab) = self.tabs.get(self.active) else {
-            return;
-        };
-        if tab.role != TabRole::Session {
-            return;
-        }
-        let input = BarInput {
-            catalog: &self.models,
-            favorites: &self.cfg.favorite_models,
-            provider: self.cfg.model_provider_filter.as_deref(),
-            activity: tab.activity(),
-            pending: tab.pending_switch(),
-            assumed: tab.assumed_switch(),
-            actions: self.action_ctx(tab),
-            agents: statusbar::AgentsChip {
-                counts: self.agents_view.counts,
-                open: self.dash.open,
-            },
-            session: SessionExtras {
-                tab: tab.uid,
-                task_unavailable: model_picker::task_unavailable(self.ctl_link()),
-            },
-        };
-        let actions = statusbar::show(ui, &self.bar_view, &mut self.picker, &input);
-        if actions.is_empty() {
-            return;
-        }
-        self.focus_pending = true;
-        for a in actions {
-            self.apply_bar_action(a);
-        }
-    }
-
-    pub(super) fn apply_bar_action(&mut self, action: BarAction) {
+    pub(super) fn apply_picker_action(&mut self, action: PickerAction) {
         match action {
-            BarAction::Picker(PickerAction::Refresh) => self.reload_models(),
-            BarAction::Picker(PickerAction::Switch { selector, level }) => {
+            PickerAction::Refresh => self.reload_models(),
+            PickerAction::Switch { selector, level } => {
                 self.queue_change(&selector, level.as_deref());
             }
-            BarAction::Picker(PickerAction::ToggleFavorite(selector)) => {
+            PickerAction::ToggleFavorite(selector) => {
                 self.cfg.toggle_favorite(&selector);
                 self.dirty = true;
             }
-            BarAction::Picker(PickerAction::SetProvider(provider)) => {
+            PickerAction::SetProvider(provider) => {
                 self.cfg.model_provider_filter = provider;
                 self.dirty = true;
             }
-            BarAction::Picker(PickerAction::Effort(level)) => self.queue_effort(level),
-            BarAction::TaskModel(model) => self.set_task_model(model),
-            BarAction::Run(a) => self.run_action(a),
-            BarAction::AskHandoff => self.open_action_dialog(ActionDialog::Handoff {
-                focus: String::new(),
-                first: true,
-            }),
-            BarAction::AskCompactFocus => self.open_action_dialog(ActionDialog::CompactFocus {
-                focus: String::new(),
-                first: true,
-            }),
-            BarAction::AskRename => self.open_action_dialog(ActionDialog::Rename {
-                title: String::new(),
-                first: true,
-            }),
-            BarAction::CopyPath(p) => self.copy_text(&p, "path"),
-            BarAction::OpenUrl(u) => self.open_external(u),
-            BarAction::ToggleAgents => self.toggle_dashboard(true),
-            BarAction::ToggleChanges => self.toggle_changes_panel(),
-            BarAction::OpenTree => self.open_tree_active(),
-            BarAction::OpenUsage => self.open_usage(),
-            BarAction::Login(provider) => self.open_login(provider),
-            BarAction::Picker(PickerAction::Login(provider)) => self.open_login(provider),
+            PickerAction::Effort(level) => self.queue_effort(level),
+
+            PickerAction::Login(provider) => self.open_login(provider),
         }
     }
 
@@ -688,107 +629,7 @@ impl App {
 
     // ------------------------------------------------------------ dialogs
 
-    pub(super) fn show_action_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = self.dialog.as_mut() else {
-            return;
-        };
-        // The tab the dialog acts on (it was active when the dialog opened; modals keep it so).
-        let active = self.tabs.get(self.active);
-        let session = active.map_or("", |t| {
-            crate::titlebar::strip_omp_prefix(t.title(&self.labels))
-        });
-        let project = active.map(|t| abbreviate_home(&t.cwd)).unwrap_or_default();
-        let facts = |ui: &mut Ui| {
-            let pal = Palette::of_ui(ui);
-            card::kv(ui, 84.0, "Session", |ui| {
-                ui.add(
-                    egui::Label::new(crate::theme::strong(session).color(pal.text_strong))
-                        .truncate(),
-                );
-            });
-            if !project.is_empty() {
-                card::kv(ui, 84.0, "Project", |ui| {
-                    ui.add(egui::Label::new(RichText::new(&project).color(pal.text)).truncate());
-                });
-            }
-        };
-        let result = match dialog {
-            ActionDialog::Handoff { focus, first } => confirm::show_dialog(
-                ctx,
-                &Dialog {
-                    id: "handoff",
-                    title: "Hand off to a fresh context",
-                    width: 440.0,
-                    confirm_label: "Hand off",
-                    confirm_enabled: true,
-                    danger: false,
-                    enter_confirms: false,
-                    ctrl_enter_confirms: true,
-                    icon: Some(ICON_HANDSHAKE),
-                    subtitle: Some("Continues in a new context from a summary"),
-                    ..Default::default()
-                },
-                |ui| {
-                    facts(ui);
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("omp summarizes the session into a handoff document and continues from it. Optionally tell it what to focus on.")
-                            .color(Palette::of_ui(ui).weak),
-                    );
-                    focus_editor(ui, focus, first, true, "Focus instructions (optional)");
-                },
-            ),
-            ActionDialog::CompactFocus { focus, first } => confirm::show_dialog(
-                ctx,
-                &Dialog {
-                    id: "compact-focus",
-                    title: "Compact with focus",
-                    width: 440.0,
-                    confirm_label: "Compact",
-                    confirm_enabled: !focus.trim().is_empty(),
-                    danger: false,
-                    enter_confirms: false,
-                    icon: Some(ICON_FOLD_VERTICAL),
-                    subtitle: Some("Summarizes older turns, keeps what you name"),
-                    ..Default::default()
-                },
-                |ui| {
-                    facts(ui);
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("What should the compacted context keep?")
-                            .color(Palette::of_ui(ui).weak),
-                    );
-                    focus_editor(ui, focus, first, true, "e.g. the auth refactor decisions");
-                },
-            ),
-            ActionDialog::Rename { title, first } => confirm::show_dialog(
-                ctx,
-                &Dialog {
-                    id: "rename",
-                    title: "Rename session",
-                    width: 420.0,
-                    confirm_label: "Rename",
-                    confirm_enabled: !title.trim().is_empty(),
-                    danger: false,
-                    enter_confirms: true,
-                    icon: Some(ICON_PENCIL),
-                    subtitle: Some("Shown in tabs and session lists"),
-                    ..Default::default()
-                },
-                |ui| {
-                    facts(ui);
-                    focus_editor(ui, title, first, false, "New title");
-                },
-            ),
-        };
-        if let Some(ok) = result {
-            self.answer_action(ok);
-        }
-    }
-
     pub(super) fn answer_action(&mut self, ok: bool) {
-        self.focus_pending = true;
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -806,25 +647,6 @@ impl App {
         if let Some(target) = target {
             self.send_command(&target, Command::Action(action));
         }
-    }
-}
-
-/// Text field for the dialogs; grabs focus the first time it is shown.
-fn focus_editor(ui: &mut Ui, text: &mut String, first: &mut bool, multiline: bool, hint: &str) {
-    ui.add_space(6.0);
-    let edit = if multiline {
-        TextEdit::multiline(text).desired_rows(4)
-    } else {
-        TextEdit::singleline(text)
-    };
-    let r = ui.add(
-        edit.hint_text(hint)
-            .desired_width(f32::INFINITY)
-            .margin(egui::vec2(10.0, 8.0)),
-    );
-    if *first {
-        r.request_focus();
-        *first = false;
     }
 }
 

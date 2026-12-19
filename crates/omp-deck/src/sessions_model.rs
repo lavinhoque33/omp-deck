@@ -1,5 +1,5 @@
 //! The session manager's data model: the inventory rows, their display cells, filters, sorting,
-//! selection and totals. Pure logic (no egui painting, no I/O), so every rule is unit-tested;
+//! selection and totals. Pure logic (no painting or I/O), so every rule is unit-tested;
 //! [`crate::sessions_view`] only lays it out and [`crate::app`]'s `session_manager` feeds it.
 
 use std::cmp::Ordering;
@@ -133,8 +133,6 @@ pub struct Row {
     /// Bookmarked: omp's session pins (`session-pins.json`, keyed by session id).
     pub bookmarked: bool,
     pub cells: Cells,
-    /// Laid-out cell text, reused across frames (see [`crate::paint_cache`]).
-    pub paint: std::cell::RefCell<crate::paint_cache::PaintCache>,
     /// Lower-cased title for sorting.
     title_key: String,
     project_key: String,
@@ -610,7 +608,6 @@ impl Model {
                 entry,
                 badges: Vec::new(),
                 cells: Cells::default(),
-                paint: Default::default(),
                 title_key: String::new(),
                 project_key: String::new(),
                 haystack: String::new(),

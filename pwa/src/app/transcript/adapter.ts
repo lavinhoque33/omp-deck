@@ -144,6 +144,7 @@ function toolResult(item: Extract<api.Item, { type: 'tool_result' }>, timestamp:
     toolName: item.name,
     content: [{ type: 'text', text: item.text }],
     isError: item.is_error,
+    truncated: item.truncated,
     timestamp,
   };
   if (item.details !== undefined && item.details !== null) message.details = item.details;

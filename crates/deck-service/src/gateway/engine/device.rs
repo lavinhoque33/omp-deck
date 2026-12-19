@@ -227,6 +227,7 @@ impl DeviceConn {
             form: self.form_support(),
             progress: self.progress(),
             bookmarks: self.bookmarks(),
+            prose: self.features.contains(api::FEATURE_PROSE),
         }
     }
 
@@ -388,6 +389,7 @@ pub(super) struct Gates {
     form: views::FormSupport,
     progress: bool,
     bookmarks: bool,
+    prose: bool,
 }
 
 impl Gates {
@@ -396,6 +398,7 @@ impl Gates {
         form: views::FormSupport::None,
         progress: false,
         bookmarks: false,
+        prose: false,
     };
 }
 
@@ -1197,6 +1200,7 @@ impl Engine {
             api::FEATURE_UPDATES_V2.to_owned(),
             api::FEATURE_BOOKMARKS.to_owned(),
             api::FEATURE_EDITOR_DRAFT.to_owned(),
+            api::FEATURE_PROSE.to_owned(),
         ];
         if self.notify.push.android_configured() {
             // Only with a valid FCM service account: a phone must not offer a registration the
@@ -1611,6 +1615,8 @@ impl Engine {
                         project: e.project.clone(),
                         // omp's own words: an error's body quotes paths too.
                         body: self.devices.canon.scrub(&e.body),
+                        agent_message: gates.prose
+                            && matches!(&e.kind, InboxKind::AgentMessage { .. }),
                         at_unix_ms: e.at_unix_ms,
                         armed: e.armed,
                     })
@@ -1836,6 +1842,7 @@ impl Engine {
             op => s4::s4_op(op),
         };
         if gated && !s4
+            || matches!(req.op, Op::Prose { .. }) && !link.features.contains(api::FEATURE_PROSE)
             || matches!(req.op, Op::EditorDraft { .. })
                 && !link.features.contains(api::FEATURE_EDITOR_DRAFT)
         {

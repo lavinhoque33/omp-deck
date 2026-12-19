@@ -244,8 +244,9 @@ fn task_detail(id: SharedString, p: &PlanView, t: &TaskRow, cx: &Context<Deck>) 
         d = d.child(text_block(
             SharedString::from(format!("{id}-result")),
             "result".to_owned(),
-            TEAL,
+            color,
             r,
+            t.state == OrchTaskState::Succeeded,
         ));
     }
     if let Some(n) = &t.node {

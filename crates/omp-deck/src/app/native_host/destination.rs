@@ -92,7 +92,7 @@ impl Desktop {
         self.app.omp_found() && self.app.wt.dialog.is_none()
     }
     pub fn destination_source(&self) -> Option<&std::path::Path> {
-        self.app.folder_dialog.as_ref()?.subject.cwd()
+        Some(&self.app.folder_dialog.as_ref()?.subject.cwd)
     }
     pub fn destination_open(&self) -> bool {
         self.app.folder_dialog.is_some() || self.app.wt.dialog.is_some()
@@ -105,7 +105,7 @@ impl Desktop {
         if let Some(d) = &app.folder_dialog {
             let (text, valid) = d.native();
             return Some(Destination {
-                title: format!("{} {} to project", d.kind.verb(), d.subject.label()),
+                title: format!("{} “{}” to project", d.kind.verb(), d.subject.label()),
                 branch: None,
                 base: "",
                 current: None,

@@ -34,6 +34,7 @@ export const DEVICE_FEATURES: readonly string[] = [
   api.FEATURE_FORM_CARDS,
   api.FEATURE_BOOKMARKS,
   api.FEATURE_EDITOR_DRAFT,
+  api.FEATURE_PROSE,
 ];
 
 /** Feeds of protocol v1; every other feed needs a gateway announcing `s4`. */
@@ -119,6 +120,7 @@ function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
   if (!hasS4(welcome) && isS4Op(op)) return false;
   if (op.op === 'set_bookmark' && !hasBookmarks(welcome)) return false;
   if (op.op === 'editor_draft' && !hasEditorDraft(welcome)) return false;
+  if (op.op === 'prose' && !welcome?.features.includes(api.FEATURE_PROSE)) return false;
   if ((op.op === 'relay_update' || (op.op === 'app_update' && op.step === 'install')) && !hasUpdatesV2(welcome)) return false;
   if (op.op === 'answer_ui' && (op.value.type === 'decline' || (op.value.type === 'form' && (op.value.cards?.length ?? 0) > 0))) {
     return welcome?.features.includes(api.FEATURE_FORM) === true && welcome.features.includes(api.FEATURE_FORM_CARDS);

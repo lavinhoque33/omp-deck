@@ -410,6 +410,13 @@ select.input.slim {
   max-height: 30dvh;
   overflow-y: auto;
 }
+.node-text.session-prose {
+  white-space: normal;
+  overscroll-behavior: contain;
+}
+.session-prose > pre {
+  white-space: pre-wrap;
+}
 .lineage {
   display: grid;
   gap: 6px;

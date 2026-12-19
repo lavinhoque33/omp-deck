@@ -249,7 +249,7 @@ impl App {
             kitty_keyboard: !cfg!(windows),
         };
         let frontend = self.gw.frontend(target.clone(), ViewRole::Controlling);
-        Terminal::frontend(frontend, opts, self.ctx.clone())
+        Terminal::frontend(frontend, opts, self.ctx.wake())
     }
 
     pub(super) fn spawn_tab_post(&mut self, req: SpawnReq) {

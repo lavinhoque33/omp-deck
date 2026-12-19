@@ -7,6 +7,7 @@
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../../remote/index.ts';
 import { composerDraftKey } from '../../client.ts';
+import { SessionProse } from '../../ui/SessionProse.tsx';
 import { useNav, useScreenNavigationGuard } from '../../nav.ts';
 import { age, dollars, perform, succeeded } from '../../ui/format.ts';
 import { useCan, useClient, useClientState, useLiveFor, useNow } from '../../ui/hooks.ts';
@@ -334,7 +335,9 @@ function NodeSheet({
 
   return (
     <Sheet title={kind} icon={glyph} onClose={onClose}>
-      <div className="node-text">{node.text.length > 0 ? node.text : '(no text)'}</div>
+      {['user', 'assistant', 'compaction', 'branch_summary'].includes(node.kind) ? (
+        <SessionProse key={`${session}:${node.id}`} source={{ op: 'prose', session, entry: node.id }} fallback={node.text || '(no text)'} />
+      ) : <div className="node-text">{node.text || '(no text)'}</div>}
       <dl className="facts wide">
         {node.label !== null && (
           <div>

@@ -1,7 +1,7 @@
 //! Raising the window when a notification was clicked: the one native effect of a notification.
 //! The gateway shows, replaces and withdraws the desktop notifications and reports a click with
 //! the desktop's activation token; this window only has to come to the front with it (Wayland:
-//! `xdg-activation` on winit's own display, which winit cannot do with an external token).
+//! `xdg-activation` on GPUI's own display, which the window API cannot do with an external token).
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -22,7 +22,7 @@ pub enum Signal {
 }
 
 enum Cmd {
-    /// winit's `wl_display` and the window's `wl_surface` (raw pointers as integers).
+    /// GPUI's `wl_display` and the window's `wl_surface` (raw pointers as integers).
     #[cfg(target_os = "linux")]
     Window { display: usize, surface: usize },
     /// Raise the window with this activation token.
@@ -40,7 +40,7 @@ pub struct WindowRaiser {
 
 impl WindowRaiser {
     /// Starts the raise thread (it binds the Wayland protocol in the background).
-    pub fn start(ctx: egui::Context) -> WindowRaiser {
+    pub fn start(ctx: crate::runtime::Runtime) -> WindowRaiser {
         let (tx, cmds) = mpsc::channel();
         let (sig_tx, rx) = mpsc::channel();
         #[cfg(target_os = "linux")]
@@ -89,7 +89,7 @@ impl WindowRaiser {
 }
 
 #[cfg(target_os = "linux")]
-fn run(cmds: Receiver<Cmd>, out: Sender<Signal>, ctx: egui::Context) {
+fn run(cmds: Receiver<Cmd>, out: Sender<Signal>, ctx: crate::runtime::Runtime) {
     let send = |s: Signal| {
         if out.send(s).is_ok() {
             ctx.request_repaint();

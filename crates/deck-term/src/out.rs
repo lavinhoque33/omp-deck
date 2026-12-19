@@ -412,7 +412,7 @@ impl PtyOut {
                     Some(pos) => drop(st.deferred.remove(pos)),
                     None => st.deferred.push_back(d),
                 }
-                self.wake.after(left);
+                (self.wake)(left);
             }
             None => {
                 self.flush_deferred(&mut st);
@@ -428,7 +428,7 @@ impl PtyOut {
             return;
         }
         match Self::quiet_left(&mut st) {
-            Some(left) => self.wake.after(left),
+            Some(left) => (self.wake)(left),
             None => self.flush_deferred(&mut st),
         }
     }

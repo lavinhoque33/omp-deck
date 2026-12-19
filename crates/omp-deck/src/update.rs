@@ -13,13 +13,6 @@ pub const OMP_LOOKUP: &str = if cfg!(windows) {
     "PATH or ~/.local/bin"
 };
 
-/// Where omp's official installer puts the binary.
-pub const OMP_INSTALL_DIR: &str = if cfg!(windows) {
-    "%LOCALAPPDATA%\\omp"
-} else {
-    "~/.local/bin"
-};
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UpdateState {
     #[default]
@@ -64,14 +57,6 @@ impl Channel {
             Channel::Canary
         } else {
             Channel::Stable
-        }
-    }
-
-    /// The channel switch offered from this channel.
-    pub fn switch_kind(self) -> UpdateKind {
-        match self {
-            Channel::Stable => UpdateKind::Canary,
-            Channel::Canary => UpdateKind::Stable,
         }
     }
 }
@@ -297,7 +282,5 @@ mod tests {
     fn channel_from_version() {
         assert_eq!(Channel::of_version("18.12.3"), Channel::Stable);
         assert_eq!(Channel::of_version("18.12.4-canary.2"), Channel::Canary);
-        assert_eq!(Channel::Stable.switch_kind(), UpdateKind::Canary);
-        assert_eq!(Channel::Canary.switch_kind(), UpdateKind::Stable);
     }
 }

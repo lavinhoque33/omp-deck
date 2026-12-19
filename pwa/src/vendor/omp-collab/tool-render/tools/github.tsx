@@ -1,6 +1,7 @@
 // Vendored from oh-my-pi packages/collab-web/src/tool-render/tools/github.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
 /** `github` — gh CLI dispatch: repo views, PRs, searches, Actions run watch. */
 import type { ReactNode } from "react";
+import { InlineProse } from "../../../../app/ui/Prose";
 import { Badge, InvalidArg, Kv, KvGrid, Note, Output, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { detailsRecord, isRecord, normalizeWs, num, shortenPath, str, truncate } from "../util";
@@ -66,7 +67,7 @@ function Salient({ args }: { args: Record<string, unknown> }): ReactNode {
 	}
 	if (op === "pr_create") {
 		const title = str(args.title);
-		if (title) return <span>{truncate(normalizeWs(title), 60)}</span>;
+		if (title) return <InlineProse text={truncate(normalizeWs(title), 60)} />;
 		return args.fill === true ? <span className="tv-muted">fill from commits</span> : null;
 	}
 	if (op === "run_watch") {
@@ -306,19 +307,23 @@ function DetailsGrid({ details }: { details: Record<string, unknown> }): ReactNo
 	return rows.length > 0 ? <KvGrid>{rows}</KvGrid> : null;
 }
 
-function Body({ args, result }: ToolRenderProps): ReactNode {
+function Body({ args, argsComplete, result }: ToolRenderProps): ReactNode {
 	const details = detailsRecord(result);
 	const watch = details && isRecord(details.watch) ? details.watch : null;
 	const checkouts = details && Array.isArray(details.checkouts) ? details.checkouts : null;
 	const bodyText = str(args.body);
+	const op = str(args.op) ?? "";
+	// Workflow logs, diffs and raw operation results remain verbatim.
+	const prose = argsComplete !== false && op !== "" && !op.startsWith("run_") && !/(?:logs?|diff|patch|raw)$/.test(op)
+		&& args.raw !== true && !details?.truncated;
 	return (
 		<>
 			<ArgsGrid args={args} />
-			{bodyText && <Output text={bodyText} maxLines={8} title="body" />}
+			{bodyText && <Output text={bodyText} maxLines={8} title="body" format={argsComplete === false ? undefined : "prose"} />}
 			{watch && <WatchView watch={watch} />}
 			{checkouts && checkouts.length > 0 && <CheckoutRows checkouts={checkouts} />}
 			{details && !watch && <DetailsGrid details={details} />}
-			<ResultText result={result} maxLines={12} lang="markdown" />
+			<ResultText result={result} maxLines={12} lang="markdown" format={prose ? "prose" : undefined} />
 		</>
 	);
 }

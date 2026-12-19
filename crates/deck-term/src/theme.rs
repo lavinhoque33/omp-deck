@@ -1,5 +1,5 @@
 //! Terminal color palettes (Breeze-like dark default and light for the Neon style, zinc-based
-//! Neutral dark and light) and color resolution for alacritty's `Color` values. No egui types:
+//! Neutral dark and light) and color resolution for alacritty's `Color` values. Toolkit-neutral:
 //! colors are `Rgb`.
 
 use alacritty_terminal::term::color::Colors;

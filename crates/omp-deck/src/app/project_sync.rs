@@ -20,22 +20,19 @@ use deck_core::sessions::{SessionEntry, abbreviate_home};
 use deck_service::controller::RequestKey;
 use deck_service::gateway::protocol::{Answer, Done, Mutation, Progress, Query, Topic};
 
-#[cfg(feature = "gpui-host")]
 use super::native_host::backups::{BackupDialogView, RestoreView, SyncManagerView, SyncPageState};
 use super::{App, human_size};
-use crate::backup_view::BackupCard;
-use crate::confirm::{self, Confirm};
+use crate::confirm::Confirm;
 use crate::sidebar::format_age;
 use crate::sync_view::{
-    self, BackupAnswer, BackupDialog, Cells, CloudProject, ConflictRow, LastView, ListState,
+    BackupAnswer, BackupDialog, Cells, CloudProject, ConflictRow, LastView, ListState,
     ManagerAction, ManagerDialog, ManagerStep, MemoryCell, OmpCell, PathAnswer, PathPrompt,
     PathPurpose, PlanView, ProgView, ReportView, RestoreAction, RestoreDialog, RowView,
     SessionItem, SessionsAnswer, SessionsCell, SessionsDialog, SessionsTarget, Step, SyncAction,
-    SyncPage, TargetStatus, VersionRow,
+    TargetStatus, VersionRow,
 };
 use crate::transfer;
 use crate::tree_layout::clock;
-
 /// A stand-in `SessionEntry` for a local copy at `path`, enough to look up and stop its process.
 fn local_entry(id: &str, path: &Path) -> SessionEntry {
     SessionEntry {
@@ -139,7 +136,6 @@ pub(super) struct SyncUi {
     /// Size cells by folder, rebuilt when sizes arrive or exclusions change.
     cells: HashMap<PathBuf, Cells>,
     /// When a native host's Sync page last measured every folder.
-    #[cfg(feature = "gpui-host")]
     measured: Option<std::time::Instant>,
 }
 
@@ -163,7 +159,6 @@ impl SyncUi {
             manager: None,
             sessions: None,
             cells: HashMap::new(),
-            #[cfg(feature = "gpui-host")]
             measured: None,
         }
     }
@@ -630,21 +625,6 @@ impl App {
             .collect()
     }
 
-    /// The page, as the settings view needs it.
-    pub(super) fn sync_page<'a>(
-        &self,
-        account: &'a BackupCard,
-        rows: &'a [RowView],
-    ) -> SyncPage<'a> {
-        SyncPage {
-            account,
-            rows,
-            interval: self.cfg.project_sync_interval,
-            lane_busy: self.sync.job.is_some(),
-            picking: self.sync.picking,
-        }
-    }
-
     pub(super) fn apply_sync_action(&mut self, action: SyncAction) {
         match action {
             SyncAction::Visible => {
@@ -893,25 +873,12 @@ impl App {
         self.measure_path(&path);
     }
 
-    fn show_backup_dialog(&mut self, ctx: &egui::Context) {
-        let busy = self.sync.job.is_some();
-        let account = self.backup_card();
-        let Some(d) = &mut self.sync.backup else {
-            return;
-        };
-        let cells = cells_of(self.sync.sizes.get(&d.path), &d.excluded_ids);
-        d.excluded = excluded_count(&cells);
-        let answer = sync_view::backup_dialog(ctx, d, &cells, busy, &account);
-        self.apply_backup_answer(answer);
-    }
-
     /// What the sidebar backup dialog asks; both the legacy and the native dialog end here.
     pub(super) fn apply_backup_answer(&mut self, answer: BackupAnswer) {
         match answer {
             BackupAnswer::Open => {}
             BackupAnswer::Cancel => {
                 self.sync.backup = None;
-                self.focus_pending = true;
             }
             BackupAnswer::ChooseSessions => self.open_backup_sessions_dialog(),
             BackupAnswer::Run => {
@@ -929,7 +896,6 @@ impl App {
                 let Some(d) = self.sync.backup.take() else {
                     return;
                 };
-                self.focus_pending = true;
                 let want = Parts {
                     omp: d.omp,
                     sessions: d.sessions,
@@ -1013,7 +979,6 @@ impl App {
         ) {
             self.cancel_job();
         }
-        self.focus_pending = true;
     }
 
     /// (Re)loads the project backup list for whichever of the restore / manager dialogs is open.
@@ -1158,22 +1123,6 @@ impl App {
 
     fn restore_progress(&self) -> Option<ProgView> {
         self.sync.job.as_ref().and_then(|j| j.progress.clone())
-    }
-
-    fn show_restore_dialog(&mut self, ctx: &egui::Context) {
-        let progress = self.restore_progress();
-        let busy = self.sync.job.is_some();
-        let place = self.backup_place();
-        let Some(r) = &mut self.sync.restore else {
-            return;
-        };
-        let Some(action) =
-            sync_view::restore_dialog(ctx, &mut r.dlg, progress.as_ref(), busy, &place)
-        else {
-            self.show_delete_confirm(ctx);
-            return;
-        };
-        self.apply_restore_action(action);
     }
 
     /// What the restore dialog asks; both the legacy and the native dialog end here.
@@ -1481,7 +1430,6 @@ impl App {
                         self.toasts.success(&self.ctx, summary);
                     }
                     self.sync.restore = None;
-                    self.focus_pending = true;
                 } else if let Some(r) = &mut self.sync.restore {
                     r.dlg.step = Step::Report(ReportView {
                         summary,
@@ -1511,28 +1459,11 @@ impl App {
                 }
                 self.refresh_sessions();
                 self.sync.restore = None;
-                self.focus_pending = true;
             }
         }
     }
 
     // ---------------------------------------------------------------- dialogs
-
-    pub(super) fn show_sync_dialogs(&mut self, ctx: &egui::Context) {
-        self.show_backup_dialog(ctx);
-        self.show_restore_dialog(ctx);
-        self.show_manager_dialog(ctx);
-        self.show_sessions_dialog(ctx);
-        self.show_path_prompt(ctx);
-    }
-
-    fn show_path_prompt(&mut self, ctx: &egui::Context) {
-        let Some(p) = &mut self.sync.prompt else {
-            return;
-        };
-        let answer = sync_view::path_dialog(ctx, p);
-        self.apply_path_answer(answer);
-    }
 
     /// What the typed-path prompt asks; both the legacy and the native dialog end here.
     pub(super) fn apply_path_answer(&mut self, answer: PathAnswer) {
@@ -1627,27 +1558,17 @@ impl App {
         ));
     }
 
-    fn show_sessions_dialog(&mut self, ctx: &egui::Context) {
-        let Some(d) = &mut self.sync.sessions else {
-            return;
-        };
-        let answer = sync_view::sessions_dialog(ctx, d);
-        self.apply_sessions_answer(answer);
-    }
-
     /// What the session chooser asks; both the legacy and the native dialog end here.
     pub(super) fn apply_sessions_answer(&mut self, answer: SessionsAnswer) {
         match answer {
             SessionsAnswer::Open => {}
             SessionsAnswer::Cancel => {
                 self.sync.sessions = None;
-                self.focus_pending = true;
             }
             SessionsAnswer::Save => {
                 let Some(d) = self.sync.sessions.take() else {
                     return;
                 };
-                self.focus_pending = true;
                 let excluded = d.excluded_ids();
                 match d.target {
                     SessionsTarget::Row => {
@@ -1806,21 +1727,6 @@ impl App {
         self.start_project_listing();
     }
 
-    fn show_manager_dialog(&mut self, ctx: &egui::Context) {
-        let progress = self.delete_progress();
-        let busy = self.sync.job.is_some();
-        let place = self.backup_place();
-        let Some(m) = &mut self.sync.manager else {
-            return;
-        };
-        let Some(action) =
-            sync_view::manager_dialog(ctx, &mut m.dlg, progress.as_ref(), busy, &place)
-        else {
-            return;
-        };
-        self.apply_manager_action(action);
-    }
-
     /// What the cloud backup manager asks; both the legacy and the native dialog end here.
     pub(super) fn apply_manager_action(&mut self, action: ManagerAction) {
         let Some(m) = &mut self.sync.manager else {
@@ -1845,7 +1751,6 @@ impl App {
                     }
                 } else {
                     self.sync.manager = None;
-                    self.focus_pending = true;
                 }
             }
             ManagerAction::Delete => {
@@ -1867,23 +1772,6 @@ impl App {
                     self.toasts.info(&self.ctx, LANE_BUSY);
                 }
             }
-        }
-    }
-
-    /// The restore dialog's "delete this version" confirmation.
-    fn show_delete_confirm(&mut self, ctx: &egui::Context) {
-        let Some(r) = &mut self.sync.restore else {
-            return;
-        };
-        let Some((index, confirm)) = &r.pending_delete else {
-            return;
-        };
-        if r.backups.get(*index).is_none() {
-            r.pending_delete = None;
-            return;
-        }
-        if let Some(yes) = confirm::show(ctx, "sync-delete-backup", confirm) {
-            self.answer_sync_delete(yes);
         }
     }
 
@@ -1963,11 +1851,9 @@ impl App {
 
 /// What a native host reads and edits of the project sync dialogs (the views are in
 /// `native_host::backups`; the state is this module's).
-#[cfg(feature = "gpui-host")]
 impl App {
     /// Sizes measured longer ago than this are measured again when the page is shown.
     const SIZES_FRESH: Duration = Duration::from_secs(30);
-
     /// The Sync page was drawn: measures the folders (again when stale) and reads the gateway's
     /// record of what was backed up when, once per change. Cheap and loop-free when called per
     /// frame.

@@ -11,10 +11,6 @@ use deck_core::ctl::LiveStatus;
 /// read-only (omp itself needs a moment to start).
 pub const CONNECT_GRACE: Duration = Duration::from_secs(8);
 
-pub const CHAT_TIP: &str = "Enter sends, Shift+Enter adds a line.\n\
-    A running agent is steered: the text reaches it at its next step.\n\
-    An idle agent gets a new prompt; a parked agent is woken first.";
-
 /// State of the control link of the active tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -166,21 +162,6 @@ pub fn chat_disabled_reason(link: Link, live: Option<LiveStatus>) -> Option<&'st
     })
 }
 
-/// The message to send for a draft: surrounding blank space trimmed, `None` when empty.
-pub fn prepare_message(draft: &str) -> Option<String> {
-    let t = draft.trim();
-    (!t.is_empty()).then(|| t.to_owned())
-}
-
-/// Placeholder text of the composer for an agent in `live`.
-pub fn composer_hint(live: Option<LiveStatus>) -> &'static str {
-    match live {
-        Some(LiveStatus::Running) => "Steer this agent…",
-        Some(LiveStatus::Parked) => "Message to wake this agent…",
-        _ => "Message this agent…",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,17 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn drafts_are_trimmed_and_blank_ones_are_not_sent() {
-        assert_eq!(
-            prepare_message("  hi there \n"),
-            Some("hi there".to_owned())
-        );
-        assert_eq!(prepare_message("a\n\nb"), Some("a\n\nb".to_owned()));
-        assert_eq!(prepare_message(" \n\t "), None);
-        assert_eq!(prepare_message(""), None);
-    }
-
-    #[test]
     fn pending_and_errors_are_looked_up_per_agent() {
         let mut reqs = HashMap::new();
         reqs.insert(
@@ -355,12 +325,5 @@ mod tests {
         assert_eq!(v.pending("B"), None);
         assert_eq!(v.error("B"), Some("no such subagent"));
         assert_eq!(v.error("A"), None);
-    }
-
-    #[test]
-    fn composer_hint_names_the_effect() {
-        assert!(composer_hint(Some(LiveStatus::Running)).contains("Steer"));
-        assert!(composer_hint(Some(LiveStatus::Parked)).contains("wake"));
-        assert!(composer_hint(Some(LiveStatus::Idle)).contains("Message"));
     }
 }

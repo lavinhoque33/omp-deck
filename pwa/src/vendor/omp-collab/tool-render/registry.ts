@@ -18,6 +18,7 @@ import { githubRenderer } from "./tools/github";
 import { globRenderer } from "./tools/glob";
 import { goalRenderer } from "./tools/goal";
 import { grepRenderer } from "./tools/grep";
+import { ircRenderer } from "./tools/irc";
 import { waitRenderer } from "./tools/wait";
 import { lspRenderer } from "./tools/lsp";
 import { recallRenderer } from "./tools/memory-recall";
@@ -54,6 +55,7 @@ const RENDERERS: Record<string, ToolRenderer> = {
 	generate_image: generateImageRenderer,
 	github: githubRenderer,
 	goal: goalRenderer,
+	irc: ircRenderer,
 	wait: waitRenderer,
 	lsp: lspRenderer,
 	recall: recallRenderer,

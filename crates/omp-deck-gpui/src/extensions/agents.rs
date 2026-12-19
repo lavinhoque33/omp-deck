@@ -696,7 +696,11 @@ impl Deck {
             .child(head.flex_shrink_0())
             .child(label(d.location.clone()).truncate());
         if let Some(text) = d.description {
-            body = body.child(div().child(text.to_owned()));
+            body = body.child(
+                div()
+                    .whitespace_normal()
+                    .child(crate::live::rich_markdown::inline(text)),
+            );
         }
         if let Some(r) = d.relation {
             body = body.child(label(r.to_owned()));

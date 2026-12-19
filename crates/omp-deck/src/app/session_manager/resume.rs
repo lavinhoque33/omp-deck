@@ -14,14 +14,12 @@ use deck_service::gateway::protocol::{Answer, Done as Reply, Mutation, Query};
 use super::{ResumeOrigin, SessionHub, session_entry};
 use crate::app::redirect::resume_scope;
 use crate::app::{App, PendingConfirm};
-use crate::confirm::{self, Confirm, Dialog};
-use crate::icons::ICON_PENCIL;
+use crate::confirm::Confirm;
 use crate::resume_model::{
     Epoch, Failure, ForeignLoad, ImportNext, ImportSettled, ResumeNext, Source, Then,
     delivery_result, import_cwd, settle_import, settle_resume,
 };
 use crate::tabs::{Tab, TabRole};
-use crate::theme::Palette;
 
 /// How long an imported session may take to show up in the list before opening it is given up.
 const LISTED_WAIT: Duration = Duration::from_secs(10);
@@ -32,8 +30,7 @@ pub(super) struct RenameDialog {
     /// The title as it was, shown as the fact above the editor.
     pub(super) was: String,
     pub(super) text: String,
-    /// Focus the editor the first frame.
-    first: bool,
+
     /// The request is out.
     pub(super) busy: bool,
     /// What the last attempt failed with.
@@ -187,72 +184,9 @@ impl App {
             path: path.to_path_buf(),
             text: was.clone(),
             was,
-            first: true,
             busy: false,
             error: None,
         });
-    }
-
-    /// Draws the rename dialog while one is open and sends it when confirmed.
-    pub(super) fn show_rename(&mut self, ctx: &egui::Context) {
-        let Some(d) = self.sessions.rename.as_mut() else {
-            return;
-        };
-        let pal = Palette::of_ctx(ctx);
-        let result = confirm::show_dialog(
-            ctx,
-            &Dialog {
-                id: "hub-rename",
-                title: "Rename session",
-                width: 440.0,
-                confirm_label: "Rename",
-                confirm_enabled: !d.text.trim().is_empty() && !d.busy,
-                danger: false,
-                enter_confirms: true,
-                icon: Some(ICON_PENCIL),
-                subtitle: Some("Shown in tabs and session lists"),
-                ..Default::default()
-            },
-            |ui| {
-                if !d.was.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Now").color(pal.weak));
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&d.was).color(pal.text_strong).strong(),
-                            )
-                            .truncate(),
-                        );
-                    });
-                    ui.add_space(6.0);
-                }
-                let r = ui.add_enabled(
-                    !d.busy,
-                    egui::TextEdit::singleline(&mut d.text)
-                        .hint_text("New title")
-                        .desired_width(f32::INFINITY)
-                        .margin(egui::vec2(10.0, 8.0)),
-                );
-                if std::mem::take(&mut d.first) {
-                    r.request_focus();
-                }
-                if let Some(e) = &d.error {
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(e).color(pal.danger))
-                            .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                }
-            },
-        );
-        match result {
-            Some(true) => self.send_rename(),
-            Some(false) => {
-                self.sessions.rename = None;
-                self.focus_pending = true;
-            }
-            None => {}
-        }
     }
 
     pub(super) fn send_rename(&mut self) {
@@ -274,7 +208,6 @@ impl App {
                     Ok(()) => {
                         if still {
                             app.sessions.rename = None;
-                            app.focus_pending = true;
                         }
                         app.refresh_sessions();
                         app.sessions.inventory_rev = 0;
@@ -524,7 +457,6 @@ impl SessionHub {
         self.view.resume.flow.reset();
         self.resume_dest = None;
         self.rename = None;
-        #[cfg(feature = "gpui-host")]
         {
             self.dest = None;
         }

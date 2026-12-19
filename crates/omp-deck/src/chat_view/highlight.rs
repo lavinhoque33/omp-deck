@@ -1,20 +1,7 @@
-//! Syntax highlighting of the chat's code: `code` nodes, fenced code of `md` and the lines of
-//! `diff` nodes.
+//! Asynchronous semantic syntax highlighting for code, diffs and Markdown fences.
 //!
-//! syntect parses; it never colours. Each token is classified into a small semantic set ([`Tok`])
-//! and the set is mapped onto the active style's terminal palette ([`TokColors`], the same 16 ANSI
-//! colours the chat's ANSI text uses), so the colours follow the style and its dark/light class and
-//! nothing here is a syntect theme.
-//!
-//! The syntax set loads and the parsing runs on one worker thread ([`Cache::get`] never blocks the
-//! UI): a request for `(key, generation)` returns the latest result available — nothing the first
-//! time, the previous generation's while a newer one is computed — and the worker repaints the
-//! frame when it lands. A result of an older generation is validated line by line by hash before
-//! it is applied, so it never colours a line whose text changed; one of the asked generation
-//! needs no check ([`Hl`]). A re-request of a text that grew (a streaming code block) resumes the
-//! parse from the last checkpoint before the first changed line. A request superseded while it
-//! parses is abandoned at its next checkpoint, and one past its time budget keeps the lines
-//! done: what is left stays plain.
+//! A prior generation is reusable while the worker is parsing, but only for lines whose text
+//! still matches. Streaming changes resume from the last viable parse checkpoint.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -25,13 +12,9 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, Context};
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
-use super::ansi;
-use super::style::Ink;
-use crate::theme::mix;
+use crate::runtime::Runtime;
 
 /// Lines longer than this are left plain (a minified bundle would stall the worker).
 const MAX_LINE_BYTES: usize = 1000;
@@ -533,7 +516,7 @@ impl Slots {
 struct Job {
     slots: Arc<Mutex<Slots>>,
     key: String,
-    ctx: Context,
+    ctx: Runtime,
 }
 
 fn lock(m: &Mutex<Slots>) -> MutexGuard<'_, Slots> {
@@ -636,15 +619,15 @@ pub struct Cache {
 impl Cache {
     /// The latest highlight available for `key`, asking the worker for generation `gen_` of it when
     /// that was not asked yet (`source` runs then and only then). `None` until a first result.
-    pub fn get(
+    pub(crate) fn get(
         &self,
-        ctx: &Context,
+        ctx: &Runtime,
         key: &str,
         gen_: u64,
         source: impl FnOnce() -> Source,
     ) -> Option<Hl> {
         let mut s = lock(&self.slots);
-        let frame = ctx.cumulative_frame_nr();
+        let frame = ctx.frame_nr();
         if let Some(slot) = s.map.get_mut(key) {
             slot.used = frame;
             if slot.gen_ == gen_ {
@@ -691,283 +674,9 @@ impl Cache {
     }
 }
 
-// ---- colours --------------------------------------------------------------------------------
-
-/// Colours of every [`Tok`] for one style over one background.
-#[derive(Clone)]
-pub struct TokColors {
-    c: [Color32; Tok::ALL.len()],
-}
-
-/// Contrast ratio (WCAG) of two opaque colours.
-pub fn contrast(a: Color32, b: Color32) -> f32 {
-    let lum = |c: Color32| {
-        let lin = |v: u8| {
-            let v = f32::from(v) / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    };
-    let (la, lb) = (lum(a), lum(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
-
-/// Perceptual (OKLab) coordinates of a colour: lightness, and the a/b chroma axes.
-fn oklab(c: Color32) -> [f32; 3] {
-    let lin = |v: u8| {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let (r, g, b) = (lin(c.r()), lin(c.g()), lin(c.b()));
-    let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
-    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
-    let s = (0.088_302_46 * r + 0.281_718_84 * g + 0.629_978_7 * b).cbrt();
-    [
-        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
-        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
-        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
-    ]
-}
-
-/// The colour of OKLab `[l, a, b]`, its chroma pulled in until it fits the sRGB gamut.
-fn from_oklab([l, a, b]: [f32; 3]) -> Color32 {
-    let enc = |v: f32| {
-        let v = v.clamp(0.0, 1.0);
-        let v = if v <= 0.003_130_8 {
-            12.92 * v
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        };
-        (v * 255.0).round() as u8
-    };
-    for step in 0..12 {
-        let k = 0.9_f32.powi(step);
-        let (a, b) = (a * k, b * k);
-        let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
-        let m_ = (l - 0.105_561_35 * a - 0.063_854_17 * b).powi(3);
-        let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
-        let rgb = [
-            4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_93 * s_,
-            -1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_4 * s_,
-            -0.004_196_086 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_,
-        ];
-        if rgb.iter().all(|v| (-0.002..=1.002).contains(v)) || step == 11 {
-            return Color32::from_rgb(enc(rgb[0]), enc(rgb[1]), enc(rgb[2]));
-        }
-    }
-    Color32::GRAY
-}
-
-/// Perceptual distance of two colours (OKLab Euclidean; about 0.02 is just noticeable).
-pub fn apart(a: Color32, b: Color32) -> f32 {
-    let (x, y) = (oklab(a), oklab(b));
-    ((x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2) + (x[2] - y[2]).powi(2)).sqrt()
-}
-
-/// Smallest chroma a colour needs to read as a hue next to the text.
-const MIN_CHROMA: f32 = 0.10;
-/// Nearest a palette colour may sit to the text colour.
-const MIN_APART: f32 = 0.12;
-/// Widest hue drift (degrees) of a palette colour from its token's canonical hue.
-const HUE_TOL: f32 = 24.0;
-
-/// `c` when it already reads as `hue` next to `text` (OKLCH degrees: red 30, orange 55, yellow 105, green 145,
-/// cyan 195, blue 255, violet 300), else the same lightness turned to that hue. Palettes of
-/// near-monochrome styles keep their magenta and cyan too close to the text to tell tokens apart.
-fn steer(c: Color32, hue: f32, text: Color32, dark: bool) -> Color32 {
-    let [_, a, b] = oklab(c);
-    let chroma = a.hypot(b);
-    let h = b.atan2(a).to_degrees().rem_euclid(360.0);
-    let drift = (h - hue + 180.0).rem_euclid(360.0) - 180.0;
-    if chroma >= MIN_CHROMA && drift.abs() <= HUE_TOL && apart(c, text) >= MIN_APART {
-        return c;
-    }
-    rehue(c, hue, dark)
-}
-
-/// `c` turned to `hue` at a chroma that reads and a lightness that leaves room for it (a pale or,
-/// in light styles, dark colour has none) and still clears the contrast floor against the block.
-fn rehue(c: Color32, hue: f32, dark: bool) -> Color32 {
-    let [l, a, b] = oklab(c);
-    let chroma = a.hypot(b).clamp(0.14, 0.18);
-    let r = hue.to_radians();
-    let l = if dark {
-        l.clamp(0.66, 0.80)
-    } else {
-        l.clamp(0.44, 0.54)
-    };
-    from_oklab([l, chroma * r.cos(), chroma * r.sin()])
-}
-
-/// `c`, pulled toward `toward` just far enough to reach contrast `min` against every `bg`.
-fn legible(c: Color32, bgs: &[Color32], min: f32, toward: Color32) -> Color32 {
-    let ok = |c: Color32| bgs.iter().all(|b| contrast(c, *b) >= min);
-    (0..=10)
-        .map(|i| mix(c, toward, i as f32 / 10.0))
-        .find(|c| ok(*c))
-        .unwrap_or(toward)
-}
-
-impl TokColors {
-    /// The mapping onto `ink`'s terminal palette, legible over `bg` and over the add/delete
-    /// washes drawn on it. Dark styles take the bright half of the palette, light styles the
-    /// normal half; whatever still falls short of its contrast is pulled toward the strong text.
-    pub fn new(ink: &Ink, bg: Color32) -> TokColors {
-        let pal = ansi::palette16(ink);
-        let p = ink.p;
-        let pick = |i: usize| if ink.dark { pal[i + 8] } else { pal[i] };
-        let text = ink.text();
-        let orange = mix(pick(3), pick(1), 0.5);
-        let bgs = [bg, mix(bg, p.ok, 0.16), mix(bg, p.danger, 0.16)];
-        let fin = |c: Color32| legible(c, &bgs, 4.5, p.text_strong);
-        let string = steer(pick(2), 145.0, text, ink.dark);
-        // Green and cyan palettes can leave strings and types a shade apart: turn the type.
-        let typ = steer(pick(6), 195.0, text, ink.dark);
-        let typ = if apart(fin(typ), fin(string)) < 0.09 {
-            rehue(typ, 215.0, ink.dark)
-        } else {
-            typ
-        };
-        let mut c = [text; Tok::ALL.len()];
-        for tok in Tok::ALL {
-            let (color, min) = match tok {
-                Tok::Plain => (text, 4.5),
-                Tok::Comment => (mix(p.weak, text, 0.12), 3.0),
-                Tok::Keyword => (steer(pick(5), 305.0, text, ink.dark), 4.5),
-                Tok::Operator => (mix(text, p.weak, 0.3), 4.0),
-                Tok::Punct => (mix(text, p.weak, 0.5), 3.5),
-                Tok::Str => (string, 4.5),
-                Tok::Escape => (if ink.dark { pal[14] } else { pal[6] }, 4.5),
-                Tok::Number => (steer(orange, 55.0, text, ink.dark), 4.5),
-                Tok::Const => (pick(3), 4.5),
-                Tok::Func => (steer(pick(4), 255.0, text, ink.dark), 4.5),
-                Tok::Type => (typ, 4.5),
-                Tok::Tag => (pick(1), 4.5),
-                Tok::Attr => (mix(pick(3), pick(2), 0.5), 4.5),
-                Tok::Key => (
-                    steer(mix(pick(4), pick(6), 0.35), 225.0, text, ink.dark),
-                    4.5,
-                ),
-                Tok::Macro => (mix(pick(4), pick(5), 0.5), 4.5),
-                Tok::Err => (pick(1), 4.5),
-            };
-            c[tok as usize] = legible(color, &bgs, min, p.text_strong);
-        }
-        TokColors { c }
-    }
-
-    pub fn get(&self, tok: Tok) -> Color32 {
-        self.c[tok as usize]
-    }
-}
-
-/// What a [`TokColors`] is derived from: dark/light and the palette's colours.
-type ColorsKey = (bool, [Color32; 10]);
-
-/// The [`TokColors`] of `ink` over `bg`, derived once per (style, background) and kept in egui's
-/// memory (blocks ask every frame).
-pub fn colors(ctx: &Context, ink: &Ink, bg: Color32) -> Arc<TokColors> {
-    let p = ink.p;
-    let key: ColorsKey = (
-        ink.dark,
-        [
-            bg,
-            p.text,
-            p.text_strong,
-            p.weak,
-            p.accent,
-            p.ok,
-            p.warn,
-            p.danger,
-            ink.a,
-            ink.b,
-        ],
-    );
-    let id = egui::Id::NULL.with(("omp_deck::chat::tok-colors", bg));
-    if let Some((k, c)) = ctx.data(|d| d.get_temp::<(ColorsKey, Arc<TokColors>)>(id))
-        && k == key
-    {
-        return c;
-    }
-    let c = Arc::new(TokColors::new(ink, bg));
-    ctx.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&c))));
-    c
-}
-
-// ---- layout ---------------------------------------------------------------------------------
-
-/// Appends `text` (one line, no line end) to `job` in `fmt`, coloured by `spans` when there are
-/// any (plain tokens keep `fmt`'s colour).
-pub fn push_line(
-    job: &mut LayoutJob,
-    text: &str,
-    spans: Option<&[Span]>,
-    colors: &TokColors,
-    fmt: &TextFormat,
-) {
-    push_line_after(job, text, spans, 0, colors, fmt);
-}
-
-/// [`push_line`] without the first `skip` bytes of the line (a char boundary).
-pub fn push_line_after(
-    job: &mut LayoutJob,
-    text: &str,
-    spans: Option<&[Span]>,
-    skip: usize,
-    colors: &TokColors,
-    fmt: &TextFormat,
-) {
-    let Some(spans) = spans.filter(|s| !s.is_empty()) else {
-        job.append(text.get(skip..).unwrap_or(""), 0.0, fmt.clone());
-        return;
-    };
-    let mut from = skip;
-    let mut f = fmt.clone();
-    for s in spans {
-        let to = (s.end as usize).min(text.len());
-        let Some(piece) = text.get(from..to).filter(|p| !p.is_empty()) else {
-            continue;
-        };
-        f.color = if s.tok == Tok::Plain {
-            fmt.color
-        } else {
-            colors.get(s.tok)
-        };
-        job.append(piece, 0.0, f.clone());
-        from = to;
-    }
-    if let Some(rest) = text.get(from..).filter(|r| !r.is_empty()) {
-        job.append(rest, 0.0, fmt.clone());
-    }
-}
-
-/// Appends multi-line `text` to `job`, each line coloured by line `i` of `spans`.
-pub fn push_text(
-    job: &mut LayoutJob,
-    text: &str,
-    spans: Option<&Hl>,
-    colors: &TokColors,
-    fmt: &TextFormat,
-) {
-    for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            job.append("\n", 0.0, fmt.clone());
-        }
-        let toks = spans.and_then(|s| s.line(i, line));
-        push_line(job, line, toks, colors, fmt);
-    }
-}
-
 /// A [`Source`] of `text`'s lines (one fresh parse).
-pub fn source_of_text(lang: &str, path: &str, text: &str) -> Source {
+#[cfg(test)]
+fn source_of_text(lang: &str, path: &str, text: &str) -> Source {
     Source {
         lang: lang.to_owned(),
         path: path.to_owned(),
@@ -1201,33 +910,20 @@ mod tests {
         }
     }
 
-    fn frame(ctx: &Context, f: impl FnOnce(&Context)) {
-        let mut f = Some(f);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            if let Some(f) = f.take() {
-                f(ui.ctx());
-            }
-        })
-        .textures_delta
-        .clear();
-    }
-
     #[test]
     fn a_frame_that_draws_more_blocks_than_slots_keeps_them_all() {
-        let ctx = Context::default();
+        let ctx = Runtime::new(|_| {});
         let cache = Cache::default();
         let n = MAX_SLOTS + 30;
-        frame(&ctx, |c| {
-            for k in 0..n {
-                cache.get(c, &format!("k{k}"), 1, plain_source);
-            }
-        });
+        ctx.begin_frame();
+        for k in 0..n {
+            cache.get(&ctx, &format!("k{k}"), 1, plain_source);
+        }
         assert_eq!(cache.len(), n, "nothing the frame asked for is evicted");
         // Later frames draw a few of them and a new one: the idle ones make room.
-        frame(&ctx, |c| {
-            cache.get(c, "k0", 1, plain_source);
-            cache.get(c, "new", 1, plain_source);
-        });
+        ctx.begin_frame();
+        cache.get(&ctx, "k0", 1, plain_source);
+        cache.get(&ctx, "new", 1, plain_source);
         assert!(cache.len() <= MAX_SLOTS, "{}", cache.len());
         let s = lock(&cache.slots);
         assert!(s.map.contains_key("k0") && s.map.contains_key("new"));
@@ -1235,7 +931,7 @@ mod tests {
 
     #[test]
     fn a_new_generation_returns_the_old_result_checked_per_line_until_its_own_lands() {
-        let ctx = Context::default();
+        let ctx = Runtime::new(|_| {});
         let cache = Cache::default();
         let src = |text: &str| source_of_text("rust", "", text);
         let wait = |gen_: u64, text: &str| {
@@ -1331,125 +1027,5 @@ mod tests {
                 .iter()
                 .any(|(_, k)| *k == Tok::Keyword)
         );
-    }
-
-    fn ink_for(style: deck_core::config::UiStyle, dark: bool) -> Ink {
-        let mut ink = crate::chat_view::style::test_ink();
-        ink.p = crate::theme::palette(style, dark);
-        ink.dark = dark;
-        let (a, b) = crate::deco::accent_pair(ink.p);
-        ink.a = a;
-        ink.b = b;
-        ink
-    }
-
-    fn code_bg(ink: &Ink) -> Color32 {
-        mix(ink.card(), ink.p.bg, 0.3)
-    }
-
-    #[test]
-    fn every_style_reads_well_in_its_class() {
-        use deck_core::config::UiStyle;
-        let mut classes = 0;
-        for style in UiStyle::ALL {
-            for dark in [true, false] {
-                // Gallery styles are dark-only.
-                if !dark && !matches!(style, UiStyle::Neutral | UiStyle::Neon) {
-                    continue;
-                }
-                classes += 1;
-                let ink = ink_for(style, dark);
-                let bg = code_bg(&ink);
-                let cols = TokColors::new(&ink, bg);
-                for tok in Tok::ALL {
-                    let want = if tok == Tok::Comment { 3.0 } else { 3.5 };
-                    let got = contrast(cols.get(tok), bg);
-                    assert!(
-                        got >= want,
-                        "{style:?} dark={dark} {tok:?}: {got:.2} < {want}"
-                    );
-                }
-            }
-        }
-        assert!(classes >= 20);
-    }
-
-    #[test]
-    fn the_main_token_kinds_stay_apart_from_the_text_and_each_other_in_every_style() {
-        use deck_core::config::UiStyle;
-        let kinds = [Tok::Keyword, Tok::Str, Tok::Number, Tok::Func, Tok::Type];
-        for style in UiStyle::ALL {
-            for dark in [true, false] {
-                if !dark && !matches!(style, UiStyle::Neutral | UiStyle::Neon) {
-                    continue;
-                }
-                let ink = ink_for(style, dark);
-                let cols = TokColors::new(&ink, code_bg(&ink));
-                for (i, a) in kinds.iter().enumerate() {
-                    let d = apart(cols.get(*a), ink.text());
-                    // Keywords carry the hue that sets code apart from prose.
-                    let want = if *a == Tok::Keyword { 0.14 } else { 0.10 };
-                    assert!(
-                        d >= want,
-                        "{style:?} dark={dark} {a:?} vs text: {d:.3} < {want}"
-                    );
-                    for b in &kinds[i + 1..] {
-                        let d = apart(cols.get(*a), cols.get(*b));
-                        assert!(d >= 0.06, "{style:?} dark={dark} {a:?} vs {b:?}: {d:.3}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn colours_follow_the_style_class() {
-        use deck_core::config::UiStyle;
-        let dark = ink_for(UiStyle::Neutral, true);
-        let light = ink_for(UiStyle::Neutral, false);
-        let (cd, cl) = (
-            TokColors::new(&dark, code_bg(&dark)),
-            TokColors::new(&light, code_bg(&light)),
-        );
-        // Dark styles take the bright palette half, light ones the normal half: the keyword
-        // colours differ and each is the lighter/darker one for its own background.
-        assert_ne!(cd.get(Tok::Keyword), cl.get(Tok::Keyword));
-        let lum = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
-        assert!(lum(cd.get(Tok::Keyword)) > lum(code_bg(&dark)));
-        assert!(lum(cl.get(Tok::Keyword)) < lum(code_bg(&light)));
-        // A string is greenish and a comment quieter than the text in both classes.
-        for (ink, c) in [(&dark, &cd), (&light, &cl)] {
-            let s = c.get(Tok::Str);
-            assert!(s.g() > s.r() && s.g() > s.b(), "{s:?}");
-            assert!(
-                contrast(c.get(Tok::Comment), code_bg(ink)) < contrast(ink.text(), code_bg(ink))
-            );
-        }
-    }
-
-    #[test]
-    fn a_line_becomes_coloured_runs() {
-        let ink = crate::chat_view::style::test_ink();
-        let cols = TokColors::new(&ink, code_bg(&ink));
-        let src = source_of_text("rust", "", "let x = 1;");
-        let s = run_on(&src, None);
-        let mut job = LayoutJob::default();
-        let fmt = TextFormat::simple(egui::FontId::monospace(12.0), ink.text());
-        push_line(&mut job, "let x = 1;", s.line(0, "let x = 1;"), &cols, &fmt);
-        assert_eq!(job.text, "let x = 1;");
-        assert!(
-            job.sections
-                .iter()
-                .any(|sec| sec.format.color == cols.get(Tok::Keyword))
-        );
-        assert!(
-            job.sections
-                .iter()
-                .any(|sec| sec.format.color == cols.get(Tok::Number))
-        );
-        // Plain stays the caller's colour; a plain line is one section.
-        let mut plain = LayoutJob::default();
-        push_line(&mut plain, "let x", None, &cols, &fmt);
-        assert_eq!(plain.sections.len(), 1);
     }
 }

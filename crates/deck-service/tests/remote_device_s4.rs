@@ -155,6 +155,7 @@ fn slice4_device_ops_through_the_relay() {
             api::FEATURE_UPDATES_V2.to_owned(),
             api::FEATURE_BOOKMARKS.to_owned(),
             api::FEATURE_EDITOR_DRAFT.to_owned(),
+            api::FEATURE_PROSE.to_owned(),
         ]
     );
     assert!(!a.welcome.push_key.is_empty(), "no push key in the welcome");
@@ -1287,7 +1288,7 @@ exec sleep 120
             &relay,
             &phone,
             "Tree phone",
-            &[api::FEATURE_S4, api::FEATURE_TREE_NAV],
+            &[api::FEATURE_S4, api::FEATURE_TREE_NAV, api::FEATURE_PROSE],
         );
         let mut seq = d.welcome.next_seq;
         let DoneView::Session { live } = done(journaled(
@@ -1414,6 +1415,19 @@ exec sleep 120
             ["first", "first reply", "other branch", "same reply"]
         );
 
+        let preview = |entry: Option<&str>| Op::Prose {
+            session: SEED.into(),
+            entry: entry.map(str::to_owned),
+        };
+        for (entry, expected) in [
+            (None, "first"),
+            (Some("u2"), "abandoned branch"),
+            (Some("a1"), "first reply"),
+        ] {
+            assert!(matches!(d.call(&mut [], None, preview(entry)),
+                ReplyResult::Ok(Resp::Text { text, truncated: false }) if text == expected));
+        }
+
         let tree = |d: &mut Device, cursor| {
             d.call(
                 &mut [],
@@ -1478,6 +1492,10 @@ exec sleep 120
             other => panic!("refused navigate: {other:?}"),
         }
         let mut legacy = Device::connect(&relay, &old, "Legacy phone", true);
+        assert!(matches!(
+            legacy.call(&mut [&mut d], None, preview(Some("a1"))),
+            ReplyResult::Err(ApiError::Unsupported {})
+        ));
         let mut legacy_seq = legacy.welcome.next_seq;
         assert_eq!(
             done(journaled(

@@ -32,7 +32,6 @@ impl App {
         match &mut self.accounts.wizard {
             Some(w) if w.starting.is_some() || w.running_job(view.as_deref()).is_some() => {}
             Some(w) => {
-                w.forget_fields(&self.ctx);
                 *w = LoginUi::new(preselect);
                 self.accounts.start_gen += 1;
             }
@@ -101,23 +100,6 @@ impl App {
         }
     }
 
-    /// Per frame: draw the wizard (before the Usage view, so its Escape wins) and run what it
-    /// asks for.
-    pub(super) fn show_login(&mut self, ctx: &egui::Context) {
-        let omp_found = self.omp_found();
-        let view = self.gw.accounts().filter(|_| self.accounts.subscribed);
-        let Some(w) = &mut self.accounts.wizard else {
-            return;
-        };
-        let actions = login_view::show(ctx, w, view.as_deref(), omp_found);
-        for a in actions {
-            self.apply_login_action(a);
-            if self.accounts.wizard.is_none() {
-                break;
-            }
-        }
-    }
-
     pub(super) fn apply_login_action(&mut self, a: LoginAction) {
         match a {
             LoginAction::Start(id) => self.start_login(id),
@@ -137,16 +119,16 @@ impl App {
                 // The known job is cancelled even before the view shows it; a stale cancel
                 // is harmless.
                 let view = self.gw.accounts().filter(|_| self.accounts.subscribed);
-                let job = self.accounts.wizard.as_mut().and_then(|w| {
-                    w.forget_fields(&self.ctx);
-                    w.job_to_cancel(view.as_deref())
-                });
+                let job = self
+                    .accounts
+                    .wizard
+                    .as_mut()
+                    .and_then(|w| w.job_to_cancel(view.as_deref()));
                 if let Some(job) = job {
                     self.cancel_login(job);
                 }
                 self.accounts.wizard = None;
                 self.accounts.start_gen += 1;
-                self.focus_pending = true;
                 self.drive_login();
             }
         }

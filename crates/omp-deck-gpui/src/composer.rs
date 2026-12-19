@@ -1680,32 +1680,6 @@ fn completion_at(text: &str, cursor: usize, explicit: bool) -> bool {
     explicit || (query.is_empty() && cursor == text.len())
 }
 
-#[cfg(test)]
-mod completion_tests {
-    use super::completion_at;
-
-    #[test]
-    fn hands_off_slash_and_path_queries_without_claiming_ordinary_edits() {
-        assert!(completion_at("/model", "/model".len(), false));
-        let draft = "Review 🍿 @";
-        assert!(completion_at(draft, draft.len(), false));
-        let path = "Review 🍿 @src/lib.rs";
-        assert!(completion_at(path, path.len(), true));
-        assert!(!completion_at(path, path.len(), false));
-        assert!(!completion_at(
-            "a@example.test",
-            "a@example.test".len(),
-            true
-        ));
-        assert!(!completion_at(
-            "Review @ and explain",
-            "Review @".len(),
-            false
-        ));
-        assert!(!completion_at("/tmp is a directory", "/tmp".len(), false));
-    }
-}
-
 fn action_button(id: &'static str, glyph: &'static str, text: &'static str) -> Stateful<Div> {
     row()
         .id(id)
@@ -2215,5 +2189,31 @@ impl EntityInputHandler for Composer {
         layout.bounds.contains(&position).then_some(())?;
         let (index, _) = layout.index_for(position - layout.origin);
         Some(utf16_offset(&self.text, index))
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::completion_at;
+
+    #[test]
+    fn hands_off_slash_and_path_queries_without_claiming_ordinary_edits() {
+        assert!(completion_at("/model", "/model".len(), false));
+        let draft = "Review 🍿 @";
+        assert!(completion_at(draft, draft.len(), false));
+        let path = "Review 🍿 @src/lib.rs";
+        assert!(completion_at(path, path.len(), true));
+        assert!(!completion_at(path, path.len(), false));
+        assert!(!completion_at(
+            "a@example.test",
+            "a@example.test".len(),
+            true
+        ));
+        assert!(!completion_at(
+            "Review @ and explain",
+            "Review @".len(),
+            false
+        ));
+        assert!(!completion_at("/tmp is a directory", "/tmp".len(), false));
     }
 }

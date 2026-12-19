@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import type { api } from '../../remote/index.ts';
 import { uptime } from '../screens/fleet/logic.ts';
 import { tokens } from './format.ts';
+import { InlineProse, Prose } from './Prose.tsx';
 import { KeyValues, Sheet } from './kit.tsx';
 import { goalStatus, progressSummary } from './progress-model.ts';
 import '../../styles/progress.css';
@@ -53,7 +54,7 @@ export function ProgressSheet({ progress, onClose }: { progress: api.ProgressVie
       <div className="progress-details">
         {goal !== null && <section className="progress-objective" aria-label="Goal">
           <h4>Goal</h4>
-          <p>{goal.objective}</p>
+          <Prose text={goal.objective} />
           <KeyValues rows={[
             ['Status', <span className={`chip${goal.status === 'budget_limited' ? ' warn' : ' accent'}`}>{goalStatus(goal.status)}</span>],
             ['Tokens', <span title={`${goal.tokens_used.toLocaleString()}${goal.token_budget === null ? '' : ` / ${goal.token_budget.toLocaleString()}`}`}>{tokens(goal.tokens_used)} / {goal.token_budget === null ? 'No budget' : tokens(goal.token_budget)}</span>],
@@ -65,7 +66,7 @@ export function ProgressSheet({ progress, onClose }: { progress: api.ProgressVie
           <h5>{phase.name || 'Tasks'}</h5>
           <ul>{phase.tasks.map((task, taskIndex) => <li className={`progress-task ${task.status}`} key={taskIndex}>
             <span className="progress-task-icon" aria-label={TASK_LABELS[task.status]} title={TASK_LABELS[task.status]}>{TASK_ICONS[task.status]}</span>
-            <span>{task.content}</span>
+            <span><InlineProse text={task.content} /></span>
           </li>)}</ul>
         </section>)}
         {!progress.phases.some((phase) => phase.tasks.length > 0) && <p className="muted small">No tasks yet.</p>}

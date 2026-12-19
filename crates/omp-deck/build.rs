@@ -17,7 +17,9 @@ fn main() {
     println!("cargo:rustc-env=OMPDECK_VERIFIED_OMP={pin}");
     println!("cargo:rerun-if-changed=../omp-deck/assets/icon.ico");
     println!("cargo:rerun-if-changed=../../Cargo.toml");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    if env!("CARGO_PKG_NAME") != "omp-deck-gpui"
+        || std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+    {
         return;
     }
     let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
@@ -26,7 +28,7 @@ fn main() {
     };
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let icon = PathBuf::from(&manifest).join("../omp-deck/assets/icon.ico");
-    // Both launchers use the product version, not the standalone workspace's package version.
+    // The desktop uses the product version, not the standalone workspace's package version.
     let version = include_str!("../../Cargo.toml")
         .lines()
         .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))

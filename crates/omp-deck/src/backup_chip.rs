@@ -2,46 +2,16 @@
 //! window's, another window's, the phone's or an automatic pass) as a pill with a slim progress
 //! bar and a percentage, plus a hover card with the details and a Cancel button.
 //!
-//! [`ChipView`] is the pure view model (built once per gateway backup snapshot, never per frame);
-//! [`show`] draws the pill and its interactive card and reports what the user asked for. The
-//! card is an interactive egui tooltip: it stays open while the pointer travels from the pill
-//! onto it, so Cancel can be pressed.
-//!
-//! Placement: the CSD title strip, immediately left of the window buttons; with native window
-//! frames there is no strip, so the chip sits in the tab row beside the bell instead.
+//! [`ChipView`] is built once per gateway backup snapshot.
 
 use std::path::Path;
-use std::time::Duration;
 
 use deck_service::gateway::protocol::{LaneJob, LaneKind, LaneOrigin, Progress};
-use egui::{Color32, Rect, Sense, Ui, pos2, vec2};
 
 use crate::app::human_size;
-use crate::badge::{self, Hue};
-use crate::icons::{
-    ICON_CLOUD, ICON_CLOUD_UPLOAD, ICON_DOWNLOAD, ICON_HARD_DRIVE, ICON_TRASH_2, ICON_USER, ICON_X,
-    Icon,
-};
-use crate::theme::{self, Palette};
-use crate::widgets::{DraftButton, DraftKind, paint_icon};
-use crate::{card, tips};
 
 /// The pill's label is cut to this many characters (plus the ellipsis).
 pub const LABEL_MAX_CHARS: usize = 22;
-
-const ICON_SIZE: f32 = 16.0;
-const PAD_LEFT: f32 = 10.0;
-const PAD_RIGHT: f32 = 12.0;
-const GAP: f32 = 6.0;
-const BAR_GAP: f32 = 8.0;
-const BAR_W: f32 = 56.0;
-const BAR_H: f32 = 4.0;
-const CARD_W: f32 = 320.0;
-const KEY_W: f32 = 108.0;
-/// One sweep of the indeterminate bar, in seconds.
-const SWEEP_SECS: f64 = 1.2;
-/// Share of the track the indeterminate segment covers.
-const SWEEP_SEG: f32 = 0.35;
 
 /// Where a click on the pill goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,14 +22,6 @@ pub enum Page {
     ConfigBackup,
 }
 
-/// What the user asked of the chip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChipAction {
-    Open(Page),
-    /// Stop the job holding the lane.
-    Cancel,
-}
-
 /// What the job does, for the icon and the card's title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verb {
@@ -67,26 +29,6 @@ pub enum Verb {
     Restore,
     Delete,
     Account,
-}
-
-impl Verb {
-    fn icon(self) -> Icon {
-        match self {
-            Verb::Backup => ICON_CLOUD_UPLOAD,
-            Verb::Restore => ICON_DOWNLOAD,
-            Verb::Delete => ICON_TRASH_2,
-            Verb::Account => ICON_USER,
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Verb::Backup => "Backing up",
-            Verb::Restore => "Restoring",
-            Verb::Delete => "Deleting backups",
-            Verb::Account => "Backup account",
-        }
-    }
 }
 
 /// Everything the chip shows about the lane job, formatted once per gateway snapshot.
@@ -265,209 +207,6 @@ pub fn elapsed_text(started_unix_ms: u64, now_unix_ms: u64) -> String {
     }
 }
 
-/// The indeterminate bar's moving segment at `time` (seconds), as `(start, end)` shares of the
-/// track in 0..=1. It enters from the left edge and leaves at the right one.
-pub fn sweep(time: f64) -> (f32, f32) {
-    let phase = (time / SWEEP_SECS).fract() as f32;
-    let start = -SWEEP_SEG + phase * (1.0 + SWEEP_SEG);
-    (start.clamp(0.0, 1.0), (start + SWEEP_SEG).clamp(0.0, 1.0))
-}
-
-// ---------------------------------------------------------------------------- drawing
-
-struct Galleys {
-    label: std::sync::Arc<egui::Galley>,
-    percent: Option<std::sync::Arc<egui::Galley>>,
-    /// Width reserved for the percentage (`100%` in the pill's font).
-    percent_w: f32,
-}
-
-fn galleys(ui: &Ui, v: &ChipView) -> Galleys {
-    let p = ui.painter();
-    let layout =
-        |text: String, size: f32| p.layout_no_wrap(text, theme::font(size), Color32::PLACEHOLDER);
-    let percent = v.percent.map(|n| layout(format!("{n}%"), 12.0));
-    let percent_w = percent
-        .as_ref()
-        .map_or(0.0, |_| layout("100%".to_owned(), 12.0).size().x);
-    Galleys {
-        label: layout(v.label.clone(), 13.0),
-        percent,
-        percent_w,
-    }
-}
-
-fn pill_width(g: &Galleys) -> f32 {
-    let percent = if g.percent.is_some() {
-        BAR_GAP + g.percent_w
-    } else {
-        0.0
-    };
-    PAD_LEFT + ICON_SIZE + GAP + g.label.size().x + BAR_GAP + BAR_W + percent + PAD_RIGHT
-}
-
-/// Width of the pill (the title bar reserves it before laying the right-hand side out).
-pub fn width(ui: &Ui, v: &ChipView) -> f32 {
-    pill_width(&galleys(ui, v))
-}
-
-/// Draws the pill and its hover card; returns what the user asked for this frame.
-pub fn show(ui: &mut Ui, v: &ChipView) -> Option<ChipAction> {
-    let pal = Palette::of_ui(ui);
-    let g = galleys(ui, v);
-    let (rect, resp) = ui.allocate_exact_size(
-        vec2(pill_width(&g), theme::dens(24.0, 28.0)),
-        Sense::click(),
-    );
-    let ctx = ui.ctx().clone();
-    let hov = ctx.animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.12);
-    let tone = v.cancelling.then_some(pal.warn);
-    let fg = crate::titlebar::pill_chrome(ui, rect, hov, tone);
-    let p = ui.painter();
-    let cy = rect.center().y;
-    paint_icon(
-        p,
-        pos2(rect.left() + PAD_LEFT + ICON_SIZE / 2.0, cy),
-        egui::Align2::CENTER_CENTER,
-        v.verb.icon(),
-        ICON_SIZE,
-        fg,
-    );
-    let label_x = rect.left() + PAD_LEFT + ICON_SIZE + GAP;
-    p.galley(
-        pos2(label_x, cy - g.label.size().y / 2.0),
-        g.label.clone(),
-        fg,
-    );
-    let bar_x = label_x + g.label.size().x + BAR_GAP;
-    let track = Rect::from_min_size(pos2(bar_x, cy - BAR_H / 2.0), vec2(BAR_W, BAR_H));
-    p.rect_filled(track, 2, fg.gamma_multiply(0.28));
-    // Cancelling has no meaningful fraction: the bar sweeps until the job ends.
-    match v.fraction.filter(|_| !v.cancelling) {
-        Some(f) => {
-            let f = ctx.animate_value_with_time(resp.id.with("fraction"), f, 0.25);
-            let fill = Rect::from_min_size(track.min, vec2(BAR_W * f.clamp(0.0, 1.0), BAR_H));
-            p.rect_filled(fill, 2, fg);
-        }
-        None => {
-            let (a, b) = sweep(ctx.input(|i| i.time));
-            if b > a {
-                let seg = Rect::from_min_max(
-                    pos2(track.left() + BAR_W * a, track.top()),
-                    pos2(track.left() + BAR_W * b, track.bottom()),
-                );
-                p.rect_filled(seg, 2, fg);
-            }
-            // Only while the pill is shown: nothing repaints once the lane frees.
-            ctx.request_repaint_after(Duration::from_millis(32));
-        }
-    }
-    if let Some(pg) = &g.percent {
-        let right = rect.right() - PAD_RIGHT;
-        p.galley(
-            pos2(right - pg.size().x, cy - pg.size().y / 2.0),
-            pg.clone(),
-            fg,
-        );
-    }
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let mut action = resp.clicked().then_some(ChipAction::Open(v.page));
-
-    let tone = tone.unwrap_or(Color32::TRANSPARENT);
-    let head = card::Header::new(v.verb.icon(), v.verb.title()).tone(tone);
-    let card_action = card::hover(
-        &resp,
-        CARD_W,
-        false,
-        &head,
-        |ui| header_badge(ui, v),
-        |ui| card_body(ui, v, now_unix_ms()),
-    )
-    .flatten();
-    if card_action.is_some() {
-        action = card_action;
-    }
-    action
-}
-
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-/// The card header's right slot: the percentage, or that a cancel is under way.
-fn header_badge(ui: &mut Ui, v: &ChipView) {
-    if v.cancelling {
-        badge::show(ui, None, "cancelling", Hue::Amber, tips::VALUE);
-    } else if let Some(n) = v.percent {
-        badge::show(ui, None, &format!("{n}%"), Hue::Blue, tips::VALUE);
-    }
-}
-
-fn card_body(ui: &mut Ui, v: &ChipView, now_ms: u64) -> Option<ChipAction> {
-    // The elapsed row ticks while the card is open.
-    ui.ctx().request_repaint_after(Duration::from_millis(500));
-    card::kv(ui, KEY_W, "What", |ui| tips::strong(ui, &v.what));
-    if let Some(folder) = &v.folder {
-        card::kv(ui, KEY_W, "Path", |ui| tips::mono(ui, folder));
-    }
-    card::kv(ui, KEY_W, "Destination", |ui| {
-        let icon = if v.on_server {
-            ICON_HARD_DRIVE
-        } else {
-            ICON_CLOUD
-        };
-        badge::show(ui, Some(icon), &v.destination, Hue::Blue, tips::VALUE);
-    });
-    card::kv(ui, KEY_W, "Stage", |ui| match &v.stage {
-        Some(stage) => {
-            badge::show(ui, None, stage, Hue::Teal, tips::VALUE);
-            if let Some(n) = v.percent {
-                badge::show(ui, None, &format!("{n}%"), Hue::Green, tips::VALUE);
-            }
-        }
-        None => {
-            badge::show(ui, None, "Starting…", Hue::Amber, tips::VALUE);
-        }
-    });
-    if let Some(amount) = &v.amount {
-        card::kv(ui, KEY_W, "Amount", |ui| tips::strong(ui, amount));
-    }
-    if let Some((n, of)) = v.pass {
-        card::kv(ui, KEY_W, "Folder", |ui| {
-            badge::show(ui, None, &format!("{n} of {of}"), Hue::Violet, tips::VALUE);
-        });
-    }
-    card::kv(ui, KEY_W, "Started by", |ui| {
-        badge::show(ui, None, &v.started_by, Hue::Orange, tips::VALUE);
-    });
-    card::kv(ui, KEY_W, "Elapsed", |ui| {
-        tips::strong(ui, &elapsed_text(v.started_unix_ms, now_ms));
-    });
-    let action = cancel_control(ui, v);
-    card::footer_hints(ui, &[("click", "open settings")]);
-    action
-}
-
-/// The danger Cancel button, a note that a cancel is under way, or a muted "can't be cancelled".
-fn cancel_control(ui: &mut Ui, v: &ChipView) -> Option<ChipAction> {
-    if v.cancelling {
-        tips::note(ui, "Cancelling… waiting for the job to stop.");
-        None
-    } else if v.cancellable {
-        DraftButton::new("Cancel job")
-            .kind(DraftKind::Danger)
-            .icon(ICON_X)
-            .show(ui)
-            .clicked()
-            .then_some(ChipAction::Cancel)
-    } else {
-        tips::note(ui, "Can't be cancelled");
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -578,23 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn sweep_stays_inside_the_track_and_moves_right() {
-        let mut last = (0.0f32, 0.0f32);
-        for i in 0..100 {
-            let (a, b) = sweep(f64::from(i) * SWEEP_SECS / 100.0);
-            assert!((0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b) && a <= b);
-            assert!(
-                b >= last.1,
-                "the segment's head only moves right within a sweep"
-            );
-            last = (a, b);
-        }
-        // It starts off-track (nothing drawn) and a full period later is back there.
-        assert_eq!(sweep(0.0), (0.0, 0.0));
-        assert_eq!(sweep(SWEEP_SECS), (0.0, 0.0));
-    }
-
-    #[test]
     fn project_job_is_labelled_by_its_folder() {
         let mut j = project_job();
         j.progress = Some(progress("Uploading", 50, Some(200)));
@@ -676,81 +398,5 @@ mod tests {
         let v = ChipView::new(&j, "x", false);
         assert!(!v.can_cancel());
         assert_eq!(v.label, "Cancelling…");
-    }
-
-    /// Runs `cancel_control` for `v` in a headless egui context, pressing the primary button on
-    /// the control's centre once it has been laid out; returns what it reported.
-    fn press_cancel(v: &ChipView) -> (Vec<Option<ChipAction>>, Rect) {
-        let ctx = egui::Context::default();
-        crate::ui_fonts::install(&ctx, crate::ui_fonts::UiFonts::none());
-        ctx.run_ui(egui::RawInput::default(), |_| {})
-            .textures_delta
-            .clear();
-        crate::ui_fonts::finalize(&ctx);
-        theme::apply(
-            &ctx,
-            deck_core::config::UiStyle::ALL[0],
-            deck_core::config::Density::Comfortable,
-            deck_core::config::UiFont::Auto,
-            true,
-        );
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
-        let frame = |events: Vec<egui::Event>| egui::RawInput {
-            screen_rect: Some(screen),
-            events,
-            ..Default::default()
-        };
-        let mut rect = Rect::NOTHING;
-        let mut seen = Vec::new();
-        let mut run = |input: egui::RawInput, rect: &mut Rect| {
-            let mut out = ctx.run_ui(input, |ui| {
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt("cancel-test")
-                        .max_rect(Rect::from_min_size(pos2(20.0, 20.0), vec2(300.0, 200.0))),
-                );
-                seen.push(cancel_control(&mut child, v));
-                *rect = child.min_rect();
-            });
-            out.textures_delta.clear();
-        };
-        run(frame(vec![]), &mut rect);
-        run(frame(vec![]), &mut rect);
-        let at = rect.center();
-        let button = |pressed| egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        run(frame(vec![egui::Event::PointerMoved(at)]), &mut rect);
-        run(frame(vec![button(true)]), &mut rect);
-        run(frame(vec![button(false)]), &mut rect);
-        (seen, rect)
-    }
-
-    #[test]
-    fn pressing_cancel_asks_to_cancel() {
-        let (seen, _) = press_cancel(&ChipView::new(&project_job(), "x", false));
-        assert_eq!(
-            seen.iter()
-                .filter(|a| **a == Some(ChipAction::Cancel))
-                .count(),
-            1,
-            "exactly one click: {seen:?}"
-        );
-    }
-
-    #[test]
-    fn a_job_that_cannot_be_cancelled_has_no_button() {
-        let mut j = project_job();
-        j.cancellable = false;
-        let (seen, _) = press_cancel(&ChipView::new(&j, "x", false));
-        assert!(seen.iter().all(Option::is_none));
-        // Already stopping: same.
-        let mut j = project_job();
-        j.cancelling = true;
-        let (seen, _) = press_cancel(&ChipView::new(&j, "x", false));
-        assert!(seen.iter().all(Option::is_none));
     }
 }

@@ -4,7 +4,7 @@
 //! The GUI never executes core operations. Everything it asks for is a query or a mutation sent
 //! through [`Gw`]; the answer arrives as a closure run on the UI thread by [`Gw::pump`] (once per
 //! frame, before the frame's own work), so a request can be fired from any UI code and its result
-//! handled where it was asked for. Nothing blocks: the client's threads do the I/O and wake egui.
+//! handled where it was asked for. Nothing blocks: the client's threads do the I/O and wake the window.
 //!
 //! Semantics kept visible to callers:
 //! - A mutation's closure runs once, with the final [`Done`] or the error text. A mutation that is
@@ -110,7 +110,7 @@ pub enum LinkView {
 
 pub struct Gw {
     client: GatewayClient,
-    ctx: egui::Context,
+    ctx: crate::runtime::Runtime,
     polls: Vec<Poll>,
     accepts: Vec<AcceptPoll>,
     tracked: HashMap<RequestKey, Tracked>,
@@ -124,7 +124,7 @@ pub struct Gw {
 }
 
 impl Gw {
-    pub fn start(ctx: &egui::Context, opts: GatewayOptions) -> Gw {
+    pub fn start(ctx: &crate::runtime::Runtime, opts: GatewayOptions) -> Gw {
         let client = GatewayClient::start(opts);
         // Interest-driven topics: idle until this client sets targets.
         client.subscribe(Topic::Fleet);

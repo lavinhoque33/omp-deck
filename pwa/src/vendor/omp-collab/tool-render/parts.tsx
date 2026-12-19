@@ -6,6 +6,8 @@
  */
 import type { ReactNode } from "react";
 import { useMemo, useState } from "react";
+import { isLiteralResult, isTruncatedText } from "../../../app/transcript/prose";
+import { Prose, ProsePreview } from "../../../app/ui/Prose";
 import type { ToolRenderHost, ToolResultImage, ToolResultLike } from "./types";
 import { getHljs, isProseLang, replaceTabs, resultImagesOf, resultTextOf, shortenPath, stripAnsi } from "./util";
 
@@ -99,19 +101,35 @@ export interface OutputProps {
 	title?: string;
 	/** Drop the inset background (inline in flow). */
 	bare?: boolean;
+	/** Only pass for fields that carry prose, never for command or code output. */
+	format?: "prose" | "document";
 }
 
 /**
  * Expandable text block — the workhorse for command output, file previews,
  * search results. Tabs are widened, ANSI escapes stripped.
  */
-export function Output({ text, maxLines = 10, lang, error, variant = "plain", title, bare }: OutputProps): ReactNode {
+export function Output({ text, maxLines = 10, lang, error, variant = "plain", title, bare, format }: OutputProps): ReactNode {
+	if (format === "document" && !error) {
+		return (
+			<div className="tv-out">
+				{title && <div className="tv-out-title">{title}</div>}
+				<ProsePreview text={text} maxLines={maxLines} />
+			</div>
+		);
+	}
+	return <FoldableOutput {...{ text, maxLines, lang, error, variant, title, bare, format }} />;
+}
+
+function FoldableOutput({ text, maxLines = 10, lang, error, variant = "plain", title, bare, format }: OutputProps): ReactNode {
 	const [expanded, setExpanded] = useState(false);
-	const clean = useMemo(() => replaceTabs(stripAnsi(text)).replace(/\n+$/, ""), [text]);
+	const prose = format === "prose" && !error && !isLiteralResult(text);
+	const clean = useMemo(() => (prose ? text : replaceTabs(stripAnsi(text))).replace(/\n+$/, ""), [text, prose]);
 	const lines = useMemo(() => clean.split("\n"), [clean]);
 	const collapsible = lines.length > maxLines + 1;
-	const shown = collapsible && !expanded ? lines.slice(0, maxLines).join("\n") : clean;
-	const html = useHighlight(shown, error ? null : lang);
+	const clipped = collapsible && !expanded;
+	const shown = clipped ? lines.slice(0, maxLines).join("\n") : clean;
+	const html = useHighlight(shown, error || prose ? null : lang);
 	const classes = ["tv-pre"];
 	if (variant === "plain") classes.push("tv-pre--wrap");
 	if (error) classes.push("tv-pre--error");
@@ -119,13 +137,15 @@ export function Output({ text, maxLines = 10, lang, error, variant = "plain", ti
 	return (
 		<div className="tv-out">
 			{title && <div className="tv-out-title">{title}</div>}
-			{html !== null ? (
+			{prose ? (
+				<Prose text={clipped ? shown : text} />
+			) : html !== null ? (
 				<pre className={classes.join(" ")} dangerouslySetInnerHTML={{ __html: html }} />
 			) : (
 				<pre className={classes.join(" ")}>{shown}</pre>
 			)}
 			{collapsible && (
-				<button type="button" className="tv-expand" onClick={() => setExpanded(v => !v)}>
+				<button type="button" className="tv-expand" aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
 					{expanded ? "collapse" : `⋯ ${lines.length - maxLines} more lines`}
 				</button>
 			)}
@@ -159,23 +179,29 @@ export function ResultText({
 	lang,
 	variant,
 	title,
+	format,
 }: {
 	result: ToolResultLike | undefined;
 	maxLines?: number;
 	lang?: string | null;
 	variant?: "code" | "plain";
 	title?: string;
+	format?: OutputProps["format"];
 }): ReactNode {
-	const text = resultTextOf(result).trim();
-	if (!text) return null;
+	const source = resultTextOf(result);
+	const useFormat = format && !result?.isError && !result?.truncated
+		&& !(format === "document" && isTruncatedText(source)) ? format : undefined;
+	const text = useFormat ? source : source.trim();
+	if (!text.trim()) return null;
 	return (
 		<Output
 			text={text}
 			maxLines={maxLines}
 			lang={result?.isError ? null : lang}
 			error={result?.isError === true}
-			variant={variant ?? (isProseLang(lang) ? "plain" : "code")}
+			variant={variant ?? (useFormat || isProseLang(lang) ? "plain" : "code")}
 			title={title}
+			format={useFormat}
 		/>
 	);
 }
@@ -233,7 +259,7 @@ export function Row({ k, children }: { k?: ReactNode; children: ReactNode }): Re
 	return (
 		<div className="tv-row">
 			{k != null && k !== "" && <span className="tv-row-key">{k}</span>}
-			<span className="tv-row-val">{children}</span>
+			<div className="tv-row-val">{children}</div>
 		</div>
 	);
 }

@@ -9,6 +9,7 @@ import { age, dollars, perform, shortModel, statusLabel, succeeded, tokens } fro
 import { useCan, useClient, useClientState, useFeed, useNow, useTranscript } from '../ui/hooks.ts';
 import { ConfirmSheet, ConnectionPill, Empty, StaleBanner, useS4 } from '../ui/kit.tsx';
 import { ProgressLine } from '../ui/progress.tsx';
+import { SessionProse } from '../ui/SessionProse.tsx';
 import { findModel } from './Conversation.tsx';
 import '../../styles/fleet.css';
 
@@ -75,6 +76,9 @@ function FleetCard({
   const nav = useNav();
   const can = useCan();
   const [open, setOpen] = useState(false);
+  const [replyOpen, setReplyOpen] = useState(false);
+  const reply = live.session !== null && card?.last_reply != null ? { op: 'last_reply', session: live.session } as const : null;
+  const expandable = reply !== null && can(reply);
   const title = live.title ?? live.label;
   const model = card?.model ?? live.model;
   const info = findModel(models, model);
@@ -111,7 +115,18 @@ function FleetCard({
       </div>
       <ProgressLine progress={live.progress} />
       {card?.last_reply != null && (
-        <div className={`snippet${card.last_turn_failed ? ' warn' : ''}`}>{card.last_reply}</div>
+        <div>
+          {expandable && (
+            <>
+              <button type="button" className="acc-head" aria-expanded={replyOpen} onClick={() => setReplyOpen(!replyOpen)}>
+                {replyOpen ? '⌄' : '›'} Latest reply
+              </button>
+              {replyOpen && <SessionProse key={`${reply.session}:${card.last_reply}`} source={reply} fallback={card.last_reply} />}
+            </>
+          )}
+          {(!replyOpen || !expandable) &&
+            <div className={`snippet${card.last_turn_failed ? ' warn' : ''}`}>{card.last_reply}</div>}
+        </div>
       )}
       <div className="line wrap">
         {changed > 0 && live.project !== null && (

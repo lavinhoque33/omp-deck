@@ -19,9 +19,9 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 	const failedSilently = result?.isError === true && !resultTextOf(result);
 	return (
 		<>
-			{query && <Output text={query} title="query" maxLines={4} />}
-			{context && <Output text={context} title="context" maxLines={6} />}
-			{failedSilently ? <Note tone="err">Reflect failed</Note> : <ResultText result={result} maxLines={12} />}
+			{query && <Output text={query} title="query" maxLines={4} format="prose" />}
+			{context && <Output text={context} title="context" maxLines={6} format="prose" />}
+			{failedSilently ? <Note tone="err">Reflect failed</Note> : <ResultText result={result} maxLines={12} format="prose" />}
 		</>
 	);
 }

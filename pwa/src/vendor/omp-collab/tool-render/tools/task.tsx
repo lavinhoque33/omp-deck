@@ -1,6 +1,7 @@
 // Vendored from oh-my-pi packages/collab-web/src/tool-render/tools/task.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
 /** `task` — spawn subagents: batch shape, streamed progress, per-agent results. */
 import type { ReactNode } from "react";
+import { InlineProse } from "../../../../app/ui/Prose";
 import { AgentLink, Badge, Note, Output, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderHost, ToolRenderProps } from "../types";
 import { detailsRecord, isRecord, normalizeWs, num, str, truncate } from "../util";
@@ -74,7 +75,9 @@ function Summary({ args }: ToolRenderProps): ReactNode {
 		<>
 			{agent && <Badge tone="accent">{agent}</Badge>}
 			{!agent && resume && <Badge>resume {resume}</Badge>}
-			{label && <span className="tv-muted">{truncate(normalizeWs(label), 72)}</span>}
+			{label && <span className="tv-muted">{first?.description
+				? <InlineProse text={truncate(normalizeWs(label), 72)} />
+				: truncate(label, 72)}</span>}
 			{tasks.length > 1 && <Badge>{tasks.length} tasks</Badge>}
 		</>
 	);
@@ -120,12 +123,13 @@ function AgentResult({ res, host }: { res: Record<string, unknown>; host?: ToolR
 				}
 			>
 				<Badge tone={tone}>{label}</Badge> {res.truncated === true && <Badge tone="warn">truncated</Badge>}{" "}
-				{description && <span>{truncate(normalizeWs(description), 96)}</span>}{" "}
+				{description && <InlineProse text={truncate(normalizeWs(description), 96)} />}{" "}
 				{stats.length > 0 && <span className="tv-faint">{stats.join(" · ")}</span>}
 			</Row>
 			{warning && <Note tone="warn">{warning}</Note>}
 			{aborted && abortReason && <Note tone="err">{abortReason}</Note>}
-			{output.trim() !== "" && <Output text={output} maxLines={6} error={tone === "err"} />}
+			{output.trim() !== "" && <Output text={output} maxLines={6} error={tone === "err"}
+				format={res.truncated === true || warning !== null ? undefined : "prose"} />}
 			{error && !aborted && error !== abortReason && <Note tone={tone === "warn" ? "warn" : "err"}>{error}</Note>}
 			{patchPath && <div className="tv-faint">patch: {patchPath}</div>}
 			{!patchPath && branchName && <div className="tv-faint">branch: {branchName}</div>}
@@ -162,14 +166,14 @@ function AgentProgressRow({ p, host }: { p: Record<string, unknown>; host?: Tool
 				</AgentLink>
 			}
 		>
-			<Badge tone={tone}>{status}</Badge> {description && <span>{truncate(normalizeWs(description), 96)}</span>}{" "}
+			<Badge tone={tone}>{status}</Badge> {description && <InlineProse text={truncate(normalizeWs(description), 96)} />}{" "}
 			{intent && <span className="tv-muted">{truncate(normalizeWs(intent), 64)}</span>}{" "}
 			{bits.length > 0 && <span className="tv-faint">{bits.join(" · ")}</span>}
 		</Row>
 	);
 }
 
-function Body({ args, result, host }: ToolRenderProps): ReactNode {
+function Body({ args, argsComplete, result, host }: ToolRenderProps): ReactNode {
 	const resume = str(args.resume);
 	const context = str(args.context);
 	const tasks = taskItems(args);
@@ -212,7 +216,7 @@ function Body({ args, result, host }: ToolRenderProps): ReactNode {
 	return (
 		<>
 			{resume && <Badge>resume {resume}</Badge>}
-			{context && <Output text={context} maxLines={4} title="context" />}
+			{context && <Output text={context} maxLines={4} title="context" format={argsComplete === false ? undefined : "prose"} />}
 			{tasks.length > 0 && (
 				<div className="tv-list">
 					{tasks.map((t, i) => (
@@ -229,9 +233,9 @@ function Body({ args, result, host }: ToolRenderProps): ReactNode {
 								}
 							>
 								{t.isolated && <Badge>isolated</Badge>}{" "}
-								{t.description && <span>{truncate(normalizeWs(t.description), 120)}</span>}
+								{t.description && <InlineProse text={t.description} />}
 							</Row>
-							{t.assignment && <Output text={t.assignment} maxLines={6} title="assignment" />}
+							{t.assignment && <Output text={t.assignment} maxLines={6} title="assignment" format={argsComplete === false ? undefined : "prose"} />}
 						</div>
 					))}
 				</div>
@@ -251,7 +255,7 @@ function Body({ args, result, host }: ToolRenderProps): ReactNode {
 					))}
 				</div>
 			)}
-			{ordered.length === 0 && !showProgress && <ResultText result={result} maxLines={12} />}
+			{ordered.length === 0 && !showProgress && <ResultText result={result} maxLines={12} format="prose" />}
 		</>
 	);
 }

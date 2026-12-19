@@ -282,7 +282,14 @@ impl Deck {
                             .child(r.title),
                     )
                     .when(!r.body.is_empty(), |c| {
-                        c.child(label(r.body).text_size(px(12.5)))
+                        c.child(if r.body_markdown {
+                            label("")
+                                .whitespace_normal()
+                                .text_size(px(12.5))
+                                .child(crate::live::rich_markdown::inline(&r.body))
+                        } else {
+                            label(r.body).text_size(px(12.5))
+                        })
                     })
                     .child(
                         row()

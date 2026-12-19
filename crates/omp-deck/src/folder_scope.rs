@@ -62,14 +62,6 @@ pub fn folder_name(path: &Path) -> String {
     )
 }
 
-/// `~/dev` for `/home/u/dev/proj`: the abbreviated parent, empty when there is none.
-pub fn parent_display(path: &Path) -> String {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(deck_core::sessions::abbreviate_home)
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +140,5 @@ mod tests {
     fn names() {
         assert_eq!(folder_name(Path::new("/w/proj")), "proj");
         assert_eq!(folder_name(Path::new("/")), "/");
-        assert_eq!(parent_display(Path::new("/")), "");
     }
 }

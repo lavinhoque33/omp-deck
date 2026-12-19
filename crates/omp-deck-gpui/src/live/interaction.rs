@@ -354,21 +354,27 @@ impl Conversation {
                 }
                 continue;
             }
-            if n.kind == "md"
-                && let Some(doc) = rich_markdown::Markdown::parse_rich(n.text())
-            {
-                if let Some(mut visible) = selected(ends, ord, 0, 0, &doc.text) {
-                    let choices = self.markdown_choices(&n.id);
-                    for hidden in doc.hidden_ranges(&choices) {
-                        if hidden.end <= visible.start || hidden.start >= visible.end {
-                            continue;
-                        }
-                        if hidden.start > visible.start {
-                            append(&doc.text[visible.start..hidden.start]);
-                        }
-                        visible.start = hidden.end.min(visible.end);
+            if let Some(prose) = self.prose(n) {
+                if self.prose_uses_raw(n, &prose) {
+                    let (window, _, _) = text::window(&prose.source, self.clamp_of(n));
+                    let visible = &prose.source[window];
+                    if let Some(range) = selected(ends, ord, 0, 0, visible) {
+                        append(&visible[range]);
                     }
-                    append(&doc.text[visible]);
+                } else {
+                    let doc = prose.project();
+                    if let Some(mut visible) = selected(ends, ord, 0, 0, &doc.text) {
+                        for hidden in doc.hidden_ranges(&self.markdown_choices(&n.id)) {
+                            if hidden.end <= visible.start || hidden.start >= visible.end {
+                                continue;
+                            }
+                            if hidden.start > visible.start {
+                                append(&doc.text[visible.start..hidden.start]);
+                            }
+                            visible.start = hidden.end.min(visible.end);
+                        }
+                        append(&doc.text[visible]);
+                    }
                 }
                 continue;
             }
@@ -456,8 +462,14 @@ impl Conversation {
         entry
     }
 
-    pub(super) fn semantic_markdown(&self, n: &SNode, line: Div, p: &cards::Pass) -> Div {
-        let mut markdown = rich_markdown::Markdown::new(n.text());
+    pub(super) fn semantic_markdown(
+        &self,
+        n: &SNode,
+        prose: &prose::Prose<'_>,
+        line: Div,
+        p: &cards::Pass,
+    ) -> Div {
+        let mut markdown = prose.project();
         markdown.highlight_fences(&self.syntax, n, p);
         let (spans, pending) = self.decorate(n, &markdown.text, markdown.spans);
         markdown.spans = spans;
@@ -513,28 +525,13 @@ impl Conversation {
             ));
         }
         let choices = self.markdown_choices(&n.id);
-        let deck = p.deck.downgrade();
-        let (uid, resets, id) = (p.uid, self.snap.resets, n.id.clone());
         let controls = rich_markdown::Controls::new(
             n.ord,
             &choices,
             pending.map(|(_, at)| at.start),
-            move |key, value, cx| {
-                let _ = deck.update(cx, |d, cx| {
-                    if uid.is_some()
-                        && d.desktop.active() == uid
-                        && d.live.snap.resets == resets
-                        && d.live.snap.get(&id).is_some()
-                    {
-                        d.live.markdown_choices(&id).set(key, value);
-                        d.live.clear_selection();
-                        d.live.remeasure(&id);
-                        cx.notify();
-                    }
-                });
-            },
+            self.change_prose_view(n, p),
         );
-        let root = if self.tool_of(n).is_none() {
+        let root = if n.kind == "md" && self.tool_of(n).is_none() {
             p.uid
                 .and_then(|uid| p.deck.read(p.cx).tabs.iter().find(|tab| tab.uid == uid))
                 .map(|tab| tab.cwd.as_path())
@@ -543,6 +540,29 @@ impl Conversation {
             None
         };
         line.child(markdown.render_inset(controls.project_root(root), inset, paint))
+    }
+
+    pub(super) fn change_prose_view(
+        &self,
+        n: &SNode,
+        p: &cards::Pass,
+    ) -> impl Fn(usize, usize, &mut App) + use<> {
+        let deck = p.deck.downgrade();
+        let (uid, resets, id) = (p.uid, self.snap.resets, n.id.clone());
+        move |key, value, cx| {
+            let _ = deck.update(cx, |d, cx| {
+                if uid.is_some()
+                    && d.desktop.active() == uid
+                    && d.live.snap.resets == resets
+                    && d.live.snap.get(&id).is_some()
+                {
+                    d.live.markdown_choices(&id).set(key, value);
+                    d.live.clear_selection();
+                    d.live.remeasure(&id);
+                    cx.notify();
+                }
+            });
+        }
     }
 
     pub(super) fn command_text<'a>(&'a self, n: &SNode) -> Option<&'a str> {
@@ -723,6 +743,109 @@ impl Conversation {
         (line, layout)
     }
 }
+
+impl Deck {
+    /// Folds or unfolds the node `id` and tells omp.
+    pub(super) fn chat_toggle(&mut self, uid: Option<u64>, id: &str, cx: &mut Context<Self>) {
+        let Some(uid) = uid.filter(|&uid| self.desktop.active() == Some(uid)) else {
+            return;
+        };
+        let Some(n) = self.live.snap.get(id) else {
+            return;
+        };
+        let collapsed = self.live.collapsed(n);
+        let Click::Toggle(event) =
+            chat_events::resolve_click(&self.live.snap, n, "toggle", collapsed)
+        else {
+            return;
+        };
+        self.live.fold(id, !collapsed);
+        self.desktop.chat_event(uid, event);
+        cx.notify();
+    }
+    pub(super) fn chat_click(
+        &mut self,
+        uid: Option<u64>,
+        id: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(uid) = uid.filter(|&uid| self.desktop.active() == Some(uid)) else {
+            return;
+        };
+        let Some(n) = self.live.snap.get(id).filter(|n| n.gen_ == generation) else {
+            return;
+        };
+        if n.flag("disabled") || n.hidden() {
+            return;
+        }
+        let Some(name) = n.click() else { return };
+        // fleet.open can unfold a task in the source conversation. These rows
+        // are reader shortcuts, never focus commands, even while the registry loads.
+        if matches!(n.role(), "omp.job.tile" | "omp.wait.agent")
+            && let Some(id) = name.strip_prefix("fleet.open=")
+        {
+            if let Some(path) = self
+                .tabs
+                .iter()
+                .find(|t| t.uid == uid)
+                .and_then(|t| t.path.as_deref())
+                && let Some(agent) = self.desktop.inspector_agents(path).and_then(|v| {
+                    v.agents().iter().find(|a| a.id == id).or_else(|| {
+                        v.agents().iter().find(|a| {
+                            a.id.chars()
+                                .map(|c| if c == '.' { '>' } else { c })
+                                .eq(id.chars())
+                        })
+                    })
+                })
+            {
+                let id = agent.id.clone();
+                self.desktop.inspect_agent(
+                    uid,
+                    path,
+                    &id,
+                    Some(desktop::fleet::PopupTab::Transcript),
+                );
+                cx.notify();
+            } else {
+                self.command(desktop::NativeAction::Agents, cx);
+            }
+            return;
+        }
+        use desktop::NativeAction;
+        match name {
+            "status.model" => return self.command(NativeAction::Models, cx),
+            "status.cost" => return self.command(NativeAction::Usage, cx),
+            "agents.open" => return self.command(NativeAction::Agents, cx),
+            _ => {}
+        }
+        let collapsed = self.live.collapsed(n);
+        match chat_events::resolve_click(&self.live.snap, n, name, collapsed) {
+            Click::Toggle(event) => {
+                self.live.fold(id, !collapsed);
+                self.desktop.chat_event(uid, event);
+            }
+            Click::Copy => cx.write_to_clipboard(ClipboardItem::new_string(desktop::node_plain(n))),
+            Click::Open => {
+                if let Some(url) = n.str("href").or_else(|| n.str("text"))
+                    && (url.starts_with("https://") || url.starts_with("http://"))
+                {
+                    cx.open_url(url);
+                }
+            }
+            Click::Zoom => {
+                self.live.zoom = n
+                    .str("blob")
+                    .and_then(|id| self.live.surface_image(&self.live.snap, id))
+                    .map(Into::into)
+            }
+            Click::Send(event) => self.desktop.chat_event(uid, event),
+        }
+        cx.notify();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Conversation, Mark, Selection, click_range};
@@ -911,6 +1034,52 @@ mod tests {
     }
 
     #[test]
+    fn prose_preview_copy_tracks_roles_and_the_visible_source() {
+        let source = "worker finished (completed) in /work.\n\n**Done** with `α`.";
+        let mut live = reader(json!([
+            ["add","irc","main",null,{"id":"irc","k":"card","p":{"role":"omp.irc.incoming"},"c":[
+                {"id":"message","k":"text","p":{"text":"**Incoming**"}}
+            ]}],
+            ["add","write","main",null,{"id":"write","k":"tool","p":{"name":"write","title":"IRC Worker","target":"agent://Worker"},"c":[
+                {"id":"sent","k":"text","p":{"text":"**Sent** to `Worker`"}}
+            ]}],
+            ["add","doc","main",null,{"id":"doc","k":"tool","p":{"name":"read","target":"notes.md"},"c":[
+                {"id":"file","k":"text","p":{"text":"# Guide\n\n**First step**"}}
+            ]}],
+            ["add","summary","main",null,{"id":"summary","k":"tool","p":{"name":"summarize","status":"done"},"c":[
+                {"id":"summary-body","k":"text","p":{"text":"**Summary text**"}}
+            ]}],
+            ["add","read","main",null,{"id":"read","k":"tool","p":{"name":"read","target":"notes.md:1-2"},"c":[
+                {"id":"range","k":"md","p":{"text":"**literal range**"}}
+            ]}],
+            ["add","wait","main",null,{"id":"wait","k":"tool","p":{"name":"ompdeck_wait_session","status":"done","collapsible":true,"preview":{"lines":1}},"c":[
+                {"id":"reply","k":"ansi","p":{"text":source}}
+            ]}],
+            ["add","bash","main",null,{"id":"bash","k":"tool","p":{"name":"bash"},"c":[
+                {"id":"literal","k":"text","p":{"text":"**literal command output**"}}
+            ]}]
+        ]));
+        live.select_all();
+        let copied = live.selection_text().unwrap();
+        assert!(copied.contains("Incoming\n"));
+        assert!(!copied.contains("**Incoming**"));
+        assert!(copied.contains("Sent to Worker"));
+        assert!(copied.contains("First step") && !copied.contains("**First step**"));
+        assert!(copied.contains("**literal range**"));
+        assert!(copied.contains("Summary text") && !copied.contains("**Summary text**"));
+        assert!(copied.contains("Done with α."));
+        assert!(copied.contains("**literal command output**"));
+
+        live.markdown_choices("reply")
+            .set(super::prose::RAW_VIEW, 1);
+        assert!(live.selection_text().unwrap().contains(source));
+        live.fold("wait", true);
+        let copied = live.selection_text().unwrap();
+        assert!(copied.contains("worker finished (completed) in /work."));
+        assert!(!copied.contains("with"));
+    }
+
+    #[test]
     fn copy_tracks_nested_tab_disclosures_and_idle_recaps() {
         let source = ":::tabs\n:::tab α\nfirst body\n:::\n:::tab β\n:::details More\nhidden β\n:::\n:::\n:::";
         let mut live = reader(json!([
@@ -1045,107 +1214,5 @@ mod tests {
         let byte = text.find('ï').unwrap();
         assert_eq!(&text[click_range(text, byte, 2)], "naïve_tag");
         assert_eq!(&text[click_range(text, byte, 3)], "naïve_tag 🧪 end");
-    }
-}
-
-impl Deck {
-    /// Folds or unfolds the node `id` and tells omp, like the egui chat does.
-    pub(super) fn chat_toggle(&mut self, uid: Option<u64>, id: &str, cx: &mut Context<Self>) {
-        let Some(uid) = uid.filter(|&uid| self.desktop.active() == Some(uid)) else {
-            return;
-        };
-        let Some(n) = self.live.snap.get(id) else {
-            return;
-        };
-        let collapsed = self.live.collapsed(n);
-        let Click::Toggle(event) =
-            chat_events::resolve_click(&self.live.snap, n, "toggle", collapsed)
-        else {
-            return;
-        };
-        self.live.fold(id, !collapsed);
-        self.desktop.chat_event(uid, event);
-        cx.notify();
-    }
-    pub(super) fn chat_click(
-        &mut self,
-        uid: Option<u64>,
-        id: &str,
-        generation: u64,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(uid) = uid.filter(|&uid| self.desktop.active() == Some(uid)) else {
-            return;
-        };
-        let Some(n) = self.live.snap.get(id).filter(|n| n.gen_ == generation) else {
-            return;
-        };
-        if n.flag("disabled") || n.hidden() {
-            return;
-        }
-        let Some(name) = n.click() else { return };
-        // fleet.open can unfold a task in the source conversation. These rows
-        // are reader shortcuts, never focus commands, even while the registry loads.
-        if matches!(n.role(), "omp.job.tile" | "omp.wait.agent")
-            && let Some(id) = name.strip_prefix("fleet.open=")
-        {
-            if let Some(path) = self
-                .tabs
-                .iter()
-                .find(|t| t.uid == uid)
-                .and_then(|t| t.path.as_deref())
-                && let Some(agent) = self.desktop.inspector_agents(path).and_then(|v| {
-                    v.agents().iter().find(|a| a.id == id).or_else(|| {
-                        v.agents().iter().find(|a| {
-                            a.id.chars()
-                                .map(|c| if c == '.' { '>' } else { c })
-                                .eq(id.chars())
-                        })
-                    })
-                })
-            {
-                let id = agent.id.clone();
-                self.desktop.inspect_agent(
-                    uid,
-                    path,
-                    &id,
-                    Some(desktop::fleet::PopupTab::Transcript),
-                );
-                cx.notify();
-            } else {
-                self.command(desktop::NativeAction::Agents, cx);
-            }
-            return;
-        }
-        use desktop::NativeAction;
-        match name {
-            "status.model" => return self.command(NativeAction::Models, cx),
-            "status.cost" => return self.command(NativeAction::Usage, cx),
-            "agents.open" => return self.command(NativeAction::Agents, cx),
-            _ => {}
-        }
-        let collapsed = self.live.collapsed(n);
-        match chat_events::resolve_click(&self.live.snap, n, name, collapsed) {
-            Click::Toggle(event) => {
-                self.live.fold(id, !collapsed);
-                self.desktop.chat_event(uid, event);
-            }
-            Click::Copy => cx.write_to_clipboard(ClipboardItem::new_string(desktop::node_plain(n))),
-            Click::Open => {
-                if let Some(url) = n.str("href").or_else(|| n.str("text"))
-                    && (url.starts_with("https://") || url.starts_with("http://"))
-                {
-                    cx.open_url(url);
-                }
-            }
-            Click::Zoom => {
-                self.live.zoom = n
-                    .str("blob")
-                    .and_then(|id| self.live.surface_image(&self.live.snap, id))
-                    .map(Into::into)
-            }
-            Click::Send(event) => self.desktop.chat_event(uid, event),
-        }
-        cx.notify();
     }
 }

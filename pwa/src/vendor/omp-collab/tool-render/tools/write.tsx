@@ -3,6 +3,7 @@
 // plus soft-wrapped text; plain text and markdown files soft-wrap too, only code scrolls inside its block.
 /** `write` — file create/overwrite: content preview plus write confirmation. */
 import type { ReactNode } from "react";
+import { InlineProse } from "../../../../app/ui/Prose";
 import { Badge, Badges, InvalidArg, Note, Output, PathText, ResultText } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { detailsRecord, isProseLang, isRecord, languageFromPath, normalizeWs, str, truncate } from "../util";
@@ -83,7 +84,7 @@ function Summary({ args }: ToolRenderProps): ReactNode {
 				? content && (
 						<>
 							{" "}
-							<span className="tv-muted">{truncate(normalizeWs(content), 96)}</span>
+							<span className="tv-muted"><InlineProse text={truncate(normalizeWs(content), 96)} /></span>
 						</>
 					)
 				: lines > 1 && (
@@ -96,7 +97,7 @@ function Summary({ args }: ToolRenderProps): ReactNode {
 	);
 }
 
-function Body({ args, result }: ToolRenderProps): ReactNode {
+function Body({ args, argsComplete, result }: ToolRenderProps): ReactNode {
 	const path = str(args.file_path ?? args.path);
 	const content = str(args.content);
 	const target = path === null ? null : targetOf(path);
@@ -123,10 +124,11 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 					<InvalidArg what="content" /> — expected string
 				</Note>
 			) : target?.recipient != null ? (
-				content && <Output text={content} maxLines={24} title="message" />
+				content && <Output text={content} maxLines={24} title="message" format={argsComplete === false ? undefined : "prose"} />
 			) : (
 				content && (
-					<Output text={content} lang={lang} variant={isProseLang(lang) ? "plain" : "code"} maxLines={12} />
+					<Output text={content} lang={lang} variant={isProseLang(lang) ? "plain" : "code"} maxLines={12}
+						format={argsComplete !== false && lang === "markdown" && target?.flags.length === 0 ? "document" : undefined} />
 				)
 			)}
 			<ResultText result={result} maxLines={4} />

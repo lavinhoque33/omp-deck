@@ -1,5 +1,5 @@
 //! Split-view model: which tab (by uid) sits in which pane slot, which pane has focus, where the
-//! dividers are, and the geometry of the panes. Pure state, no egui widgets, so every rule is unit
+//! dividers are, and the geometry of the panes. Pure state without widgets, so every rule is unit
 //! tested here; `app.rs` keeps `App.active` equal to the focused pane's tab.
 //!
 //! Slots are numbered row-major per layout: Two columns `0|1`, two rows `0/1`, three columns
@@ -9,12 +9,9 @@
 use std::collections::HashMap;
 
 use deck_core::config::{SplitLayout, SplitState};
-use egui::{Pos2, Rect, pos2, vec2};
 
 /// Most panes a layout holds.
 pub const MAX_PANES: usize = 4;
-/// Width of the gap between panes, which is also the divider's grab area.
-pub const GAP: f32 = 6.0;
 /// Smallest share of the area a pane may be dragged down to.
 const MIN_SHARE: f32 = 0.15;
 
@@ -190,7 +187,6 @@ impl Split {
     }
 
     /// An explicit drop moves an existing pane's contents rather than duplicating the tab.
-    #[cfg(any(feature = "gpui-host", test))]
     pub(crate) fn place(&mut self, uid: u64, slot: usize) -> bool {
         if !self.is_split() || self.is_reserved(slot) || !self.focus_slot(slot) {
             return false;
@@ -587,123 +583,6 @@ impl Split {
         }
         split
     }
-}
-
-/// A draggable divider between panes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Divider {
-    /// Index into [`Split::ratios`].
-    pub index: usize,
-    /// A vertical bar (it moves left/right) rather than a horizontal one.
-    pub vertical: bool,
-    /// The grab area, [`GAP`] wide.
-    pub rect: Rect,
-}
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-/// Pane rectangles (slot order) tiling `area`, [`GAP`] apart.
-pub fn pane_rects(layout: SplitLayout, area: Rect, ratios: &[f32]) -> Vec<Rect> {
-    let xs = |cuts: &[f32]| -> Vec<f32> {
-        let mut v = vec![area.left()];
-        v.extend(cuts.iter().map(|c| lerp(area.left(), area.right(), *c)));
-        v.push(area.right());
-        v
-    };
-    let ys = |cuts: &[f32]| -> Vec<f32> {
-        let mut v = vec![area.top()];
-        v.extend(cuts.iter().map(|c| lerp(area.top(), area.bottom(), *c)));
-        v.push(area.bottom());
-        v
-    };
-    // The span `[i]` of `edges`, pulled in by half a gap at every inner edge.
-    let span = |edges: &[f32], i: usize| -> (f32, f32) {
-        let lo = edges[i] + if i > 0 { GAP / 2.0 } else { 0.0 };
-        let hi = edges[i + 1] - if i + 2 < edges.len() { GAP / 2.0 } else { 0.0 };
-        (lo, hi.max(lo))
-    };
-    let rect = |x: (f32, f32), y: (f32, f32)| Rect::from_min_max(pos2(x.0, y.0), pos2(x.1, y.1));
-    let ratios = if valid_ratios(layout, ratios) {
-        ratios.to_vec()
-    } else {
-        default_ratios(layout)
-    };
-    let (cols, rows) = match layout {
-        SplitLayout::Single => (xs(&[]), ys(&[])),
-        SplitLayout::Columns2 | SplitLayout::Columns3 => (xs(&ratios), ys(&[])),
-        SplitLayout::Rows2 => (xs(&[]), ys(&ratios)),
-        SplitLayout::Grid4 => (xs(&ratios[..1]), ys(&ratios[1..])),
-    };
-    (0..slot_count(layout))
-        .map(|slot| {
-            let (c, r) = cell(layout, slot);
-            rect(span(&cols, c), span(&rows, r))
-        })
-        .collect()
-}
-
-/// The dividers of `layout` in `area`, matching [`Split::ratios`] by index.
-pub fn dividers(layout: SplitLayout, area: Rect, ratios: &[f32]) -> Vec<Divider> {
-    let ratios = if valid_ratios(layout, ratios) {
-        ratios.to_vec()
-    } else {
-        default_ratios(layout)
-    };
-    let vertical = |index: usize, r: f32| {
-        let x = lerp(area.left(), area.right(), r);
-        Divider {
-            index,
-            vertical: true,
-            rect: Rect::from_min_max(
-                pos2(x - GAP / 2.0, area.top()),
-                pos2(x + GAP / 2.0, area.bottom()),
-            ),
-        }
-    };
-    let horizontal = |index: usize, r: f32| {
-        let y = lerp(area.top(), area.bottom(), r);
-        Divider {
-            index,
-            vertical: false,
-            rect: Rect::from_min_max(
-                pos2(area.left(), y - GAP / 2.0),
-                pos2(area.right(), y + GAP / 2.0),
-            ),
-        }
-    };
-    match layout {
-        SplitLayout::Single => Vec::new(),
-        SplitLayout::Columns2 | SplitLayout::Columns3 => ratios
-            .iter()
-            .enumerate()
-            .map(|(i, r)| vertical(i, *r))
-            .collect(),
-        SplitLayout::Rows2 => vec![horizontal(0, ratios[0])],
-        SplitLayout::Grid4 => vec![vertical(0, ratios[0]), horizontal(1, ratios[1])],
-    }
-}
-
-/// The ratio a divider takes when the pointer is at `pos` inside `area`.
-pub fn ratio_at(divider: &Divider, area: Rect, pos: Pos2) -> f32 {
-    let (offset, extent) = if divider.vertical {
-        (pos.x - area.left(), area.width())
-    } else {
-        (pos.y - area.top(), area.height())
-    };
-    if extent <= 0.0 { 0.5 } else { offset / extent }
-}
-
-/// Size of a pane's body: the pane minus its header.
-pub fn body_of(pane: Rect, header: f32) -> Rect {
-    let top = (pane.top() + header).min(pane.bottom());
-    Rect::from_min_max(pos2(pane.left(), top), pane.max)
-}
-
-/// Pane header strip.
-pub fn header_of(pane: Rect, header: f32) -> Rect {
-    Rect::from_min_size(pane.min, vec2(pane.width(), header.min(pane.height())))
 }
 
 #[cfg(test)]
@@ -1167,71 +1046,5 @@ mod tests {
         let empty = Split::from_state(&state, |_| None);
         assert_eq!(empty.layout(), Single);
         assert_eq!(empty.slots(), &[None]);
-    }
-
-    fn area() -> Rect {
-        Rect::from_min_size(pos2(10.0, 20.0), vec2(1000.0, 600.0))
-    }
-
-    #[test]
-    fn pane_rects_tile_the_area_with_a_gap_and_no_overlap() {
-        for layout in [Single, Columns2, Rows2, Columns3, Grid4] {
-            let rects = pane_rects(layout, area(), &default_ratios(layout));
-            assert_eq!(rects.len(), slot_count(layout));
-            let union = rects.iter().fold(rects[0], |a, b| a.union(*b));
-            assert_eq!(union, area(), "{layout:?} reaches every edge");
-            for (i, a) in rects.iter().enumerate() {
-                assert!(a.width() > 0.0 && a.height() > 0.0);
-                for b in &rects[i + 1..] {
-                    assert!(!a.intersects(*b), "{layout:?}: {a:?} overlaps {b:?}");
-                }
-            }
-        }
-        let cols = pane_rects(Columns2, area(), &[0.5]);
-        assert!((cols[1].left() - cols[0].right() - GAP).abs() < 1e-3);
-    }
-
-    #[test]
-    fn grid_panes_share_row_and_column_cuts() {
-        let r = pane_rects(Grid4, area(), &[0.3, 0.6]);
-        assert_eq!(r[0].right(), r[2].right());
-        assert_eq!(r[1].left(), r[3].left());
-        assert_eq!(r[0].bottom(), r[1].bottom());
-        assert_eq!(r[2].top(), r[3].top());
-        assert!(r[0].width() < r[1].width());
-        assert!(r[0].height() > r[2].height());
-    }
-
-    #[test]
-    fn divider_drag_maps_pointer_to_ratio_and_back_to_the_same_cut() {
-        let ds = dividers(Grid4, area(), &[0.3, 0.6]);
-        assert_eq!(ds.len(), 2);
-        assert!(ds[0].vertical && !ds[1].vertical);
-        let x = area().left() + 0.3 * area().width();
-        assert!((ratio_at(&ds[0], area(), pos2(x, 100.0)) - 0.3).abs() < 1e-5);
-        let y = area().top() + 0.6 * area().height();
-        assert!((ratio_at(&ds[1], area(), pos2(0.0, y)) - 0.6).abs() < 1e-5);
-        // The grab area sits exactly in the gap between the panes.
-        let r = pane_rects(Grid4, area(), &[0.3, 0.6]);
-        assert!((ds[0].rect.left() - r[0].right()).abs() < 1e-3);
-        assert!((ds[0].rect.right() - r[1].left()).abs() < 1e-3);
-    }
-
-    #[test]
-    fn invalid_ratios_fall_back_to_defaults_in_geometry() {
-        let a = pane_rects(Columns3, area(), &[0.9, 0.1]);
-        let b = pane_rects(Columns3, area(), &default_ratios(Columns3));
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn header_and_body_partition_a_pane() {
-        let pane = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0));
-        let h = header_of(pane, 22.0);
-        let b = body_of(pane, 22.0);
-        assert_eq!(h.bottom(), b.top());
-        assert_eq!(b.bottom(), pane.bottom());
-        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(50.0, 10.0));
-        assert_eq!(body_of(tiny, 22.0).height(), 0.0);
     }
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::time::SystemTime;
 
-use deck_core::config::{ParkedBranch, RemovedWorktree};
+use deck_core::config::RemovedWorktree;
 use deck_core::sessions::{ProjectGroup, abbreviate_home};
 use deck_core::worktree::Worktree;
 
@@ -152,92 +152,6 @@ pub struct ParkState {
     pub primary: PathBuf,
     pub branch: String,
     pub checked_out: Option<PathBuf>,
-}
-
-/// What the sidebar knows about parked worktrees: the records, where their branches are checked
-/// out, and which worktrees were last seen clean and pushed (their remove action parks).
-#[derive(Clone, Copy)]
-pub struct ParkView<'a> {
-    pub records: &'a [ParkedBranch],
-    pub states: &'a [ParkState],
-    pub parkable: &'a HashSet<PathBuf>,
-}
-
-impl<'a> ParkView<'a> {
-    /// The record that lists session `id`.
-    pub fn record_of(&self, id: &str) -> Option<&'a ParkedBranch> {
-        self.records
-            .iter()
-            .find(|r| r.sessions.iter().any(|s| s == id))
-    }
-
-    /// The folder `r`'s branch is checked out in, when known.
-    pub fn checked_out(&self, r: &ParkedBranch) -> Option<&'a Path> {
-        self.states
-            .iter()
-            .find(|s| s.primary == r.primary && s.branch == r.branch)
-            .and_then(|s| s.checked_out.as_deref())
-    }
-
-    pub fn is_parkable(&self, w: &Worktree) -> bool {
-        self.parkable.contains(&w.path)
-    }
-}
-
-/// The worktree a session row belongs to: a live linked worktree, one OmpDeck removed (its
-/// sessions wait to be moved into the primary), or a parked branch (sessions already moved).
-#[derive(Clone, Copy, Debug)]
-pub enum RowWorktree<'a> {
-    Live(&'a Worktree),
-    Removed(&'a Path, &'a RemovedWorktree),
-    /// The record and the folder its branch is checked out in (when known).
-    Parked(&'a ParkedBranch, Option<&'a Path>),
-}
-
-impl<'a> RowWorktree<'a> {
-    /// The row of session `id` in `group`: a linked worktree's, else a removed worktree's, else a
-    /// parked branch's.
-    pub fn of(
-        group: &'a ProjectGroup,
-        id: &str,
-        removed: &'a BTreeMap<PathBuf, RemovedWorktree>,
-        parked: &ParkView<'a>,
-    ) -> Option<RowWorktree<'a>> {
-        match &group.worktree {
-            Some(w) => Some(RowWorktree::Live(w)),
-            None => removed
-                .get(&group.cwd)
-                .map(|r| RowWorktree::Removed(group.cwd.as_path(), r))
-                .or_else(|| {
-                    parked
-                        .record_of(id)
-                        .map(|r| RowWorktree::Parked(r, parked.checked_out(r)))
-                }),
-        }
-    }
-
-    /// The branch chip's text: the branch, else the worktree folder name.
-    pub fn chip_label(self) -> std::borrow::Cow<'a, str> {
-        use std::borrow::Cow;
-        let (branch, path) = match self {
-            RowWorktree::Live(w) => (w.branch.as_deref(), w.path.as_path()),
-            RowWorktree::Removed(path, r) => (r.branch.as_deref(), path),
-            RowWorktree::Parked(r, _) => return Cow::Borrowed(&r.branch),
-        };
-        branch.map_or_else(
-            || Cow::Owned(folder_scope::folder_name(path)),
-            Cow::Borrowed,
-        )
-    }
-
-    /// The worktree folder (none for a parked branch: it has no folder).
-    pub fn path(&self) -> Option<&Path> {
-        match self {
-            RowWorktree::Live(w) => Some(&w.path),
-            RowWorktree::Removed(p, _) => Some(p),
-            RowWorktree::Parked(..) => None,
-        }
-    }
 }
 
 /// What a worktree's chip and menus call it: its branch, else the folder name.
@@ -483,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_of_a_removed_worktree_are_rows_of_their_primary_with_a_removed_chip() {
+    fn sessions_of_a_removed_worktree_are_rows_of_their_primary() {
         let groups = [
             group("/p/repo", 100, None),
             group("/wt/gone", 300, None),
@@ -508,59 +422,6 @@ mod tests {
                 ),
             ]
         );
-        let none = ParkView {
-            records: &[],
-            states: &[],
-            parkable: &HashSet::new(),
-        };
-        let chip = RowWorktree::of(&groups[1], "x", &removed, &none).expect("removed chip");
-        assert!(matches!(chip, RowWorktree::Removed(..)));
-        assert_eq!(chip.chip_label(), "gone-branch");
-        assert!(RowWorktree::of(&groups[0], "x", &removed, &none).is_none());
-        let no_branch = BTreeMap::from([(
-            PathBuf::from("/wt/gone"),
-            RemovedWorktree {
-                primary: PathBuf::from("/p/repo"),
-                branch: None,
-            },
-        )]);
-        assert_eq!(
-            RowWorktree::of(&groups[1], "x", &no_branch, &none)
-                .expect("chip")
-                .chip_label(),
-            "gone"
-        );
-    }
-
-    #[test]
-    fn a_session_listed_in_a_park_record_gets_the_parked_chip_with_its_checkout() {
-        let groups = [group("/p/repo", 100, None)];
-        let records = [ParkedBranch {
-            primary: PathBuf::from("/p/repo"),
-            branch: "feat/x".into(),
-            base: "main".into(),
-            sessions: vec!["s1".into()],
-            parked_ms: 1,
-        }];
-        let states = [ParkState {
-            primary: PathBuf::from("/p/repo"),
-            branch: "feat/x".into(),
-            checked_out: Some(PathBuf::from("/p/repo")),
-        }];
-        let parkable = HashSet::new();
-        let view = ParkView {
-            records: &records,
-            states: &states,
-            parkable: &parkable,
-        };
-        let removed = BTreeMap::new();
-        let chip = RowWorktree::of(&groups[0], "s1", &removed, &view).expect("parked chip");
-        assert_eq!(chip.chip_label(), "feat/x");
-        assert!(matches!(
-            chip,
-            RowWorktree::Parked(_, Some(p)) if p == Path::new("/p/repo")
-        ));
-        assert!(RowWorktree::of(&groups[0], "other", &removed, &view).is_none());
     }
 
     #[test]

@@ -6,15 +6,9 @@
 //! [`CostTip::build`] formats everything once per status snapshot; [`show`] only paints.
 
 use deck_core::status::{CostDetail, CostSource};
-use egui::{Align, Layout, Rect, Response, RichText, Sense, Ui, vec2};
 
-use crate::badge::{self, Badge, Hue};
-use crate::card;
-use crate::icons::ICON_COINS;
+use crate::badge::Hue;
 use crate::statusbar::group_digits;
-use crate::theme::{self, Palette};
-
-const WIDTH: f32 = 340.0;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CostTip {
@@ -153,101 +147,6 @@ fn source_tip(title: &'static str, hue: Hue, noun: (&str, &str), s: &CostSource)
         rows,
         notes,
     }
-}
-
-/// Shows the tooltip card while `resp` is hovered.
-pub fn hover(resp: &Response, tip: &CostTip) {
-    card::hover(
-        resp,
-        WIDTH,
-        false,
-        &card::Header::new(ICON_COINS, "Session cost"),
-        |ui| {
-            badge::show(ui, None, &tip.total, Hue::Green, 13.0);
-            if tip.partial {
-                badge::show(ui, None, "breakdown partial", Hue::Amber, 10.5);
-            }
-        },
-        |ui| body(ui, tip),
-    );
-}
-
-fn body(ui: &mut Ui, tip: &CostTip) {
-    let pal = Palette::of_ui(ui);
-    ui.spacing_mut().item_spacing.y = 6.0;
-    for (i, s) in tip.sources.iter().enumerate() {
-        if i > 0 {
-            rule(ui, pal);
-        }
-        source(ui, pal, s);
-    }
-    if !tip.sources.is_empty() {
-        rule(ui, pal);
-    }
-    for line in [
-        "As recorded in the session file: every branch, before and after compaction.",
-        "Not included: subagent (task) runs, and anything omp has not written to the file yet.",
-    ] {
-        ui.label(RichText::new(line).small().color(pal.weak));
-    }
-}
-
-fn source(ui: &mut Ui, pal: &Palette, s: &SourceTip) {
-    let hue = s.hue.color(pal);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 7.0;
-        swatch(ui, hue);
-        ui.label(theme::strong(s.title).color(pal.text_strong));
-        ui.label(RichText::new(&s.count).small().color(pal.weak));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            Badge::single(ui.painter(), None, &s.total, hue, 12.0).show(ui);
-        });
-    });
-    if let Some(c) = &s.caption {
-        ui.label(RichText::new(c).small().color(pal.weak));
-    }
-    if !s.rows.is_empty() {
-        egui::Grid::new(("cost-tip-rows", s.title))
-            .num_columns(4)
-            .spacing([10.0, 4.0])
-            .show(ui, |ui| {
-                for r in &s.rows {
-                    // A component with nothing recorded stays listed (it is a real zero), dimmed.
-                    let (c, usd) = if r.zero {
-                        (pal.weak, pal.weak)
-                    } else {
-                        (r.hue.color(pal), pal.text_strong)
-                    };
-                    swatch(ui, c);
-                    ui.label(RichText::new(r.label).color(c));
-                    right(ui, |ui| {
-                        ui.label(RichText::new(&r.tokens).small().color(pal.weak));
-                    });
-                    right(ui, |ui| {
-                        ui.label(RichText::new(&r.usd).color(usd));
-                    });
-                    ui.end_row();
-                }
-            });
-    }
-    for n in &s.notes {
-        ui.label(RichText::new(n).small().color(Hue::Amber.color(pal)));
-    }
-}
-
-fn swatch(ui: &mut Ui, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
-    let sw = Rect::from_center_size(rect.center(), vec2(9.0, 9.0));
-    ui.painter().rect_filled(sw, 3, color);
-}
-
-fn rule(ui: &mut Ui, pal: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0, pal.stroke);
-}
-
-fn right(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
-    ui.with_layout(Layout::right_to_left(Align::Center), f);
 }
 
 #[cfg(test)]

@@ -72,6 +72,8 @@ export interface ToolResultMessage {
 	content: (TextContent | ImageContent)[];
 	details?: unknown;
 	isError: boolean;
+	/** The gateway sent only a prefix of the result text. */
+	truncated?: boolean;
 	timestamp: number;
 }
 

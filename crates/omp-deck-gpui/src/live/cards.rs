@@ -821,17 +821,14 @@ impl Conversation {
                         .remote_editor_for(self, uid, &self.snap, n, p.deck.downgrade())
                         .into_any_element()
                 }),
-                "list"
-                    if n.role() == "omp.ask.options"
-                        && self.snap.kids(n).all(|c| c.kind == "item") =>
-                {
-                    Some(
-                        p.deck
-                            .read(p.cx)
-                            .remote_list_for(self, p.uid, &self.snap, n, p.deck.downgrade())
-                            .into_any_element(),
-                    )
-                }
+                "list" if n.role() == "omp.ask.options" => Some(
+                    p.deck
+                        .read(p.cx)
+                        .choice_list(self, p.uid, &self.snap, n, p.deck.downgrade(), |child| {
+                            div().flex_shrink_0().children(self.node(child, p, f))
+                        })
+                        .into_any_element(),
+                ),
                 "checklist" => self.checklist(n, p),
                 "image" => Some(self.inline_image(n, p)),
                 "diff" | "json" => Some(self.text_block(n, p, f)),
@@ -1207,11 +1204,15 @@ impl Conversation {
                         .line_height(rems(1.4))
                         .italic()
                         .text_color(rgb(MUTED));
-                    card.child(if content.kind == "md" {
-                        self.semantic_markdown(content, body, p)
-                    } else {
-                        self.selectable(content, body, p).0
-                    })
+                    card.child(
+                        if let Some(prose) = self.prose(content)
+                            && !self.prose_uses_raw(content, &prose)
+                        {
+                            self.semantic_markdown(content, &prose, body, p)
+                        } else {
+                            self.selectable(content, body, p).0
+                        },
+                    )
                 })
                 .into_any_element(),
         )
@@ -1477,7 +1478,18 @@ impl Conversation {
         if let Some(child) = bash::child(self, n, p) {
             return child;
         }
-        let mono = line_kind(&n.kind);
+        let prose = self.prose(n);
+        let omitted = prose.as_ref().map_or(0, |prose| {
+            Self::prose_omitted(&prose.source, self.clamp_of(n))
+        });
+        let raw = prose
+            .as_ref()
+            .is_some_and(|prose| self.prose_uses_raw(n, prose));
+        let mono = if prose.is_some() {
+            raw
+        } else {
+            line_kind(&n.kind)
+        };
         let mut line = div().whitespace_normal().min_w_0();
         if mono {
             line = line
@@ -1492,7 +1504,7 @@ impl Conversation {
                 .italic();
         } else if !f.tool {
             line = line.line_height(rems(1.5));
-            if n.kind == "md" {
+            if prose.is_some() {
                 line = line.text_size(rems(1.));
             }
         }
@@ -1507,18 +1519,44 @@ impl Conversation {
             }
             _ => {}
         }
-        if n.kind == "md" {
-            let body = self.semantic_markdown(n, line, p);
-            if f.tool
-                && self
-                    .tool_of(n)
-                    .is_some_and(|tool| tool.str("name") == Some("read"))
-            {
+        if let Some(prose) = &prose
+            && omitted == 0
+        {
+            let body = if raw {
+                self.selectable(n, line, p).0
+            } else {
+                self.semantic_markdown(n, prose, line, p)
+            };
+            if prose.switchable {
+                let change = self.change_prose_view(n, p);
+                let deck = p.deck.downgrade();
+                let uid = p.uid;
+                let (id, reset) = (n.id.clone(), self.snap.resets);
                 return column()
                     .rounded_md()
                     .bg(output_fill())
-                    .p_2()
-                    .child(body)
+                    .w_full()
+                    .child(
+                        crate::transcript::preview_actions(
+                            ("markdown-actions", n.ord as usize),
+                            raw,
+                            move |cx| {
+                                let deck = deck.upgrade()?;
+                                let d = deck.read(cx);
+                                if uid.is_none()
+                                    || d.desktop.active() != uid
+                                    || d.live.snap.resets != reset
+                                {
+                                    return None;
+                                }
+                                Some(d.live.prose(d.live.snap.get(&id)?)?.source.into_owned())
+                            },
+                            move |cx| change(super::prose::RAW_VIEW, usize::from(!raw), cx),
+                        )
+                        .px_2()
+                        .pt_1(),
+                    )
+                    .child(div().px_3().py(px(7.)).child(body))
                     .into_any_element();
             }
             return body.into_any_element();
@@ -1647,7 +1685,12 @@ impl Conversation {
                     .snap
                     .get(&id)
                     .filter(|node| node.gen_ == generation)?;
-                Some(full_text(node).into_owned())
+                Some(
+                    d.live
+                        .prose(node)
+                        .map_or_else(|| full_text(node), |prose| prose.source)
+                        .into_owned(),
+                )
             })
         });
         if json {
@@ -1959,8 +2002,15 @@ impl Conversation {
                 match c.kind.as_str() {
                     "tool" | "agent" => {}
                     "diff" if shared_diff => {}
-                    k if line_kind(k) => {
-                        if let Some(Clamp::Head(k) | Clamp::Tail(k)) = preview_clamp(pv, c) {
+                    k if line_kind(k) || matches!(k, "md" | "text") => {
+                        if let Some(prose) = this.prose(c) {
+                            if Conversation::prose_omitted(&prose.source, preview_clamp(pv, c)) != 0
+                            {
+                                return true;
+                            }
+                        } else if line_kind(k)
+                            && let Some(Clamp::Head(k) | Clamp::Tail(k)) = preview_clamp(pv, c)
+                        {
                             let lines = match c.kind.as_str() {
                                 "diff" => diff_line_count(c),
                                 "json" => structured_text(c).map_or(0, |text| line_count(&text)),
@@ -2400,6 +2450,7 @@ impl Conversation {
             "pending" => ("\u{e076}", GOLD, "pending"),
             "error" => ("\u{e084}", DANGER, "error"),
             "cancelled" => ("\u{e051}", MUTED, "cancelled"),
+            _ if n.flag("expired") => ("\u{e076}", MUTED, "timed out"),
             _ => ("\u{e06c}", TEAL, ""),
         };
         let c = tint(token);
@@ -2990,7 +3041,7 @@ impl Conversation {
                             .text_color(color)
                             .when(status == "active", |d| d.font_weight(FontWeight::MEDIUM))
                             .when(strike, |d| d.line_through())
-                            .child(text),
+                            .child(rich_markdown::inline(&text)),
                     )
                     .when_some(note, |c, note| {
                         c.child(
@@ -3001,7 +3052,7 @@ impl Conversation {
                                 } else {
                                     rgb(MUTED)
                                 })
-                                .child(note),
+                                .child(rich_markdown::inline(&note)),
                         )
                     }),
             )

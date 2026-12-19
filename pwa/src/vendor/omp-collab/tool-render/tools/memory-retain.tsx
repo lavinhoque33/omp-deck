@@ -1,9 +1,10 @@
 // Vendored from oh-my-pi packages/collab-web/src/tool-render/tools/memory-retain.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
 /** `retain` — store facts in long-term memory (one bullet per stored item). */
 import type { ReactNode } from "react";
+import { Prose } from "../../../../app/ui/Prose";
 import { Badge, InvalidArg, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
-import { detailsRecord, isRecord, normalizeWs, num, replaceTabs, resultTextOf, str, truncate } from "../util";
+import { detailsRecord, isRecord, normalizeWs, num, resultTextOf, str, truncate } from "../util";
 
 interface RetainItem {
 	content: string;
@@ -18,8 +19,8 @@ function retainItems(args: Record<string, unknown>): RetainItem[] | null {
 	const items: RetainItem[] = [];
 	for (const entry of raw) {
 		if (!isRecord(entry)) continue;
-		const content = replaceTabs((str(entry.content) ?? "").trim());
-		if (!content) continue;
+		const content = str(entry.content);
+		if (!content?.trim()) continue;
 		items.push({ content, context: str(entry.context) });
 	}
 	return items;
@@ -57,8 +58,8 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 					<div className="tv-list">
 						{items.map((item, i) => (
 							<Row key={i}>
-								{item.content}
-								{item.context && <span className="tv-faint"> — {item.context}</span>}
+								<Prose text={item.content} />
+								{item.context && <div className="tv-faint"><Prose text={item.context} /></div>}
 							</Row>
 						))}
 					</div>

@@ -19,6 +19,7 @@ struct SourceNode {
     shell: Option<Arc<snap::Props>>,
     argument: Option<bool>,
     has_assignment: bool,
+    prose: Option<(bool, usize)>,
 }
 
 fn clip_node(n: &SNode) -> bool {
@@ -92,6 +93,22 @@ pub(super) fn tool_target(n: &SNode, has_command_body: bool) -> Option<(&str, St
     Some((kind, line))
 }
 
+fn search_text<'a>(
+    n: &'a SNode,
+    prose: Option<(bool, usize)>,
+    shell: Option<&'a snap::Props>,
+    piece: usize,
+) -> Cow<'a, str> {
+    if let Some((markdown, prefix)) = prose {
+        let source = super::prose::body_text(n);
+        if markdown {
+            return Cow::Owned(rich_markdown::Markdown::with_literal_prefix(&source, prefix).text);
+        }
+        return source;
+    }
+    node_text(n, shell, piece)
+}
+
 fn node_text<'a>(n: &'a SNode, shell: Option<&'a snap::Props>, piece: usize) -> Cow<'a, str> {
     if matches!(n.kind.as_str(), "editor" | "input") {
         return Cow::Borrowed("");
@@ -146,6 +163,7 @@ fn index(sources: Vec<Source>, rows: &[usize], needle: Option<&Needle>) -> Vec<I
                 shell,
                 argument,
                 has_assignment,
+                prose,
             } in source.tree
             {
                 let at = Place::at(row, block, TITLE);
@@ -153,7 +171,11 @@ fn index(sources: Vec<Source>, rows: &[usize], needle: Option<&Needle>) -> Vec<I
                     out.topic(at, Topic::Tool);
                 }
                 if needle.is_some() {
-                    out.search(at, &node_text(&node, shell.as_deref(), TITLE), needle);
+                    out.search(
+                        at,
+                        &search_text(&node, prose, shell.as_deref(), TITLE),
+                        needle,
+                    );
                     if is_tool(&node) && !has_assignment {
                         out.search(
                             Place {
@@ -195,7 +217,9 @@ impl Conversation {
             && (body(root)
                 || self
                     .snap
-                    .find(root, &|n| n.kind == "md" && body(n))
+                    .find(root, &|n| {
+                        body(n) && self.prose(n).is_some_and(|prose| prose.markdown)
+                    })
                     .is_some())
         {
             Some(Topic::Response)
@@ -235,6 +259,9 @@ impl Conversation {
                     },
                     argument,
                     has_assignment: node.kind == "agent" && has_assignment(&self.snap, node),
+                    prose: self
+                        .prose(node)
+                        .map(|prose| (prose.markdown, prose.literal_prefix)),
                 });
             }
             for child in node
@@ -294,7 +321,8 @@ impl Conversation {
             tool_target(node, self.has_command_body(node))
                 .map_or_else(String::new, |(_, text)| explorer::excerpt(&text, at))
         } else {
-            explorer::excerpt(&node_text(node, shell, at.piece), at)
+            let prose = self.prose(node).map(|p| (p.markdown, p.literal_prefix));
+            explorer::excerpt(&search_text(node, prose, shell, at.piece), at)
         }
     }
 
@@ -320,11 +348,17 @@ impl Conversation {
         let Some(n) = self.get_place(at) else {
             return;
         };
-        if n.kind == "md"
-            && let Some(doc) = rich_markdown::Markdown::parse_rich(n.text())
-            && doc.reveal(&self.markdown_choices(&n.id), at.start)
+        if let Some(prose) = self.prose(n)
+            && prose.markdown
         {
-            self.remeasure(&n.id);
+            let choices = self.markdown_choices(&n.id);
+            let raw = prose.switchable && choices.get(super::prose::RAW_VIEW) == Some(1);
+            if raw {
+                choices.set(super::prose::RAW_VIEW, 0);
+            }
+            if prose.project().reveal(&choices, at.start) || raw {
+                self.remeasure(&n.id);
+            }
         }
         let json = self.compact_json(n).then(|| n.id.clone());
         let mut thought = None;

@@ -1,7 +1,6 @@
 //! What the tree window decides, independent of the toolkit that draws it: why Go here / Fork /
 //! Re-answer are unavailable, what Go here does about a branch summary, how a label edit ends,
-//! and the texts of the preview pane. The egui window and the native hosts both call this, so
-//! the policy is written once.
+//! and the texts of the preview pane.
 
 use std::sync::Arc;
 
@@ -262,7 +261,6 @@ impl PreviewData {
     }
 
     /// The model of the entry's assistant item, when it has one.
-    #[cfg(feature = "gpui-host")]
     pub fn model(&self) -> Option<&str> {
         self.items.iter().find_map(|it| match it {
             TranscriptItem::Assistant { model, .. } => model.as_deref().filter(|m| !m.is_empty()),

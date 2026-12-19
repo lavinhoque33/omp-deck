@@ -132,6 +132,7 @@ const EXT_TO_LANG: Record<string, string> = {
 	svg: "xml",
 	md: "markdown",
 	mdx: "markdown",
+	markdown: "markdown",
 	dockerfile: "dockerfile",
 	lua: "lua",
 	zig: "zig",

@@ -1,23 +1,19 @@
-//! The eframe application: a window onto the OmpDeck gateway. Sessions, scans, settings and
+//! Desktop state: a window onto the OmpDeck gateway. Sessions, scans, settings and
 //! notifications live in the gateway; this window owns tabs, splits, focus, dialogs and the
 //! native effects (pickers, clipboard, window raise), and talks to the gateway asynchronously.
 
 use std::collections::{HashMap, HashSet};
-use std::io::BufWriter;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::icons::{
-    ICON_CLIPBOARD_LIST, ICON_COPY, ICON_EXTERNAL_LINK, ICON_KEY_ROUND, ICON_LOG_IN, ICON_TERMINAL,
-    ICON_TRIANGLE_ALERT,
-};
 use deck_core::agents::AgentsTarget;
 use deck_core::config::{
     AppConfig, Density, FolderTabs, GatewayMode, SessionView, TabState, Theme, UiFont, UiStyle,
-    WindowGeometry, clamp_ui_scale,
+    clamp_ui_scale,
 };
 use deck_core::mux::{BackendChoice, MuxKind, new_session_name, session_name_for};
 use deck_core::omp::{DeleteTarget, MoveKind, MoveOutcome, Setting, UpdateKind, fork_argv};
@@ -33,40 +29,35 @@ use deck_service::gateway::running::RunningSnapshot;
 use deck_service::settings::{self, Edit, SettingsError};
 use deck_service::status::TabStatus;
 use deck_service::statusfmt::Activity;
-use deck_term::{Clipboard, TerminalView};
-use egui::{Frame, Key, Margin, Modifiers, RichText};
+
 use serde_json::Value;
 
 use crate::agent_ctl::Req;
 use crate::agent_model::AgentsView;
 use crate::agent_popup::PopupState;
 use crate::cli::Cli;
-use crate::clipboard_bridge;
-use crate::confirm::{self, Confirm};
+
+use crate::confirm::Confirm;
 use crate::dashboard::DashState;
 use crate::folder_scope;
-use crate::gw::{Gw, LinkView};
-use crate::model_picker::{self, ModelsCache, PickerState};
-use crate::notify_view::NotifyInput;
+use crate::gw::Gw;
+use crate::model_picker::{ModelsCache, PickerState};
+
 use crate::omp_settings::{config_dir_display, defaults_from_catalog};
-use crate::palette::PaletteState;
+
 use crate::panes::Split;
-use crate::settings_page::{self, SettingsAction, SettingsInput, SettingsState};
-use crate::sidebar::{self, MenuEnv, SidebarAction, SidebarCache, SidebarInput};
+use crate::settings_page::{self, SettingsAction, SettingsState};
+use crate::sidebar::SidebarAction;
 use crate::statusbar;
-use crate::tabs::{
-    self, Anchor, ClosedTab, CopyPending, MovedTab, ReopenStack, Tab, TabAction, TabBarInput,
-    TabRole,
-};
-use crate::theme::{self, Palette};
-use crate::titlebar::{self, BarAction, BarInput, OmpBar};
+use crate::tabs::{self, Anchor, ClosedTab, CopyPending, MovedTab, ReopenStack, Tab, TabRole};
+
+use crate::titlebar;
 use crate::toast::{ToastAction, ToastClick, ToastKind, Toasts};
 use crate::transfer::{self, FolderDialog, FolderOutcome, TransferKind};
-use crate::ui_fonts;
+
 use crate::update::UpdateTracker;
 use crate::usage_state::Usage;
 use crate::usage_view;
-use crate::widgets::{empty_state, icon_text, menu_item};
 
 mod agent_config;
 mod agent_delete;
@@ -81,9 +72,7 @@ mod ctl;
 mod desktop;
 mod login;
 mod mobile;
-#[cfg(feature = "gpui-host")]
 pub use mobile::native as phone;
-#[cfg(feature = "gpui-host")]
 pub mod native_host;
 mod notifications;
 mod orchestration;
@@ -104,14 +93,13 @@ use spawn::{Focus, Post, SpawnReq};
 use worktree::WtUi;
 
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
-const REFRESH_SPIN: Duration = Duration::from_millis(800);
+
 const MIN_FONT: f32 = 8.0;
 const MAX_FONT: f32 = 40.0;
 const DEFAULT_FONT: f32 = 14.0;
 /// Toast action id: quit the app (after changing the title-bar style).
 const TOAST_QUIT: u64 = 1;
-/// How often the sidebar's age chips are refreshed (they only change by minutes).
-const AGE_REFRESH: Duration = Duration::from_secs(15);
+
 /// How long exit waits for the gateway to acknowledge the final settings.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// How long after an installer run the gateway may take to find the new omp.
@@ -128,17 +116,6 @@ pub struct AppInit {
     pub folder: Option<Result<PathBuf, String>>,
     /// Process working directory at startup: base of relative typed scope paths.
     pub start_dir: PathBuf,
-}
-
-enum ShotState {
-    Waiting,
-    Requested(Arc<AtomicBool>),
-}
-
-struct ShotPlan {
-    path: PathBuf,
-    after: Duration,
-    state: ShotState,
 }
 
 /// Results from native worker threads, delivered through a channel and drained each frame.
@@ -244,12 +221,6 @@ enum PendingConfirm {
     },
     /// Discard or delete files from the Changes panel.
     Changes(changes::PendingWrite),
-}
-
-/// What the start screen (no tab open) was asked for.
-enum Start {
-    Install,
-    Login,
 }
 
 /// What a sidebar restart was asked about.
@@ -364,14 +335,13 @@ impl TabsProj {
 struct Applied {
     rows: Vec<deck_core::config::SyncRow>,
     look: (Theme, UiStyle, Density, UiFont, bool),
-    ui_scale: f32,
 }
 
 pub struct App {
-    ctx: egui::Context,
+    ctx: crate::runtime::Runtime,
     /// This window's working copy of the settings.
     cfg: AppConfig,
-    last_cache_sweep: Option<Instant>,
+
     /// The committed settings `cfg` was last reconciled with (the baseline of the next edit).
     cfg_base: Arc<AppConfig>,
     /// Settings revision `cfg_base` reflects (0 = the startup read, before the gateway's).
@@ -390,7 +360,6 @@ pub struct App {
     mode_error: Option<String>,
     root: deck_core::sessions::SessionsRoot,
     root_exists: bool,
-    clipboard: Clipboard,
 
     tabs: Vec<Tab>,
     active: usize,
@@ -403,9 +372,11 @@ pub struct App {
     pins_seen: u64,
     /// Revision of the controllers topic the tabs last took their records from.
     controllers_rev: u64,
-    filter: String,
+
     /// Per-folder mode: the sidebar lists only sessions inside this folder.
     scope: Option<PathBuf>,
+    scope_error: Option<String>,
+    clipboard: deck_term::Clipboard,
     /// Folder given on the command line: this run's tabs are saved under it, not globally.
     launch_folder: Option<PathBuf>,
     /// The native folder dialog for the scope is open.
@@ -414,14 +385,9 @@ pub struct App {
     scope_gen: u64,
     /// Process working directory at startup (base of relative typed paths).
     start_dir: PathBuf,
-    /// Zoom factor the current input's viewport rects are expressed with. It lags the active
-    /// zoom by the pass in which that changed (egui applies the new zoom after the input was
-    /// gathered), so window geometry is converted with it, not with `Context::zoom_factor`.
-    viewport_zoom: f32,
 
     pending_restore: Option<(Vec<TabState>, Option<usize>)>,
-    focus_pending: bool,
-    terminal_focused: bool,
+
     /// Split view: the tabs in the panes and which pane has focus.
     split: Split,
     /// Persisted split waiting for the restored tabs (applied once they all exist).
@@ -430,8 +396,6 @@ pub struct App {
     restore_uids: HashMap<usize, u64>,
     /// Panes reserved for launches still on their way (split-from-sidebar, restarts).
     pane_claims: Vec<PaneClaim>,
-    scroll_to_active: bool,
-    refresh_until: Option<Instant>,
 
     toasts: Toasts,
     events_tx: Sender<AppEvent>,
@@ -451,7 +415,7 @@ pub struct App {
     install_wait: Option<Instant>,
     /// Session files with a move in flight.
     moving: HashSet<PathBuf>,
-    sidebar_cache: SidebarCache,
+
     folder_dialog: Option<FolderDialog>,
     /// Git worktree sessions (dialogs, finishing, relocation).
     wt: WtUi,
@@ -483,12 +447,7 @@ pub struct App {
     deferred_opens: Vec<ClosedTab>,
     /// Sessions the gateway asked this window to open (the sidebar's scan may not know them yet).
     desktop_opens: Vec<desktop::DesktopOpen>,
-    /// The Neutral font family was rebuilt from the final definitions (first frame).
-    fonts_finalized: bool,
-    /// Frames drawn since `frame_mark` (debug log `omp_deck::frames`, RUST_LOG=omp_deck::frames=debug).
-    frame_count: u32,
-    frame_mark: Instant,
-    repaint_causes: HashMap<String, u32>,
+
     /// What the agents dashboard follows (reported to the gateway when it changes).
     agents_target: Option<AgentsTarget>,
     agents_view: AgentsView,
@@ -496,8 +455,6 @@ pub struct App {
     dash_index: agents::DashIndex,
     /// Todo / goal progress of every managed session, rebuilt when the controller list changes.
     progress_index: crate::progress_view::ProgressIndex,
-    /// Dialogs omp sessions wait on (Needs-you inbox), rebuilt when the controller list changes.
-    needs_you: crate::needs_you::Index,
     popup: Option<PopupState>,
     /// An "Open in chat view" waiting for its tab's chat view.
     pending_focus: Option<chat_focus::PendingFocus>,
@@ -533,8 +490,6 @@ pub struct App {
     last_title: String,
     last_title_at: Instant,
 
-    started: Instant,
-    shot: Option<ShotPlan>,
     /// Backups of the omp config (Google Drive or the user's server).
     backup: backup::BackupUi,
     /// Project sync (per-folder `.omp` + sessions backups).
@@ -548,16 +503,8 @@ pub struct App {
     app_update: app_update::AppUpdateUi,
     /// Window raise and what this window last told the gateway about itself.
     notify: notifications::NotifyUi,
-    /// File drags from other applications (the Wayland drop target; X11/Windows come via winit).
-    file_drops: crate::file_drop::FileDrops,
-    /// The command palette / quick switcher while open.
-    palette: Option<PaletteState>,
-    /// Hosted inside another toolkit's window: that window owns the decorations and the geometry,
-    /// so the title bar is drawn without window chrome and the geometry is not tracked. Never
-    /// persisted; `cfg.native_decorations` keeps the user's own choice.
-    hosted: bool,
+
     /// Final results of the commands the native composer submitted, until it takes them.
-    #[cfg(feature = "gpui-host")]
     deliveries: Vec<(u64, Result<(), String>)>,
 }
 
@@ -571,20 +518,8 @@ fn unix_ms() -> u128 {
 }
 
 impl App {
-    /// A hosted logic pass has no egui text or terminal grid to paint.
-    pub(crate) fn create(
-        ctx: &egui::Context,
-        init: AppInit,
-        fonts: Option<ui_fonts::UiFonts>,
-    ) -> App {
+    pub(crate) fn create(ctx: &crate::runtime::Runtime, init: AppInit) -> App {
         let ctx = ctx.clone();
-        let hosted = fonts.is_none();
-        if let Some(fonts) = fonts {
-            // Order matters: the terminal replaces the font set, then the UI adds its faces.
-            let report = deck_term::install_fonts(&ctx);
-            log::info!("terminal fonts: {report:?}");
-            ui_fonts::install(&ctx, fonts);
-        }
         let AppInit {
             cli,
             mut cfg,
@@ -592,16 +527,12 @@ impl App {
             folder,
             start_dir,
         } = init;
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         if !cfg.font_size.is_finite() {
             cfg.font_size = DEFAULT_FONT;
         }
         cfg.font_size = cfg.font_size.clamp(MIN_FONT, MAX_FONT);
         cfg.ui_scale = clamp_ui_scale(cfg.ui_scale);
-        ctx.set_zoom_factor(cfg.ui_scale);
-        theme::set_separated(cfg.separated_panels);
-        theme::apply(&ctx, cfg.style, cfg.density, cfg.ui_font, cfg.dark());
 
         let root = deck_core::sessions::SessionsRoot::at(profile.sessions_root.clone());
         let gw = Gw::start(
@@ -641,11 +572,7 @@ impl App {
             Some(dir) => cfg.folder_tabs.get(dir).and_then(|f| f.split.clone()),
             None => cfg.split.clone(),
         });
-        let shot = cli.screenshot.map(|path| ShotPlan {
-            path,
-            after: Duration::from_secs_f64(cli.screenshot_after),
-            state: ShotState::Waiting,
-        });
+
         let (events_tx, events_rx) = mpsc::channel();
 
         let mut app = App {
@@ -653,7 +580,6 @@ impl App {
             ctx,
             cfg_base: Arc::new(cfg.clone()),
             cfg_rev: 0,
-            last_cache_sweep: None,
             saving: None,
             tabs_synced: TabsProj::of(&cfg, launch_folder.as_ref()),
             gw,
@@ -662,7 +588,7 @@ impl App {
             cfg,
             root_exists: true,
             root,
-            clipboard: Clipboard::new(),
+
             tabs: Vec::new(),
             active: 0,
             closed: ReopenStack::new(20),
@@ -671,22 +597,18 @@ impl App {
             session_cache_key: None,
             pins_seen: 0,
             controllers_rev: 0,
-            filter: String::new(),
             scope,
+            scope_error: None,
+            clipboard: deck_term::Clipboard::new(),
             launch_folder,
             picking_scope: false,
             scope_gen: 0,
             start_dir,
-            viewport_zoom: 1.0,
             pending_restore,
             split: Split::default(),
             restore_split,
             restore_uids: HashMap::new(),
             pane_claims: Vec::new(),
-            focus_pending: true,
-            terminal_focused: false,
-            scroll_to_active: false,
-            refresh_until: None,
             toasts: Toasts::default(),
             events_tx,
             events_rx,
@@ -699,7 +621,6 @@ impl App {
             told_old_gateway: false,
             install_wait: None,
             moving: HashSet::new(),
-            sidebar_cache: SidebarCache::default(),
             folder_dialog: None,
             wt: WtUi::new(),
             home: dirs::home_dir(),
@@ -722,7 +643,6 @@ impl App {
             dash: DashState::default(),
             dash_index: agents::DashIndex::default(),
             progress_index: crate::progress_view::ProgressIndex::default(),
-            needs_you: crate::needs_you::Index::default(),
             popup: None,
             pending_focus: None,
             tree: None,
@@ -741,28 +661,18 @@ impl App {
             spawn: spawn::Pump::default(),
             activation_seq: 0,
             restore_focus: None,
-            fonts_finalized: false,
-            frame_count: 0,
-            frame_mark: Instant::now(),
-            repaint_causes: HashMap::new(),
             dirty: false,
             last_save: Instant::now(),
             last_title: String::new(),
             last_title_at: Instant::now()
                 .checked_sub(WINDOW_TITLE_EVERY)
                 .unwrap_or_else(Instant::now),
-            started: Instant::now(),
-            shot,
             backup: backup::BackupUi::new(),
             sync: project_sync::SyncUi::new(),
             mobile: mobile::MobileUi::new(),
             changes: changes::ChangesUi::default(),
             agent_tools: agent_tools::AgentToolsUi::default(),
             app_update: app_update::AppUpdateUi::new(),
-            file_drops: crate::file_drop::FileDrops::new(),
-            palette: None,
-            hosted,
-            #[cfg(feature = "gpui-host")]
             deliveries: Vec::new(),
         };
         if let Some(e) = startup_error {
@@ -779,15 +689,8 @@ impl App {
         if let Some(url) = cli.open_url {
             app.open_external(url);
         }
-        // Widget copies (a selection in the chat transcript) go to the system clipboard.
-        clipboard_bridge::install(&app.ctx, &app.clipboard);
-        app
-    }
 
-    /// Whether the title bar is drawn with its own window controls and resize edges: not when the
-    /// user chose native decorations, nor inside a host window that has its own.
-    fn client_decorations(&self) -> bool {
-        !self.cfg.native_decorations && !self.hosted
+        app
     }
 
     // ---------------------------------------------------------------- gateway
@@ -1048,8 +951,6 @@ impl App {
                 self.split.show(uid);
             }
             self.activation_seq += 1;
-            self.focus_pending = true;
-            self.scroll_to_active = true;
             self.dirty = true;
         }
     }
@@ -1261,7 +1162,6 @@ impl App {
 
     fn close_settings(&mut self) {
         self.settings_open = false;
-        self.focus_pending = true;
     }
 
     /// Focus the settings page on one OmpDeck subpage.
@@ -1331,8 +1231,6 @@ impl App {
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.bell = false;
         }
-        self.focus_pending = true;
-        self.scroll_to_active = true;
         self.dirty = true;
     }
 
@@ -1402,14 +1300,6 @@ impl App {
             if hit(&self.tabs[i]) {
                 self.close_tab(i, true);
             }
-        }
-    }
-
-    fn apply_tab_action(&mut self, action: TabAction) {
-        match action {
-            TabAction::Activate(i) => self.activate(i),
-            TabAction::Close(i) => self.request_close(i),
-            TabAction::Menu(a) => self.apply_sidebar_action(a),
         }
     }
 
@@ -1500,36 +1390,16 @@ impl App {
         }
     }
 
-    /// App-wide scale (egui zoom, 1.0 = 100 %): text, icons and fixed chrome all scale together.
-    /// The terminal compensates via [`Self::terminal_font_size`], so its size stays absolute.
     fn set_ui_scale(&mut self, scale: f32) {
         let scale = clamp_ui_scale((scale * 100.0).round() / 100.0);
         if (scale - self.cfg.ui_scale).abs() > f32::EPSILON {
             self.cfg.ui_scale = scale;
-            self.ctx.set_zoom_factor(scale);
             self.dirty = true;
         }
     }
 
-    /// Points handed to the terminal view: the chosen terminal font size compensated for the app
-    /// scale, so the grid's on-screen size depends only on "Terminal font size". The scale egui
-    /// renders this pass with is used, not [`AppConfig::ui_scale`], so the frame in which a new
-    /// scale was set does not compute metrics against the old `pixels_per_point` (a spurious
-    /// resize round trip).
-    fn terminal_font_size(&self) -> f32 {
-        self.cfg.font_size / self.ctx.zoom_factor()
-    }
-
-    /// Re-applies theme × style × density × UI font to egui and every open terminal.
+    /// Update the terminal palette on every open tab.
     fn restyle(&mut self) {
-        theme::set_separated(self.cfg.separated_panels);
-        theme::apply(
-            &self.ctx,
-            self.cfg.style,
-            self.cfg.density,
-            self.cfg.ui_font,
-            self.cfg.dark(),
-        );
         let tt = deck_service::gateway::terminal_theme(self.cfg.theme, self.cfg.style);
         for tab in self.tabs.iter_mut() {
             tab.terminal_mut().set_theme(tt);
@@ -1537,25 +1407,11 @@ impl App {
         self.dirty = true;
     }
 
-    fn set_theme(&mut self, theme: Theme) {
-        if self.cfg.theme != theme {
-            self.cfg.theme = theme;
-            self.restyle();
-        }
-    }
-
     fn set_native_theme(&mut self, choice: deck_core::theme::NativeTheme) {
         let (style, theme) = choice.settings();
         if (self.cfg.style, self.cfg.theme) != (style, theme) {
             self.cfg.style = style;
             self.cfg.theme = theme;
-            self.restyle();
-        }
-    }
-
-    fn set_style(&mut self, style: UiStyle) {
-        if self.cfg.style != style {
-            self.cfg.style = style;
             self.restyle();
         }
     }
@@ -1616,7 +1472,8 @@ impl App {
         }
         self.cfg.folder_scope = dir.clone();
         self.scope = dir;
-        self.sidebar_cache.scope_ui.error = None;
+        self.scope_error = None;
+
         self.dirty = true;
     }
 
@@ -1671,17 +1528,13 @@ impl App {
         match result {
             None => {}
             Some(Ok(dir)) => {
-                if typed {
-                    self.sidebar_cache.scope_ui.clear_typed();
-                }
+                self.scope_error = None;
                 accept(self, dir);
-                self.focus_pending = true;
             }
-            Some(Err(e)) if typed => self.sidebar_cache.scope_ui.error = Some(e),
+            Some(Err(e)) if typed => self.scope_error = Some(e),
             Some(Err(e)) => self.toasts.error(&self.ctx, e),
         }
     }
-
     fn refresh_sessions(&mut self) {
         self.load_pins();
         self.gw.mutate(Mutation::RefreshSessions, |_, result| {
@@ -1689,11 +1542,10 @@ impl App {
                 log::debug!("the session refresh was refused: {e}");
             }
         });
-        self.refresh_until = Some(Instant::now() + REFRESH_SPIN);
     }
 
     fn copy_text(&mut self, text: &str, what: &str) {
-        self.clipboard.set_text(text);
+        self.ctx.copy_text(text.to_owned());
         self.toasts.success(&self.ctx, format!("Copied {what}"));
     }
 
@@ -1848,76 +1700,7 @@ impl App {
         });
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
-        self.palette_shortcuts(ctx);
-        self.split_shortcuts(ctx);
-        let session_tab = self.active_session_tab();
-        // Most specific first (egui ignores extra Shift/Alt when matching).
-        let tree_key = (session_tab || self.tree.is_some()) && self.tree_shortcut(ctx);
-        let usage_key = self.usage_shortcut(ctx);
-        let sessions_key = self.sessions_shortcut(ctx);
-        let changes_key =
-            self.changes_available() && ctx.input_mut(|i| i.consume_key(ctrl_shift, Key::G));
-        let (reopen, prev, next, bigger, smaller, reset, dashboard, needs_you) =
-            ctx.input_mut(|i| {
-                (
-                    i.consume_key(ctrl_shift, Key::T),
-                    i.consume_key(Modifiers::COMMAND, Key::PageUp),
-                    i.consume_key(Modifiers::COMMAND, Key::PageDown),
-                    i.consume_key(ctrl_shift, Key::Plus) | i.consume_key(ctrl_shift, Key::Equals),
-                    i.consume_key(ctrl_shift, Key::Minus),
-                    i.consume_key(ctrl_shift, Key::Num0),
-                    i.consume_key(ctrl_shift, Key::A),
-                    i.consume_key(ctrl_shift, Key::I),
-                )
-            });
-        if self.consume_popup_escape(ctx) {
-            self.close_agent_popup();
-        }
-        if self.consume_dashboard_escape(ctx) {
-            self.close_dashboard();
-        } else if dashboard {
-            self.toggle_dashboard(false);
-        }
-        if changes_key {
-            self.toggle_changes_panel();
-        }
-        if tree_key {
-            self.toggle_tree();
-        }
-        if usage_key {
-            self.toggle_usage();
-        }
-        if sessions_key {
-            self.toggle_sessions();
-        }
-        if needs_you {
-            self.open_needs_you();
-        }
-        if reopen {
-            self.reopen_closed();
-        }
-        // A modal question belongs to the tab it was asked about: switching away is blocked.
-        let modal = self.modal_open();
-        if prev && !modal && !self.tabs.is_empty() {
-            self.activate(tabs::wrap_index(self.active, self.tabs.len(), -1));
-        }
-        if next && !modal && !self.tabs.is_empty() {
-            self.activate(tabs::wrap_index(self.active, self.tabs.len(), 1));
-        }
-        if bigger {
-            self.set_font_size(self.cfg.font_size + 1.0);
-        }
-        if smaller {
-            self.set_font_size(self.cfg.font_size - 1.0);
-        }
-        if reset {
-            self.set_font_size(DEFAULT_FONT);
-        }
-    }
-
-    fn drain_events(&mut self, ctx: &egui::Context) {
+    fn drain_events(&mut self, ctx: &crate::runtime::Runtime) {
         while let Ok(event) = self.events_rx.try_recv() {
             let AppEvent::Toast(kind, text) = event;
             self.toasts.notify(ctx, kind, text);
@@ -1925,302 +1708,6 @@ impl App {
     }
 
     // ---------------------------------------------------------------- panels
-
-    fn show_bar(&mut self, ui: &mut egui::Ui, maximized: bool) {
-        self.refresh_backup_chip();
-        self.needs_you
-            .refresh(self.gw.controllers(), std::time::SystemTime::now());
-        let active = self.tabs.get(self.active);
-        let groups = self.groups();
-        let inbox = self.gw.inbox();
-        let omp_found = self.omp_found();
-        let live_tabs: Vec<&Path> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.terminal().is_exited())
-            .filter_map(|t| t.session_path())
-            .collect();
-        let place = self.backup_place();
-        let review_uids = self.review_uids();
-        let reviews = self.agent_tools.notes();
-        let inbox_entries = inbox.as_deref().map_or(&[][..], |v| v.entries.as_slice());
-        let input = BarInput {
-            tabs: TabBarInput {
-                tabs: &self.tabs,
-                labels: &self.labels,
-                bookmarked_paths: &self.bookmarked_paths,
-                active: self.active,
-                scroll_to_active: self.scroll_to_active,
-                modal_open: self.modal_open(),
-                dashboard: self.dash.open,
-                shown: if self.split_shown() {
-                    self.split.slots()
-                } else {
-                    &[]
-                },
-                reviews: &review_uids,
-                menu: MenuEnv {
-                    groups: groups.as_deref().map_or(&[][..], Vec::as_slice),
-                    bookmarks: self.sessions.model.bookmarks(),
-                    omp_available: omp_found,
-                    can_stop: self.backends_available(),
-                    default_view: self.cfg.session_view,
-                    host_available: self.host_available(),
-                    tabs: &self.tabs,
-                    busy: &self.moving,
-                    backup: crate::sidebar::BackupMenu {
-                        place: &place,
-                        off: self.backup_menu_off(),
-                    },
-                    live_tabs: &live_tabs,
-                    finishing: &self.wt.finishing,
-                    parked: crate::worktree_ui::ParkView {
-                        records: &self.cfg.parked_branches,
-                        states: &self.wt.park_states,
-                        parkable: &self.wt.parkable,
-                    },
-                },
-            },
-            csd: self.client_decorations(),
-            maximized,
-            settings_active: self.settings_open,
-            can_reopen: !self.closed.is_empty(),
-            font_size: self.cfg.font_size,
-            theme: if self.cfg.dark() {
-                Theme::Dark
-            } else {
-                Theme::Light
-            },
-            dark_only: theme::dark_only_reason(self.cfg.style),
-            native_decorations: self.cfg.native_decorations,
-            strip: titlebar::StripInput {
-                title: active
-                    .map(|t| titlebar::strip_omp_prefix(t.title(&self.labels)))
-                    .unwrap_or_default(),
-                cwd: active.map(|t| t.cwd.as_path()),
-                session: active.and_then(Tab::session_path),
-            },
-            omp: omp_found.then(|| OmpBar {
-                version: self.update.version.as_deref(),
-                state: &self.update.state,
-                available: self.update.available(),
-                channel: self.update.channel(),
-            }),
-            app_update: self.app_update_bar(),
-            pairing: self.pairing_pill(),
-            backup: self.backup_chip(),
-            notifications: crate::notify_panel::PanelInput {
-                entries: inbox_entries,
-                reviews,
-                badge: if reviews.is_empty() {
-                    inbox.as_deref().and_then(|v| v.badge.as_deref())
-                } else {
-                    crate::notify_panel::badge_text(inbox_entries.len() + reviews.len())
-                },
-                // A waiting agent needs the user.
-                warn: !reviews.is_empty() || inbox.as_deref().is_some_and(|v| v.warns),
-                now: std::time::SystemTime::now(),
-            },
-            needs_you: crate::needs_you::Input {
-                index: &self.needs_you,
-                models: &self.models,
-                now: std::time::SystemTime::now(),
-            },
-        };
-        let action = titlebar::show(ui, &input);
-        self.scroll_to_active = false;
-        let Some(action) = action else {
-            return;
-        };
-        // Answering in the Needs-you popover keeps it (and its text fields) focused; every
-        // other bar action, "Open session" included, hands the keyboard back to the terminal.
-        if !matches!(
-            action,
-            BarAction::NeedsYou(crate::needs_you::Action::Answer { .. })
-        ) {
-            self.focus_pending = true;
-        }
-        match action {
-            BarAction::Tab(a) => self.apply_tab_action(a),
-            BarAction::OpenSettings => self.open_settings(),
-            BarAction::Reopen => self.reopen_closed(),
-            BarAction::Refresh => self.refresh_sessions(),
-            BarAction::FontLarger => self.set_font_size(self.cfg.font_size + 1.0),
-            BarAction::FontSmaller => self.set_font_size(self.cfg.font_size - 1.0),
-            BarAction::OpenSessions => self.open_sessions(None),
-            BarAction::OpenAgents => self.toggle_dashboard(false),
-            BarAction::FontReset => self.set_font_size(DEFAULT_FONT),
-            BarAction::SetTheme(t) => self.set_theme(t),
-            BarAction::SetNativeDecorations(v) => self.set_native_decorations(v),
-            BarAction::Quit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            BarAction::RunUpdate(kind) => self.open_update_tab(kind),
-            BarAction::SwitchChannel(kind) => self.confirm_channel_switch(kind),
-            BarAction::CheckUpdates => self.check_updates_manually(),
-            BarAction::AppUpdate(a) => self.apply_app_update_action(a),
-            BarAction::Inbox(a) => self.apply_inbox_action(a),
-            BarAction::NeedsYou(a) => self.apply_needs_you_action(a),
-            BarAction::ShowPairing => self.mobile.restore(),
-            BarAction::OpenBackupActivity(page) => self.open_backup_activity(page),
-            BarAction::CancelBackup => self.cancel_backup_job(),
-            BarAction::Login => self.open_login(None),
-            BarAction::Accounts => self.open_accounts(),
-        }
-    }
-
-    fn show_banners(&mut self, ui: &mut egui::Ui) {
-        let pal = Palette::of_ui(ui);
-        let link = match self.gw.link_view() {
-            LinkView::Up => None,
-            LinkView::Connecting => Some("Connecting to the OmpDeck gateway…".to_owned()),
-            LinkView::Offline(why) => Some(format!(
-                "The OmpDeck gateway is not reachable ({why}). Showing the last known state, read-only; reconnecting…"
-            )),
-            LinkView::Refused(why) => Some(format!(
-                "The running OmpDeck gateway refused this window: {why}"
-            )),
-            LinkView::Maintenance => Some(
-                "OmpDeck is being updated or removed: the gateway is draining and everything is read-only."
-                    .to_owned(),
-            ),
-        };
-        let backend = self.gw.gateway().and_then(|g| g.backend_banner.clone());
-        for (id, text) in [("link-banner", link), ("backend-banner", backend)] {
-            let Some(text) = text else {
-                continue;
-            };
-            egui::Panel::top(id)
-                .show_separator_line(false)
-                .frame(
-                    Frame::NONE
-                        .fill(theme::mix(pal.bg, pal.warn, 0.14))
-                        .stroke(egui::Stroke::new(1.0, pal.warn.gamma_multiply(0.30)))
-                        .inner_margin(Margin::symmetric(16, 8)),
-                )
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.label(icon_text(ICON_TRIANGLE_ALERT, 18.0, pal.warn));
-                        ui.label(RichText::new(text.as_str()).color(pal.text_strong));
-                    });
-                });
-        }
-    }
-
-    fn show_sidebar(&mut self, ui: &mut egui::Ui, snap: &RunningSnapshot) {
-        let pal = Palette::of_ui(ui);
-        let refreshing = self.refresh_until.is_some_and(|t| Instant::now() < t);
-        if refreshing {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
-        let groups = self.groups();
-        let groups_ref: Option<&[ProjectGroup]> = groups.as_deref().map(Vec::as_slice);
-        let active_path = self.tabs.get(self.active).and_then(Tab::session_path);
-        // A session open in a live tab counts as running even before tmux's fd mapping shows it.
-        let open_paths: Vec<&Path> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.terminal().is_exited())
-            .filter_map(Tab::session_path)
-            .collect();
-        // Their rows show the tab's live omp state instead of the running LED.
-        let tab_activity: HashMap<&Path, TabStatus> = self
-            .tabs
-            .iter()
-            .filter_map(|t| Some((t.session_path()?, t.status(false))))
-            .filter(|(_, s)| matches!(s, TabStatus::Busy | TabStatus::Attention))
-            .collect();
-        // Every managed session's todo / goal progress (the rows' `3/7` badges and hover rows).
-        self.progress_index.refresh(self.gw.controllers());
-        let generation = self.gw.sessions_generation();
-        let place = self.backup_place();
-        let input = SidebarInput {
-            groups: groups_ref,
-            bookmarks: self.sessions.model.bookmarks(),
-            bookmark_revision: self.sessions.model.bookmark_revision(),
-            running: snap,
-            root: &self.root,
-            root_exists: self.root_exists,
-            active_path,
-            active_cwd: self.tabs.get(self.active).map(|t| t.cwd.as_path()),
-            now: SystemTime::now(),
-            refreshing,
-            can_stop: self.backends_available(),
-            default_view: self.cfg.session_view,
-            host_available: self.host_available(),
-            omp_available: self.omp_found(),
-            busy: &self.moving,
-            generation,
-            open_paths: &open_paths,
-            scope: self.scope.as_deref(),
-            recent: &self.cfg.recent_folders,
-            picker_available: self.picker_available,
-            picking: self.picking_scope,
-            tabs: &self.tabs,
-            labels: &self.labels,
-            active_tab: self.active,
-            tab_activity: &tab_activity,
-            progress: &self.progress_index,
-            dock_height: self.cfg.running_dock_height,
-            dock_collapsed: self.cfg.running_dock_collapsed,
-            backup: crate::sidebar::BackupMenu {
-                place: &place,
-                off: self.backup_menu_off(),
-            },
-            finishing: &self.wt.finishing,
-            removed: &self.cfg.removed_worktrees,
-            parked: crate::worktree_ui::ParkView {
-                records: &self.cfg.parked_branches,
-                states: &self.wt.park_states,
-                parkable: &self.wt.parkable,
-            },
-        };
-        let margin = if theme::compact() {
-            Margin::symmetric(8, 8)
-        } else {
-            Margin::symmetric(10, 12)
-        };
-        let panel = egui::Panel::left("sidebar")
-            .resizable(true)
-            .default_size(self.cfg.sidebar_width)
-            .size_range(220.0..=600.0)
-            .show_separator_line(theme::skin::panel_separator_line())
-            .frame(theme::skin::sidebar_frame(pal, margin))
-            .show(ui, |ui| {
-                sidebar::show(ui, &input, &mut self.filter, &mut self.sidebar_cache)
-            });
-        if theme::look().region == theme::Region::Fade {
-            theme::skin::paint_edge(
-                ui.painter(),
-                panel.response.rect,
-                theme::skin::Edge::Right,
-                pal,
-            );
-        }
-        let width = panel.response.rect.width();
-        if (width - self.cfg.sidebar_width).abs() > 1.0 {
-            self.cfg.sidebar_width = width;
-            self.dirty = true;
-        }
-        let out = panel.inner;
-        if let Some(h) = out.dock_height
-            && (h - self.cfg.running_dock_height).abs() > 1.0
-        {
-            self.cfg.running_dock_height = h;
-            self.dirty = true;
-        }
-        if let Some(collapsed) = out.dock_collapsed
-            && collapsed != self.cfg.running_dock_collapsed
-        {
-            self.cfg.running_dock_collapsed = collapsed;
-            self.dirty = true;
-        }
-        if out.interacted {
-            self.focus_pending = true;
-        }
-        for action in out.actions {
-            self.apply_sidebar_action(action);
-        }
-    }
 
     fn apply_sidebar_action(&mut self, action: SidebarAction) {
         match action {
@@ -2274,170 +1761,8 @@ impl App {
         }
     }
 
-    fn show_central(&mut self, ui: &mut egui::Ui) {
-        if self.dash.open {
-            self.show_dashboard(ui);
-            return;
-        }
-        let pal = Palette::of_ui(ui);
-        match self.tabs.get(self.active) {
-            None => {
-                self.terminal_focused = false;
-                // Nothing is claimed missing before the gateway has said what it found.
-                let omp_missing = self.gw.gateway().is_some_and(|g| !g.omp_found);
-                // First run: omp is there but has no provider to talk to.
-                let need_login = !omp_missing
-                    && self.models.state == model_picker::LoadState::Ready
-                    && self.models.all().is_empty();
-                let start = theme::skin::central(ui, pal, false, |ui| {
-                        theme::skin::paint_canvas(ui.painter(), ui.max_rect(), pal);
-                        ui.add_space((ui.available_height() / 2.0 - 90.0).max(20.0));
-                        if need_login {
-                            empty_state(
-                                ui,
-                                ICON_KEY_ROUND,
-                                pal.accent,
-                                "Log in to a provider",
-                                "omp has no model provider yet. Log in to one (omp stores the credential), then start a session from the sidebar.",
-                            );
-                            ui.add_space(12.0);
-                            let clicked = ui
-                                .vertical_centered(|ui| {
-                                    crate::widgets::DraftButton::new("Log in to a provider")
-                                        .kind(crate::widgets::DraftKind::Primary)
-                                        .icon(ICON_LOG_IN)
-                                        .show(ui)
-                                        .clicked()
-                                })
-                                .inner;
-                            return clicked.then_some(Start::Login);
-                        }
-                        if !omp_missing {
-                            empty_state(
-                                ui,
-                                ICON_TERMINAL,
-                                pal.accent,
-                                "No session open",
-                                "Pick a session from the sidebar, or press + next to a project to start a new one.",
-                            );
-                            return None;
-                        }
-                        empty_state(
-                            ui,
-                            ICON_TERMINAL,
-                            pal.warn,
-                            "omp is not installed",
-                            &format!("OmpDeck runs the omp coding agent, which was not found in {}.", crate::update::OMP_LOOKUP),
-                        );
-                        ui.add_space(12.0);
-                        ui.vertical_centered(crate::widgets::install_omp_button)
-                            .inner
-                            .then_some(Start::Install)
-                    })
-                    .inner;
-                match start {
-                    Some(Start::Install) => self.open_install_tab(),
-                    Some(Start::Login) => self.open_login(None),
-                    None => {}
-                }
-            }
-            Some(_) if self.split_shown() => self.show_split(ui),
-            Some(_) => self.show_terminal(ui),
-        }
-    }
-
-    /// Per frame: draw the Settings window while it is open and run what it asks for.
-    fn show_settings(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
-            return;
-        }
-        self.sync_project_layer();
-        let gateway = self.gw.gateway();
-        let mobile = self.gw.mobile();
-        let backends = gateway
-            .as_deref()
-            .map_or(&[][..], |g| g.backends.as_slice());
-        let account = self.backup_card();
-        let rows = self.sync_rows();
-        let input = SettingsInput {
-            font_size: self.cfg.font_size,
-            session_view: self.cfg.session_view,
-            memory: self.cfg.memory,
-            memory_pressure: gateway.as_deref().is_some_and(|g| g.memory_pressure),
-            font_range: (MIN_FONT, MAX_FONT),
-            font_default: DEFAULT_FONT,
-            ui_scale: self.cfg.ui_scale,
-            theme: self.cfg.theme,
-            style: self.cfg.style,
-            density: self.cfg.density,
-            separated_panels: self.cfg.separated_panels,
-            ui_font: self.cfg.ui_font,
-            native_decorations: self.cfg.native_decorations,
-            agent_tools: &self.cfg.agent_tools,
-            checkpoints: self.cfg.checkpoints,
-            follow_agent_worktree: self.cfg.follow_agent_worktree,
-            omp_found: self.omp_found(),
-            omp_version: self.update.version.as_deref(),
-            check_updates: self.cfg.check_updates,
-            update: &self.update.state,
-            backend: settings_page::BackendCard {
-                choice: self.cfg.session_backend,
-                tmux: backends.contains(&MuxKind::Tmux),
-                host: backends.contains(&MuxKind::Host),
-            },
-            backup: account.clone(),
-            sync: self.sync_page(&account, &rows),
-            app_update: self
-                .app_update
-                .card(self.cfg.check_app_updates, mobile::now_ms()),
-            notify: NotifyInput {
-                cfg: &self.cfg.notify,
-            },
-            mobile: settings_page::MobileCard {
-                status: gateway.as_deref(),
-                link_up: self.gw.is_up(),
-                pending: self.mode_change.is_some(),
-                view: mobile.as_deref(),
-                now_ms: mobile::now_ms(),
-                error: self.mode_error.as_deref(),
-            },
-            agents: crate::agent_config::AgentsInput {
-                models: &self.models,
-                favorites: &self.cfg.favorite_models,
-                provider: self.cfg.model_provider_filter.as_deref(),
-            },
-            project: match self.tabs.get(self.active) {
-                Some(t) if t.role == TabRole::Session => Some(t.cwd.as_path()),
-                _ => None,
-            },
-            live_tab: self
-                .tabs
-                .get(self.active)
-                .is_some_and(|t| t.role == TabRole::Session && !t.terminal().is_exited()),
-        };
-        // Dialogs of the app (and the other windows) in front of it own the keys and clicks.
-        let blocked = self.confirm.is_some()
-            || self.dialog.is_some()
-            || self.folder_dialog.is_some()
-            || self.wt.dialog.is_some()
-            || self.backup.modal_open()
-            || self.sync.modal_open()
-            || self.sessions.open
-            || self.palette.is_some()
-            || self.popup.is_some()
-            || self.tree.is_some()
-            || self.usage_open
-            || self.accounts.wizard.is_some();
-        let actions = settings_page::window(ctx, &mut self.settings, &input, blocked);
-        for a in actions {
-            self.settings_action(a);
-        }
-    }
-
     fn settings_action(&mut self, a: SettingsAction) {
         match a {
-            SettingsAction::Close => self.close_settings(),
-            SettingsAction::ShowPage(page) => self.settings.show_ompdeck_page(page),
             SettingsAction::RefreshHealth => {
                 if let Some(epoch) = self.settings.health.begin(self.gw.gateway().as_deref()) {
                     self.gw.query(Query::Health, move |app, answer| {
@@ -2458,8 +1783,7 @@ impl App {
             SettingsAction::ReviewSession(index) => self.review_session_health(index),
             SettingsAction::FontSize(s) => self.set_font_size(s),
             SettingsAction::UiScale(s) => self.set_ui_scale(s),
-            SettingsAction::Theme(t) => self.set_theme(t),
-            SettingsAction::Style(v) => self.set_style(v),
+
             SettingsAction::Density(v) => self.set_density(v),
             SettingsAction::SeparatedPanels(v) => self.set_separated_panels(v),
             SettingsAction::UiFont(v) => self.set_ui_font(v),
@@ -2490,29 +1814,24 @@ impl App {
                 self.dirty = true;
             }
             SettingsAction::CheckUpdates => self.check_updates_manually(),
-            SettingsAction::LoadCatalog => self.load_catalog(),
+
             SettingsAction::WriteSetting { setting, value } => {
                 self.write_setting(*setting, value);
             }
             SettingsAction::ResetSetting { key } => self.reset_setting(key),
-            SettingsAction::CopyKey(key) => self.copy_text(&key, "setting key"),
-            SettingsAction::CopyDetails(text) => {
-                self.copy_text(&text, "error details");
-            }
+
             SettingsAction::InstallOmp => {
                 // The installer runs in a tab: show it.
                 self.close_settings();
                 self.open_install_tab();
             }
-            SettingsAction::Backup(a) => self.apply_backup_action(a),
-            SettingsAction::Sync(a) => self.apply_sync_action(a),
+
             SettingsAction::Notify(a) => self.apply_notify_action(a),
             SettingsAction::AppUpdate(a) => self.apply_app_update_setting(a),
             SettingsAction::GatewayMode(mode) => self.set_gateway_mode(mode),
             SettingsAction::Agents(a) => self.apply_agents_action(a),
             SettingsAction::Plugins(a) => self.apply_plugins_action(a),
             SettingsAction::Advisor(a) => self.apply_advisor_action(a),
-            SettingsAction::Mobile(a) => self.apply_mobile_action(a),
         }
     }
 
@@ -2566,101 +1885,6 @@ impl App {
         self.request_restart_session(entry);
     }
 
-    fn show_terminal(&mut self, ui: &mut egui::Ui) {
-        let mut open_url = None;
-        let mut chat_url = None;
-        let mut copy_link = None;
-        let mut refused = None;
-        let mut redirect = None;
-        let mut focus = None;
-        let focus_ready = self.focus_ready();
-        let pal = Palette::of_ui(ui);
-        let font_size = self.terminal_font_size();
-        // A single chat pane under the bar: the bar already shows what the composer would repeat.
-        let bar_shows_session = self
-            .tabs
-            .get(self.active)
-            .is_some_and(|t| t.role == TabRole::Session);
-        theme::skin::central(ui, pal, true, |ui| {
-            let Some(tab) = self.tabs.get_mut(self.active) else {
-                return;
-            };
-            // Clicking app chrome (status bar, tabs, menus, dialogs) must not toggle the terminal's
-            // focus: each toggle sends `ESC[O`/`ESC[I` to omp, which merges with an injected lone
-            // `ESC` (Stop) or lands inside an injected sequence. Only the terminal widget ignores
-            // "click elsewhere"; text fields keep egui's rule. Keys are held while a dialog or
-            // menu is open (see `drive_injectors`), so the terminal keeping focus is harmless.
-            let ctx = ui.ctx().clone();
-            let surrender = ctx.options(|o| o.input_options.surrender_focus_on);
-            ctx.options_mut(|o| o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never);
-            let uid = tab.uid;
-            let chat = tab.terminal().tsp().live();
-            let want = chat_focus::request(self.pending_focus.as_ref(), tab, true, focus_ready);
-            let (response, url) = if chat {
-                let out = crate::chat_view::ChatView::new(tab.terminal_mut())
-                    .id_salt(uid)
-                    .font_size(font_size)
-                    .hide_duplicates(bar_shows_session)
-                    .agents(self.agents_view.metas())
-                    .focus_agent(want)
-                    .show(ui);
-                refused = out.refused;
-                redirect = out.redirect;
-                focus = out.focus;
-                (out.response, out.open_url)
-            } else {
-                let out = TerminalView::new(tab.terminal_mut())
-                    .id_salt(uid)
-                    .font_size(font_size)
-                    .show(ui);
-                (out.response, out.open_url)
-            };
-            ctx.options_mut(|o| o.input_options.surrender_focus_on = surrender);
-            if self.focus_pending {
-                response.request_focus();
-                self.focus_pending = false;
-                ui.ctx().request_repaint();
-            }
-            self.terminal_focused = response.has_focus();
-            tab.bell = false;
-            if chat {
-                chat_url = url;
-            } else {
-                open_url = url;
-            }
-            match (!chat)
-                .then(|| terminal_menu(&response, tab.terminal()))
-                .flatten()
-            {
-                Some(TermMenu::Copy) => {
-                    tab.terminal().copy_selection();
-                }
-                Some(TermMenu::Paste) => paste_from_menu(tab.terminal_mut()),
-                Some(TermMenu::OpenLink(url)) => open_url = Some(url),
-                Some(TermMenu::CopyLink(url)) => copy_link = Some(url),
-                None => {}
-            }
-        });
-        if let Some(reason) = refused {
-            self.tsp_refused(reason);
-        }
-        if let Some(url) = chat_url {
-            self.open_chat_link(url);
-        }
-        if let Some(outcome) = focus {
-            self.finish_focus(outcome);
-        }
-        if let Some(redirect) = redirect {
-            self.apply_redirect(redirect);
-        }
-        if let Some(url) = open_url {
-            self.open_external(url);
-        }
-        if let Some(url) = copy_link {
-            self.copy_text(&url, "link");
-        }
-    }
-
     fn tsp_refused(&mut self, reason: deck_term::TspRefused) {
         use deck_term::TspRefused;
         let message = match reason {
@@ -2688,31 +1912,13 @@ impl App {
             || self.backup.modal_open()
             || self.sync.modal_open()
             || self.mobile_modal_open()
-            || self.palette.is_some()
             || self.settings_open
-    }
-
-    fn show_confirm(&mut self, ctx: &egui::Context) {
-        let Some((question, pending)) = &self.confirm else {
-            return;
-        };
-        let answer = match pending {
-            PendingConfirm::ClearDraft { draft, .. } => {
-                confirm::show_clear_draft(ctx, "app", question, draft)
-            }
-            _ => confirm::show(ctx, "app", question),
-        };
-        let Some(answer) = answer else {
-            return;
-        };
-        self.answer_confirm(answer);
     }
 
     fn answer_confirm(&mut self, answer: bool) {
         let Some((_, pending)) = self.confirm.take() else {
             return;
         };
-        self.focus_pending = true;
         if let PendingConfirm::ClearDraft { uid, id, .. } = pending {
             self.answer_draft(uid, id, answer);
             return;
@@ -2779,55 +1985,6 @@ impl App {
     }
 
     // ---------------------------------------------------------------- housekeeping
-
-    fn track_geometry(&mut self, ctx: &egui::Context) {
-        // egui gathered the viewport rects before this pass applied a queued zoom, so they are
-        // in the points of `viewport_zoom`; `viewport_rect()` is already in this pass's points.
-        let viewport_zoom = self.viewport_zoom;
-        let (inner, outer, size, maximized) = ctx.input(|i| {
-            let v = i.viewport();
-            (
-                v.inner_rect,
-                v.outer_rect,
-                i.viewport_rect().size(),
-                v.maximized,
-            )
-        });
-        // Next frame's viewport rects are gathered with the zoom this pass settled on.
-        self.viewport_zoom = ctx.zoom_factor();
-        // eframe shows the window after painting frame zero. X11 window managers can
-        // ignore the builder's maximize request while hidden. Keep the saved normal
-        // bounds until we can send it once after mapping, then honor user restores.
-        if self.cfg.window.is_some_and(|w| w.maximized) && maximized != Some(true) {
-            match ctx.cumulative_frame_nr() {
-                0 => {
-                    ctx.request_repaint();
-                    return;
-                }
-                1 => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                    return;
-                }
-                _ => {}
-            }
-        }
-        let Some(maximized) = maximized else {
-            return;
-        };
-        let inner = inner.map(|r| native_points(r, viewport_zoom));
-        let outer = outer.map(|r| native_points(r, viewport_zoom));
-        let g = update_geometry(
-            self.cfg.window,
-            inner,
-            outer,
-            size * ctx.zoom_factor(),
-            maximized,
-        );
-        if self.cfg.window != Some(g) {
-            self.cfg.window = Some(g);
-            self.dirty = true;
-        }
-    }
 
     fn snapshot_config(&self) -> AppConfig {
         let mut cfg = self.cfg.clone();
@@ -2991,7 +2148,6 @@ impl App {
                 self.cfg.ui_font,
                 self.cfg.separated_panels,
             ),
-            ui_scale: self.cfg.ui_scale,
             rows: self.cfg.project_sync.clone(),
         }
     }
@@ -3010,20 +2166,13 @@ impl App {
         if before.look != now.look {
             self.restyle();
         }
-        if before.ui_scale != now.ui_scale {
-            self.ctx.set_zoom_factor(now.ui_scale);
-        }
+
         if before.rows != now.rows {
             self.reconcile_sync_rows(&before.rows);
         }
     }
 
-    fn housekeeping(&mut self, ctx: &egui::Context) {
-        // A hosting window reports its own geometry, not the embedded surface rectangle.
-        if !self.hosted {
-            self.track_geometry(ctx);
-        }
-
+    fn housekeeping(&mut self, ctx: &crate::runtime::Runtime) {
         let tab_title = self
             .tabs
             .get(self.active)
@@ -3037,7 +2186,7 @@ impl App {
         if title != self.last_title {
             let since = self.last_title_at.elapsed();
             if since >= WINDOW_TITLE_EVERY {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+                ctx.emit(crate::WindowEffect::Title(title.clone()));
                 self.last_title = title;
                 self.last_title_at = Instant::now();
             } else {
@@ -3061,40 +2210,6 @@ impl App {
             } else {
                 // The previous edit is still at the owner; its result arrives through `logic`.
                 ctx.request_repaint_after(Duration::from_millis(100));
-            }
-        }
-
-        self.drive_screenshot(ctx);
-    }
-
-    fn drive_screenshot(&mut self, ctx: &egui::Context) {
-        let Some(plan) = &mut self.shot else {
-            return;
-        };
-        match &plan.state {
-            ShotState::Waiting => {
-                let elapsed = self.started.elapsed();
-                if elapsed < plan.after {
-                    ctx.request_repaint_after(plan.after - elapsed);
-                    return;
-                }
-                let done = Arc::new(AtomicBool::new(false));
-                let (flag, path, repaint) = (Arc::clone(&done), plan.path.clone(), ctx.clone());
-                ctx.request_screenshot(move |img| {
-                    if let Err(e) = write_png(&path, &img) {
-                        log::error!("screenshot {}: {e}", path.display());
-                    }
-                    flag.store(true, Ordering::SeqCst);
-                    repaint.request_repaint();
-                });
-                plan.state = ShotState::Requested(done);
-            }
-            ShotState::Requested(done) => {
-                if done.load(Ordering::SeqCst) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                }
             }
         }
     }
@@ -3642,27 +2757,16 @@ impl App {
         ));
     }
 
-    fn show_folder_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dlg) = self.folder_dialog.as_mut() else {
-            return;
-        };
-        let outcome = dlg.show(ctx, self.home.as_deref(), self.picker_available);
-        self.apply_folder_outcome(outcome);
-    }
-
     fn apply_folder_outcome(&mut self, outcome: FolderOutcome) {
         let Some(dlg) = self.folder_dialog.as_mut() else {
             return;
         };
         match outcome {
-            FolderOutcome::Open => {}
             FolderOutcome::Cancel => {
                 self.folder_dialog = None;
-                self.focus_pending = true;
             }
             FolderOutcome::Confirm(dest) => {
                 if let Some(d) = self.folder_dialog.take() {
-                    self.focus_pending = true;
                     self.finish_folder_dialog(d, dest);
                 }
             }
@@ -3726,125 +2830,33 @@ impl App {
             }
         }
     }
-
-    /// Sweep after drawing all panes, or while minimized when no pane is on screen.
-    fn sweep_chat_caches(&mut self, ctx: &egui::Context) {
-        let now = Instant::now();
-        if let Some(last) = self.last_cache_sweep {
-            let next = last + Duration::from_secs(1);
-            if now < next {
-                ctx.request_repaint_after(next - now);
-                return;
-            }
-        }
-        self.last_cache_sweep = Some(now);
-        let pressure = self.gw.gateway().is_some_and(|g| g.memory_pressure);
-        let cache = Duration::from_secs(u64::from(self.cfg.memory.policy(pressure).cache_secs));
-        let open = |salt: u64| {
-            self.tabs
-                .iter()
-                .any(|t| crate::chat_view::salt_of(t.uid) == salt)
-        };
-        if let Some(due) = crate::chat_view::sweep(ctx, now, cache, &open) {
-            ctx.request_repaint_after(due);
-        }
-    }
-
-    /// One debug line per second with the frame rate and what requested the repaints
-    /// (repaint-storm diagnosis: `RUST_LOG=omp_deck::frames=debug`).
-    fn count_frame(&mut self, ctx: &egui::Context) {
-        self.frame_count += 1;
-        if log::log_enabled!(target: "omp_deck::frames", log::Level::Debug) {
-            for c in ctx.repaint_causes() {
-                *self
-                    .repaint_causes
-                    .entry(format!("{}:{} {}", c.file, c.line, c.reason))
-                    .or_default() += 1;
-            }
-        }
-        let elapsed = self.frame_mark.elapsed();
-        if elapsed >= Duration::from_secs(1) {
-            let mut causes: Vec<_> = self.repaint_causes.drain().collect();
-            causes.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-            causes.truncate(10);
-            log::debug!(
-                target: "omp_deck::frames",
-                "{:.1} frames/s; top causes: {causes:?}",
-                f64::from(self.frame_count) / elapsed.as_secs_f64()
-            );
-            self.frame_count = 0;
-            self.frame_mark = Instant::now();
-        }
-    }
-}
-
-impl eframe::App for App {
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        Palette::of(visuals.dark_mode).bg.to_normalized_gamma_f32()
-    }
-
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.rewrite_raw_input(ctx, raw);
-    }
-
-    /// Runs every tick, also while the window is minimized or on another desktop (when eframe
-    /// skips `ui`): gateway results, terminal polling and what the gateway is told about this
-    /// window must not depend on painting.
-    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        #[cfg(target_os = "linux")]
-        self.attach_window(&*frame);
-        #[cfg(not(target_os = "linux"))]
-        let _ = frame;
-        self.tick(ctx);
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.run_ui(ui);
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.shutdown();
-    }
 }
 
 impl App {
-    /// Raw input before a pass: the clipboard shortcuts and the drops of other applications.
-    fn rewrite_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if !self.terminal_focused {
-            clipboard_bridge::rewrite_raw_input(raw, &self.clipboard);
-        }
-        self.file_drops.feed(ctx, raw);
-    }
-
     /// What every tick does, painted or not: gateway results, terminal polling and what the
     /// gateway is told about this window.
-    fn tick(&mut self, ctx: &egui::Context) {
+    fn tick(&mut self, focused: bool) {
         self.pump_gateway();
         self.run_desktop_opens();
         self.poll_tabs();
         self.poll_settings();
         self.poll_gateway_mode();
-        self.drive_notifications(ctx);
-        if ctx.input(|i| i.viewport().minimized == Some(true)) {
-            self.sweep_chat_caches(ctx);
-        }
+        self.drive_notifications(focused);
     }
 
     /// Everything a painted pass does that does not draw: the session restore and launch queue,
     /// the periodic reads, the drives of each panel's gateway topics and the settings flush.
-    /// [`Self::run_ui`] runs these in line when it maintains; a window that skips its UI passes
-    /// runs them here.
-    #[cfg(feature = "gpui-host")]
-    fn maintain(&mut self, ctx: &egui::Context) {
+    /// This also runs when the window is hidden.
+    fn maintain(&mut self, ctx: &crate::runtime::Runtime, closing: bool) {
         self.maintain_early(ctx);
         self.maintain_drives(ctx);
-        self.maintain_late(ctx);
+        self.maintain_late(ctx, closing);
         self.housekeeping(ctx);
     }
 
     /// Per pass, before drawing: events, the restore of last run's tabs, caches, panes and which
     /// terminals are on screen.
-    fn maintain_early(&mut self, ctx: &egui::Context) {
+    fn maintain_early(&mut self, ctx: &crate::runtime::Runtime) {
         self.drain_events(ctx);
 
         if self.gw.gateway().is_some()
@@ -3876,7 +2888,7 @@ impl App {
     }
 
     /// Each panel's gateway topics follow what is open.
-    fn maintain_drives(&mut self, ctx: &egui::Context) {
+    fn maintain_drives(&mut self, ctx: &crate::runtime::Runtime) {
         self.drive_status();
         self.drive_ctl();
         self.drive_usage();
@@ -3888,91 +2900,16 @@ impl App {
     }
 
     /// Per pass, after drawing: worktrees, update tabs and queue, the app's own update.
-    fn maintain_late(&mut self, ctx: &egui::Context) {
+    fn maintain_late(&mut self, ctx: &crate::runtime::Runtime, closing: bool) {
         self.drive_worktrees();
         self.check_update_tabs();
         self.pump_update_queue();
-        self.tick_app_update(ctx);
-    }
-
-    /// The stable eframe window interleaves the shared maintenance phases with drawing.
-    fn run_ui(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        if !self.fonts_finalized {
-            self.fonts_finalized = true;
-            ui_fonts::finalize(&ctx);
-        }
-        self.count_frame(&ctx);
-        self.handle_shortcuts(&ctx);
-        self.maintain_early(&ctx);
-        let snap = self.running_snapshot();
-
-        // The terminal keeps keyboard focus: take it back whenever nothing else (a text field,
-        // an open menu, a modal) legitimately holds it.
-        if self.confirm.is_none()
-            && self.folder_dialog.is_none()
-            && self.wt.dialog.is_none()
-            && self.dialog.is_none()
-            && !self.sync.modal_open()
-            && !self.mobile_modal_open()
-            && self.popup.is_none()
-            && !self.dash.open
-            && self.tree.is_none()
-            && !self.settings_open
-            && !self.usage_open
-            && self.accounts.wizard.is_none()
-            && !self.sessions.open
-            && self.palette.is_none()
-            && !egui::Popup::is_any_open(&ctx)
-            && ctx.memory(|m| m.focused()).is_none()
-        {
-            self.focus_pending = true;
-        }
-
-        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        theme::skin::paint_backdrop(ui.painter(), ui.max_rect(), Palette::of_ui(ui));
-        self.show_bar(ui, maximized);
-        self.show_banners(ui);
-        self.maintain_drives(&ctx);
-        self.show_sidebar(ui, &snap);
-        // The status bar belongs to the open tab view: it spans the area right of the sidebar
-        // (sidebar first, so the bar's panel takes its width from what is left), under the
-        // review panel and the tab content.
-        self.show_status_bar(ui);
-        self.show_changes_panel(ui);
-        self.show_central(ui);
-        self.show_settings(&ctx);
-        self.show_agent_popup(&ctx);
-        self.show_tree(&ctx);
-        self.show_login(&ctx);
-        self.show_usage(&ctx);
-        self.show_sessions(&ctx);
-        self.show_backup_dialogs(&ctx);
-        self.show_sync_dialogs(&ctx);
-        self.show_mobile_dialogs(&ctx);
-        self.show_confirm(&ctx);
-        self.show_palette(&ctx);
-        self.show_action_dialog(&ctx);
-        self.show_folder_dialog(&ctx);
-        self.show_worktree_dialog(&ctx);
-        self.maintain_late(&ctx);
-        // Age chips tick over without any other event.
-        ctx.request_repaint_after(AGE_REFRESH);
-        if let Some(click) = self.toasts.show(&ctx) {
-            self.handle_toast(click);
-        }
-        if self.client_decorations() {
-            titlebar::window_chrome(&ctx, maximized);
-        }
-        self.sweep_chat_caches(&ctx);
-        self.housekeeping(&ctx);
+        self.tick_app_update(ctx, closing);
     }
 
     fn handle_toast(&mut self, click: ToastClick) {
         match click {
-            ToastClick::Action(TOAST_QUIT) => {
-                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close)
-            }
+            ToastClick::Action(TOAST_QUIT) => self.ctx.emit(crate::WindowEffect::Close(true)),
             ToastClick::Details(text) => self.copy_text(&text, "error details"),
             ToastClick::Action(_) => {}
         }
@@ -4016,80 +2953,6 @@ impl App {
             log::warn!("the gateway did not acknowledge the final settings in time");
         }
     }
-}
-
-/// Choice from the terminal's right-click menu.
-enum TermMenu {
-    Copy,
-    Paste,
-    OpenLink(String),
-    CopyLink(String),
-}
-
-/// Right-click menu of the terminal: clipboard actions, plus link actions when a link (OSC 8 or
-/// a plain URL) was under the click.
-fn terminal_menu(resp: &egui::Response, term: &deck_term::Terminal) -> Option<TermMenu> {
-    let mut pick = None;
-    theme::context_menu(resp, 220.0, |ui| {
-        let copy_enabled = term.has_selection();
-        if menu_item(
-            ui,
-            ICON_COPY,
-            "Copy",
-            Some("Ctrl+Shift+C"),
-            copy_enabled,
-            false,
-        )
-        .clicked()
-        {
-            pick = Some(TermMenu::Copy);
-            ui.close();
-        }
-        if menu_item(
-            ui,
-            ICON_CLIPBOARD_LIST,
-            "Paste",
-            Some("Ctrl+Shift+V"),
-            true,
-            false,
-        )
-        .clicked()
-        {
-            pick = Some(TermMenu::Paste);
-            ui.close();
-        }
-        if let Some(link) = term.context_link() {
-            ui.separator();
-            let openable = is_openable_url(link);
-            if menu_item(
-                ui,
-                ICON_EXTERNAL_LINK,
-                "Open link",
-                Some("Ctrl+Click"),
-                openable,
-                false,
-            )
-            .clicked()
-            {
-                pick = Some(TermMenu::OpenLink(link.to_owned()));
-                ui.close();
-            }
-            if menu_item(ui, ICON_COPY, "Copy link", None, true, false).clicked() {
-                pick = Some(TermMenu::CopyLink(link.to_owned()));
-                ui.close();
-            }
-        }
-    });
-    pick
-}
-
-/// The menu's Paste is a deliberate click, yet it lands while the menu is still up, so the hold
-/// that keeps keys meant for an open menu or dialog away from omp (`hold_input_during_modals`,
-/// renewed every frame this menu showed) would drop it. That hold ends first; a hold the gateway
-/// publishes for an injected command still drops the paste (`Terminal::input_held`).
-fn paste_from_menu(term: &mut deck_term::Terminal) {
-    term.hold_input_until(Instant::now());
-    term.paste_clipboard();
 }
 
 fn chat_file_path(url: &str) -> Option<PathBuf> {
@@ -4145,51 +3008,6 @@ fn is_openable_url(url: &str) -> bool {
             .any(|s| scheme.eq_ignore_ascii_case(s))
 }
 
-fn write_png(path: &Path, img: &egui::ColorImage) -> anyhow::Result<()> {
-    let file = std::fs::File::create(path)?;
-    let mut enc = png::Encoder::new(BufWriter::new(file), img.size[0] as u32, img.size[1] as u32);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()?.write_image_data(img.as_raw())?;
-    Ok(())
-}
-
-/// Viewport rects reach egui in egui points (physical / (zoom × native scale)); stored geometry
-/// is in native logical points, so a non-1.0 app scale does not shrink or grow the restored
-/// window.
-fn native_points(r: egui::Rect, zoom: f32) -> egui::Rect {
-    egui::Rect::from_min_size(r.min * zoom, r.size() * zoom)
-}
-
-/// Pure geometry update. `inner`/`outer` are absent on Wayland, where only the viewport
-/// `size` is known; position then stays as previously stored.
-fn update_geometry(
-    prev: Option<WindowGeometry>,
-    inner: Option<egui::Rect>,
-    outer: Option<egui::Rect>,
-    size: egui::Vec2,
-    maximized: bool,
-) -> WindowGeometry {
-    let size = inner.map_or(size, |r| r.size());
-    let mut g = prev.unwrap_or(WindowGeometry {
-        x: None,
-        y: None,
-        width: size.x,
-        height: size.y,
-        maximized,
-    });
-    g.maximized = maximized;
-    if !maximized {
-        g.width = size.x;
-        g.height = size.y;
-        if let Some(o) = outer {
-            g.x = Some(o.min.x);
-            g.y = Some(o.min.y);
-        }
-    }
-    g
-}
-
 /// `1536` → `1.5 KB` (binary steps, one decimal above bytes).
 pub(crate) fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
@@ -4207,7 +3025,7 @@ pub(crate) fn human_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{TabsProj, WindowGeometry, is_openable_url, native_points, update_geometry};
+    use super::{TabsProj, is_openable_url};
     use deck_core::config::{AppConfig, FolderTabs};
     use deck_service::settings::Field;
     use std::path::PathBuf;
@@ -4289,59 +3107,6 @@ mod tests {
         // A conflict on our own key: the other value stands, the live entry is the baseline.
         synced.yield_fields(&live, &[Field::FolderTabs(mine)]);
         assert_eq!(synced.folder, Some(folder(1)));
-    }
-
-    #[test]
-    fn geometry_falls_back_to_viewport_size_without_inner_rect() {
-        // Wayland: no inner/outer rect, only the viewport size.
-        let g = update_geometry(None, None, None, egui::vec2(900.0, 700.0), false);
-        assert_eq!(
-            g,
-            WindowGeometry {
-                x: None,
-                y: None,
-                width: 900.0,
-                height: 700.0,
-                maximized: false
-            }
-        );
-        // Resize updates; maximized keeps the previous size.
-        let g2 = update_geometry(Some(g), None, None, egui::vec2(1000.0, 600.0), false);
-        assert_eq!((g2.width, g2.height), (1000.0, 600.0));
-        let g3 = update_geometry(Some(g2), None, None, egui::vec2(1920.0, 1080.0), true);
-        assert_eq!((g3.width, g3.height, g3.maximized), (1000.0, 600.0, true));
-    }
-
-    #[test]
-    fn window_geometry_is_stored_independent_of_the_app_zoom() {
-        // One 1280×800-pixel window reaches egui as fewer points as the zoom grows; both
-        // conversions store the same native size and position.
-        let inner_100 =
-            egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1280.0, 800.0));
-        let inner_130 = egui::Rect::from_min_size(
-            egui::pos2(100.0 / 1.3, 50.0 / 1.3),
-            egui::vec2(1280.0 / 1.3, 800.0 / 1.3),
-        );
-        let at_100 = update_geometry(
-            None,
-            Some(native_points(inner_100, 1.0)),
-            Some(native_points(inner_100, 1.0)),
-            egui::Vec2::ZERO,
-            false,
-        );
-        let at_130 = update_geometry(
-            None,
-            Some(native_points(inner_130, 1.3)),
-            Some(native_points(inner_130, 1.3)),
-            egui::Vec2::ZERO,
-            false,
-        );
-        for g in [&at_100, &at_130] {
-            assert!((g.width - 1280.0).abs() < 0.01, "{g:?}");
-            assert!((g.height - 800.0).abs() < 0.01, "{g:?}");
-            assert!((g.x.unwrap() - 100.0).abs() < 0.01, "{g:?}");
-            assert!((g.y.unwrap() - 50.0).abs() < 0.01, "{g:?}");
-        }
     }
 
     #[test]

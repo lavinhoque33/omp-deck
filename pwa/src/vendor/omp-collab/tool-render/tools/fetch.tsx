@@ -63,12 +63,14 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 	);
 }
 
-function Body({ args, result }: ToolRenderProps): ReactNode {
+function Body({ args, argsComplete, result }: ToolRenderProps): ReactNode {
 	const url = str(args.url) ?? str(args.path);
 	const method = (str(args.method) ?? "").toUpperCase();
 	const timeout = num(args.timeout);
 	const details = fetchDetails(detailsRecord(result));
 	const redirected = Boolean(details?.finalUrl && details.url && details.finalUrl !== details.url);
+	const prose = argsComplete !== false && args.raw !== true && !details?.truncated
+		&& (!details?.contentType || /^(?:text\/(?:html|markdown|plain)|application\/xhtml\+xml)\b/i.test(details.contentType));
 	return (
 		<>
 			<KvGrid>
@@ -82,7 +84,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 				<Kv k="notes">{details && details.notes.length > 0 && details.notes.join("; ")}</Kv>
 				<Kv k="truncated">{details?.truncated && <Badge tone="warn">output truncated</Badge>}</Kv>
 			</KvGrid>
-			<ResultText result={result} maxLines={12} lang="markdown" />
+			<ResultText result={result} maxLines={12} lang="markdown" format={prose ? "prose" : undefined} />
 		</>
 	);
 }

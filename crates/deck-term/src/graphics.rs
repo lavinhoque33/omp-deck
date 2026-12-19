@@ -6,15 +6,13 @@
 //!
 //! The PTY thread recognises the APC strings ([`ApcScanner`]) and applies them to the
 //! per-terminal [`Graphics`] store; images decode on a worker thread; the UI paints placeholder
-//! cells from the store (render.rs).
+//! cells from the store.
 
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use alacritty_terminal::vte::ansi::Color;
-use egui::epaint::{Pos2, Rect, pos2, vec2};
-use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
 
 /// Base char of a placeholder cell.
 pub(crate) const PLACEHOLDER: char = '\u{10EEEE}';
@@ -23,7 +21,7 @@ pub(crate) const PLACEHOLDER: char = '\u{10EEEE}';
 const MAX_ENCODED: usize = 64 << 20;
 /// Largest source image (pixels) accepted for decoding.
 const MAX_SOURCE_PIXELS: u64 = 1 << 25;
-/// Images larger than this (or the GPU's limit) on either side are downscaled.
+/// Images larger than this on either side are downscaled.
 const MAX_SIDE: usize = 4096;
 /// Decoded bytes kept per terminal; least recently painted images are evicted beyond it.
 const MAX_DECODED_TOTAL: usize = 256 << 20;
@@ -402,8 +400,14 @@ fn check_size(w: u32, h: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Decoded, straight-alpha RGBA pixels, tightly packed in row order.
+pub(crate) struct ImagePixels {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
 /// Decodes an upload into an image no larger than `max_side` on either side.
-fn decode(up: &Upload, max_side: usize) -> Result<ColorImage, String> {
+fn decode(up: &Upload, max_side: usize) -> Result<ImagePixels, String> {
     let raw = base64_decode(&up.data).ok_or("invalid base64")?;
     let raw = if up.zlib {
         let limit = (MAX_SOURCE_PIXELS * 4) as usize;
@@ -427,7 +431,7 @@ fn decode(up: &Upload, max_side: usize) -> Result<ColorImage, String> {
         f => return Err(format!("format f={f} not supported")),
     };
     let (w, h, rgba) = downscale(w, h, rgba, max_side);
-    Ok(ColorImage::from_rgba_unmultiplied([w, h], &rgba))
+    Ok(ImagePixels { size: [w, h], rgba })
 }
 
 fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
@@ -493,12 +497,7 @@ fn downscale(w: usize, h: usize, rgba: Vec<u8>, max_side: usize) -> (usize, usiz
 enum ImageState {
     /// Decoding on a worker thread.
     Pending,
-    Ready {
-        size: [usize; 2],
-        /// Native clients can switch renderers without a fresh image upload.
-        pixels: Option<Arc<ColorImage>>,
-        texture: Option<TextureHandle>,
-    },
+    Ready(Arc<ImagePixels>),
 }
 
 struct Image {
@@ -567,7 +566,7 @@ impl Store {
     }
 
     /// Stores a decode result; false if the upload was deleted or replaced meanwhile.
-    fn finish(&mut self, id: u32, generation: u64, result: Result<ColorImage, String>) -> bool {
+    fn finish(&mut self, id: u32, generation: u64, result: Result<ImagePixels, String>) -> bool {
         if self
             .images
             .get(&id)
@@ -583,16 +582,12 @@ impl Store {
                 return false;
             }
         };
-        let bytes = pixels.pixels.len() * 4;
+        let bytes = pixels.rgba.len();
         let used = self.next();
         if let Some(img) = self.images.get_mut(&id) {
             img.bytes = bytes;
             img.used = used;
-            img.state = ImageState::Ready {
-                size: pixels.size,
-                pixels: Some(Arc::new(pixels)),
-                texture: None,
-            };
+            img.state = ImageState::Ready(Arc::new(pixels));
         }
         self.decoded_bytes += bytes;
         self.evict(id);
@@ -653,62 +648,24 @@ impl Store {
         })
     }
 
-    #[cfg(feature = "native")]
     pub(crate) fn decoded(
         &mut self,
         id: u32,
         pid: u32,
-    ) -> Option<(u64, Arc<ColorImage>, [u32; 2])> {
+    ) -> Option<(u64, Arc<ImagePixels>, [u32; 2])> {
         let place = self.placement(id, pid)?;
         let image = self.images.get_mut(&id)?;
         image.used = self.tick;
-        let ImageState::Ready {
-            pixels: Some(pixels),
-            ..
-        } = &image.state
-        else {
+        let ImageState::Ready(pixels) = &image.state else {
             return None;
         };
         Some((image.generation, pixels.clone(), [place.cols, place.rows]))
-    }
-
-    /// Texture, pixel size and placement box (cells, 0 = unspecified) for placeholder cells
-    /// of (id, pid); creates the texture on first use. UI thread only.
-    pub(crate) fn target(
-        &mut self,
-        ctx: &egui::Context,
-        id: u32,
-        pid: u32,
-    ) -> Option<(TextureId, [usize; 2], [u32; 2])> {
-        let place = self.placement(id, pid)?;
-        let tick = self.tick;
-        let img = self.images.get_mut(&id)?;
-        img.used = tick;
-        let ImageState::Ready {
-            size,
-            pixels,
-            texture,
-        } = &mut img.state
-        else {
-            return None;
-        };
-        if texture.is_none() {
-            #[cfg(feature = "native")]
-            let pixels = pixels.clone()?;
-            #[cfg(not(feature = "native"))]
-            let pixels = pixels.take()?;
-            *texture =
-                Some(ctx.load_texture(format!("kitty-image-{id}"), pixels, TextureOptions::LINEAR));
-        }
-        let texture = texture.as_ref()?;
-        Some((texture.id(), *size, [place.cols, place.rows]))
     }
 }
 
 /// Per-terminal image store shared by the PTY thread, decode workers and the UI.
 pub(crate) struct Graphics {
     store: Mutex<Store>,
-    ctx: egui::Context,
     wake: crate::wake::Wake,
     /// Decode uploads into pixels. Off for headless owners: they never paint, and their
     /// [`ImageReplay`] keeps the encoded data that renderers decode themselves.
@@ -717,10 +674,9 @@ pub(crate) struct Graphics {
 
 impl Graphics {
     /// `decode: false` keeps no pixels (a headless owner: its renderers decode the replay).
-    pub(crate) fn new(ctx: egui::Context, wake: crate::wake::Wake, decode: bool) -> Graphics {
+    pub(crate) fn new(wake: crate::wake::Wake, decode: bool) -> Graphics {
         Graphics {
             store: Mutex::new(Store::new()),
-            ctx,
             wake,
             decode,
         }
@@ -732,20 +688,11 @@ impl Graphics {
 
     /// Test view: decoded pixels of image `id` once ready.
     #[cfg(test)]
-    pub(crate) fn ready_pixels(&self, id: u32) -> Option<Vec<egui::Color32>> {
+    pub(crate) fn ready_pixels(&self, id: u32) -> Option<Vec<[u8; 4]>> {
         match &self.store().images.get(&id)?.state {
-            ImageState::Ready {
-                pixels: Some(pixels),
-                ..
-            } => Some(pixels.pixels.clone()),
+            ImageState::Ready(pixels) => Some(pixels.rgba.as_chunks::<4>().0.to_vec()),
             _ => None,
         }
-    }
-
-    /// Test view: whether placement (`id`, `pid`) exists.
-    #[cfg(test)]
-    pub(crate) fn has_placement(&self, id: u32, pid: u32) -> bool {
-        self.store().placements.contains_key(&(id, pid))
     }
 
     /// Store for one paint pass (advances the LRU clock).
@@ -767,13 +714,13 @@ impl Graphics {
             } => {
                 if self.decode {
                     self.store().place(id, pid, cols, rows);
-                    self.wake.now();
+                    (self.wake)(std::time::Duration::ZERO);
                 }
             }
             Command::Delete { what, id, pid } => {
                 if self.decode {
                     self.store().delete(what, id, pid);
-                    self.wake.now();
+                    (self.wake)(std::time::Duration::ZERO);
                 }
             }
         }
@@ -796,10 +743,9 @@ impl Graphics {
         let spawned = std::thread::Builder::new()
             .name("deck-image-decode".into())
             .spawn(move || {
-                let max_side = graphics.ctx.input(|i| i.max_texture_side).min(MAX_SIDE);
-                let result = decode(&up, max_side);
+                let result = decode(&up, MAX_SIDE);
                 if graphics.store().finish(id, generation, result) {
-                    graphics.wake.now();
+                    (graphics.wake)(std::time::Duration::ZERO);
                 }
             });
         if let Err(e) = spawned {
@@ -1039,39 +985,6 @@ pub(crate) fn resolve_box(box_cells: [u32; 2], img: [usize; 2], cell: [f32; 2]) 
     }
 }
 
-/// Part of the image shown by cell (`row`, `col`) of a `box_cells` placement: the image is
-/// scaled to fit the box keeping its aspect ratio, centered. Returns the drawn rect relative
-/// to the cell's top-left (pixels) and its UV rect; None if the cell shows no image.
-pub(crate) fn cell_quad(
-    box_cells: [u32; 2],
-    img: [usize; 2],
-    cell: [f32; 2],
-    row: u32,
-    col: u32,
-) -> Option<(Rect, Rect)> {
-    if row >= box_cells[1] || col >= box_cells[0] || img[0] == 0 || img[1] == 0 {
-        return None;
-    }
-    let (bw, bh) = (box_cells[0] as f32 * cell[0], box_cells[1] as f32 * cell[1]);
-    let (iw, ih) = (img[0] as f32, img[1] as f32);
-    let scale = (bw / iw).min(bh / ih);
-    let (fw, fh) = ((iw * scale).round().max(1.0), (ih * scale).round().max(1.0));
-    let fit = Rect::from_min_size(
-        pos2(((bw - fw) / 2.0).round(), ((bh - fh) / 2.0).round()),
-        vec2(fw, fh),
-    );
-    let cell_min = pos2(col as f32 * cell[0], row as f32 * cell[1]);
-    let vis = Rect::from_min_size(cell_min, vec2(cell[0], cell[1])).intersect(fit);
-    if vis.width() <= 0.0 || vis.height() <= 0.0 {
-        return None;
-    }
-    let uv = |p: Pos2| pos2((p.x - fit.min.x) / fw, (p.y - fit.min.y) / fh);
-    Some((
-        vis.translate(-cell_min.to_vec2()),
-        Rect::from_min_max(uv(vis.min), uv(vis.max)),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1213,7 +1126,7 @@ mod tests {
         };
         let img = decode(&rgb, MAX_SIDE).unwrap();
         assert_eq!(img.size, [2, 1]);
-        assert_eq!(img.pixels[0], egui::Color32::RED);
+        assert_eq!(img.rgba, [255, 0, 0, 255, 0, 255, 0, 255]);
         // Wrong length.
         let short = Upload {
             data: b"/wAA".to_vec(),
@@ -1269,7 +1182,10 @@ mod tests {
         assert!(store.finish(
             id,
             generation,
-            Ok(ColorImage::filled([w, 1], egui::Color32::RED))
+            Ok(ImagePixels {
+                size: [w, 1],
+                rgba: [255, 0, 0, 255].repeat(w)
+            })
         ));
     }
 
@@ -1300,9 +1216,23 @@ mod tests {
         // A decode finishing after its image was deleted or replaced is dropped.
         let old = s.begin(3);
         let new = s.begin(3);
-        assert!(!s.finish(3, old, Ok(ColorImage::filled([1, 1], egui::Color32::RED))));
+        assert!(!s.finish(
+            3,
+            old,
+            Ok(ImagePixels {
+                size: [1, 1],
+                rgba: vec![255, 0, 0, 255]
+            })
+        ));
         s.delete(b'I', 3, 0);
-        assert!(!s.finish(3, new, Ok(ColorImage::filled([1, 1], egui::Color32::RED))));
+        assert!(!s.finish(
+            3,
+            new,
+            Ok(ImagePixels {
+                size: [1, 1],
+                rgba: vec![255, 0, 0, 255]
+            })
+        ));
         assert_eq!(s.decoded_bytes, 0);
     }
 
@@ -1373,23 +1303,8 @@ mod tests {
     }
 
     #[test]
-    fn aspect_fit_cell_quads() {
+    fn placement_box_fills_missing_sides() {
         let cell = [10.0, 20.0];
-        // 4x2-cell box = 40x40 px; a 200x100 image fits as 40x20 at y 10..30.
-        let (r, uv) = cell_quad([4, 2], [200, 100], cell, 0, 1).unwrap();
-        assert_eq!(r, Rect::from_min_max(pos2(0.0, 10.0), pos2(10.0, 20.0)));
-        assert_eq!(uv, Rect::from_min_max(pos2(0.25, 0.0), pos2(0.5, 0.5)));
-        let (r, uv) = cell_quad([4, 2], [200, 100], cell, 1, 3).unwrap();
-        assert_eq!(r, Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)));
-        assert_eq!(uv, Rect::from_min_max(pos2(0.75, 0.5), pos2(1.0, 1.0)));
-        // Tall image: centered horizontally, side cells empty.
-        assert!(cell_quad([4, 2], [100, 400], cell, 0, 0).is_none());
-        let (r, uv) = cell_quad([4, 2], [100, 400], cell, 0, 1).unwrap();
-        assert_eq!(r, Rect::from_min_max(pos2(5.0, 0.0), pos2(10.0, 20.0)));
-        assert_eq!(uv, Rect::from_min_max(pos2(0.0, 0.0), pos2(0.5, 0.5)));
-        // Outside the box.
-        assert!(cell_quad([4, 2], [200, 100], cell, 2, 0).is_none());
-        assert!(cell_quad([4, 2], [200, 100], cell, 0, 4).is_none());
         // Missing box sides.
         assert_eq!(resolve_box([0, 0], [95, 41], cell), [10, 3]);
         assert_eq!(resolve_box([4, 0], [200, 100], cell), [4, 1]);
@@ -1402,10 +1317,9 @@ mod tests {
         use std::time::Duration;
         let (tx, rx) = mpsc::channel();
         let graphics = Arc::new(Graphics::new(
-            egui::Context::default(),
-            crate::wake::Wake::Headless(Arc::new(move |delay| {
+            Arc::new(move |delay| {
                 let _ = tx.send(delay);
-            })),
+            }),
             true,
         ));
         graphics.apply(Command::Transmit(Upload {
@@ -1422,14 +1336,10 @@ mod tests {
             Duration::ZERO
         );
         let store = graphics.store();
-        let ImageState::Ready {
-            pixels: Some(pixels),
-            ..
-        } = &store.images[&11].state
-        else {
+        let ImageState::Ready(pixels) = &store.images[&11].state else {
             panic!("the decode wake must publish ready pixels");
         };
         assert_eq!(pixels.size, [2, 1]);
-        assert_eq!(pixels.pixels, [egui::Color32::RED, egui::Color32::GREEN]);
+        assert_eq!(pixels.rgba, [255, 0, 0, 255, 0, 255, 0, 255]);
     }
 }

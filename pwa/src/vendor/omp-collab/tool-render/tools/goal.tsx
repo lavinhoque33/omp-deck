@@ -1,6 +1,7 @@
 // Vendored from oh-my-pi packages/collab-web/src/tool-render/tools/goal.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
 /** `goal` — goal-mode lifecycle: set/check/complete/resume/drop an objective with an optional token budget. */
 import type { ReactNode } from "react";
+import { InlineProse } from "../../../../app/ui/Prose";
 import type { Tone } from "../parts";
 import { Badge, InvalidArg, Kv, KvGrid, Note, Output, ResultText } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
@@ -98,7 +99,7 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 			{op === null && args.op !== undefined ? <InvalidArg what="op" /> : <span>{describeOp(op)}</span>}
 			{goal && <Badge tone={statusTone(goal.status)}>{goal.status}</Badge>}
 			{objective !== null && objective.trim() !== "" && (
-				<span className="tv-muted">“{truncate(normalizeWs(objective), 64)}”</span>
+				<span className="tv-muted">“<InlineProse text={truncate(normalizeWs(objective), 64)} />”</span>
 			)}
 			{budget !== null && <span className="tv-faint">budget {fmtNum(budget)}</span>}
 		</>
@@ -122,7 +123,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 						<Badge tone={statusTone(goal.status)}>{goal.status}</Badge>
 					</Kv>
 				)}
-				{objective !== null && objective.trim() !== "" && <Kv k="objective">{objective.trim()}</Kv>}
+				{objective !== null && objective.trim() !== "" && <Kv k="objective"><InlineProse text={objective} /></Kv>}
 				{hasTokens && goal ? (
 					<Kv k="tokens">{tokensLine(goal)}</Kv>
 				) : (
@@ -133,7 +134,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 				)}
 			</KvGrid>
 			{details !== null && goal === null && !result?.isError && <Note tone="warn">no active goal</Note>}
-			{report !== null && report !== "" && <Output text={report} title="Report" maxLines={12} />}
+			{report !== null && report !== "" && <Output text={report} title="Report" maxLines={12} format={result?.isError ? undefined : "prose"} />}
 			{(goal === null || result?.isError) && <ResultText result={result} maxLines={10} />}
 		</>
 	);

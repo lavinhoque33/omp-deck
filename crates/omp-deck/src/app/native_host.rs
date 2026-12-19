@@ -33,15 +33,12 @@ use crate::tabs::TabRole;
 
 pub enum WindowEffect {
     Title(String),
-    Minimize,
     Restore,
     Attention,
-    Maximize(bool),
-    Fullscreen(bool),
     Focus,
     Close(bool),
     Copy(String),
-    OpenUrl(String),
+    NeedsYou,
 }
 
 /// One open tab as the native tab strip shows it.
@@ -91,7 +88,7 @@ pub struct DockSession<'a> {
     pub location: Option<(usize, usize)>,
 }
 
-/// The shared desktop application state, without an eframe window.
+/// Application state driven by the GPUI window.
 pub struct Desktop {
     pub(super) app: App,
     dock: crate::sidebar::running::RunningCache,
@@ -99,10 +96,9 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn new(init: AppInit, wake: impl Fn(Duration) + Send + Sync + 'static) -> Self {
-        let ctx = egui::Context::default();
-        ctx.set_request_repaint_callback(move |request| wake(request.delay));
+        let ctx = crate::runtime::Runtime::new(wake);
         Desktop {
-            app: App::create(&ctx, init, None),
+            app: App::create(&ctx, init),
             dock: Default::default(),
         }
     }
@@ -116,57 +112,11 @@ impl Desktop {
         self.app.attach_window(window);
     }
 
-    pub fn tick(
-        &mut self,
-        focused: bool,
-        hidden: bool,
-        closing: bool,
-        mut apply: impl FnMut(WindowEffect),
-    ) {
-        use WindowEffect as E;
-        use egui::{OutputCommand as O, ViewportCommand as C};
-        let mut raw = egui::RawInput {
-            focused,
-            ..Default::default()
-        };
-        let info = raw.viewports.entry(raw.viewport_id).or_default();
-        info.focused = Some(focused);
-        info.minimized = Some(hidden);
-        if closing {
-            info.events.push(egui::ViewportEvent::Close);
-        }
+    pub fn tick(&mut self, focused: bool, closing: bool, mut apply: impl FnMut(WindowEffect)) {
         let ctx = self.app.ctx.clone();
-        let out = ctx.run_logic(&raw, |_| self.logic());
-        for cmd in out.platform_output.commands {
-            match cmd {
-                O::CopyText(text) => apply(E::Copy(text)),
-                O::OpenUrl(url) => apply(E::OpenUrl(url.url)),
-                _ => {}
-            }
-        }
-        for (_, commands) in out.viewport_commands {
-            for command in commands {
-                apply(match command {
-                    C::Title(t) => E::Title(t),
-                    C::Minimized(true) => E::Minimize,
-                    C::Minimized(false) => E::Restore,
-                    C::RequestUserAttention(kind) if kind != egui::UserAttentionType::Reset => {
-                        E::Attention
-                    }
-                    C::Maximized(v) => E::Maximize(v),
-                    C::Fullscreen(v) => E::Fullscreen(v),
-                    C::Focus => E::Focus,
-                    C::Close => E::Close(true),
-                    C::CancelClose => E::Close(false),
-                    _ => continue,
-                });
-            }
-        }
-    }
-    fn logic(&mut self) {
-        let ctx = self.app.ctx.clone();
-        self.app.tick(&ctx);
-        self.app.maintain(&ctx);
+        ctx.begin_frame();
+        self.app.tick(focused);
+        self.app.maintain(&ctx, closing);
         self.app.refresh_backup_chip();
         if self.app.sessions.open {
             self.app.hub_inputs(&ctx);
@@ -176,6 +126,9 @@ impl Desktop {
             && let Some(t) = self.app.tabs.get_mut(self.app.active)
         {
             t.bell = false;
+        }
+        for effect in ctx.take_effects() {
+            apply(effect);
         }
     }
     /// The final settings go out; call once when the app ends.
@@ -192,7 +145,7 @@ impl Desktop {
 
     // ------------------------------------------------------------------ gateway
 
-    /// The gateway link in words (the banner text of the legacy view; "Connected" when up).
+    /// The gateway link in words ("Connected" when up).
     pub fn link(&self) -> String {
         match self.app.gw.link_view() {
             LinkView::Up => "Connected".to_owned(),
@@ -230,7 +183,7 @@ impl Desktop {
         self.app.scope.as_deref()
     }
     pub fn folder_error(&self) -> Option<&str> {
-        self.app.sidebar_cache.scope_ui.error.as_deref()
+        self.app.scope_error.as_deref()
     }
     pub fn pending_reviews(&self) -> Vec<u64> {
         self.app.review_uids()
@@ -449,8 +402,7 @@ impl Desktop {
             })
     }
     pub fn change_model(&mut self, action: crate::model_picker::PickerAction) {
-        self.app
-            .apply_bar_action(crate::statusbar::BarAction::Picker(action));
+        self.app.apply_picker_action(action);
     }
     pub fn task_model_blocked(&self) -> Option<&'static str> {
         crate::model_picker::task_unavailable(self.app.ctl_link())

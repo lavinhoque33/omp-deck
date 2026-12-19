@@ -1,4 +1,4 @@
-//! Daily Linux gate: XTest → classic or GPUI chat → gateway → host → real omp → loopback model.
+//! Daily Linux gate: XTest → GPUI chat → gateway → host → real omp → loopback model.
 //! Xvfb allocates its own display. Never connect to the developer's display, even on setup failure.
 #![cfg(target_os = "linux")]
 
@@ -77,15 +77,17 @@ fn native_window_edits_and_submits_a_multiline_prompt() {
     let ns = deck_host::Namespace::new(&namespace).unwrap();
     let name = deck_core::mux::session_name_for(id);
     let _strays = support::strays::Guard(home.to_owned());
-    let gpui = std::env::var_os("OMPDECK_TEST_GPUI");
-    let bin = gpui.as_ref().map_or_else(
-        || PathBuf::from(env!("CARGO_BIN_EXE_omp-deck")),
-        PathBuf::from,
-    );
+    let bin = std::env::var_os("OMPDECK_TEST_GPUI")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../omp-deck-gpui/target/debug/omp-deck")
+        });
     let mut command = Command::new(&bin);
     command.env_clear();
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        command.env("XDG_RUNTIME_DIR", runtime);
+    for key in ["XDG_RUNTIME_DIR", "VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
     }
     let mut app = Process(
         command
@@ -135,13 +137,14 @@ fn native_window_edits_and_submits_a_multiline_prompt() {
         .unwrap()
         .check()
         .unwrap();
-    let editor = || {
+    let composer = || {
         let doc = deck_host::tsp_peek(&ns, &name).ok()?;
         nodes(&doc)
             .into_iter()
             .find(|(_, kind, p)| kind == "editor" && p["sendable"] == true)
-            .map(|(_, _, p)| p["text"].as_str().unwrap_or_default().to_owned())
+            .map(|(_, _, p)| p)
     };
+    let editor = || composer().map(|p| p["text"].as_str().unwrap_or_default().to_owned());
     wait_for("the restored chat composer", TURN, editor);
     let first = setup.min_keycode;
     let mapping = get_keyboard_mapping(&x, first, setup.max_keycode - first + 1)
@@ -163,11 +166,7 @@ fn native_window_edits_and_submits_a_multiline_prompt() {
         event(sym, KEY_PRESS_EVENT);
         event(sym, KEY_RELEASE_EVENT);
     };
-    if gpui.is_some() {
-        // The GPUI launcher can fall back to classic after graphics initialization
-        // fails. That must never satisfy the GPUI gate.
-        let args = fs::read(format!("/proc/{}/cmdline", app.0.id())).unwrap();
-        assert!(!args.split(|&b| b == 0).any(|arg| arg == b"--egui"));
+    {
         // Host readiness does not imply first paint. Only proceed when the
         // focused local field actually handled a selection and clipboard copy.
         let clipboard = intern_atom(&x, false, b"CLIPBOARD")
@@ -209,34 +208,21 @@ fn native_window_edits_and_submits_a_multiline_prompt() {
         wait_for("local draft inserted into omp", TURN, || {
             editor().filter(|s| s == "local\ndraft")
         });
-        // The host publishes the text before the gateway releases Insert's
-        // input hold. Wait for the remote editor to accept input, not a timer.
+        // The host publishes text before Insert releases its input hold.
+        // Probe with a cursor movement, not a character: in-flight keystrokes
+        // must not invalidate the length that guards the selection edit.
+        let end = "local\ndraft".len() as u64;
         wait_for("remote editor accepts input after Insert", TURN, || {
-            if editor().is_some_and(|s| s.starts_with("local\ndraftx")) {
+            if composer()?["cursor"].as_u64().is_some_and(|at| at < end) {
                 return Some(());
             }
-            key('x' as u32);
+            key(0xff51); // Left
             None
         });
         ctrl('a');
-    } else {
-        // Host publication precedes the desktop's first paint. Send a harmless probe key until the
-        // focused composer echoes it, then remove the probe before typing the assertion text.
-        let mut sent = 0;
-        let probe = wait_for("the attached desktop editor", TURN, || {
-            if let Some(text) = editor().filter(|s| !s.is_empty()) {
-                return Some(text);
-            }
-            key('x' as u32);
-            sent += 1;
-            None
+        wait_for("Select All moved the remote caret to the end", TURN, || {
+            (composer()?["cursor"].as_u64() == Some(end)).then_some(())
         });
-        assert!(probe.chars().all(|c| c == 'x'));
-        // Count key presses, not just what was echoed so far: a slow frame can still have queued keys.
-        for _ in 0..sent {
-            key(0xff08); // BackSpace
-        }
-        wait_for("cleared editor", TURN, || editor().filter(String::is_empty));
     }
     for ch in "native".chars() {
         key(ch as u32);

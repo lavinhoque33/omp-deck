@@ -391,6 +391,58 @@ try {
   const treeTitle = 'Refactor tmux launcher';
   const treeConversation = `route=conversation&session=${treeSession}&title=${encodeURIComponent(treeTitle)}`;
   const gw = smoke.gateway;
+  {
+    const old = gw.extraItems.get(treeSession);
+    const markdown = '# Release plan\n\n- **Build** `desktop`\n- Test';
+    const read = (path: string): api.Item[] => [
+      { type: 'tool_call', name: 'read', call_id: path, args: JSON.stringify({ path }), args_value: { path }, intent: null, summary: path },
+      { type: 'tool_result', name: 'read', call_id: path, text: markdown, is_error: false, truncated: false },
+    ];
+    gw.extraItems.set(treeSession, [
+      { type: 'irc', from: null, agent: 'Reviewer', text: '**Ready** to ship `v2`.\n\n- Tests passed', note: 'progress; its reply follows later' },
+      ...read('Release.md'), ...read('Literal.md:2-3'),
+    ]);
+    await scenario('rich: IRC, document source and literal ranges', treeConversation, async (page, context) => {
+      const card = page.locator('.notice-card.irc', { hasText: 'Reviewer' });
+      await card.locator('strong', { hasText: 'Ready' }).waitFor();
+      await card.locator('code', { hasText: 'v2' }).waitFor();
+      await card.locator('li', { hasText: 'Tests passed' }).waitFor();
+      const doc = page.locator('.tv-card', { hasText: 'Release.md' });
+      await doc.locator('.tv-head').click();
+      await doc.locator('strong', { hasText: 'Build' }).waitFor();
+      await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+      await doc.getByRole('button', { name: 'Copy', exact: true }).tap();
+      if (await page.evaluate(() => navigator.clipboard.readText()) !== markdown) throw new Error('document copy lost markup');
+      await doc.getByRole('button', { name: 'Raw', exact: true }).click();
+      await doc.locator('pre', { hasText: '**Build**' }).waitFor();
+      if (await doc.locator('.prose-source').textContent() !== markdown) throw new Error('Raw changed the source');
+      await doc.getByRole('button', { name: 'Preview', exact: true }).click();
+      await doc.locator('li', { hasText: 'Test' }).waitFor();
+      const range = page.locator('.tv-card', { hasText: 'Literal.md' });
+      await range.locator('.tv-head').click();
+      await range.locator('pre', { hasText: '**Build**' }).waitFor();
+      if (await range.locator('h1').count()) throw new Error('range was parsed as a document');
+      await page.screenshot({ path: join(OUT, 'markdown-irc.png') });
+    });
+    if (old === undefined) gw.extraItems.delete(treeSession);
+    else gw.extraItems.set(treeSession, old);
+    gw.prose = (session, entry) => session === treeSession && entry === null ? markdown : 'Unexpected entry';
+    await scenario('rich: first prompt is a document only in the detail sheet', 'route=manager', async page => {
+      await page.locator('.inv-card', { hasText: treeTitle }).locator('.inv-title').click();
+      await page.locator('.session-prose li strong', { hasText: 'Build' }).waitFor();
+      await page.locator('.session-prose').getByRole('button', { name: 'Raw' }).tap();
+      if (await page.locator('.session-prose pre').textContent() !== markdown) throw new Error('first prompt was flattened');
+    });
+    gw.prose = null;
+    await scenario('agents: latest reply can be expanded and closed', 'route=agents', async page => {
+      const card = page.locator('.fleet-card', { hasText: treeTitle });
+      const button = card.getByRole('button', { name: /Latest reply/ });
+      await button.tap();
+      await card.locator('.session-prose .prose').waitFor();
+      await button.tap();
+      await card.locator('.snippet').waitFor();
+    });
+  }
   const sample = fixtures.tree(gw.t0, treeSession, 'default', null, 1).nodes[0];
   if (sample === undefined) throw new Error('missing tree fixture');
   const windowNodes: api.TreeNode[] = Array.from({ length: 60 }, (_, i) => ({
@@ -400,6 +452,12 @@ try {
   const extraBeforeTree = gw.extraItems.get(treeSession);
   try {
     gw.treeNav = true;
+    const previews: (string | null)[] = [];
+    gw.prose = (session, entry) => {
+      if (session !== treeSession) throw new Error('wrong preview session');
+      previews.push(entry);
+      return `**Detail ${entry}**\n\n- first\n- second`;
+    };
     let leaf = 'window-45';
     gw.treeListing = (op) => {
       treeRequests.push(op);
@@ -452,7 +510,10 @@ try {
       await page.getByRole('button', { name: 'Conversation', exact: true }).click();
       await page.getByRole('button', { name: 'You: Window entry 0', exact: true }).waitFor({ state: 'detached' });
 
+      if (previews.length) throw new Error('tree fetched full text before selection');
       await page.getByRole('button', { name: 'You: Window entry 43', exact: true }).click();
+      await page.locator('.session-prose strong', { hasText: 'Detail window-43' }).waitFor();
+      await page.locator('.session-prose li', { hasText: 'second' }).waitFor();
       await page.getByRole('button', { name: /Go here/ }).click();
       await page.getByText('Already at this point', { exact: true }).waitFor();
       await page.getByRole('dialog').getByRole('button', { name: 'Close' }).click();
@@ -559,6 +620,7 @@ try {
     });
   } finally {
     gw.treeNav = false;
+    gw.prose = null;
     gw.treeListing = null;
     gw.navigate = null;
     if (extraBeforeTree === undefined) gw.extraItems.delete(treeSession);

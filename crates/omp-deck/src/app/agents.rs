@@ -2,7 +2,7 @@
 //! (status-bar chip and live overlay), the fleet snapshot behind the dashboard cards, the
 //! dashboard view and the subagent popup (which follows a transcript topic).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,16 +13,14 @@ use deck_core::fleet::{FleetSession, FleetSnapshot, FleetTarget};
 use deck_core::mux::session_name_for;
 use deck_service::gateway::protocol::{Topic, TopicValue};
 use deck_service::gateway::running::RunningSnapshot;
-use egui::{Key, Modifiers};
 
 use super::App;
-use crate::agent_ctl::{self, CtlView, Link, Restart};
-use crate::agent_model::{self, AgentsView};
-use crate::agent_popup::{self, PopupAction, PopupInput, PopupState, PopupTab};
-use crate::dashboard::{self, DashAction, DashInput, DashState, DashTab};
+use crate::agent_model::AgentsView;
+use crate::agent_popup::{PopupState, PopupTab};
+use crate::dashboard::{DashAction, DashState, DashTab};
 use crate::dashboard_model::{Card, CardKey, CardSrc, Extra, Status};
 use crate::tabs::{ClosedTab, Tab, TabRole};
-use crate::theme::{self, Palette};
+
 use crate::toast::ToastKind;
 use crate::transcript_view::Anchor;
 use deck_service::statusfmt::short_model_name;
@@ -155,14 +153,6 @@ fn file_stem(p: &Path) -> &str {
 }
 
 impl App {
-    /// The active tab is an omp session (the status bar's agents chip follows it).
-    pub(super) fn active_session_tab(&self) -> bool {
-        matches!(
-            self.tabs.get(self.active),
-            Some(t) if t.role == TabRole::Session
-        )
-    }
-
     /// Per frame, before drawing: follow the active tab's session file and refresh the cached
     /// view (the status bar's counts, the live overlay, the popup of the active session).
     pub(super) fn drive_agents(&mut self) {
@@ -372,37 +362,7 @@ impl App {
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.bell = false;
         }
-        self.focus_pending = true;
         self.ctx.request_repaint();
-    }
-
-    /// Esc closes the dashboard when nothing in front of it wants the key. True when consumed.
-    pub(super) fn consume_dashboard_escape(&mut self, ctx: &egui::Context) -> bool {
-        let free = self.dash.open
-            && self.popup.is_none()
-            && self.tree.is_none()
-            && !self.usage_open
-            && !self.sessions.open
-            && !self.modal_open()
-            && !egui::Popup::is_any_open(ctx);
-        if !free {
-            return false;
-        }
-        // Select mode first: Esc leaves it and the dashboard stays.
-        if self.dash.selecting() {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.dash.cancel_selecting();
-            }
-            return false;
-        }
-        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-    }
-
-    /// Esc closes the popup, unless a menu is open (it takes the key first). True when consumed.
-    pub(super) fn consume_popup_escape(&mut self, ctx: &egui::Context) -> bool {
-        self.popup.is_some()
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
     }
 
     /// Drops the popup and stops following its transcript.
@@ -414,7 +374,6 @@ impl App {
 
     pub(super) fn close_agent_popup(&mut self) {
         self.close_popup_topic();
-        self.focus_pending = true;
     }
 
     /// Whether the subagent `id` of `session` is an advisor; `None` while no view knows it.
@@ -459,44 +418,6 @@ impl App {
             .subscribe(Topic::Transcript(state.transcript_path.clone()));
         self.popup = Some(state);
         self.ctx.request_repaint();
-    }
-
-    /// The dashboard, in place of the terminal area.
-    pub(super) fn show_dashboard(&mut self, ui: &mut egui::Ui) {
-        self.terminal_focused = false;
-        let ctl_active = CtlView {
-            link: self.ctl_link(),
-            restart: self.restart_offer(),
-            reqs: &self.ctl_reqs,
-            errors: &self.ctl_errors,
-        };
-        let no_reqs = HashMap::new();
-        let no_errors = HashMap::new();
-        let ctl_idle = CtlView {
-            link: Link::ReadOnly,
-            restart: Restart::Hidden,
-            reqs: &no_reqs,
-            errors: &no_errors,
-        };
-        let gates = self.delete_gates();
-        let views = self.dash_views();
-        let input = DashInput {
-            ctl_active: &ctl_active,
-            ctl_idle: &ctl_idle,
-            gates: &gates,
-            views: &views,
-            popup: self
-                .popup
-                .as_ref()
-                .map(|p| (p.session.as_path(), p.agent_id.as_str())),
-        };
-        let actions = theme::skin::central(ui, Palette::of_ui(ui), false, |ui| {
-            dashboard::show(ui, &mut self.dash, &input)
-        })
-        .inner;
-        for a in actions {
-            self.dashboard_action(a);
-        }
     }
 
     pub(super) fn dashboard_action(&mut self, a: DashAction) {
@@ -596,97 +517,6 @@ impl App {
             && let Some(TopicValue::Transcript { revision, items }) = self.gw.topic(&topic)
         {
             st.feed(rev, revision, items);
-        }
-    }
-
-    pub(super) fn show_agent_popup(&mut self, ctx: &egui::Context) {
-        if self.popup.is_none() {
-            return;
-        }
-        let link_here = self.ctl_link();
-        let popup_view = self
-            .popup
-            .as_ref()
-            .map_or(self.cfg.session_view, |p| self.session_view_of(&p.session));
-        self.feed_popup();
-        let Some(st) = self.popup.as_mut() else {
-            return;
-        };
-        let session = st.session.clone();
-        let tab = st.tab;
-        let source = popup_source(
-            self.agents_target.as_ref(),
-            &self.agents_view,
-            &self.dash,
-            &session,
-            &st.agent_id,
-        );
-        let Some((view, active)) = source else {
-            // Neither the active tab nor the dashboard has this session any more.
-            self.close_popup_topic();
-            return;
-        };
-        let Some(index) = view.agents().iter().position(|a| a.id == st.agent_id) else {
-            // The agent vanished (session switched or its files were removed).
-            self.close_popup_topic();
-            return;
-        };
-        let chat_blocked = agent_ctl::chat_blocked(view.agents()[index].advisor, popup_view);
-        let order = agent_model::visible(
-            view.agents(),
-            |i| view.cards.get(i).and_then(|c| c.live),
-            true,
-            &HashSet::new(),
-        );
-        let no_reqs = HashMap::new();
-        let no_errors = HashMap::new();
-        let ctl = CtlView {
-            link: if active { link_here } else { Link::ReadOnly },
-            restart: Restart::Hidden,
-            reqs: if active { &self.ctl_reqs } else { &no_reqs },
-            errors: if active { &self.ctl_errors } else { &no_errors },
-        };
-        let actions = agent_popup::show(
-            ctx,
-            st,
-            &PopupInput {
-                view,
-                index,
-                order: &order,
-                needs_open: !active,
-                ctl: &ctl,
-                chat_blocked,
-            },
-        );
-        // Links in rendered markdown go through the same allow-listed opener as terminal links.
-        let urls = ctx.output_mut(|o| {
-            let mut urls = Vec::new();
-            o.commands.retain(|c| match c {
-                egui::OutputCommand::OpenUrl(u) => {
-                    urls.push(u.url.clone());
-                    false
-                }
-                _ => true,
-            });
-            urls
-        });
-        for url in urls {
-            self.open_external(url);
-        }
-        for a in actions {
-            match a {
-                PopupAction::Close => self.close_agent_popup(),
-                PopupAction::Open(id) => self.open_agent(&session, &id, tab),
-                PopupAction::Copy { text, what } => self.copy_text(&text, what),
-                PopupAction::OpenFile(path) => self.open_path(path),
-                PopupAction::OpenUrl(url) => self.open_chat_link(url),
-                PopupAction::Error(message) => self.toasts.error(&self.ctx, message),
-                PopupAction::Kill(id) => self.request_kill_agent(id),
-                PopupAction::Revive(id) => self.send_ctl_revive(id),
-                PopupAction::OpenInChat(id) => self.open_in_chat_view(&session, &id),
-                PopupAction::Chat { agent, text } => self.send_ctl_chat(agent, text),
-                PopupAction::OpenSession => self.open_popup_session(),
-            }
         }
     }
 

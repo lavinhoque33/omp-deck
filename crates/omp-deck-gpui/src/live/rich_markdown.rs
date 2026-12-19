@@ -290,18 +290,29 @@ impl Markdown {
     }
 
     pub fn new(source: &str) -> Self {
-        if let Some(parts) = directives::parse(source) {
-            return Self::structured(source, parts);
+        Self::with_literal_prefix(source, 0)
+    }
+
+    pub(crate) fn with_literal_prefix(source: &str, prefix: usize) -> Self {
+        let mut doc = Self {
+            text: String::with_capacity(source.len()),
+            ..Default::default()
+        };
+        doc.text.push_str(&source[..prefix]);
+        let prose = &source[prefix..];
+        if let Some(parts) = directives::parse(prose) {
+            doc.palette = Some(palette());
+            doc.blocks = doc.project(parts, &mut 0);
+        } else {
+            text::append_markdown(
+                prose,
+                Some(&mut doc.blocks),
+                &mut doc.text,
+                &mut doc.spans,
+                &mut doc.links,
+            );
         }
-        let mut blocks = Vec::new();
-        let (text, spans, links) = parse_markdown(source, Some(&mut blocks));
-        Self {
-            text,
-            spans,
-            links,
-            blocks,
-            palette: None,
-        }
+        doc
     }
 
     pub(crate) fn parse_rich(source: &str) -> Option<Self> {
@@ -724,6 +735,62 @@ pub(crate) fn link_cursor<T: 'static>(
 
 pub(crate) fn hosted(source: &str, controls: Controls<'_>) -> Div {
     Markdown::new(source).render_hosted(controls)
+}
+
+/// Inline prose in labels. Links here are descriptive, not separate click targets.
+pub(crate) fn inline(source: &str) -> StyledText {
+    let (text, spans, _) = parse_markdown(source, None);
+    StyledText::new(text).with_highlights(spans)
+}
+
+/// A standalone reading surface, with independently scoped disclosure and media consent.
+pub(crate) fn document(
+    id: impl Into<ElementId>,
+    source: impl Into<SharedString>,
+) -> impl IntoElement {
+    DocumentPreview {
+        id: id.into(),
+        source: source.into(),
+    }
+}
+
+#[derive(IntoElement)]
+struct DocumentPreview {
+    id: ElementId,
+    source: SharedString,
+}
+
+struct PreviewState {
+    source: SharedString,
+    markdown: Markdown,
+    choices: Choices,
+}
+
+impl RenderOnce for DocumentPreview {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { id, source } = self;
+        let build = |source: SharedString| PreviewState {
+            markdown: Markdown::new(&source),
+            choices: Choices::default(),
+            source,
+        };
+        let state = window.use_keyed_state(id.clone(), cx, |_, _| build(source.clone()));
+        if state.read(cx).source != source {
+            state.update(cx, |slot, _| *slot = build(source));
+        }
+        let change = state.clone();
+        let slot = state.read(cx);
+        let controls = Controls::new(0, &slot.choices, None, move |key, value, cx| {
+            change.update(cx, |slot, cx| {
+                slot.choices.set(key, value);
+                cx.notify();
+            });
+        });
+        div()
+            .id(id)
+            .min_w_0()
+            .child(slot.markdown.render_hosted(controls))
+    }
 }
 
 impl Markdown {

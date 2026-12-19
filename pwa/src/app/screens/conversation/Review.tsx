@@ -5,6 +5,7 @@
 import { type ReactNode, useMemo, useState, useSyncExternalStore } from 'react';
 import type { api } from '../../../remote/index.ts';
 import { perform, statusLabel, succeeded } from '../../ui/format.ts';
+import { InlineProse, Prose } from '../../ui/Prose.tsx';
 import { useCan, useClient, useFeed } from '../../ui/hooks.ts';
 import { ConfirmSheet, Sheet, useS4 } from '../../ui/kit.tsx';
 import {
@@ -114,7 +115,7 @@ export function ReviewDiff({
               {ending.map((comment) => (
                 <button key={comment.id} type="button" className="inline-comment" onClick={() => setEditing({ id: comment.id, text: comment.text })}>
                   <span className="chip accent">✎ {rangeLabel(comment.start, comment.end)}</span>
-                  <span className="grow">{comment.text}</span>
+                  <span className="grow"><InlineProse text={comment.text} /></span>
                 </button>
               ))}
               {editorRow === index && editing !== null && (
@@ -175,6 +176,7 @@ export function ReviewSheet({ project, display, onClose }: { project: string; di
   const [editing, setEditing] = useState<{ id: number; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [preview, setPreview] = useState(false);
   const payload = reviewPayload(draft);
   const count = reviewCount(draft);
   const targetBusy = target !== null && (target.busy || target.status.state === 'busy');
@@ -270,22 +272,30 @@ export function ReviewSheet({ project, display, onClose }: { project: string; di
                     </button>
                   </div>
                   {comment.quote.length > 0 && <pre className="review-quote">{comment.quote.join('\n')}</pre>}
-                  <p>{comment.text}</p>
+                  <Prose text={comment.text} />
                 </div>
               ),
             )}
           </section>
         ))}
-        <label className="field">
-          <span>General comment</span>
-          <textarea
-            className="input"
-            rows={3}
-            value={draft.general}
-            placeholder="Anything not tied to a line"
-            onChange={(event) => reviews.dispatch(project, { type: 'general', text: event.target.value })}
-          />
-        </label>
+        <div className="field">
+          <div className="line spread">
+            <span>General comment</span>
+            <button type="button" className="button" disabled={!preview && !draft.general.trim()} onClick={() => setPreview(!preview)}>
+              {preview ? 'Edit' : 'Preview'}
+            </button>
+          </div>
+          {preview ? <Prose text={draft.general} /> : (
+            <textarea
+              aria-label="General comment"
+              className="input"
+              rows={3}
+              value={draft.general}
+              placeholder="Anything not tied to a line"
+              onChange={(event) => reviews.dispatch(project, { type: 'general', text: event.target.value })}
+            />
+          )}
+        </div>
         <div className="field">
           <span>Session</span>
           {targets.length === 0 ? (

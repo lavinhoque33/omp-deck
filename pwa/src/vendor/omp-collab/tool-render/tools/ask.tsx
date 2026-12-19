@@ -2,6 +2,7 @@
 // the HTML-form ask (omp 18.18) @ 9058ab9d229663e229e2867824ba6df6f21e9e59 (v18.18.6), joined so sessions of both omp generations render (MIT, see pwa/THIRD_PARTY_LICENSES).
 /** `ask` — interactive questions (≤ 18.17) or an HTML form (18.18+) posed to the user mid-run. */
 import type { ReactNode } from "react";
+import { InlineProse } from "../../../../app/ui/Prose";
 import { Badge, InvalidArg, Note, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { detailsRecord, isRecord, normalizeWs, num, str, truncate } from "../util";
@@ -161,7 +162,7 @@ function QuestionsSummary({ args }: ToolRenderProps): ReactNode {
 	if (!first) return <InvalidArg what="questions" />;
 	return (
 		<>
-			<span>{truncate(normalizeWs(first.question), 70)}</span>
+			<InlineProse text={truncate(normalizeWs(first.question), 70)} />
 			{questions.length > 1 && <Badge>{questions.length} questions</Badge>}
 		</>
 	);
@@ -173,7 +174,7 @@ function QuestionBlock({ q, answer }: { q: AskQuestion; answer: AskAnswer | unde
 		<div className="tv-list">
 			<Row>
 				{q.id !== "?" && <span className="tv-faint">[{q.id}] </span>}
-				{q.question ? <span>{q.question}</span> : <InvalidArg what="question" />}
+				{q.question ? <InlineProse text={q.question} /> : <InvalidArg what="question" />}
 				{q.multi && <Badge>multi</Badge>}
 			</Row>
 			{q.options.map((opt, i) => {
@@ -181,9 +182,9 @@ function QuestionBlock({ q, answer }: { q: AskQuestion; answer: AskAnswer | unde
 				const marker = q.multi ? (isSelected ? "■" : "□") : isSelected ? "●" : "○";
 				return (
 					<Row key={i} k={<span className={isSelected ? "tv-ok-text" : undefined}>{marker}</span>}>
-						<span className={answer && !isSelected ? "tv-muted" : undefined}>{opt.label}</span>
+						<span className={answer && !isSelected ? "tv-muted" : undefined}><InlineProse text={opt.label} /></span>
 						{i === q.recommended && <Badge tone="accent">recommended</Badge>}
-						{opt.description && <span className="tv-muted"> — {opt.description}</span>}
+						{opt.description && <span className="tv-muted"> — <InlineProse text={opt.description} /></span>}
 					</Row>
 				);
 			})}
@@ -293,7 +294,7 @@ function FormSummary({ args, result }: ToolRenderProps): ReactNode {
 	const count = answers ? answers.length : outline.fields;
 	return (
 		<>
-			<span>{truncate(normalizeWs(first), 70)}</span>
+			<InlineProse text={truncate(normalizeWs(first), 70)} />
 			{count > 1 && <Badge>{count} fields</Badge>}
 		</>
 	);
@@ -308,7 +309,7 @@ function FormBody({ args, result }: ToolRenderProps): ReactNode {
 				<div className="tv-list">
 					{answers.map((entry, i) => (
 						<div key={i}>
-							<Row>{entry.question}</Row>
+							<Row><InlineProse text={entry.question} /></Row>
 							{entry.answer ? (
 								<Row k={<span className="tv-ok-text">✓</span>}>
 									<span>{entry.answer}</span>

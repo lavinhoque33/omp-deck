@@ -110,7 +110,7 @@ fn reader_key(
     (tab.uid, &tab.target, tab.path.as_deref(), tab.terminal)
 }
 
-// Match the native chat measure in chat_view/style.rs. Only conversation
+// Keep chat prose at a readable measure. Only conversation
 // content is constrained; terminal grids and fullscreen apps need every cell.
 pub(super) const CHAT_WIDTH: Pixels = px(880.);
 

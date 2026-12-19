@@ -1,6 +1,6 @@
-//! Raising the window on Wayland: winit cannot apply an external activation token, so the notifier
-//! thread binds `xdg_activation_v1` on winit's own `wl_display` (foreign backend, separate event
-//! queue) and activates winit's `wl_surface` with the token the notification server handed us.
+//! Raising the window on Wayland: the window API cannot apply an external activation token, so the notifier
+//! thread binds `xdg_activation_v1` on GPUI's own `wl_display` (foreign backend, separate event
+//! queue) and activates GPUI's `wl_surface` with the token the notification server handed us.
 
 use std::ffi::c_void;
 
@@ -13,8 +13,7 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
 /// The window's display and surface pointers (as integers, so they can cross to the notifier
-/// thread); `None` on X11 or when the handles are unavailable. Any real window works: eframe's
-/// frame, or the window an embedding toolkit hosts the app in.
+/// thread); `None` on X11 or when the handles are unavailable.
 pub fn window_pointers<W>(window: &W) -> Option<(usize, usize)>
 where
     W: HasWindowHandle + HasDisplayHandle + ?Sized,
@@ -70,7 +69,7 @@ impl Raiser {
     /// (and its display connection) outlives the notifier thread's use of them, which stops when
     /// the process exits.
     pub fn new(display: usize, surface: usize) -> Result<Raiser, String> {
-        // SAFETY: valid `wl_display*` of winit's connection (see the doc above); the foreign
+        // SAFETY: valid `wl_display*` of GPUI's connection (see the doc above); the foreign
         // backend never closes it.
         let backend = unsafe { Backend::from_foreign_display(display as *mut c_void as *mut _) };
         let conn = Connection::from_backend(backend);
@@ -80,7 +79,7 @@ impl Raiser {
         let activation: XdgActivationV1 = globals
             .bind(&qh, 1..=1, ())
             .map_err(|e| format!("the compositor has no xdg_activation_v1: {e}"))?;
-        // SAFETY: `surface` is winit's live `wl_surface*` (see the doc above).
+        // SAFETY: `surface` is GPUI's live `wl_surface*` (see the doc above).
         let id =
             unsafe { ObjectId::from_ptr(WlSurface::interface(), surface as *mut c_void as *mut _) }
                 .map_err(|e| format!("surface: {e}"))?;

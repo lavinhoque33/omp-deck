@@ -91,7 +91,7 @@ impl Surface<'_> {
     }
 }
 impl Deck {
-    fn choice_action<F: Fn(&Snap, &SNode, bool) -> Option<Event> + 'static>(
+    pub(super) fn choice_action<F: Fn(&Snap, &SNode, bool) -> Option<Event> + 'static>(
         uid: Option<u64>,
         deck: WeakEntity<Deck>,
         s: &Snap,
@@ -139,18 +139,7 @@ impl Deck {
         handle.clone()
     }
 
-    pub(crate) fn remote_list_for(
-        &self,
-        live: &crate::live::Conversation,
-        uid: Option<u64>,
-        s: &Snap,
-        n: &SNode,
-        deck: WeakEntity<Deck>,
-    ) -> Div {
-        self.choice_list(live, uid, s, n, deck, |_| div())
-    }
-
-    fn choice_list(
+    pub(crate) fn choice_list(
         &self,
         live: &crate::live::Conversation,
         uid: Option<u64>,
@@ -214,8 +203,18 @@ impl Deck {
                         .child(name),
                 );
             for key in ["detail", "description", "value"] {
+                if ask && key == "detail" {
+                    continue;
+                }
                 if let Some(t) = prop(item, key) {
-                    content = content.child(label(t).min_w_0().truncate());
+                    content = content.child(if key == "description" {
+                        label("")
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(crate::live::rich_markdown::inline(&t))
+                    } else {
+                        label(t).min_w_0().truncate()
+                    });
                 }
             }
             if !item.arr("hint").is_empty() {
@@ -246,6 +245,11 @@ impl Deck {
                         .w_full()
                         .gap_1()
                         .child(content)
+                        .when(ask, |d| {
+                            d.when_some(prop(item, "detail"), |d, note| {
+                                d.child(label(note).whitespace_normal())
+                            })
+                        })
                         .when_some(identity, |d, a| d.child(a.badges())),
                 );
             if n.flag("disabled") || item.flag("disabled") {
@@ -269,7 +273,38 @@ impl Deck {
                     },
                 ));
             }
-            list = list.child(b);
+            if !ask {
+                list = list.child(b);
+                continue;
+            }
+            let mut answer = row().w_full().min_w_0().child(b.flex_1());
+            if !n.flag("disabled") && offers_note(item) {
+                answer = answer.child(
+                    action::focusable(raised_button(("answer-note", item.ord as usize)))
+                        .child(if item.get("detail").is_some() {
+                            "Edit note"
+                        } else {
+                            "Note"
+                        })
+                        .on_click(Self::choice_action(
+                            uid,
+                            deck.clone(),
+                            s,
+                            item,
+                            |doc, item, _| {
+                                offers_note(item)
+                                    .then(|| chat_events::action(&doc.sf, &item.id, "note"))
+                            },
+                        )),
+                );
+            }
+            list = list.child(
+                column()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(answer)
+                    .children(s.kids(item).filter(|c| !c.hidden()).map(&render_other)),
+            );
         }
         if let Some(state) = picker_state(n, count == 0) {
             return state;
@@ -277,6 +312,11 @@ impl Deck {
         column().child(list.track_scroll(&Self::choice_scroll(live, n, selected_index)))
     }
 }
+fn offers_note(item: &SNode) -> bool {
+    !item.flag("disabled")
+        && crate::live::offered_actions(item).any(|a| a.id == "note" && !a.disabled)
+}
+
 fn list_event(s: &Snap, list: &SNode, item: &SNode, selected: bool, double: bool) -> Option<Event> {
     let explicit = double
         .then(|| item.dblclick())

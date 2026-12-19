@@ -41,7 +41,7 @@ impl AppUpdateUi {
 
 impl App {
     /// Per frame: adopt the gateway's update state and guard a close during an install.
-    pub(super) fn tick_app_update(&mut self, ctx: &egui::Context) {
+    pub(super) fn tick_app_update(&mut self, ctx: &crate::runtime::Runtime, closing: bool) {
         let revision = self.gw.revision(&Topic::AppUpdate);
         if revision != self.app_update.revision {
             self.app_update.revision = revision;
@@ -50,7 +50,9 @@ impl App {
                 self.on_app_adopted(adopted);
             }
         }
-        self.guard_close_during_update(ctx);
+        if closing {
+            self.guard_close_during_update(ctx);
+        }
     }
 
     fn on_app_adopted(&mut self, adopted: Adopted) {
@@ -71,7 +73,7 @@ impl App {
                 std::env::args_os().skip(1).collect(),
             ));
         }
-        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.ctx.emit(crate::WindowEffect::Close(true));
     }
 
     /// "Check for OmpDeck updates" (menu, Settings, palette). A development build never checks.
@@ -213,10 +215,7 @@ impl App {
     /// Per frame: a window close while the install runs is held back until it reports, so the
     /// installer is never killed halfway through replacing the installed files. A download is
     /// cancelled; an install is awaited.
-    fn guard_close_during_update(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.viewport().close_requested()) {
-            return;
-        }
+    fn guard_close_during_update(&mut self, ctx: &crate::runtime::Runtime) {
         match self.app_update.tracker.phase {
             Phase::Downloading { .. } => {
                 self.cancel_app_download();
@@ -229,13 +228,13 @@ impl App {
             _ => return,
         }
         self.app_update.close_after = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.emit(crate::WindowEffect::Close(false));
     }
 
     /// The install reported without restarting: close now when the user asked to while it ran.
     fn finish_deferred_close(&mut self) {
         if std::mem::take(&mut self.app_update.close_after) {
-            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.ctx.emit(crate::WindowEffect::Close(true));
         }
     }
 
@@ -294,9 +293,8 @@ impl App {
             }
             SettingsAction::CheckNow => self.check_app_update_manually(),
             SettingsAction::Install => self.start_app_update(),
-            SettingsAction::Cancel => self.cancel_app_download(),
+
             SettingsAction::CheckRelay => self.check_relay_manually(),
-            SettingsAction::UpdateRelay => self.start_relay_update(),
         }
     }
 
@@ -307,11 +305,9 @@ impl App {
         Some(PillView {
             release,
             phase: &t.phase,
-            kind: t.kind.as_ref(),
         })
     }
 }
-
 /// The install job did not finish: cancelled by the user while it downloaded, or failed.
 fn app_install_failed(app: &mut App, e: String) {
     app.app_update.install = None;

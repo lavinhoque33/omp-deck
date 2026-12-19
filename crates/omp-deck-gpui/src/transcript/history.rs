@@ -83,7 +83,7 @@ impl History {
                 self.documents.push(doc);
             }
         } else if !fallback.is_empty() {
-            let doc = Document::markdown(fallback);
+            let doc = Document::literal(fallback, "");
             append_document(&mut self.rows, 0, &doc);
             self.documents.push(Some(doc));
         }
@@ -102,6 +102,14 @@ impl History {
     }
 
     pub(crate) fn toggle(&mut self, item: usize) -> bool {
+        self.replace_body(item, false)
+    }
+
+    pub(crate) fn toggle_raw(&mut self, item: usize) -> bool {
+        self.replace_body(item, true)
+    }
+
+    fn replace_body(&mut self, item: usize, toggle_raw: bool) -> bool {
         let Some(source) = self.items.as_ref().and_then(|items| items.get(item)) else {
             return false;
         };
@@ -111,10 +119,22 @@ impl History {
         let start = at + 1;
         let end = start + self.rows[start..].partition_point(|r| r.item == item);
         let slot = &mut self.documents[item];
-        let replacement = if slot.take().is_some() {
+        let entry = Entry::new(source);
+        if toggle_raw {
+            if slot.is_none() || !entry.switchable() {
+                return false;
+            }
+            self.rich
+                .set_raw(item as u64, !self.rich.is_raw(item as u64));
+        }
+        let replacement = if !toggle_raw && slot.take().is_some() {
             Vec::new()
         } else {
-            let doc = parsed(&Entry::new(source));
+            let doc = if self.rich.is_raw(item as u64) {
+                Document::literal(entry.body, "")
+            } else {
+                parsed(&entry)
+            };
             let mut expanded = Vec::with_capacity(doc.0.len() + entry_images(source).len());
             append_body(&mut expanded, item, source, &doc);
             *slot = Some(doc);
@@ -223,7 +243,7 @@ impl History {
                 Part::Header => {
                     let entry = Entry::new(item.expect("headers belong to transcript items"));
                     let heading = entry_heading(&entry);
-                    if entry.foldable() {
+                    let mut header = if entry.foldable() {
                         let view = view.clone();
                         let item = row.item;
                         fold_header(("history-expand", item), heading, !last)
@@ -234,7 +254,29 @@ impl History {
                             .into_any_element()
                     } else {
                         heading.px_3().py_2().bg(rgb(SELECT)).into_any()
+                    };
+                    if reader.documents[row.item].is_some() && entry.switchable() {
+                        let view = view.clone();
+                        let source =
+                            Arc::clone(reader.items.as_ref().expect("header has source items"));
+                        let item = row.item;
+                        header = column()
+                            .child(header)
+                            .child(
+                                super::preview_actions(
+                                    ("history-markdown", item),
+                                    reader.rich.is_raw(item as u64),
+                                    move |_| Some(Entry::new(source.get(item)?).body.to_owned()),
+                                    move |cx| {
+                                        let _ = view
+                                            .update(cx, |d, cx| d.trails_toggle_raw(key, item, cx));
+                                    },
+                                )
+                                .px_3(),
+                            )
+                            .into_any();
                     }
+                    header
                 }
                 Part::Note => {
                     let Some(Item::Irc {
@@ -264,7 +306,11 @@ impl History {
                         syntax: &reader.syntax,
                         generation: reader.source_revision,
                         desktop: &deck.desktop,
-                        project_root: deck.preview_root(&head.session),
+                        project_root: if matches!(item, Some(Item::ToolResult { .. })) {
+                            None
+                        } else {
+                            deck.preview_root(&head.session)
+                        },
                     };
                     let at = Mark {
                         row: index,

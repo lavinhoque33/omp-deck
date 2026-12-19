@@ -102,7 +102,12 @@ jobs:
         id: build
         # Keep test failures visible even when lint fails; downstream smokes require this build.
         if: ${{ !cancelled() }}
-        run: cargo build -p deck-host -p deck-service -p omp-deck
+        run: |
+          cargo build --locked -p deck-host -p deck-service
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --manifest-path crates/omp-deck-gpui/Cargo.toml --bin omp-deck
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item crates/omp-deck-gpui/target/debug/omp-deck.exe target/debug/
 
       # conpty.dll + OpenConsole.exe next to omp-deck-host.exe so the host (and the tests that spawn it)
       # sideload the pinned ConPTY instead of the inbox one.
@@ -217,11 +222,10 @@ jobs:
           $shot = Join-Path $PWD 'shot.png'
           Remove-Item -Force -ErrorAction SilentlyContinue $shot
           New-Item -ItemType Directory -Force -Path app-logs | Out-Null
-          # The app takes its screenshot and exits 60 s after its own start; typing below must land well before.
           $p = Start-Process -FilePath (Resolve-Path 'target/debug/omp-deck.exe').Path `
-            -ArgumentList @('--sessions-root', $root, '--screenshot', $shot, '--screenshot-after', '60') `
+            -ArgumentList @('--sessions-root', $root) `
             -RedirectStandardOutput app-logs/stdout.txt -RedirectStandardError app-logs/stderr.txt -PassThru
-          # Real Windows key events into the focused terminal tab: they travel egui -> win32-input-mode records ->
+          # Real Windows key events into the focused terminal tab: they travel GPUI -> win32-input-mode records ->
           # omp-deck-host -> ConPTY -> omp. Shift+Enter must insert a newline in omp's editor, not submit.
           # Keys typed before the tab's view is attached are dropped (by design), so wait until the restored omp has
           # drawn its session (the resumed message on screen) instead of a fixed delay; runner start-up varies widely.
@@ -244,6 +248,20 @@ jobs:
           $ws.SendKeys('typed on windows')
           $ws.SendKeys('+{ENTER}')
           $ws.SendKeys('second line')
+          Start-Sleep -Seconds 1
+          Add-Type -AssemblyName System.Windows.Forms
+          $bounds = [Windows.Forms.Screen]::FromHandle($p.MainWindowHandle).Bounds
+          $bitmap = [Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+          $graphics = [Drawing.Graphics]::FromImage($bitmap)
+          try {
+            $graphics.CopyFromScreen($bounds.Location, [Drawing.Point]::Empty, $bounds.Size)
+            $bitmap.Save($shot, [Drawing.Imaging.ImageFormat]::Png)
+          } finally {
+            $graphics.Dispose()
+            $bitmap.Dispose()
+          }
+          $p.Refresh()
+          if (-not $p.CloseMainWindow()) { throw 'Could not close the GPUI window' }
           $exited = $p.WaitForExit(120000)
           if (-not $exited) { $p.Kill($true) }
           Write-Host "---- omp-deck stderr ----"; Get-Content app-logs/stderr.txt -ErrorAction SilentlyContinue | Select-Object -Last 80

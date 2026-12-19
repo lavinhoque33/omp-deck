@@ -1,39 +1,10 @@
-//! Redirects: omp's own screens (`/settings`, the Alt+P model picker, `/usage`, `/resume`,
-//! `/tree`, the agents hub, `/login`, `/logout`) are answered by OmpDeck's own counterparts,
-//! which do everything omp's do.
-//!
-//! Three ways in, one outcome ([`Redirect`] on the frame's response):
-//!
-//! * **Typed** ([`intercept`]): a plain Enter on a sendable composer whose command is one of
-//!   those, resolved from the autocomplete's selected item (Enter accepts it) or else from the
-//!   first token of the text, with what was typed in the same frame. The press and its release
-//!   never reach omp and the composer is cleared by one `edit`; omp opens nothing, so nothing of
-//!   what it does on open (a usage fetch) happens. Arguments that make omp act directly
-//!   (`/switch <model>`, `/resume <id>`, `/usage reset <provider>/<id>`, `/logout <provider>`)
-//!   pass through; `/login <provider>` opens OmpDeck's login with that provider.
-//! * **Caught** ([`catch_page`], [`catch_layer`], [`Latch`]): every other way omp can open one of
-//!   them (a remapped chord, double Esc, a slash-menu click, an omp action) is recognised in the
-//!   pre-draw snapshot, redirected and closed with Esc in the same frame; the surface is never
-//!   drawn. The model hub (Alt+M) and every other picker or overlay are never caught.
-//! * **Clicked** (`Cx::click`): the composer's model and cost facts and the HUD's agents
-//!   segment (`agents.open`), drawn in split panes.
-//!
-//! The identifications are those of omp 18.16.0's recorded TSP (`redirect-fixtures.json`), for
-//! the agents hub 18.17.0's (`hub-fixtures.json`): a `picker` node of the session's `layer`
-//! whose `tabs` hold the ids `agents` and `activity` (omp's `/agents`, the agent definitions,
-//! has the same title, icon and noun but no tabs), and for `/login` / `/logout` 18.18.9's
-//! (`login-fixtures.json`): the `providers` pickers titled "Sign in" / "Sign out".
+//! Detects omp screens that the desktop handles natively, from typed commands,
+//! autocomplete selections, or open TSP pages and overlays.
 
 use std::time::{Duration, Instant};
 
-use deck_core::omp::ForeignSource;
-use deck_tsp::wire::Event as TspEvent;
-use egui::{Event, ImeEvent, Key};
-
-use super::dock::utf16_len;
-use super::events;
-use super::select;
 use super::snap::{SNode, Snap};
+use deck_core::omp::ForeignSource;
 
 /// An omp screen answered by OmpDeck's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,9 +72,15 @@ pub(crate) fn command(text: &str, popup: Option<&str>) -> Option<Redirect> {
         ("tree", "") => Some(Redirect::Tree),
         ("hub", "") => Some(Redirect::AgentHub { activity: true }),
         ("login", "") => Some(Redirect::Login { provider: None }),
-        ("login", provider) if !provider.contains(char::is_whitespace) => Some(Redirect::Login {
-            provider: Some(provider.to_owned()),
-        }),
+        // A manual OAuth callback belongs to the pending login in omp, not
+        // to the provider picker (and may contain a short-lived credential).
+        ("login", provider)
+            if !provider.contains(char::is_whitespace) && !provider.contains("://") =>
+        {
+            Some(Redirect::Login {
+                provider: Some(provider.to_owned()),
+            })
+        }
         ("logout", "") => Some(Redirect::Logout),
         _ => None,
     }
@@ -119,138 +96,6 @@ pub(crate) fn popup_item(snap: &Snap) -> Option<&str> {
         .strip_prefix(list.id.as_str())?
         .strip_prefix('/')
 }
-
-/// Whether `modifiers` make Enter a plain submit (Shift+Enter is a newline).
-fn plain(modifiers: egui::Modifiers) -> bool {
-    !(modifiers.shift || modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd)
-}
-
-fn is_modifier_key(key: Key) -> bool {
-    matches!(
-        key,
-        Key::ShiftLeft
-            | Key::ShiftRight
-            | Key::ControlLeft
-            | Key::ControlRight
-            | Key::AltLeft
-            | Key::AltRight
-            | Key::SuperLeft
-            | Key::SuperRight
-            | Key::CapsLock
-            | Key::NumLock
-    )
-}
-
-/// Takes a redirecting Enter out of the frame's `keys`.
-///
-/// Returns the redirect and the `edit` that clears the composer when a plain Enter submits one of
-/// the redirected commands: everything the frame typed up to and including that Enter is removed
-/// from `keys` (the composer is cleared, so none of it may land in it), its release is removed
-/// too or, when it comes in a later frame, remembered in `swallowed`.
-///
-/// A frame that edits the text in a way the keys do not show (Backspace, arrows, shortcuts
-/// before the Enter) is left alone: omp opens the screen and [`catch_layer`] closes it.
-///
-/// `moved`: the field omp was asked to focus earlier in this frame (the snapshot does not show
-/// it yet).
-pub fn intercept(
-    snap: &Snap,
-    keys: &mut Vec<Event>,
-    swallowed: &mut Vec<Key>,
-    moved: Option<&str>,
-) -> Option<(Redirect, Option<TspEvent>)> {
-    let composer = snap.composer()?;
-    // The Enter submits the composer only while it has omp's keys (an ask card's field may).
-    if !snap.can_edit || !composer.flag("sendable") || !snap.holds_keys_after(&composer.id, moved) {
-        return None;
-    }
-    // Plain typing: a key press followed by its text, or text alone (IME, paste is not typing).
-    let mut typed = String::new();
-    let mut enter = None;
-    let mut i = 0;
-    while i < keys.len() {
-        match &keys[i] {
-            Event::Key { key, .. } if is_modifier_key(*key) => {}
-            Event::Key {
-                key: Key::Enter,
-                pressed: true,
-                repeat,
-                modifiers,
-                ..
-            } => {
-                if !plain(*modifiers) || (*repeat && swallowed.contains(&Key::Enter)) {
-                    return None;
-                }
-                enter = Some(i);
-                break;
-            }
-            Event::Key {
-                pressed: true,
-                modifiers,
-                ..
-            } => match keys.get(i + 1) {
-                Some(Event::Text(t)) if !modifiers.ctrl && !modifiers.alt && !modifiers.command => {
-                    typed.push_str(t);
-                    i += 1;
-                }
-                // Any other key edits or moves in ways the text above does not show.
-                _ => return None,
-            },
-            Event::Key { .. } => {}
-            Event::Text(t) | Event::Ime(ImeEvent::Commit(t)) => typed.push_str(t),
-            Event::Paste(_) | Event::Cut | Event::Copy => return None,
-            _ => {}
-        }
-        i += 1;
-    }
-    let enter = enter?;
-    // Typing lands at omp's caret, over its selection: only an append at the end (no selection)
-    // is what `text + typed` says. Anything else is omp's to apply; a screen it opens is caught.
-    if !typed.is_empty() {
-        let end = utf16_len(composer.text());
-        let cursor = composer.num("cursor").map_or(end, |c| c as usize);
-        let anchor = composer.num("anchor").map_or(cursor, |a| a as usize);
-        if cursor != end || anchor != end {
-            return None;
-        }
-    }
-    let mut text = String::with_capacity(composer.text().len() + typed.len());
-    text.push_str(composer.text());
-    text.push_str(&typed);
-    let redirect = command(&text, popup_item(snap).filter(|_| typed.is_empty()))?;
-
-    // Everything typed up to the Enter is the redirect's: the keys, their text, the Enter itself.
-    // Releases of earlier keys and everything that is no keyboard input stay.
-    let mut released = false;
-    let mut at = 0;
-    keys.retain(|e| {
-        let before = at <= enter;
-        at += 1;
-        match e {
-            Event::Key { key, .. } if is_modifier_key(*key) => true,
-            Event::Key {
-                key: Key::Enter,
-                pressed: false,
-                ..
-            } if !released => {
-                released = true;
-                false
-            }
-            Event::Key { pressed: false, .. } => true,
-            Event::Key { .. } | Event::Text(_) | Event::Ime(ImeEvent::Commit(_)) => !before,
-            _ => true,
-        }
-    });
-    if !released {
-        select::swallow(swallowed, Key::Enter);
-    }
-    let len = utf16_len(composer.text()) as u32;
-    // Nothing in omp's composer (the text was typed in this very frame): nothing to clear.
-    let clear = (len > 0).then(|| events::edit(snap.sf.as_str(), &composer.id, 0, len, "", 0, len));
-    Some((redirect, clear))
-}
-
-// ---- caught ---------------------------------------------------------------------------------
 
 /// What a recognised omp surface is, to hide it while it closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,7 +155,15 @@ fn layer_screen(n: &SNode) -> Option<Redirect> {
         "picker" => match (n.str("title"), n.str("noun"), n.str("icon")) {
             (Some("Switch model"), ..) => Some(Redirect::ModelPicker),
             (Some("Session tree"), ..) if n.str("layout") == Some("tree") => Some(Redirect::Tree),
-            (_, Some("sessions"), Some("history")) => Some(Redirect::Resume { foreign: None }),
+            // Foreign import pickers (including /resume @agy) use the same
+            // icon and noun, but only local sessions have management actions.
+            (_, Some("sessions"), Some("history"))
+                if n.arr("actions")
+                    .iter()
+                    .any(|a| matches!(a["id"].as_str(), Some("rename" | "delete" | "pin"))) =>
+            {
+                Some(Redirect::Resume { foreign: None })
+            }
             (Some("Agents"), ..) if hub_tab(n).is_some() => Some(Redirect::AgentHub {
                 activity: hub_tab(n) == Some(true),
             }),
@@ -446,6 +299,8 @@ mod tests {
             "/jobs",
             "/logout anthropic",
             "/login a b",
+            "/login http://localhost:1234/oauth/callback?code=example",
+            "/resume @agy",
             "/tree\n/usage",
         ] {
             assert_eq!(none(text), None, "{text}");
@@ -497,6 +352,69 @@ mod tests {
             );
         }
         assert_eq!(prefs_screen("Settings", Some("a")), None);
+    }
+
+    #[test]
+    fn recorded_pages_and_layers_only_catch_deck_owned_screens() {
+        use crate::chat_view::snap::{Follow, tests::sync_doc};
+        use deck_tsp::mirror::Mirror;
+        use deck_tsp::stream::{Verb, encode_message};
+        use serde_json::{Value, json};
+
+        let fixtures: Value = serde_json::from_str(include_str!("redirect-fixtures.json"))
+            .expect("redirect fixtures");
+        let cases = [
+            ("alt-p", Some(Redirect::ModelPicker)),
+            ("alt-m", None),
+            (
+                "settings-page",
+                Some(Redirect::OmpSettings {
+                    page: Some("appearance".to_owned()),
+                }),
+            ),
+            ("usage-overlay", Some(Redirect::Usage { reset: false })),
+            ("resume-picker", Some(Redirect::Resume { foreign: None })),
+            ("tree-picker", Some(Redirect::Tree)),
+        ];
+        for (case, want) in cases {
+            let mut mirror = Mirror::new();
+            let now = Instant::now();
+            for surface in fixtures["cases"][case]["surfaces"]
+                .as_array()
+                .expect("surfaces")
+            {
+                let open = &surface["open"];
+                let frame = json!({"sf": open["id"], "s": 1, "ops": surface["ops"]});
+                for (verb, body) in [(Verb::Open, open), (Verb::Frame, &frame)] {
+                    let wire = encode_message(verb, &[], &serde_json::to_vec(body).expect("frame"));
+                    mirror.feed(&wire, now);
+                }
+            }
+            let mut session = Snap::default();
+            let mut page = Snap::following(Follow::Page);
+            sync_doc(&mut session, &mirror);
+            sync_doc(&mut page, &mirror);
+            let caught = catch_page(&page).or_else(|| catch_layer(&session));
+            assert_eq!(caught.map(|hit| hit.redirect), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn foreign_session_import_stays_in_omp() {
+        use crate::chat_view::snap::tests::{feed_frame, fixture_mirror, sync_doc};
+        let mut mirror = fixture_mirror(3);
+        feed_frame(
+            &mut mirror,
+            &serde_json::json!([
+                ["add", "import", "layer", null, {"id":"import", "k":"picker", "p":{
+                    "role":"omp.picker.sessions", "noun":"sessions", "icon":"history",
+                    "actions":[{"id":"resume"},{"id":"scope"},{"id":"close"}]
+                }}]
+            ]),
+        );
+        let mut session = Snap::default();
+        sync_doc(&mut session, &mirror);
+        assert_eq!(layer_screen(session.get("import").unwrap()), None);
     }
 
     fn page(id: &str) -> Caught {

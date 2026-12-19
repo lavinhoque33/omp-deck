@@ -9,13 +9,11 @@ use deck_core::ctl::CtlCommand;
 use deck_core::sessions::abbreviate_home;
 use deck_core::usage::{ACTIVITY_DAYS, AccountPolicy, OAuthIdentity};
 use deck_service::gateway::protocol::{Answer, Done, Mutation, Query, Topic};
-use egui::{Key, Modifiers};
 
 use super::{App, PendingConfirm};
 use crate::confirm::Confirm;
-use crate::tabs::TabRole;
 use crate::usage_state::UsageEvent;
-use crate::usage_view::{self, UsageAction, ViewInput};
+use crate::usage_view::{self, UsageAction};
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -38,11 +36,6 @@ impl App {
         if self.usage.recompute_due(now) {
             self.usage.recompute(now, now_ms());
         }
-    }
-
-    /// The Usage view's keyboard shortcut (Ctrl+Shift+U).
-    pub(super) fn usage_shortcut(&self, ctx: &egui::Context) -> bool {
-        ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::U))
     }
 
     pub(super) fn toggle_usage(&mut self) {
@@ -111,7 +104,6 @@ impl App {
 
     pub(super) fn close_usage(&mut self) {
         self.usage_open = false;
-        self.focus_pending = true;
     }
 
     /// The gateway re-reads the quotas now (`omp usage --json`, through omp's report cache like
@@ -146,40 +138,6 @@ impl App {
         self.usage.apply(ev, Instant::now());
     }
 
-    /// Per frame: draw the Usage view while it is open and run what it asks for.
-    pub(super) fn show_usage(&mut self, ctx: &egui::Context) {
-        if !self.usage_open {
-            return;
-        }
-        let live = self.live_snapshot();
-        let accounts = self.gw.accounts();
-        let project = match self.tabs.get(self.active) {
-            Some(t) if t.role == TabRole::Session => Some(t.cwd.clone()),
-            _ => None,
-        };
-        let input = ViewInput {
-            load: self.usage.load(),
-            summary: self.usage.summary(),
-            activity: self.usage.activity(),
-            error: self.usage.error(),
-            activity_error: self.usage.activity_error(),
-            activity_loading: self.usage.activity_loading(),
-            fetching: self.usage.fetching(),
-            age_secs: self.usage.age_secs(now_ms()),
-            session: live.as_ref().and_then(|s| s.account.as_ref()),
-            // omp's own default when the catalog has not been read.
-            global_reserve: self.omp_usage_reserve.unwrap_or(10),
-            accounts: accounts.as_deref(),
-            project: project.as_deref(),
-            keys: self.accounts.wizard.is_none() && self.confirm.is_none(),
-        };
-        let actions = usage_view::show(ctx, &mut self.usage_ui, &input);
-        // "Updated Xs ago" ticks while the view is open.
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
-        for a in actions {
-            self.apply_usage_action(a);
-        }
-    }
     pub(super) fn apply_usage_action(&mut self, a: UsageAction) {
         let now = Instant::now();
         match a {

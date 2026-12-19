@@ -20,7 +20,7 @@ pub use activity::{ActivityKind, ActivityRow, ActivityStatus, ActivityWatcher, A
 pub use scan::AgentsScanner;
 pub use transcript::{
     LeafAnchor, TranscriptReader, TranscriptUpdate, TranscriptWatcher, TranscriptWindow,
-    entry_items, read_blob,
+    entry_items, read_blob, read_prose,
 };
 pub use watcher::AgentsWatcher;
 

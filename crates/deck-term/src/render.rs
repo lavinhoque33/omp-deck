@@ -1,217 +1,26 @@
-//! Grid painting (docs/notes/egui-fonts.md §Recommended strategy).
-//!
-//! Per frame: [`Frame::capture`] copies the visible cells out of the locked `Term` into reusable
-//! buffers (colors already resolved), the lock is released, then [`paint`] draws:
-//! one background mesh (merged runs), one `LayoutJob` per row (style-run sections; cells not in
-//! the primary face at exactly one cell are blanked and drawn as per-cell galleys at their
-//! column), and one foreground mesh (procedural box/block/braille/powerline glyphs, underline
-//! variants, strikethrough, non-block cursor shapes).
-
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+//! Toolkit-neutral viewport capture and procedural glyph geometry.
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::{Flags, Hyperlink};
-use alacritty_terminal::term::{Term, TermMode, point_to_viewport};
+use alacritty_terminal::term::{Term, point_to_viewport};
 use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Rgb};
-use egui::epaint::text::{ByteIndex, Galley, LayoutJob, LayoutSection, TextFormat};
-use egui::epaint::{Color32, Mesh, Pos2, Rect, Shape, Stroke, pos2, vec2};
-use egui::{FontFamily, FontId, Painter};
 
 use crate::core::Listener;
-use crate::fonts::{FAMILY_BOLD, FAMILY_PRIMARY, FAMILY_TERM};
-use crate::graphics::{self, Graphics, PLACEHOLDER, Placeholder};
+use crate::graphics::{self, PLACEHOLDER, Placeholder};
+use crate::native::{Color, Prim};
 use crate::theme::{self, Palette};
 
-pub(crate) fn c32(c: Rgb) -> Color32 {
-    Color32::from_rgb(c.r, c.g, c.b)
-}
-
-/// Integer-pixel cell metrics for one (font size, pixels_per_point).
-#[derive(Clone, Debug)]
-pub(crate) struct Metrics {
-    pub ppp: f32,
-    pub font_size: f32,
-    pub cell_w_px: f32,
-    pub cell_h_px: f32,
-    /// Cell size in points (= px / ppp).
-    pub cell_w: f32,
-    pub cell_h: f32,
-    /// `extra_letter_spacing` that turns the font advance into exactly `cell_w`.
-    pub spacing: f32,
-    /// Font advance of 'M' in points.
-    pub advance: f32,
-    pub regular: FontFamily,
-    pub bold: FontFamily,
-    pub primary: FontFamily,
-}
-
-impl Metrics {
-    pub fn compute(ctx: &egui::Context, font_size: f32) -> Metrics {
-        let ppp = ctx.pixels_per_point();
-        let installed = ctx.fonts(|f| {
-            f.definitions()
-                .families
-                .contains_key(&FontFamily::Name(FAMILY_TERM.into()))
-        });
-        let (regular, bold, primary) = if installed {
-            (
-                FontFamily::Name(FAMILY_TERM.into()),
-                FontFamily::Name(FAMILY_BOLD.into()),
-                FontFamily::Name(FAMILY_PRIMARY.into()),
-            )
-        } else {
-            (
-                FontFamily::Monospace,
-                FontFamily::Monospace,
-                FontFamily::Monospace,
-            )
-        };
-        let id = FontId::new(font_size, regular.clone());
-        let (advance, row_h) = ctx.fonts_mut(|f| (f.glyph_width(&id, 'M'), f.row_height(&id)));
-        let adv_px = advance * ppp;
-        let cell_w_px = adv_px.round().max(1.0);
-        let cell_h_px = (row_h * ppp).ceil().max(1.0);
-        Metrics {
-            ppp,
-            font_size,
-            cell_w_px,
-            cell_h_px,
-            cell_w: cell_w_px / ppp,
-            cell_h: cell_h_px / ppp,
-            spacing: (cell_w_px - adv_px) / ppp,
-            advance,
-            regular,
-            bold,
-            primary,
-        }
-    }
-}
-
-/// Upper bound on cached per-cell galleys before the cache is rebuilt from scratch.
-const MAX_SPECIAL_GALLEYS: usize = 4096;
-
-/// Identity of a per-cell galley: base char, combining marks (hashed; verified against the
-/// galley text on lookup) and face. Color is not part of it: galleys are laid out with
-/// `Color32::PLACEHOLDER` and tinted at paint time.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct SpecialKey {
-    c: char,
-    zw_hash: u64,
-    zw_len: u16,
-    bold: bool,
-    italic: bool,
-}
-
-/// Per-terminal glyph caches: per char whether it can stay in the row job (primary face,
-/// one-cell advance), and the galleys of per-cell glyphs (fallback faces, wide chars,
-/// combining clusters) so CJK-heavy screens cost a hash lookup per cell, not a layout job.
-#[derive(Default)]
-pub(crate) struct GlyphCache {
-    fits: HashMap<char, bool>,
-    galleys: HashMap<SpecialKey, Arc<Galley>>,
-    /// (ppp, font size) the caches were built for.
-    metrics_key: Option<(u32, u32)>,
-    /// Galley of a fixed job, re-requested each frame: egui returns the same `Arc` until it
-    /// clears its galley cache (font atlas reset, text options or font change), which is
-    /// exactly when the cached galleys' atlas coordinates go stale.
-    probe: Option<Arc<Galley>>,
-}
-
-impl GlyphCache {
-    /// Call once per paint, before any [`Self::special`].
-    fn begin_frame(&mut self, painter: &Painter, m: &Metrics) {
-        let key = (m.ppp.to_bits(), m.font_size.to_bits());
-        if self.metrics_key != Some(key) {
-            self.metrics_key = Some(key);
-            self.fits.clear();
-            self.galleys.clear();
-        }
-        let probe = painter.layout_job(LayoutJob::single_section(
-            "M".to_owned(),
-            TextFormat::simple(
-                FontId::new(m.font_size, m.regular.clone()),
-                Color32::PLACEHOLDER,
-            ),
-        ));
-        let same = self.probe.as_ref().is_some_and(|p| Arc::ptr_eq(p, &probe));
-        if !same {
-            // Fonts may have changed too: re-classify chars.
-            self.fits.clear();
-            self.galleys.clear();
-        } else if self.galleys.len() > MAX_SPECIAL_GALLEYS {
-            self.galleys.clear();
-        }
-        self.probe = Some(probe);
-    }
-
-    fn fits_row(&mut self, ctx: &egui::Context, m: &Metrics, c: char) -> bool {
-        if c.is_ascii() {
-            return true;
-        }
-        if let Some(&f) = self.fits.get(&c) {
-            return f;
-        }
-        let primary = FontId::new(m.font_size, m.primary.clone());
-        let fits = ctx.fonts_mut(|f| {
-            f.has_glyph(&primary, c)
-                && (f.glyph_width(&primary, c) - m.advance).abs() <= m.advance * 0.02
-        });
-        self.fits.insert(c, fits);
-        fits
-    }
-
-    /// Galley for `c` + combining `zw`; laid out only on a cache miss.
-    fn special(
-        &mut self,
-        painter: &Painter,
-        font: &FontId,
-        m: &Metrics,
-        c: char,
-        zw: &[char],
-        (bold, italic): (bool, bool),
-    ) -> Arc<Galley> {
-        let mut h = DefaultHasher::new();
-        zw.hash(&mut h);
-        let key = SpecialKey {
-            c,
-            zw_hash: h.finish(),
-            zw_len: zw.len().min(usize::from(u16::MAX)) as u16,
-            bold,
-            italic,
-        };
-        if let Some(g) = self.galleys.get(&key)
-            && g.text()
-                .chars()
-                .eq(std::iter::once(c).chain(zw.iter().copied()))
-        {
-            return g.clone();
-        }
-        let mut text = String::with_capacity(4 * (1 + zw.len()));
-        text.push(c);
-        text.extend(zw);
-        let format = TextFormat {
-            font_id: font.clone(),
-            color: Color32::PLACEHOLDER,
-            italics: italic,
-            line_height: Some(m.cell_h),
-            expand_bg: 0.0,
-            ..TextFormat::default()
-        };
-        let galley = painter.layout_job(LayoutJob::single_section(text, format));
-        self.galleys.insert(key, galley.clone());
-        galley
-    }
+fn rgba(c: Rgb) -> Color {
+    [c.r, c.g, c.b, 255]
 }
 
 /// One captured cell; colors resolved (inverse/hidden/dim/selection applied).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FCell {
     pub c: char,
-    pub fg: Color32,
-    pub bg: Color32,
-    pub underline: Color32,
+    pub fg: Color,
+    pub bg: Color,
+    pub underline: Color,
     pub flags: Flags,
     /// Range into `Frame::zerowidth`.
     pub zw_start: u32,
@@ -224,9 +33,9 @@ impl Default for FCell {
     fn default() -> Self {
         FCell {
             c: ' ',
-            fg: Color32::WHITE,
-            bg: Color32::BLACK,
-            underline: Color32::WHITE,
+            fg: [255; 4],
+            bg: [0, 0, 0, 255],
+            underline: [255; 4],
             flags: Flags::empty(),
             zw_start: 0,
             zw_len: 0,
@@ -252,11 +61,10 @@ pub(crate) struct Frame {
     pub zerowidth: Vec<char>,
     pub links: Vec<Hyperlink>,
     pub cursor: Option<FrameCursor>,
-    pub cursor_color: Color32,
+    pub cursor_color: Color,
     pub blinking: bool,
-    pub mode: TermMode,
     pub display_offset: usize,
-    pub bg: Color32,
+    pub bg: Color,
     /// Kitty graphics placeholder cells (drawn blank, image painted over them).
     pub placeholders: Vec<Placeholder>,
 }
@@ -275,15 +83,14 @@ impl Frame {
         self.zerowidth.clear();
         self.links.clear();
         self.placeholders.clear();
-        self.mode = content.mode;
         self.display_offset = offset;
-        self.bg = c32(theme::indexed(
+        self.bg = rgba(theme::indexed(
             colors,
             palette,
             NamedColor::Background as usize,
         ));
-        self.cursor_color = c32(theme::indexed(colors, palette, NamedColor::Cursor as usize));
-        let selection_bg = c32(palette.selection_bg);
+        self.cursor_color = rgba(theme::indexed(colors, palette, NamedColor::Cursor as usize));
+        let selection_bg = rgba(palette.selection_bg);
         let selection = content.selection;
 
         for indexed in content.display_iter {
@@ -303,18 +110,18 @@ impl Frame {
                 std::mem::swap(&mut fg, &mut bg);
             }
             let underline = match cell.underline_color() {
-                Some(u) => c32(theme::resolve(
+                Some(u) => rgba(theme::resolve(
                     u,
                     colors,
                     palette,
                     flags.contains(Flags::DIM),
                 )),
-                None => c32(fg),
+                None => rgba(fg),
             };
             let mut out = FCell {
                 c: cell.c,
-                fg: c32(fg),
-                bg: c32(bg),
+                fg: rgba(fg),
+                bg: rgba(bg),
                 underline,
                 flags,
                 zw_start: 0,
@@ -381,470 +188,50 @@ impl Frame {
     }
 }
 
-/// Viewport cells of a hovered plain-text URL, (row, col) inclusive; `start` may lie above the
-/// viewport (negative row) when the URL's line is scrolled partly out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct UrlSpan {
-    pub start: (i32, usize),
-    pub end: (i32, usize),
-}
-
-impl UrlSpan {
-    fn contains(&self, row: usize, col: usize) -> bool {
-        let p = (row as i32, col);
-        self.start <= p && p <= self.end
-    }
-}
-
-/// Inputs to [`paint`] besides the frame.
-pub(crate) struct PaintParams<'a> {
-    /// Pixel-snapped top-left of cell (0, 0).
-    pub origin: Pos2,
-    pub metrics: &'a Metrics,
-    /// Cursor drawn this frame (blink phase on, cursor present).
-    pub cursor_visible: bool,
-    pub focused: bool,
-    /// Hovered hyperlink (Ctrl held) to underline.
-    pub hover_link: u16,
-    /// Hovered plain-text URL (Ctrl held) to underline.
-    pub hover_url: Option<UrlSpan>,
-    /// Kitty graphics images shown by placeholder cells.
-    pub graphics: &'a Graphics,
-    pub preedit: &'a str,
-    pub banner: Option<&'a str>,
-}
-
-/// Reusable scratch for [`paint`].
-#[derive(Default)]
-pub(crate) struct PaintScratch {
-    specials: Vec<usize>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct RunStyle {
-    fg: Color32,
-    bold: bool,
-    italic: bool,
-}
-
-pub(crate) fn paint(
-    frame: &Frame,
-    painter: &Painter,
-    glyphs: &mut GlyphCache,
-    scratch: &mut PaintScratch,
-    p: &PaintParams<'_>,
-) {
-    let m = p.metrics;
-    let ctx = painter.ctx();
-    glyphs.begin_frame(painter, m);
-    let (cols, rows) = (frame.cols, frame.rows);
-    let ox_px = (p.origin.x * m.ppp).round();
-    let oy_px = (p.origin.y * m.ppp).round();
-    let x_of = |col: usize| (ox_px + col as f32 * m.cell_w_px) / m.ppp;
-    let y_of = |row: usize| (oy_px + row as f32 * m.cell_h_px) / m.ppp;
-
-    let cursor = frame.cursor.filter(|_| p.cursor_visible);
-    let block_cursor = cursor.filter(|c| p.focused && c.shape == CursorShape::Block);
-
-    // 1. Backgrounds: merged runs of non-default bg, plus the block cursor.
-    let mut bg_mesh = Mesh::default();
-    for row in 0..rows {
-        let cells = &frame.cells[row * cols..(row + 1) * cols];
-        let mut col = 0;
-        while col < cols {
-            let bg = cells[col].bg;
-            let start = col;
-            while col < cols && cells[col].bg == bg {
-                col += 1;
-            }
-            if bg != frame.bg {
-                bg_mesh.add_colored_rect(
-                    Rect::from_min_max(
-                        pos2(x_of(start), y_of(row)),
-                        pos2(x_of(col), y_of(row + 1)),
-                    ),
-                    bg,
-                );
-            }
-        }
-    }
-    if let Some(c) = block_cursor {
-        let w = if c.wide { 2 } else { 1 };
-        bg_mesh.add_colored_rect(
-            Rect::from_min_max(
-                pos2(x_of(c.col), y_of(c.row)),
-                pos2(x_of(c.col + w), y_of(c.row + 1)),
-            ),
-            frame.cursor_color,
-        );
-    }
-    if !bg_mesh.is_empty() {
-        painter.add(Shape::mesh(bg_mesh));
-    }
-    paint_images(frame, painter, p.graphics, m, ox_px, oy_px);
-
-    // 2. Text rows (+ per-cell special glyphs), 3. decorations into the foreground mesh.
-    let mut fg_mesh = Mesh::default();
-    let line_px = (m.cell_h_px / 18.0).round().max(1.0);
-    let underline_top = ((m.cell_h_px * 0.86).round()).min(m.cell_h_px - line_px);
-    let strike_top = (m.cell_h_px * 0.52).round() - (line_px / 2.0).floor();
-    let regular = FontId::new(m.font_size, m.regular.clone());
-    let bold = FontId::new(m.font_size, m.bold.clone());
-
-    for row in 0..rows {
-        let cells = &frame.cells[row * cols..(row + 1) * cols];
-        // Columns past the last visible glyph need no text.
-        let last = cells
-            .iter()
-            .rposition(|c| needs_glyph(c.c) && !is_spacer(c.flags));
-        scratch.specials.clear();
-        let y_px = oy_px + row as f32 * m.cell_h_px;
-
-        // Decorations first pass (independent of glyph class).
-        for (col, cell) in cells.iter().enumerate() {
-            if is_spacer(cell.flags) {
-                continue;
-            }
-            let x_px = ox_px + col as f32 * m.cell_w_px;
-            let span = if cell.flags.contains(Flags::WIDE_CHAR) {
-                2.0
-            } else {
-                1.0
-            };
-            let mut cp = CellPx {
-                mesh: &mut fg_mesh,
-                x0: x_px,
-                y0: y_px,
-                w: m.cell_w_px * span,
-                h: m.cell_h_px,
-                ppp: m.ppp,
-                color: cell.underline,
-            };
-            let hovered = (p.hover_link != 0 && cell.link == p.hover_link)
-                || p.hover_url.is_some_and(|u| u.contains(row, col));
-            draw_underline(&mut cp, cell.flags, hovered, underline_top, line_px);
-            if cell.flags.contains(Flags::STRIKEOUT) {
-                cp.color = cell.fg;
-                cp.rect(0.0, strike_top, cp.w, strike_top + line_px);
-            }
-            if is_procedural(cell.c) && !cell.flags.contains(Flags::HIDDEN) {
-                let mut fg = cell.fg;
-                if block_cursor.is_some_and(|c| c.row == row && c.col == col) {
-                    fg = cell.bg;
-                }
-                cp.color = fg;
-                cp.w = m.cell_w_px;
-                draw_procedural(&mut cp, cell.c);
-            }
-        }
-
-        let Some(last) = last else { continue };
-        let mut job = LayoutJob::default();
-        job.text.reserve(last + 1);
-        let mut cur: Option<RunStyle> = None;
-        let mut section_start = 0usize;
-        for (col, cell) in cells.iter().enumerate().take(last + 1) {
-            let ch = if is_spacer(cell.flags) || !needs_glyph(cell.c) || is_procedural(cell.c) {
-                ' '
-            } else if cell.zw_len == 0
-                && !cell.flags.contains(Flags::WIDE_CHAR)
-                && glyphs.fits_row(ctx, m, cell.c)
-            {
-                cell.c
-            } else {
-                scratch.specials.push(col);
-                ' '
-            };
-            if ch != ' ' {
-                let mut fg = cell.fg;
-                if block_cursor.is_some_and(|c| c.row == row && c.col == col) {
-                    fg = cell.bg;
-                }
-                let style = RunStyle {
-                    fg,
-                    bold: cell.flags.contains(Flags::BOLD),
-                    italic: cell.flags.contains(Flags::ITALIC),
-                };
-                if cur != Some(style) {
-                    if let Some(prev) = cur {
-                        push_section(&mut job, section_start, prev, &regular, &bold, m);
-                    }
-                    section_start = job.text.len();
-                    cur = Some(style);
-                }
-            }
-            job.text.push(ch);
-        }
-        if let Some(style) = cur {
-            push_section(&mut job, section_start, style, &regular, &bold, m);
-            // Leading blanks before the first styled char belong to the first section.
-            if let Some(first) = job.sections.first_mut() {
-                first.byte_range.start = ByteIndex(0);
-            }
-            let galley = painter.layout_job(job);
-            painter.galley(pos2(x_of(0), y_of(row)), galley, Color32::WHITE);
-        }
-
-        // Per-cell glyphs: fallback faces, wide chars, combining clusters.
-        for &col in &scratch.specials {
-            let cell = &cells[col];
-            let zs = cell.zw_start as usize;
-            let zw = &frame.zerowidth[zs..zs + usize::from(cell.zw_len)];
-            let mut fg = cell.fg;
-            if block_cursor.is_some_and(|c| c.row == row && c.col == col) {
-                fg = cell.bg;
-            }
-            let is_bold = cell.flags.contains(Flags::BOLD);
-            let font = if is_bold { &bold } else { &regular };
-            let style = (is_bold, cell.flags.contains(Flags::ITALIC));
-            let galley = glyphs.special(painter, font, m, cell.c, zw, style);
-            let span = if cell.flags.contains(Flags::WIDE_CHAR) {
-                2.0
-            } else {
-                1.0
-            };
-            let slack_px = (span * m.cell_w_px - galley.size().x * m.ppp) / 2.0;
-            let x = (ox_px + col as f32 * m.cell_w_px + slack_px.round()) / m.ppp;
-            painter.galley(pos2(x, y_of(row)), galley, fg);
-        }
-    }
-
-    // Non-block cursor shapes.
-    if let Some(c) = cursor {
-        let span = if c.wide { 2.0 } else { 1.0 };
-        let mut cp = CellPx {
-            mesh: &mut fg_mesh,
-            x0: ox_px + c.col as f32 * m.cell_w_px,
-            y0: oy_px + c.row as f32 * m.cell_h_px,
-            w: m.cell_w_px * span,
-            h: m.cell_h_px,
-            ppp: m.ppp,
-            color: frame.cursor_color,
-        };
-        let thick = (m.cell_w_px / 8.0).round().max(1.0);
-        let shape = if p.focused {
-            c.shape
-        } else {
-            CursorShape::HollowBlock
-        };
-        match shape {
-            CursorShape::Underline => cp.rect(0.0, cp.h - thick, cp.w, cp.h),
-            CursorShape::Beam => cp.rect(0.0, 0.0, thick, cp.h),
-            CursorShape::HollowBlock => {
-                let t = line_px;
-                cp.rect(0.0, 0.0, cp.w, t);
-                cp.rect(0.0, cp.h - t, cp.w, cp.h);
-                cp.rect(0.0, t, t, cp.h - t);
-                cp.rect(cp.w - t, t, cp.w, cp.h - t);
-            }
-            CursorShape::Block | CursorShape::Hidden => {}
-        }
-    }
-    if !fg_mesh.is_empty() {
-        painter.add(Shape::mesh(fg_mesh));
-    }
-
-    // IME pre-edit text at the cursor.
-    if !p.preedit.is_empty()
-        && let Some(c) = frame.cursor
-    {
-        let format = TextFormat {
-            font_id: regular.clone(),
-            color: frame.bg,
-            background: frame.cursor_color,
-            expand_bg: 0.0,
-            extra_letter_spacing: m.spacing,
-            line_height: Some(m.cell_h),
-            underline: Stroke::new(1.0, frame.bg),
-            ..TextFormat::default()
-        };
-        let galley = painter.layout_job(LayoutJob::single_section(p.preedit.to_owned(), format));
-        painter.galley(pos2(x_of(c.col), y_of(c.row)), galley, Color32::WHITE);
-    }
-
-    // Exit banner over the bottom row.
-    if let (Some(text), true) = (p.banner, rows > 0) {
-        let format = TextFormat {
-            font_id: bold.clone(),
-            color: frame.bg,
-            extra_letter_spacing: m.spacing,
-            line_height: Some(m.cell_h),
-            ..TextFormat::default()
-        };
-        let galley = painter.layout_job(LayoutJob::single_section(text.to_owned(), format));
-        let y = y_of(rows - 1);
-        let w = galley.size().x + 2.0 * m.cell_w;
-        painter.rect_filled(
-            Rect::from_min_size(pos2(x_of(0), y), vec2(w, m.cell_h)),
-            0.0,
-            frame.cursor_color,
-        );
-        painter.galley(pos2(x_of(0) + m.cell_w, y), galley, Color32::WHITE);
-    }
-}
-
-/// Draws the image part of every placeholder cell: one textured mesh per image.
-fn paint_images(
-    frame: &Frame,
-    painter: &Painter,
-    graphics: &Graphics,
-    m: &Metrics,
-    ox_px: f32,
-    oy_px: f32,
-) {
-    if frame.placeholders.is_empty() {
-        return;
-    }
-    let ctx = painter.ctx();
-    let cell = [m.cell_w_px, m.cell_h_px];
-    let mut meshes: Vec<Mesh> = Vec::new();
-    let mut store = graphics.paint_lock();
-    // Placeholder runs share one image: look it up once per run.
-    let mut last = None;
-    for ph in &frame.placeholders {
-        let target = match last {
-            Some((id, pid, t)) if (id, pid) == (ph.id, ph.pid) => t,
-            _ => {
-                let t = store.target(ctx, ph.id, ph.pid);
-                last = Some((ph.id, ph.pid, t));
-                t
-            }
-        };
-        let Some((texture, size, box_cells)) = target else {
-            continue;
-        };
-        let box_cells = graphics::resolve_box(box_cells, size, cell);
-        let Some((local, uv)) = graphics::cell_quad(box_cells, size, cell, ph.img_row, ph.img_col)
-        else {
-            continue;
-        };
-        let x0 = ox_px + ph.col as f32 * m.cell_w_px;
-        let y0 = oy_px + ph.row as f32 * m.cell_h_px;
-        let rect = Rect::from_min_max(
-            pos2((x0 + local.min.x) / m.ppp, (y0 + local.min.y) / m.ppp),
-            pos2((x0 + local.max.x) / m.ppp, (y0 + local.max.y) / m.ppp),
-        );
-        let i = match meshes.iter().position(|mesh| mesh.texture_id == texture) {
-            Some(i) => i,
-            None => {
-                meshes.push(Mesh::with_texture(texture));
-                meshes.len() - 1
-            }
-        };
-        meshes[i].add_rect_with_uv(rect, uv, Color32::WHITE);
-    }
-    drop(store);
-    for mesh in meshes {
-        painter.add(Shape::mesh(mesh));
-    }
-}
-
-fn push_section(
-    job: &mut LayoutJob,
-    start: usize,
-    style: RunStyle,
-    regular: &FontId,
-    bold: &FontId,
-    m: &Metrics,
-) {
-    job.sections.push(LayoutSection {
-        leading_space: 0.0,
-        byte_range: ByteIndex(start)..ByteIndex(job.text.len()),
-        format: TextFormat {
-            font_id: if style.bold {
-                bold.clone()
-            } else {
-                regular.clone()
-            },
-            extra_letter_spacing: m.spacing,
-            line_height: Some(m.cell_h),
-            color: style.fg,
-            expand_bg: 0.0,
-            italics: style.italic,
-            ..TextFormat::default()
-        },
-    });
-}
-
-fn is_spacer(flags: Flags) -> bool {
-    flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-}
-
-/// Blank or control: nothing to draw (controls would render as tofu).
-fn needs_glyph(c: char) -> bool {
-    c != ' ' && c != '\u{a0}' && !c.is_control()
-}
-
 pub(crate) fn is_procedural(c: char) -> bool {
     matches!(c as u32, 0x2500..=0x259F | 0x2801..=0x28FF | 0xE0B0..=0xE0B3)
 }
 
-fn draw_underline(cp: &mut CellPx<'_>, flags: Flags, hovered_link: bool, top: f32, t: f32) {
-    let w = cp.w;
-    if flags.contains(Flags::DOUBLE_UNDERLINE) {
-        let top2 = (top - 2.0 * t).max(0.0);
-        cp.rect(0.0, top2, w, top2 + t);
-        cp.rect(0.0, top, w, top + t);
-    } else if flags.contains(Flags::UNDERCURL) {
-        // One sine-like period per cell, amplitude t*1.5 around the underline.
-        let amp = (t * 1.5).max(1.5);
-        let mid = top + t / 2.0;
-        let pts = [
-            (0.0, mid),
-            (w / 4.0, mid - amp),
-            (w * 3.0 / 4.0, mid + amp),
-            (w, mid),
-        ];
-        for pair in pts.windows(2) {
-            cp.line(pair[0], pair[1], t);
-        }
-    } else if flags.contains(Flags::DOTTED_UNDERLINE) {
-        let step = 2.0 * t;
-        // Phase from the absolute x so dots continue across cells.
-        let mut x = (step - (cp.x0 % step)) % step;
-        while x < w {
-            cp.rect(x, top, (x + t).min(w), top + t);
-            x += step;
-        }
-    } else if flags.contains(Flags::DASHED_UNDERLINE) {
-        let dash = (w * 0.6).round().max(1.0);
-        let start = ((w - dash) / 2.0).floor();
-        cp.rect(start, top, start + dash, top + t);
-    } else if flags.contains(Flags::UNDERLINE) || hovered_link {
-        cp.rect(0.0, top, w, top + t);
+pub(crate) fn procedural(c: char, w: f32, h: f32, out: &mut Vec<Prim>) {
+    if is_procedural(c) {
+        draw_procedural(
+            &mut CellPx {
+                out,
+                w,
+                h,
+                alpha: 255,
+            },
+            c,
+        );
     }
 }
 
-/// One cell in physical-pixel coordinates; emits mesh geometry in points.
-pub(crate) struct CellPx<'a> {
-    pub mesh: &'a mut Mesh,
-    pub x0: f32,
-    pub y0: f32,
-    pub w: f32,
-    pub h: f32,
-    pub ppp: f32,
-    pub color: Color32,
+struct CellPx<'a> {
+    out: &'a mut Vec<Prim>,
+    w: f32,
+    h: f32,
+    alpha: u8,
 }
 
 impl CellPx<'_> {
-    fn pt(&self, x: f32, y: f32) -> Pos2 {
-        pos2((self.x0 + x) / self.ppp, (self.y0 + y) / self.ppp)
-    }
-
     fn rect(&mut self, l: f32, t: f32, r: f32, b: f32) {
         if r > l && b > t {
-            let rect = Rect::from_min_max(self.pt(l, t), self.pt(r, b));
-            self.mesh.add_colored_rect(rect, self.color);
+            self.out.push(Prim {
+                points: [[l, t], [r, t], [r, b], [l, b]],
+                corners: 4,
+                rect: true,
+                alpha: self.alpha,
+            });
         }
     }
 
-    fn tri(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32)) {
-        let i = self.mesh.vertices.len() as u32;
-        for v in [a, b, c] {
-            let p = self.pt(v.0, v.1);
-            self.mesh.colored_vertex(p, self.color);
-        }
-        self.mesh.add_triangle(i, i + 1, i + 2);
+    fn tri(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), (cx, cy): (f32, f32)) {
+        self.out.push(Prim {
+            points: [[ax, ay], [bx, by], [cx, cy], [0., 0.]],
+            corners: 3,
+            rect: false,
+            alpha: self.alpha,
+        });
     }
 
     fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32) {
@@ -854,18 +241,17 @@ impl CellPx<'_> {
             return;
         }
         let (nx, ny) = (-dy / len * width / 2.0, dx / len * width / 2.0);
-        let i = self.mesh.vertices.len() as u32;
-        for v in [
-            (a.0 + nx, a.1 + ny),
-            (a.0 - nx, a.1 - ny),
-            (b.0 - nx, b.1 - ny),
-            (b.0 + nx, b.1 + ny),
-        ] {
-            let p = self.pt(v.0, v.1);
-            self.mesh.colored_vertex(p, self.color);
-        }
-        self.mesh.add_triangle(i, i + 1, i + 2);
-        self.mesh.add_triangle(i, i + 2, i + 3);
+        self.out.push(Prim {
+            points: [
+                [a.0 + nx, a.1 + ny],
+                [a.0 - nx, a.1 - ny],
+                [b.0 - nx, b.1 - ny],
+                [b.0 + nx, b.1 + ny],
+            ],
+            corners: 4,
+            rect: nx == 0. || ny == 0.,
+            alpha: self.alpha,
+        });
     }
 }
 
@@ -1003,7 +389,7 @@ const BOX: [[u8; 4]; 128] = [
 ];
 
 /// Draws U+2500–257F, U+2580–259F, braille and powerline glyphs into `cp`.
-pub(crate) fn draw_procedural(cp: &mut CellPx<'_>, c: char) {
+fn draw_procedural(cp: &mut CellPx<'_>, c: char) {
     let u = c as u32;
     let (w, h) = (cp.w, cp.h);
     let light = (w / 8.0).round().max(1.0);
@@ -1254,11 +640,8 @@ fn draw_block(cp: &mut CellPx<'_>, u: u32) {
         }
         0x2590 => cp.rect(hx, 0.0, w, h),
         0x2591..=0x2593 => {
-            let alpha = [0.25, 0.5, 0.75][(u - 0x2591) as usize];
-            let base = cp.color;
-            cp.color = base.gamma_multiply(alpha);
+            cp.alpha = [64, 128, 191][(u - 0x2591) as usize];
             cp.rect(0.0, 0.0, w, h);
-            cp.color = base;
         }
         0x2594 => cp.rect(0.0, 0.0, w, eighth_h(1.0)),
         0x2595 => cp.rect(w - eighth_w(1.0), 0.0, w, h),
@@ -1314,108 +697,6 @@ fn draw_braille(cp: &mut CellPx<'_>, bits: u32) {
             let x = (xc - d / 2.0).round();
             let y = (yc - d / 2.0).round();
             cp.rect(x, y, x + d, y + d);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use egui::epaint::ClippedShape;
-
-    /// `e`+U+0301, a wide `漢` (+ spacer), `x`.
-    fn frame() -> Frame {
-        let mut f = Frame {
-            cols: 4,
-            rows: 1,
-            cells: vec![FCell::default(); 4],
-            zerowidth: vec!['\u{301}'],
-            ..Frame::default()
-        };
-        f.cells[0].c = 'e';
-        f.cells[0].zw_len = 1;
-        f.cells[1].c = '漢';
-        f.cells[1].flags = Flags::WIDE_CHAR;
-        f.cells[2].flags = Flags::WIDE_CHAR_SPACER;
-        f.cells[3].c = 'x';
-        f
-    }
-
-    /// Paints one egui pass; returns the text galleys painted.
-    fn pass(ctx: &egui::Context, f: &Frame, glyphs: &mut GlyphCache) -> Vec<Arc<Galley>> {
-        let mut scratch = PaintScratch::default();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let m = Metrics::compute(ui.ctx(), 14.0);
-            let params = PaintParams {
-                origin: Pos2::ZERO,
-                metrics: &m,
-                cursor_visible: false,
-                focused: false,
-                hover_link: 0,
-                hover_url: None,
-                graphics: &Graphics::new(
-                    ui.ctx().clone(),
-                    crate::wake::Wake::Gui(ui.ctx().clone()),
-                    true,
-                ),
-                preedit: "",
-                banner: None,
-            };
-            paint(f, ui.painter(), glyphs, &mut scratch, &params);
-        });
-        let shapes = std::mem::take(&mut out.shapes);
-        out.drop_without_applying_deltas();
-        shapes
-            .into_iter()
-            .filter_map(|ClippedShape { shape, .. }| match shape {
-                Shape::Text(t) => Some(t.galley),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn find<'a>(gs: &'a [Arc<Galley>], text: &str) -> &'a Arc<Galley> {
-        let texts: Vec<_> = gs.iter().map(|g| g.text().to_owned()).collect();
-        gs.iter()
-            .find(|g| g.text() == text)
-            .unwrap_or_else(|| panic!("no galley {text:?} in {texts:?}"))
-    }
-
-    #[test]
-    fn combining_cluster_painted_with_its_mark() {
-        let ctx = egui::Context::default();
-        let mut glyphs = GlyphCache::default();
-        let gs = pass(&ctx, &frame(), &mut glyphs);
-        // One per-cell galley carries base + mark, so the shaper can compose them.
-        find(&gs, "e\u{301}");
-        find(&gs, "漢");
-        // The row job keeps the grid: blanks where per-cell glyphs go.
-        find(&gs, "   x");
-    }
-
-    #[test]
-    fn special_galleys_reused_until_egui_resets_its_cache() {
-        let ctx = egui::Context::default();
-        let mut glyphs = GlyphCache::default();
-        let f = frame();
-        let first = pass(&ctx, &f, &mut glyphs);
-        let second = pass(&ctx, &f, &mut glyphs);
-        for text in ["e\u{301}", "漢"] {
-            assert!(
-                Arc::ptr_eq(find(&first, text), find(&second, text)),
-                "{text:?} was laid out again"
-            );
-        }
-        // A text-option change makes egui drop its galleys (atlas coordinates change).
-        ctx.all_styles_mut(|s| {
-            s.visuals.text_options.font_hinting = !s.visuals.text_options.font_hinting;
-        });
-        let third = pass(&ctx, &f, &mut glyphs);
-        for text in ["e\u{301}", "漢"] {
-            assert!(
-                !Arc::ptr_eq(find(&second, text), find(&third, text)),
-                "{text:?} survived an egui galley-cache reset"
-            );
         }
     }
 }

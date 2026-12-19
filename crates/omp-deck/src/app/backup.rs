@@ -17,7 +17,6 @@ use deck_service::gateway::protocol::{
     Answer, BackupView, Done, GatewayError, Mutation, Query, RestorePlanView, ServerConnectOutcome,
 };
 
-#[cfg(feature = "gpui-host")]
 use super::native_host::backups::{BackupManagerView, PickerView};
 use super::{App, PendingConfirm, human_size};
 use crate::backup_chip::ChipView;
@@ -25,7 +24,7 @@ use crate::backup_view::{
     self, BackupAction, BackupCard, BackupManager, Busy, DriveAccount, HostGroup, ManagedBackup,
     ManagerAction, ManagerList, ManagerStep, RestoreList, RestorePick, RestoreRow, ServerForm,
 };
-use crate::confirm::{self, Confirm};
+use crate::confirm::Confirm;
 use crate::transfer;
 use crate::tree_layout::{age, clock};
 
@@ -324,7 +323,6 @@ impl App {
     }
 
     /// The saved server's settings go into the form for editing (a running job blocks it).
-    #[cfg(feature = "gpui-host")]
     pub(super) fn edit_server_form(&mut self) {
         if !self.backup.idle() {
             return;
@@ -335,13 +333,11 @@ impl App {
     }
 
     /// Empties the server form (cancels an edit).
-    #[cfg(feature = "gpui-host")]
     pub(super) fn reset_server_form(&mut self) {
         self.settings.server_form = ServerForm::default();
     }
 
     /// The restore picker, while open.
-    #[cfg(feature = "gpui-host")]
     pub(super) fn backup_picker_view(&self) -> Option<PickerView<'_>> {
         let p = self.backup.picker.as_ref()?;
         Some(PickerView {
@@ -359,7 +355,6 @@ impl App {
     }
 
     /// The backup manager, while open.
-    #[cfg(feature = "gpui-host")]
     pub(super) fn backup_manager_view(&self) -> Option<BackupManagerView<'_>> {
         let m = self.backup.manager.as_ref()?;
         Some(BackupManagerView {
@@ -619,20 +614,6 @@ impl App {
         self.start_listing();
     }
 
-    /// The backup manager, while open.
-    fn show_backup_manager(&mut self, ctx: &egui::Context) {
-        let progress = self.backup.deletion.as_ref().map(|d| (d.done, d.total));
-        let busy = !self.backup.idle() || self.backup_view().is_some_and(|v| v.busy.is_some());
-        let place = self.backup_place();
-        let Some(m) = &self.backup.manager else {
-            return;
-        };
-        let Some(action) = backup_view::manager_dialog(ctx, &m.dlg, progress, busy, &place) else {
-            return;
-        };
-        self.apply_backup_manager_action(action);
-    }
-
     /// What one control of the backup manager asks; both the legacy and the native dialog end here.
     pub(super) fn apply_backup_manager_action(&mut self, action: ManagerAction) {
         let Some(m) = &mut self.backup.manager else {
@@ -657,7 +638,6 @@ impl App {
                     }
                 } else {
                     self.backup.manager = None;
-                    self.focus_pending = true;
                 }
             }
             ManagerAction::Delete => {
@@ -775,7 +755,7 @@ impl App {
     }
 
     /// Per frame: the gateway runs the automatic backups; a failure of one is reported once.
-    pub(super) fn backup_tick(&mut self, _ctx: &egui::Context) {
+    pub(super) fn backup_tick(&mut self, _ctx: &crate::runtime::Runtime) {
         let Some(view) = self.backup_view() else {
             return;
         };
@@ -792,35 +772,6 @@ impl App {
                 }
             }
             Some(_) => {}
-        }
-    }
-
-    /// The backup dialogs, while open: the backup manager and the restore picker.
-    pub(super) fn show_backup_dialogs(&mut self, ctx: &egui::Context) {
-        self.show_backup_manager(ctx);
-        let preparing = matches!(self.backup.phase, Phase::Busy(Busy::Preparing));
-        let busy = !self.backup.idle() || self.backup_view().is_some_and(|v| v.busy.is_some());
-        let place = self.backup_place();
-        let Some(p) = &mut self.backup.picker else {
-            return;
-        };
-        let list = match &p.files {
-            None => RestoreList::Loading,
-            Some(Err(e)) => RestoreList::Failed(e),
-            Some(Ok(_)) => RestoreList::Rows(&p.rows),
-        };
-        let pick =
-            backup_view::restore_dialog(ctx, &list, &mut p.selected, preparing, busy, &place);
-        if let Some((_, question)) = &p.pending_delete
-            && let Some(yes) = confirm::show(ctx, "backup-delete-backup", question)
-        {
-            self.answer_backup_delete(yes);
-            if yes {
-                return;
-            }
-        }
-        if let Some(pick) = pick {
-            self.apply_restore_pick(pick);
         }
     }
 
@@ -852,7 +803,6 @@ impl App {
     }
 
     /// Picks `i` in the restore picker (a backup being downloaded keeps its choice).
-    #[cfg(feature = "gpui-host")]
     pub(super) fn select_backup(&mut self, i: usize) {
         let preparing = matches!(self.backup.phase, Phase::Busy(Busy::Preparing));
         if let Some(p) = &mut self.backup.picker

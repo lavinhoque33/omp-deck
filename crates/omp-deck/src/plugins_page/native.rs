@@ -1,5 +1,5 @@
 //! What a native host shows and does for Settings → Plugins: the same state, guards and
-//! [`PluginsAction`]s as the egui page (`super::show`), without any egui.
+//! [`PluginsAction`]s.
 
 use deck_core::omp::{PluginScope, PluginSetting};
 use serde_json::Value;
@@ -338,9 +338,7 @@ impl PluginsState {
         self.modal = Some(Modal::Secret {
             pkg: pkg.to_owned(),
             key: key.to_owned(),
-            text: String::new(),
             error: None,
-            focus: true,
         });
     }
 

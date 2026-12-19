@@ -1,7 +1,7 @@
 //! Pure input encoders: keys, mouse reports, paste, focus and alternate scroll.
 //!
 //! Everything here is a plain function of `(input, TermMode, KeyRules)` → bytes, with no
-//! egui types, so every sequence is unit-tested byte-for-byte.
+//! toolkit types, so every sequence is unit-tested byte-for-byte.
 //!
 //! Key encoding priority (docs/notes/contracts.md §Key encoding):
 //! 1. kitty keyboard flags active in `TermMode` → kitty CSI-u per flags;
@@ -15,7 +15,7 @@
 
 use alacritty_terminal::term::TermMode;
 
-/// Modifier state of a key or mouse event. Super/Meta are invisible to egui on Linux.
+/// Modifier state of a key or mouse event.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
     pub shift: bool,
@@ -100,9 +100,8 @@ pub enum KeyAction {
     Release,
 }
 
-/// One key event. `text` is the printable text the key produced (egui's `Event::Text` that
-/// followed the `Event::Key`), authoritative for printable characters including Alt+char and
-/// AltGr; `None` for Ctrl combos and non-text keys.
+/// One key event. `text` is the printable text the key produced, authoritative for Alt+char
+/// and AltGr; `None` for Ctrl combos and non-text keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyInput<'a> {
     pub key: Key,
@@ -907,7 +906,7 @@ const VK_SHIFT: u16 = 0x10;
 const VK_CONTROL: u16 = 0x11;
 const VK_MENU: u16 = 0x12;
 
-/// Control-key state of `mods`. egui does not tell left from right: the left keys are
+/// Control-key state of `mods`. The modifier state does not distinguish left from right: the left keys are
 /// reported, as for a US keyboard.
 fn control_key_state(mods: Mods) -> u32 {
     let mut cs = 0;
@@ -1075,7 +1074,7 @@ pub fn encode_win32_key(input: &KeyInput<'_>) -> Vec<u8> {
 }
 
 /// win32-input-mode records for modifier keys pressed or released between two key events
-/// (egui reports no events for modifier keys themselves). Order: Ctrl, Alt, Shift; each
+/// Order: Ctrl, Alt, Shift; each
 /// record's Cs is the state after its own transition.
 pub fn encode_win32_modifiers(from: Mods, to: Mods) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1192,8 +1191,7 @@ mod tests {
         encode_key(&KeyInput::press(k, m).with_text(t), mode, rules(tmux))
     }
 
-    /// Press, repeat, release of one key; `text` accompanies press/repeat (egui sends no
-    /// Text on release).
+    /// Press, repeat and release of one key; `text` accompanies only press/repeat.
     fn prr(k: Key, m: Mods, text: Option<&str>, mode: TermMode) -> [Vec<u8>; 3] {
         [KeyAction::Press, KeyAction::Repeat, KeyAction::Release].map(|action| {
             let input = KeyInput {
@@ -1516,7 +1514,7 @@ mod tests {
             assert_eq!(txt(Key::Char('a'), Mods::SHIFT, "A", LEGACY, tmux), b"A");
             assert_eq!(txt(Key::Char('a'), Mods::ALT, "a", LEGACY, tmux), b"\x1ba");
             assert_eq!(txt(Key::Char('a'), SA, "A", LEGACY, tmux), b"\x1bA");
-            // AltGr-produced text (no alt/ctrl in egui modifiers) is sent verbatim.
+            // AltGr-produced text (no alt/ctrl in the reported modifiers) is sent verbatim.
             assert_eq!(txt(Key::Char('q'), Mods::NONE, "@", LEGACY, tmux), b"@");
             assert_eq!(
                 txt(Key::Char('e'), Mods::NONE, "€", LEGACY, tmux),
@@ -2014,7 +2012,7 @@ mod tests {
         encode_key(&input, LEGACY, KeyRules::Win32)
     }
 
-    /// Key down then key up (egui sends the text with the press only).
+    /// Key down then key up (text accompanies the press only).
     fn down_up(k: Key, m: Mods, text: Option<&str>) -> [Vec<u8>; 2] {
         [
             w32(k, m, text, KeyAction::Press),

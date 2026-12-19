@@ -10,17 +10,12 @@ homepage.workspace = true
 authors.workspace = true
 readme.workspace = true
 
-[features]
-gpui-host = ["deck-term/native"]
-
 [dependencies]
-deck-core.workspace = true
+deck-core = { workspace = true, features = ["native-themes"] }
 deck-term.workspace = true
 deck-service.workspace = true
 deck-host.workspace = true
 deck-tsp.workspace = true
-eframe.workspace = true
-egui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 dirs.workspace = true
@@ -28,44 +23,31 @@ anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
 memchr = "2"
-# The chat view parses assistant markdown itself (line height, selectable runs, streaming).
-pulldown-cmark = { version = "0.13", default-features = false }
 # Chat view syntax highlighting: pure Rust (fancy-regex, no onig); the syntaxes are bat's set (TypeScript, TOML,
 # ...) from two-face, scopes are mapped onto the active style's palette, never to syntect themes.
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 # Mobile access: the pairing QR code is painted from its module grid; the typed room key is wiped after use.
 qrcodegen.workspace = true
 zeroize.workspace = true
-# Hidden `--screenshot` flag encodes the egui screenshot; png 0.18 is already in the lockfile via eframe.
-png = "0.18"
-# Chat view images: omp re-encodes attachment and tool-result blobs as PNG, JPEG or WebP.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-# Self-update downloads into a temporary folder that is removed afterwards.
-tempfile.workspace = true
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc.workspace = true
 x11rb = { version = "0.13", features = ["xtest"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Desktop notifications: one session-bus connection (Notify, ActivationToken, ActionInvoked) and the
-# xdg-activation request that raises the window on Wayland, on winit's own wl_display.
-zbus.workspace = true
+# Wayland activation for desktop notifications.
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 raw-window-handle = "0.6"
-futures-lite = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["UI_Notifications", "Data_Xml_Dom", "Foundation"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Shell"] }
 # Native folder dialog (the Unix builds shell out to kdialog / zenity); no async runtime needed.
 rfd = { version = "0.16", default-features = false }
-# wgpu (DX12, with the WARP software adapter) is the Windows renderer: GPU-less machines (VMs,
-# RDP, CI runners) only expose GDI OpenGL 1.1, which glow cannot use. Glow stays as the fallback.
-eframe = { workspace = true, features = ["wgpu"] }
-
 [build-dependencies]
 # Windows: the app icon and version resource of the .exe (a no-op on other targets).
 embed-resource = "3"

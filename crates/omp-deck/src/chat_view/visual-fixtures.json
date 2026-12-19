@@ -331,7 +331,7 @@
           "id": "q3-out-body",
           "k": "text",
           "p": {
-            "text": "Please retain the model picker alignment while fixing the card layout."
+            "text": "Please retain the **model picker alignment** while fixing the card layout."
           }
         }
       ]

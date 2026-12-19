@@ -1,0 +1,57 @@
+.prose {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.prose .tr-md { font-family: var(--font-ui, inherit); font-size: inherit; }
+.notice-card.irc .notice-body > .prose { color: var(--warn); }
+.prose .tr-md table { display: block; max-width: 100%; overflow-x: auto; }
+.notice-body :is(.notice-tag, .notice-pre, .notice-reply, .prose) + :is(.notice-tag, .notice-pre, .notice-reply, .prose) {
+  margin-top: .6em;
+}
+.prose-inline { overflow-wrap: anywhere; }
+.prose-inline code {
+  font-family: var(--font-mono, monospace);
+  border-radius: 4px;
+  background: var(--surface2, #8882);
+  padding: 0 .2em;
+  font-size: .92em;
+}
+.prose-preview { min-width: 0; }
+.prose-modes {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.prose-modes .prose-action {
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 3px 7px;
+}
+.prose-modes [aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.prose-preview :is(.prose, .prose-source) { margin: .4em 0; }
+.prose-source {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  tab-size: 4;
+}
+.prose-action {
+  cursor: pointer;
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: .25em .5em;
+  font: inherit;
+}
+.prose-action:hover { border-color: var(--accent); }

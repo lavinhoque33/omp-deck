@@ -6014,6 +6014,26 @@ position rules); `deck-service` `device.rs` `transcript_step` tests, `remote_dev
 `a_large_session_opens_from_its_end` (10 MiB session through a real gateway + relay: newest 120, append, tail 500
 reaches position 0); `pwa` `client.test.ts` (older items in front).
 
+## GPUI desktop
+
+`omp-deck-gpui` builds the desktop executable and both helpers. The `omp-deck` library owns
+application state, not a second renderer. The window passes focus and close requests directly
+into `Desktop::tick` and applies the resulting window effects. Terminal and gateway workers
+wake the GPUI event loop even when the window is minimized. Window creation errors are fatal;
+there is no alternate renderer or relaunch. Older renderer notes below and above are historical.
+
+## Markdown and original source
+
+- GPUI and the companion distinguish agent prose from machine output. Render messages,
+  reports, thinking and summaries as Markdown. Use inline formatting in questions and short descriptions;
+  keep choice values, commands, approvals, logs, errors, source and diffs literal. Rendering never changes
+  the text sent, copied or edited. Preserve existing folds and media consent.
+- Complete Markdown documents and prose results offer Preview / Raw. Explicit raw, ranged, numbered and
+  truncated source starts literal. An IRC progress suffix belongs with the sender, not in the message.
+- Compact phone lists keep excerpts. The `prose` feature adds a View-only `s4` request for selected tree
+  text or the first user message; the expanded latest reply uses `last_reply`. Older peers keep excerpts.
+  The inbox uses the optional `agent_message` flag to distinguish short prose from status diagnostics.
+
 ## Phone reply image previews
 
 - Assistant text and `write out://` content retain their exact Markdown. Optional `previews`
@@ -6065,5 +6085,5 @@ reaches position 0); `pwa` `client.test.ts` (older items in front).
   while connected, retained on link loss and cleared on relay replacement. This is not the relay
   update probe. `DeviceHello.platform` can carry `Android app <version>`; refresh it on authenticated
   reconnect. Display metadata only, not an authorization or protocol decision.
-- The latest-omp canary captures sandbox TSP screens and exercises native egui chat interaction.
+- The latest-omp canary captures sandbox TSP screens and exercises GPUI chat input.
   Newly unsupported interactive controls block the run; cosmetic-only drift is informational.

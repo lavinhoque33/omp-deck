@@ -68,7 +68,7 @@ interface ApiVectors {
 const vectors: ApiVectors = JSON.parse(
   readFileSync(new URL('../../crates/deck-remote/tests/vectors/api-v1.json', import.meta.url), 'utf8'),
 );
-const additiveRequests = ['api-s4', 'api-android', 'api-updates', 'api-bookmarks', 'api-editor-draft'].flatMap((name) => {
+const additiveRequests = ['api-s4', 'api-android', 'api-updates', 'api-bookmarks', 'api-editor-draft', 'api-prose'].flatMap((name) => {
   const { messages }: Pick<ApiVectors, 'messages'> = JSON.parse(
     readFileSync(new URL(`../../crates/deck-remote/tests/vectors/${name}.json`, import.meta.url), 'utf8'),
   );
@@ -157,6 +157,18 @@ describe('requests encode canonically', () => {
       expect(request.seq !== null && request.seq !== undefined).toBe(opJournaled(request.op));
     });
   }
+
+  test('selected entries and first prompts use the same view-only request as the gateway', () => {
+    const source = readFileSync(new URL('../src/remote/api-prose.json', import.meta.url), 'utf8');
+    expect(source).toBe(readFileSync(new URL('../../crates/deck-remote/tests/vectors/api-prose.json', import.meta.url), 'utf8'));
+    const fixture: Pick<ApiVectors, 'messages'> = JSON.parse(source);
+    for (const { json } of fixture.messages) {
+      const request: Request = JSON.parse(json);
+      expect(requestJson(request)).toBe(json);
+      expect(opClass(request.op)).toBe('view');
+      expect(checkRequest({ ...request, seq: 3 })).toBe('prose takes no seq');
+    }
+  });
 
   test('every op is covered by the shared vectors', () => {
     const parsed: Request[] = [...requests.map((m) => m.json), ...additiveRequests].map((json) => JSON.parse(json));

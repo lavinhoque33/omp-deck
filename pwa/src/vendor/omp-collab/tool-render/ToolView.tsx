@@ -6,6 +6,7 @@
 import { INTENT_FIELD } from "../wire";
 import type { ReactNode } from "react";
 import { useState } from "react";
+import { InlineProse } from "../../../app/ui/Prose";
 import { resolveToolRenderer } from "./registry";
 import type { ToolRenderHost, ToolRenderProps, ToolResultLike } from "./types";
 import { isRecord, replaceTabs, stripAnsi } from "./util";
@@ -14,6 +15,7 @@ import "./tool-render.css";
 export interface ToolViewProps {
 	name: string;
 	args?: unknown;
+	argsComplete?: boolean;
 	result?: ToolResultLike;
 	/** Tool is still executing (live collab view). */
 	running?: boolean;
@@ -57,12 +59,13 @@ export function ToolView(props: ToolViewProps): ReactNode {
 	const intent = props.intent?.trim() || argIntent;
 	const name = xdev?.tool ?? props.name;
 	const result = xdev
-		? { content: props.result!.content, details: xdev.inner, isError: props.result!.isError }
+		? { ...props.result!, details: xdev.inner }
 		: props.result;
 	const renderer = resolveToolRenderer(name);
 	const renderProps: ToolRenderProps = {
 		name,
 		args: xdev?.args ?? args,
+		argsComplete: props.argsComplete,
 		result,
 		running: props.running,
 		host: props.host,
@@ -94,7 +97,7 @@ export function ToolView(props: ToolViewProps): ReactNode {
 			</button>
 			{open && (
 				<div className="tv-body">
-					{intent && <div className="tv-intent">{intent}</div>}
+					{intent && <div className="tv-intent"><InlineProse text={intent} /></div>}
 					{renderer.Body ? <renderer.Body {...renderProps} /> : null}
 				</div>
 			)}

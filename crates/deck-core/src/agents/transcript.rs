@@ -424,6 +424,67 @@ fn read_capped_line(
     }
 }
 
+/// Unflattened text for one selected tree entry, or the first user prompt when `entry`
+/// is absent. Read on demand without constructing another session tree. Never include
+/// reasoning, tool arguments/results, arbitrary custom messages or image data.
+pub fn read_prose(
+    path: &Path,
+    entry: Option<&str>,
+    limit: usize,
+) -> io::Result<Option<(String, bool)>> {
+    if entry == Some("") {
+        return Ok(None);
+    }
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut reader = BufReader::with_capacity(SCAN_BUF, file.take(len));
+    let mut buf = Vec::new();
+    // The id can also occur in a parent pointer or a tool payload. The quick
+    // rejection is never enough to select an entry: verify the top-level header.
+    let needle = memchr::memmem::Finder::new(entry.unwrap_or("\"user\"").as_bytes());
+    while read_capped_line(&mut reader, &mut buf, 8 * 1024 * 1024)?.0 != 0 {
+        if needle.find(&buf).is_none() && memchr::memmem::find(&buf, b"\\u").is_none() {
+            continue;
+        }
+        let Ok(header) = serde_json::from_slice::<EntryHeader<'_>>(&buf) else {
+            continue;
+        };
+        if let Some(id) = entry
+            && header.id.is_none_or(|s| s.0 != id)
+        {
+            continue;
+        }
+        let text = match header.kind.as_ref().map(|k| k.0.as_ref()) {
+            Some("message") => {
+                let Ok(m) = serde_json::from_slice::<MessageEntry>(&buf) else {
+                    continue;
+                };
+                match m.message.role {
+                    MessageRole::User => text_of(m.message.content, "\n"),
+                    MessageRole::Assistant if entry.is_some() => text_of(m.message.content, "\n"),
+                    _ if entry.is_some() => return Ok(None),
+                    _ => continue,
+                }
+            }
+            Some("branch_summary" | "compaction") if entry.is_some() => {
+                let Ok(m) = serde_json::from_slice::<BranchSummaryLine>(&buf) else {
+                    continue;
+                };
+                m.summary.unwrap_or_default()
+            }
+            _ if entry.is_some() => return Ok(None),
+            _ => continue,
+        };
+        if !text.trim().is_empty() {
+            return Ok(Some(cap_bytes(text, limit)));
+        }
+        if entry.is_some() {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 /// An externalized image: `<agent dir>/blobs/<hash>` beside the `sessions` ancestor.
 fn read_external(transcript: &Path, hash: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
     // omp only accepts canonical 64-hex hashes; anything else could escape the blob dir.
@@ -499,15 +560,19 @@ fn push_split_irc(
             }
         };
         flush(&mut rest, out);
-        let (agent, body) = match irc.attr("agent") {
-            Some(a) => (Some(a.to_owned()), irc.body),
+        let (agent, body, annotation) = match irc.attr("agent") {
+            Some(a) => (Some(a.to_owned()), irc.body, None),
             None => incoming_line(irc.body),
+        };
+        let note = match (note.take().and_then(bracket_note), annotation) {
+            (Some(before), Some(after)) => Some(format!("{before} · {after}")),
+            (before, after) => before.or(after).map(str::to_owned),
         };
         out.push(TranscriptItem::Irc {
             from: irc.attr("from").map(str::to_owned),
             agent,
             text: body.trim().to_owned(),
-            note: note.take().and_then(bracket_note).map(str::to_owned),
+            note,
         });
     }
     rest.extend(note);
@@ -516,17 +581,38 @@ fn push_split_irc(
 
 /// An `irc:incoming` body opens with "Incoming IRC message from agent `X`:"; that line becomes
 /// the agent.
-fn incoming_line(body: &str) -> (Option<String>, &str) {
+fn incoming_line(body: &str) -> (Option<String>, &str, Option<&str>) {
     let body = body.trim_start();
     let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
-    let agent = first
+    let Some((agent, suffix)) = first
         .trim()
         .strip_prefix("Incoming IRC message from agent `")
-        .and_then(|a| a.strip_suffix("`:"));
-    match agent {
-        Some(a) => (Some(a.to_owned()), rest),
-        None => (None, body),
-    }
+        .and_then(|s| s.split_once('`'))
+        .filter(|(agent, _)| !agent.is_empty())
+    else {
+        return (None, body, None);
+    };
+    let annotation = match suffix {
+        ":" => None,
+        "" => {
+            let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+            if let Some(note) = progress_note(line.trim()) {
+                return (Some(agent.to_owned()), tail, Some(note));
+            }
+            return (None, body, None);
+        }
+        other => match progress_note(other.trim_start()) {
+            Some(note) => Some(note),
+            None => return (None, body, None),
+        },
+    };
+    (Some(agent.to_owned()), rest, annotation)
+}
+
+fn progress_note(s: &str) -> Option<&str> {
+    s.strip_prefix('(')?
+        .strip_suffix("):")
+        .filter(|note| note.starts_with("progress;"))
 }
 
 /// What the tree preview shows for one line: like [`map_line`], but for the tree's needs —

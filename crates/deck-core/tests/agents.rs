@@ -557,6 +557,8 @@ fn irc_blocks_become_their_own_items() {
         r#"{"type":"message","id":"s","message":{"role":"user","content":[{"type":"text","text":"[Wait interrupted by message]\n<irc from=\"parent\" agent=\"Main\">\nFYI: **re-read** `a.rs`.\n</irc>"}],"attribution":"agent","steering":true}}"#,
         r#"{"type":"message","id":"t","parentId":"s","message":{"role":"user","content":[{"type":"text","text":"before\n<irc agent=\"Sib\">\none\n</irc>\n<irc agent=\"Sib\">\ntwo\n</irc>\nafter"}],"attribution":"agent"}}"#,
         r#"{"type":"custom_message","id":"i","parentId":"t","customType":"irc:incoming","display":true,"content":"<irc>\nIncoming IRC message from agent `Main`:\n\nhello\n</irc>"}"#,
+        r#"{"type":"custom_message","id":"p","parentId":"i","customType":"irc:incoming","display":true,"content":"<irc>\nIncoming IRC message from agent `Diag191Classic` (progress; its reply follows later):\n\n**Ready**\n\n- `work`\n</irc>"}"#,
+        r#"{"type":"custom_message","id":"n","parentId":"p","customType":"irc:incoming","display":true,"content":"<irc>\nIncoming IRC message from agent `Other`\n(progress; its reply follows later):\n\n# Report\n</irc>"}"#,
     ];
     fs::write(&p, format!("{}\n", lines.join("\n"))).unwrap();
     let irc =
@@ -586,8 +588,39 @@ fn irc_blocks_become_their_own_items() {
             irc(None, "Sib", "two", None),
             user("after"),
             irc(None, "Main", "hello", None),
+            irc(
+                None,
+                "Diag191Classic",
+                "**Ready**\n\n- `work`",
+                Some("progress; its reply follows later")
+            ),
+            irc(
+                None,
+                "Other",
+                "# Report",
+                Some("progress; its reply follows later")
+            ),
         ]
     );
+}
+
+#[test]
+fn prose_preview_preserves_structure_and_never_returns_tool_or_thinking_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prose.jsonl");
+    fs::write(&file, concat!(
+        r#"{"type":"message","id":"tool","message":{"role":"toolResult","content":"not prose","details":{"id":"a"}}}"#, "\n",
+        r#"{"type":"message","id":"u","message":{"role":"user","content":"First\n\n- **step**"}}"#, "\n",
+        r###"{"type":"message","id":"a","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"# Reply\n\né"}]}}"###, "\n",
+        r###"{"type":"branch_summary","id":"b","summary":"## Branch"}"###,
+    )).unwrap();
+    let read = |id, limit| deck_core::agents::read_prose(&file, id, limit).unwrap();
+    assert_eq!(read(None, 100), Some(("First\n\n- **step**".into(), false)));
+    assert_eq!(read(Some("a"), 100), Some(("# Reply\n\né".into(), false)));
+    assert_eq!(read(Some("a"), 10), Some(("# Reply\n\n".into(), true)));
+    assert_eq!(read(Some("b"), 100), Some(("## Branch".into(), false)));
+    assert_eq!(read(Some("tool"), 100), None);
+    assert_eq!(read(Some("missing"), 100), None);
 }
 
 #[test]

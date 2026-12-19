@@ -447,7 +447,8 @@ fn code_body(n: &SNode, entries: impl IntoIterator<Item = AnyElement>) -> crate:
         .font_family(MONO)
         .text_size(px(12.))
         .line_height(px(18.))
-        .whitespace_nowrap()
+        .when(n.flag("wrap"), |d| d.whitespace_normal().w_full())
+        .when(!n.flag("wrap"), |d| d.whitespace_nowrap())
         .p_2()
         .children(entries)
 }

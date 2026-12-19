@@ -421,7 +421,6 @@ impl App {
         self.tabs[i].reattach(target, term);
         self.tabs[i].set_view(view);
         self.dirty = true;
-        self.focus_pending = true;
     }
 
     pub(super) fn request_switch_view(&mut self, uid: u64, view: SessionView) {

@@ -852,6 +852,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
         title: "Fix the parser".into(),
         project: "app".into(),
         body: "Finished its turn".into(),
+        agent_message: false,
         at_unix_ms: 1_761_000_000_000,
         armed: true,
     };
@@ -2253,6 +2254,7 @@ variants!(Op, Some("op"), {
         files: vec![],
     },
     Op::LastReply { .. } => Op::LastReply { session: e() },
+    Op::Prose { .. } => Op::Prose { session: e(), entry: None },
     Op::Export { .. } => Op::Export { session: e() },
     Op::Blob { .. } => Op::Blob {
         session: e(),
@@ -3095,6 +3097,23 @@ impl Seen {
     }
 }
 
+fn prose_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-prose.json")).unwrap()
+}
+
+#[test]
+fn prose_previews_are_view_only_and_never_journaled() {
+    let fixture = prose_vectors();
+    for message in fixture["messages"].as_array().unwrap() {
+        let raw = message["json"].as_str().unwrap();
+        let request = Request::parse(raw.as_bytes()).unwrap();
+        assert_eq!(request.op.name(), "prose");
+        assert_eq!(request.op.class(), Class::View);
+        assert!(!request.op.journaled());
+        assert_eq!(json_text(&request), raw);
+    }
+}
+
 /// Per type, every variant (tag or string) appears in the API vector files.
 #[test]
 fn the_vectors_cover_every_variant() {
@@ -3131,6 +3150,7 @@ fn the_vectors_cover_every_variant() {
         .chain(updates_file["messages"].as_array().unwrap())
         .chain(bookmarks_file["messages"].as_array().unwrap())
         .chain(api_editor_draft::vectors()["messages"].as_array().unwrap())
+        .chain(prose_vectors()["messages"].as_array().unwrap())
     {
         let text = m["json"].as_str().unwrap();
         match m["type"].as_str().unwrap() {

@@ -5,6 +5,7 @@
  * header followed by blank-line-separated `- <text> [type] (date)` bullets.
  */
 import type { ReactNode } from "react";
+import { Prose } from "../../../../app/ui/Prose";
 import { Badge, Badges, InvalidArg, Output, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { normalizeWs, resultTextOf, str, truncate } from "../util";
@@ -60,31 +61,31 @@ function Body(props: ToolRenderProps): ReactNode {
 	const found = foundCount(props);
 	let asOf: string | null = null;
 	let entries: RecallEntry[] = [];
-	if (found !== null && found > 0) {
+	if (!result?.truncated && !result?.isError && found !== null && found > 0) {
 		asOf = text.match(/\(as of ([^()]+) UTC\)/)?.[1] ?? null;
 		entries = text
 			.replace(/^[^\n]*\n+/, "")
-			.split(/\n{2,}/)
+			.split(/\n{2,}(?=-\s)/)
 			.map(parseEntry)
 			.filter(entry => entry.text.length > 0);
 	}
 	return (
 		<>
-			{query && <Output text={query} title="query" maxLines={4} />}
+			{query && <Output text={query} title="query" maxLines={4} format="prose" />}
 			{entries.length > 0 ? (
 				<>
 					{asOf && <Badges items={[`as of ${asOf} UTC`]} />}
 					<div className="tv-list">
 						{entries.map((entry, i) => (
 							<Row key={i}>
-								<span>{entry.text}</span>
+								<Prose text={entry.text} />
 								{(entry.type !== null || entry.date !== null) && <Badges items={[entry.type, entry.date]} />}
 							</Row>
 						))}
 					</div>
 				</>
 			) : (
-				<ResultText result={result} maxLines={12} />
+				<ResultText result={result} maxLines={12} format="prose" />
 			)}
 		</>
 	);

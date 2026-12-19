@@ -20,16 +20,6 @@ pub fn resets_in_text(ms: i64) -> String {
     format!("resets in {}", deck_core::usage::format_remaining(ms))
 }
 
-/// `just now`, `12s ago`, `3m ago`, `2h ago`.
-pub fn updated_ago(secs: u64) -> String {
-    match secs {
-        0..=4 => "just now".to_owned(),
-        5..=59 => format!("{secs}s ago"),
-        60..=3599 => format!("{}m ago", secs / 60),
-        _ => format!("{}h ago", secs / 3600),
-    }
-}
-
 /// `$1,234.50`, `$12.34`, `$0.12`, `$0`.
 pub fn money(v: f64) -> String {
     if !v.is_finite() || v <= 0.0 {
@@ -47,20 +37,6 @@ pub fn money(v: f64) -> String {
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
-const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-
-/// `Sat, Mar 14, 2026`.
-pub fn long_date(d: deck_core::usage::Date) -> String {
-    let month = MONTHS
-        .get(d.month.saturating_sub(1) as usize)
-        .copied()
-        .unwrap_or("?");
-    let wd = WEEKDAYS
-        .get(d.weekday_mon0() as usize)
-        .copied()
-        .unwrap_or("?");
-    format!("{wd}, {month} {}, {}", d.day, d.year)
-}
 
 /// `1,234 requests`, `1 request`.
 pub fn requests(n: u64) -> String {
@@ -85,26 +61,6 @@ pub fn short_date(d: deck_core::usage::Date) -> String {
     format!("{month} {}, {}", d.day, d.year)
 }
 
-/// `1 active day · longest streak 1 day`.
-pub fn streak_text(active_days: u32, longest_streak: u32) -> String {
-    let days = |n: u32| if n == 1 { "day" } else { "days" };
-    format!(
-        "{active_days} active {} · longest streak {longest_streak} {}",
-        days(active_days),
-        days(longest_streak)
-    )
-}
-
-/// Usage header status: never claims fresh data when the snapshot carries none.
-pub fn header_when(fetching: bool, age_secs: Option<u64>, no_data: bool) -> String {
-    match (fetching, age_secs) {
-        (true, _) => "Updating…".to_owned(),
-        (false, Some(s)) if no_data => format!("Checked {} · no data", updated_ago(s)),
-        (false, Some(s)) => format!("Updated {}", updated_ago(s)),
-        (false, None) => String::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,40 +83,13 @@ mod tests {
     }
 
     #[test]
-    fn age_steps() {
-        assert_eq!(updated_ago(2), "just now");
-        assert_eq!(updated_ago(12), "12s ago");
-        assert_eq!(updated_ago(125), "2m ago");
-        assert_eq!(updated_ago(7300), "2h ago");
-    }
-
-    #[test]
     fn money_and_requests() {
         assert_eq!(money(0.0), "$0");
         assert_eq!(money(0.123), "$0.12");
         assert_eq!(money(12.346), "$12.35");
         assert_eq!(money(1234.5), "$1,234.50");
         assert_eq!(requests(1), "1 request");
-        let d = deck_core::usage::Date::new(2026, 3, 14);
-        assert_eq!(d.map(long_date).as_deref(), Some("Sat, Mar 14, 2026"));
+
         assert_eq!(requests(1200), "1,200 requests");
-    }
-
-    #[test]
-    fn streak_is_pluralised() {
-        assert_eq!(streak_text(1, 1), "1 active day · longest streak 1 day");
-        assert_eq!(streak_text(32, 2), "32 active days · longest streak 2 days");
-        assert_eq!(streak_text(0, 0), "0 active days · longest streak 0 days");
-    }
-
-    #[test]
-    fn header_never_claims_fresh_data_without_data() {
-        assert_eq!(header_when(false, Some(1), false), "Updated just now");
-        assert_eq!(
-            header_when(false, Some(1), true),
-            "Checked just now · no data"
-        );
-        assert_eq!(header_when(true, Some(1), true), "Updating…");
-        assert_eq!(header_when(false, None, true), "");
     }
 }

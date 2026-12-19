@@ -503,6 +503,27 @@ impl Engine {
         let now = Instant::now();
         let groups = self.groups();
         match op {
+            Op::Prose { session, entry } => {
+                let path = resolve_session(&groups, &session)?.path.clone();
+                let out = self.device_out(conn)?;
+                detached("session-prose", move || {
+                    let result = match deck_core::agents::read_prose(
+                        &path,
+                        entry.as_deref(),
+                        api::MAX_LAST_REPLY,
+                    ) {
+                        Ok(Some((text, truncated))) => {
+                            ReplyResult::Ok(Resp::Text { text, truncated })
+                        }
+                        Ok(None) => ReplyResult::Err(not_found("message text")),
+                        Err(_) => ReplyResult::Err(ApiError::Failed {
+                            message: "the session could not be read".to_owned(),
+                        }),
+                    };
+                    out.reply(id, result);
+                });
+                Ok(None)
+            }
             Op::LastReply { session } => {
                 let path = resolve_session(&groups, &session)?.path.clone();
                 let out = self.device_out(conn)?;

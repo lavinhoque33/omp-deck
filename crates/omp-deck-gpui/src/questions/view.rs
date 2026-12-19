@@ -494,7 +494,11 @@ fn select_card(p: &PendingUi, ui: &Controls<'_>, expanded: bool) -> Div {
                         }),
                 )
                 .when_some(option.description.as_ref(), |c, value| {
-                    c.child(label(value.clone()))
+                    c.child(
+                        label("")
+                            .whitespace_normal()
+                            .child(crate::live::rich_markdown::inline(value)),
+                    )
                 });
             Some(ui.choice(name, p.multi, false, false, Change::Send(answer)))
         }))
@@ -532,7 +536,7 @@ fn ask_card(
                             .text_color(rgb(if answered { TEAL } else { GOLD })),
                     ),
             )
-            .child(title(question.question.clone()));
+            .child(title("").child(crate::live::rich_markdown::inline(&question.question)));
         let mut item = card()
             .when(error.is_some(), |c| c.border_color(rgb(DANGER).alpha(0.64)))
             .child(ui.disclosure(group, expanded, caption));
@@ -559,7 +563,11 @@ fn ask_card(
                         }),
                 )
                 .when_some(option.description.as_ref(), |c, value| {
-                    c.child(label(value.clone()))
+                    c.child(
+                        label("")
+                            .whitespace_normal()
+                            .child(crate::live::rich_markdown::inline(value)),
+                    )
                 });
             item = item.child(ui.choice(
                 text,

@@ -1,6 +1,7 @@
 use super::Desktop;
 use crate::app_update::{self, CURRENT, checked_text};
 pub use crate::badge::Hue;
+
 pub use crate::summary::summarize;
 use deck_service::gateway::protocol::{BackendRef, PROTOCOL};
 

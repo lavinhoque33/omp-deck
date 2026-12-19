@@ -5,12 +5,11 @@
 use std::path::PathBuf;
 
 use deck_core::config::{
-    Density, MAX_PALETTE_RECENT, MAX_UI_SCALE, MIN_UI_SCALE, SessionView, Theme, UiFont, UiStyle,
+    Density, MAX_PALETTE_RECENT, MAX_UI_SCALE, MIN_UI_SCALE, SessionView, UiFont,
 };
 use deck_core::omp::UpdateKind;
 use deck_core::sessions::abbreviate_home;
 use deck_core::theme::NativeTheme;
-use egui::{Key, Modifiers};
 
 use super::bar::ActionDialog;
 use super::{App, DEFAULT_FONT};
@@ -19,7 +18,7 @@ use crate::icons::*;
 use crate::mobile_view::{can_reconnect, pair_block};
 use crate::model_picker;
 use crate::notify_view::NotifyAction;
-use crate::palette::{Item, Mode, Outcome, PaletteState, Target};
+use crate::palette::{Item, Target};
 use crate::settings_page::OmpDeckPage;
 use crate::sidebar::{SidebarAction, resume_command};
 use crate::sync_view::SyncAction;
@@ -42,66 +41,6 @@ const NO_BACKEND: &str = "No session backend is available";
 type Why = Option<&'static str>;
 
 impl App {
-    /// Ctrl+Shift+K / Ctrl+Shift+E (called from `handle_shortcuts`, before the terminal sees keys).
-    pub(super) fn palette_shortcuts(&mut self, ctx: &egui::Context) {
-        let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
-        let (commands, switcher) = ctx.input_mut(|i| {
-            (
-                i.consume_key(ctrl_shift, Key::K),
-                i.consume_key(ctrl_shift, Key::E),
-            )
-        });
-        for (pressed, mode) in [(commands, Mode::Commands), (switcher, Mode::Switcher)] {
-            if !pressed {
-                continue;
-            }
-            match &self.palette {
-                Some(p) if p.mode == mode => self.close_palette(),
-                Some(_) => self.open_palette(mode),
-                None if !self.modal_open() => self.open_palette(mode),
-                None => {}
-            }
-        }
-    }
-
-    pub(super) fn open_palette(&mut self, mode: Mode) {
-        // Keys that arrived in the same frame as the shortcut must not reach the terminal that still
-        // holds focus for this frame; the overlay takes over from the next frame.
-        self.ctx.input_mut(|i| {
-            i.events
-                .retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
-        });
-        let items = match mode {
-            Mode::Commands => self.palette_commands(),
-            Mode::Switcher => self.switcher_items(),
-        };
-        self.palette = Some(PaletteState::new(
-            mode,
-            items,
-            self.cfg.palette_recent.clone(),
-        ));
-    }
-
-    fn close_palette(&mut self) {
-        self.palette = None;
-        self.focus_pending = true;
-    }
-
-    /// Per frame: draw the overlay while it is open and run what it picked.
-    pub(super) fn show_palette(&mut self, ctx: &egui::Context) {
-        let Some(state) = &mut self.palette else {
-            return;
-        };
-        match state.show(ctx) {
-            Outcome::Open => {}
-            Outcome::Close => self.close_palette(),
-            Outcome::Run(target) => {
-                self.close_palette();
-                self.run_target(target);
-            }
-        }
-    }
-
     pub(super) fn run_target(&mut self, target: Target) {
         match target {
             Target::Command(id) => {
@@ -854,7 +793,7 @@ impl App {
         add(
             "app.settings",
             "Settings: Open settings",
-            self.hosted.then_some("Ctrl+,"),
+            Some("Ctrl+,"),
             ICON_SETTINGS,
             None,
         );
@@ -922,7 +861,7 @@ impl App {
             ICON_A_LARGE_SMALL,
             need((cfg.ui_scale - 1.0).abs() > 0.001, "Already at 100 %"),
         );
-        if self.hosted {
+        {
             let current = NativeTheme::resolve(cfg.style, cfg.theme);
             for choice in NativeTheme::ALL {
                 add(
@@ -931,35 +870,6 @@ impl App {
                     None,
                     ICON_SPARKLES,
                     need(choice != current, "Already active"),
-                );
-            }
-        } else {
-            add(
-                "theme.dark",
-                "Theme: Dark",
-                None,
-                ICON_MOON,
-                need(!cfg.dark(), "Already active"),
-            );
-            add(
-                "theme.light",
-                "Theme: Light",
-                None,
-                ICON_SUN,
-                crate::theme::dark_only_reason(cfg.style)
-                    .or_else(|| need(cfg.theme != Theme::Light, "Already active")),
-            );
-            for style in UiStyle::ALL {
-                add(
-                    &format!("style.{}", style.key()),
-                    &format!("Style: {}", style.label()),
-                    None,
-                    if style == UiStyle::Neutral {
-                        ICON_SQUARE
-                    } else {
-                        ICON_SPARKLES
-                    },
-                    need(cfg.style != style, "Already active"),
                 );
             }
         }
@@ -1385,7 +1295,6 @@ impl App {
             "session.compact_focus" => {
                 self.open_action_dialog(ActionDialog::CompactFocus {
                     focus: String::new(),
-                    first: true,
                 });
             }
             "session.shake" => self.run_action(Action::Shake(ShakeMode::Elide)),
@@ -1395,13 +1304,11 @@ impl App {
             "session.handoff_focus" => {
                 self.open_action_dialog(ActionDialog::Handoff {
                     focus: String::new(),
-                    first: true,
                 });
             }
             "session.rename" => {
                 self.open_action_dialog(ActionDialog::Rename {
                     title: String::new(),
-                    first: true,
                 });
             }
             "session.autoname" => self.run_action(Action::AutoName),
@@ -1514,7 +1421,6 @@ impl App {
                 self.open_dashboard(false, crate::dashboard::DashTab::Orchestration)
             }
             "view.changes" => self.toggle_changes_panel(),
-            "view.switcher" => self.open_palette(Mode::Switcher),
             "app.settings" => self.open_settings(),
             "mobile.pair" => self.start_pairing(),
             "mobile.show-pairing" => self.mobile.restore(),
@@ -1542,22 +1448,12 @@ impl App {
             "appscale.larger" => self.set_ui_scale(self.cfg.ui_scale + 0.1),
             "appscale.smaller" => self.set_ui_scale(self.cfg.ui_scale - 0.1),
             "appscale.reset" => self.set_ui_scale(1.0),
-            other if self.hosted && other.starts_with("palette.") => {
+            other if other.starts_with("palette.") => {
                 if let Some(choice) = NativeTheme::ALL
                     .into_iter()
                     .find(|t| other.strip_prefix("palette.") == Some(t.label()))
                 {
                     self.set_native_theme(choice);
-                }
-            }
-            "theme.dark" => self.set_theme(Theme::Dark),
-            "theme.light" => self.set_theme(Theme::Light),
-            other if other.starts_with("style.") => {
-                if let Some(style) = UiStyle::ALL
-                    .into_iter()
-                    .find(|s| other.strip_prefix("style.") == Some(s.key()))
-                {
-                    self.set_style(style);
                 }
             }
             other if other.starts_with("ui_font.") => {
@@ -1584,8 +1480,6 @@ impl App {
             "app.check_update" => self.check_app_update_manually(),
             "app.start_update" => self.start_app_update(),
             "relay.update" => self.start_relay_update(),
-            "notify.panel" => self.open_inbox_panel(),
-            "needs_you.open" => self.open_needs_you(),
             "notify.toggle" => {
                 self.apply_notify_action(NotifyAction::Desktop(!self.cfg.notify.desktop))
             }
@@ -1613,10 +1507,9 @@ impl App {
             "sync.manage" => self.apply_sync_action(SyncAction::OpenManager),
             "backup.cancel" => self.cancel_backup_job(),
             "app.refresh" => self.refresh_sessions(),
-            "app.quit" => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            "app.quit" => self.ctx.emit(crate::WindowEffect::Close(true)),
             other => log::warn!("unknown palette command {other}"),
         }
-        self.focus_pending = true;
     }
 }
 

@@ -429,7 +429,7 @@ impl Feeder {
         }
         blobs.received += bytes.len();
         if self.engine.insert_blob(&id, mime, bytes) {
-            self.wake.now();
+            (self.wake)(Duration::ZERO);
         } else {
             // Not the blob the id names: the host's answer is no use.
             self.engine.forget_blob(&id);
@@ -444,7 +444,7 @@ impl Feeder {
 
     fn notify(&self, notice: Notice) {
         let _ = self.notices.send(notice);
-        self.wake.now();
+        (self.wake)(Duration::ZERO);
     }
 }
 
@@ -467,7 +467,7 @@ pub(crate) fn start(rx: Box<dyn RemoteRx>, feeder: Feeder) {
     if let Err(e) = started {
         log::warn!("remote terminal reader threads: {e}");
         let _ = notices.send(Notice::Closed);
-        wake.now();
+        wake(Duration::ZERO);
     }
 }
 
@@ -578,11 +578,7 @@ pub(crate) mod tests {
             events,
             log: log.clone(),
         };
-        let t = Terminal::connect(
-            Box::new(fake),
-            TermOptions::default(),
-            egui::Context::default(),
-        );
+        let t = Terminal::connect(Box::new(fake), TermOptions::default(), Arc::new(|_| {}));
         (t, host, log)
     }
 
@@ -624,7 +620,6 @@ pub(crate) mod tests {
         });
     }
 
-    #[cfg(feature = "native")]
     #[test]
     fn native_modified_keys_and_wheel_follow_negotiated_protocol() {
         use crate::input::Mods;

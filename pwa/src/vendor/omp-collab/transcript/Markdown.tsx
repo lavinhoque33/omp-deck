@@ -1,6 +1,6 @@
 // Vendored from oh-my-pi packages/collab-web/src/components/transcript/Markdown.tsx @ 1ff12a7873c8d2eda8bb4447dd9df4dbd10377ce (MIT, see pwa/THIRD_PARTY_LICENSES).
 // Local changes: lazy KaTeX, omp rich blocks and tags, and a settled prefix for streaming.
-import type { Token } from "../pi-utils/marked";
+import type { MarkedOptions, Token } from "../pi-utils/marked";
 import { Marked } from "../pi-utils/marked";
 import { listMayContinueAt } from "../pi-utils/marked-list";
 import type { ReactNode } from "react";
@@ -65,28 +65,17 @@ export function safeHref(href: string): string | null {
 	return null; // unknown scheme (javascript:, data:, …)
 }
 
-const md = new Marked({
+const proseOptions = {
 	gfm: true,
+	breaks: true,
 	renderer: {
-		code({ raw, lang, text }) {
-			const language = lang?.toLowerCase();
-			if (language !== "html" && language !== "htm" && language !== "svg") return false;
-			// Leave the open tail as code while a response is streaming.
-			const fence = raw.trimStart().match(/^(`{3,}|~{3,})/)?.[1];
-			if (!fence || !new RegExp(`\\n {0,3}${fence[0]}{${fence.length},}[ \\t]*\\n?$`).test(raw)) return false;
-			return drawingSlot(language, text) + "\n";
-		},
 		// Raw HTML tokens (block + inline both arrive here) are escaped, never emitted.
 		html({ text }) {
 			const cleaned = text.replace(/<\/?(?:advisory|span|text)\b(?:\s[^>]*)?\s*\/?>/gi, "");
 			if (cleaned === "") return "";
 			return escapeHtml(unescapeHtml(cleaned));
 		},
-		image({ href, text }) {
-			const src = unescapeHtml(href);
-			if (/^data:image\/(?:png|jpeg|gif|webp|svg\+xml)[;,]/i.test(src)) {
-				return drawingSlot("html", `<img src="${escapeHtml(src)}" alt="${escapeHtml(unescapeHtml(text))}">`, true);
-			}
+		image({ text }) {
 			// An unresolved Markdown image is a caption, not an automatic URL request.
 			return escapeHtml(unescapeHtml(text));
 		},
@@ -95,16 +84,64 @@ const md = new Marked({
 			const url = safeHref(href);
 			if (url === null) return inner;
 			const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
-			return `<a href="${escapeHtml(url)}"${titleAttr} target="_blank" rel="noopener">${inner}</a>`;
+			return `<a href="${escapeHtml(url)}"${titleAttr} target="_blank" rel="noopener noreferrer">${inner}</a>`;
 		},
 	},
-	breaks: true,
-});
-md.use(mathExtension, { extensions: [directiveExtension, alertExtension, detailsExtension, inlineTagExtension, rawDrawingBlock, rawDrawingInline] }, richRenderers);
+} satisfies MarkedOptions;
 
-function renderMarkdown(text: string): string {
+const richExtensions = [directiveExtension, alertExtension, detailsExtension, inlineTagExtension];
+const prose = new Marked(proseOptions);
+prose.use(mathExtension, { extensions: richExtensions }, richRenderers);
+
+// Inline labels can live inside buttons: no links, controls, mounts, or block markup.
+const inlineProse = new Marked({
+	...proseOptions,
+	renderer: {
+		...proseOptions.renderer,
+		link({ tokens }) {
+			return this.parser.parseInline(tokens);
+		},
+	},
+});
+
+export function renderInlineProse(text: string): string {
 	try {
-		return md.parse(text, { async: false });
+		return inlineProse.parseInline(text);
+	} catch {
+		return escapeHtml(text);
+	}
+}
+
+const md = new Marked({
+	...proseOptions,
+	renderer: {
+		...proseOptions.renderer,
+		code({ raw, lang, text }) {
+			const language = lang?.toLowerCase();
+			if (language !== "html" && language !== "htm" && language !== "svg") return false;
+			// Leave the open tail as code while a response is streaming.
+			const fence = raw.trimStart().match(/^(`{3,}|~{3,})/)?.[1];
+			if (!fence || !new RegExp(`\\n {0,3}${fence[0]}{${fence.length},}[ \\t]*\\n?$`).test(raw)) return false;
+			return drawingSlot(language, text) + "\n";
+		},
+		image({ href, text }) {
+			const src = unescapeHtml(href);
+			if (/^data:image\/(?:png|jpeg|gif|webp|svg\+xml)[;,]/i.test(src)) {
+				return drawingSlot("html", `<img src="${escapeHtml(src)}" alt="${escapeHtml(unescapeHtml(text))}">`, true);
+			}
+			return escapeHtml(unescapeHtml(text));
+		},
+	},
+});
+md.use(mathExtension, { extensions: [...richExtensions, rawDrawingBlock, rawDrawingInline] }, richRenderers);
+
+export function renderProseMarkdown(text: string): string {
+	return renderMarkdown(text, prose);
+}
+
+function renderMarkdown(text: string, parser = md): string {
+	try {
+		return parser.parse(text, { async: false });
 	} catch {
 		return escapeHtml(text);
 	}
@@ -116,6 +153,8 @@ interface MarkdownProps {
 
 interface SettledMarkdownProps extends MarkdownProps {
 	replySlots?: ReplySlots;
+	/** Ordinary prose has no access to reply drawing or file preview slots. */
+	proseOnly?: boolean;
 }
 
 export const Markdown = memo(function Markdown(props: SettledMarkdownProps): ReactNode {
@@ -233,7 +272,7 @@ export const StreamingMarkdown = memo(function StreamingMarkdown(props: Markdown
 	return <MarkdownDocument {...props} streaming />;
 });
 
-function MarkdownDocument({ text, replySlots, streaming }: SettledMarkdownProps & { streaming?: boolean }): ReactNode {
+function MarkdownDocument({ text, replySlots, proseOnly, streaming }: SettledMarkdownProps & { streaming?: boolean }): ReactNode {
 	const root = useRef<HTMLDivElement>(null);
 	const id = useId();
 	const prefixRef = useRef<{ text: string; prefix: FrozenMarkdownPrefix } | null>(null);
@@ -247,12 +286,12 @@ function MarkdownDocument({ text, replySlots, streaming }: SettledMarkdownProps 
 		const prior = prefixRef.current;
 		const rendered = streaming
 			? renderStreamingMarkdown(text, prior && text.startsWith(prior.text) ? prior.prefix : NO_PREFIX)
-			: { html: renderMarkdown(text), prefix: NO_PREFIX };
+			: { html: proseOnly ? renderProseMarkdown(text) : renderMarkdown(text), prefix: NO_PREFIX };
 		const needsMath = takeMathPending();
 		// Do not freeze fallback math markup while the typesetter is loading.
 		const prefix = needsMath ? NO_PREFIX : rendered.prefix;
 		return { html: rendered.html, needsMath, prefix };
-	}, [text, streaming, mathLoaded]);
+	}, [text, streaming, proseOnly, mathLoaded]);
 	useEffect(() => {
 		if (!needsMath) return;
 		let live = true;
@@ -270,7 +309,7 @@ function MarkdownDocument({ text, replySlots, streaming }: SettledMarkdownProps 
 		// Snapshot the native controls before replacing their generated markup.
 		if (!root.current) return;
 		setRichHtml(root.current, html, id);
-		const drawings = html.includes(" data-drawing=")
+		const drawings = !proseOnly && html.includes(" data-drawing=")
 			? Array.from(root.current.querySelectorAll<HTMLElement>("[data-drawing]"), slot => {
 				const source = slot.textContent ?? "";
 				slot.replaceChildren();
@@ -280,7 +319,7 @@ function MarkdownDocument({ text, replySlots, streaming }: SettledMarkdownProps 
 		const images = replySlots ? mountReplySlots(root.current, replySlots) : [];
 		setPreviews(previous => drawings.length || images.length || previous.drawings.length || previous.images.length
 			? { drawings, images } : previous);
-	}, [html, id, replySlots]);
+	}, [html, id, proseOnly, replySlots]);
 	return (
 		<div
 			className="tr-md"

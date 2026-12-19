@@ -1,0 +1,17 @@
+{
+  "description": "On-demand View access to unflattened prose in a session. Null entry selects the first prompt.",
+  "features": ["s4", "prose"],
+  "messages": [
+    {
+      "case": "selected tree message",
+      "json": "{\"id\":801,\"seq\":null,\"op\":{\"op\":\"prose\",\"session\":\"s\",\"entry\":\"a1\"}}",
+      "type": "request"
+    },
+    {
+      "case": "first prompt",
+      "json": "{\"id\":802,\"seq\":null,\"op\":{\"op\":\"prose\",\"session\":\"s\",\"entry\":null}}",
+      "type": "request"
+    }
+  ],
+  "protocol": 1
+}

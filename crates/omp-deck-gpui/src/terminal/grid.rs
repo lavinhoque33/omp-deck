@@ -620,22 +620,6 @@ fn utf8_index(text: &str, index_utf16: usize) -> usize {
     text.len()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ime_selection_after_surrogate_and_cjk_maps_to_the_utf8_cell() {
-        let composition = "火🪟a";
-        assert_eq!(
-            &composition[utf8_index(composition, 1)..utf8_index(composition, 3)],
-            "🪟"
-        );
-        assert_eq!(&composition[utf8_index(composition, 2)..], "🪟a");
-        assert_eq!(&composition[utf8_index(composition, 3)..], "a");
-    }
-}
-
 /// One shape of a procedural glyph, in physical pixels relative to the cell.
 fn paint_prim(
     window: &mut Window,
@@ -669,5 +653,21 @@ fn paint_prim(
     path.close();
     if let Ok(path) = path.build() {
         window.paint_path(path, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_selection_after_surrogate_and_cjk_maps_to_the_utf8_cell() {
+        let composition = "火🪟a";
+        assert_eq!(
+            &composition[utf8_index(composition, 1)..utf8_index(composition, 3)],
+            "🪟"
+        );
+        assert_eq!(&composition[utf8_index(composition, 2)..], "🪟a");
+        assert_eq!(&composition[utf8_index(composition, 3)..], "a");
     }
 }

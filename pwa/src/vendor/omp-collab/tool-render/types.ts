@@ -33,6 +33,7 @@ export interface ToolResultLike {
 	content: readonly ToolResultBlock[];
 	details?: unknown;
 	isError?: boolean;
+	truncated?: boolean;
 }
 
 /**
@@ -52,6 +53,8 @@ export interface ToolRenderProps {
 	name: string;
 	/** Parsed tool-call arguments with the internal `i` intent already stripped. */
 	args: Record<string, unknown>;
+	/** False if the gateway sent no call or only part of its arguments. */
+	argsComplete?: boolean;
 	result?: ToolResultLike;
 	/** Tool is still executing (live collab view). */
 	running?: boolean;

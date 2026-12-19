@@ -4,7 +4,9 @@
 // until "Show all"; everything wraps inside the card.
 
 import { type ReactNode, useState } from 'react';
-import { type Segment, noticeBody, noticeHead, segments } from '../../transcript/markup.ts';
+import { type Segment, isLiteralNoticeTag, noticePresentation, segments } from '../../transcript/markup.ts';
+import { fanOutReplies, forwardedReply, isLiteralResult } from '../../transcript/prose.ts';
+import { InlineProse, Prose } from '../../ui/Prose.tsx';
 
 /** Short notices start open (the desktop's rule). */
 const OPEN_BELOW = 400;
@@ -17,8 +19,9 @@ const EDGE_NEWLINES = /^\n+|\n+$/g;
 
 export function NoticeCard({ kind, text }: { kind: string; text: string }): ReactNode {
   const [open, setOpen] = useState(text.length < OPEN_BELOW);
-  const head = noticeHead(kind, text);
-  const body = noticeBody(text);
+  const { head, body, literal } = noticePresentation(kind, text);
+  const forwarded = !literal && (kind === 'ompdeck-wait' || kind === 'ompdeck-watch');
+  const raw = literal || (!forwarded && isLiteralResult(body));
   const title = (
     <span className="notice-title">
       <span className="notice-name">{head.title}</span>
@@ -26,12 +29,14 @@ export function NoticeCard({ kind, text }: { kind: string; text: string }): Reac
     </span>
   );
   // A one-line notice is its header line: nothing to expand.
-  if (body.trim() === head.detail) {
+  if (head.detail !== null && body.trim() === head.detail) {
     return (
       <div className="notice-card">
         <div className="notice-head static">
           {title}
-          <span className="notice-detail">{head.detail}</span>
+          <div className="notice-detail">
+            {raw || forwarded ? head.detail : <Prose text={body} />}
+          </div>
         </div>
       </div>
     );
@@ -40,14 +45,16 @@ export function NoticeCard({ kind, text }: { kind: string; text: string }): Reac
     <div className="notice-card">
       <button type="button" className="notice-head" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
         {title}
-        {!open && head.detail !== null && <span className="notice-detail">{head.detail}</span>}
+        {!open && head.detail !== null && (
+          <span className="notice-detail">{raw || forwarded ? head.detail : <InlineProse text={head.detail} />}</span>
+        )}
         <span className="notice-chevron" aria-hidden="true">
           ›
         </span>
       </button>
       {open && (
         <div className="notice-body">
-          <Blocks text={body} depth={0} />
+          {raw || forwarded ? <Clamped text={body} literal={raw} forwarded={forwarded} /> : <Blocks text={body} depth={0} />}
         </div>
       )}
     </div>
@@ -80,7 +87,7 @@ export function IrcCard({
         <span className="notice-title">
           <span className="chip warn irc-route">{sender === null ? 'IRC' : `IRC ← ${sender}`}</span>
         </span>
-        {!open && preview !== '' && <span className="notice-detail">{preview}</span>}
+        {!open && preview !== '' && <span className="notice-detail"><InlineProse text={preview} /></span>}
         <span className="notice-chevron" aria-hidden="true">
           ›
         </span>
@@ -88,7 +95,7 @@ export function IrcCard({
       {open && (
         <div className="notice-body">
           <Clamped text={body} />
-          {note !== null && <div className="muted small irc-note">{note}</div>}
+          {note !== null && <div className="muted small irc-note"><InlineProse text={note} /></div>}
         </div>
       )}
     </div>
@@ -111,7 +118,7 @@ function Block({ segment, depth }: { segment: Segment; depth: number }): ReactNo
       </header>
       {body.trim() !== '' && (
         <div className="notice-tag-body">
-          {segment.name === 'output' || depth >= MAX_DEPTH ? <Clamped text={body} /> : <Blocks text={body} depth={depth + 1} />}
+          {isLiteralNoticeTag(segment.name) || depth >= MAX_DEPTH ? <Clamped text={body} literal /> : <Blocks text={body} depth={depth + 1} />}
         </div>
       )}
     </section>
@@ -119,19 +126,37 @@ function Block({ segment, depth }: { segment: Segment; depth: number }): ReactNo
 }
 
 /** `text` cut to its first lines (and characters) until "Show all". */
-function Clamped({ text }: { text: string }): ReactNode {
+function Clamped({ text, literal, forwarded }: { text: string; literal?: boolean; forwarded?: boolean }): ReactNode {
   const [full, setFull] = useState(false);
   const lines = text.split('\n');
   const cut = lines.length > CLAMP_LINES || text.length > CLAMP_CHARS;
-  const shown = full || !cut ? text : lines.slice(0, CLAMP_LINES).join('\n').slice(0, CLAMP_CHARS);
+  const clipped = !full && cut;
+  const shown = clipped ? lines.slice(0, CLAMP_LINES).join('\n').slice(0, CLAMP_CHARS) : text;
+  // Classify the whole envelope even when displaying a prefix, so a hidden
+  // truncation marker or approval field cannot turn an incomplete reply into prose.
+  const reply = forwarded ? forwardedReply(text) : null;
+  const visibleBody = reply === null ? '' : shown.slice(reply.header.length + 2);
+  const fanOut = reply?.header.startsWith('Fan-out ') ? fanOutReplies(reply.body) : null;
   return (
     <>
-      <pre className="notice-pre">
-        {shown}
-        {!full && cut ? '…' : ''}
-      </pre>
+      {reply && visibleBody !== '' && (fanOut === null || (!clipped && fanOut.length > 0)) ? (
+        <>
+          <pre className="notice-pre">{reply.header}</pre>
+          {fanOut?.length ? fanOut.map(({ header, body, prose }, index) => (
+            <section className="notice-reply" key={index}>
+              <pre className="notice-pre">{header}</pre>
+              {prose ? <Prose text={body} /> : <pre className="notice-pre">{body}</pre>}
+            </section>
+          )) : <Prose text={visibleBody} />}
+          {clipped && '…'}
+        </>
+      ) : literal || forwarded || isLiteralResult(text) ? (
+        <pre className="notice-pre">{shown}{clipped ? '…' : ''}</pre>
+      ) : (
+        <><Prose text={shown} />{clipped && '…'}</>
+      )}
       {cut && (
-        <button type="button" className="notice-more" onClick={() => setFull((value) => !value)}>
+        <button type="button" className="notice-more" aria-expanded={full} onClick={() => setFull((value) => !value)}>
           {full ? 'Show less' : `Show all · ${lines.length} ${lines.length === 1 ? 'line' : 'lines'}`}
         </button>
       )}

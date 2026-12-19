@@ -297,7 +297,12 @@ impl Deck {
                 .border_t_1()
                 .border_color(rgb(LINE));
             if let Some(summary) = &ask.summary {
-                body = body.child(div().flex_shrink_0().child(summary.clone()));
+                body = body.child(div().flex_shrink_0().child(
+                    crate::live::rich_markdown::document(
+                        ("review-summary-markdown", ask.request),
+                        summary.clone(),
+                    ),
+                ));
             }
             if !ask.paths.is_empty() {
                 body = body.child(label("REQUESTED FILES").flex_shrink_0());

@@ -349,7 +349,12 @@ impl Deck {
                                         r.child(self.comment_actions(id, deck))
                                     }),
                             )
-                            .child(div().text_size(rems(0.88)).child(c.body.clone())),
+                            .child(div().text_size(rems(0.88)).child(
+                                crate::live::rich_markdown::document(
+                                    ("inline-comment-markdown", c.id),
+                                    c.body.clone(),
+                                ),
+                            )),
                     );
                 }
             }
@@ -491,7 +496,16 @@ impl Deck {
                         .px_1()
                         .border_t_1()
                         .border_color(rgb(LINE))
-                        .child(entry.child(div().line_clamp(2).child(c.body.clone())))
+                        .child(entry.map(|entry| {
+                            if c.loc.is_some() {
+                                entry.child(div().line_clamp(2).child(c.body.clone()))
+                            } else {
+                                entry.child(crate::live::rich_markdown::document(
+                                    ("review-comment-markdown", c.id),
+                                    c.body.clone(),
+                                ))
+                            }
+                        }))
                         .when(draft.is_none(), |r| {
                             r.child(self.comment_actions(c.id, &deck))
                         }),

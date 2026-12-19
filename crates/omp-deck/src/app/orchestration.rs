@@ -65,7 +65,7 @@ impl App {
             OrchAction::StopAll(nodes) => self.confirm_stop_children(nodes),
             OrchAction::StopWatch { id, title } => self.stop_watch(id, title),
             // Answered in place in the title bar's inbox; the dashboard stays.
-            OrchAction::NeedsYou => self.open_needs_you(),
+            OrchAction::NeedsYou => self.ctx.emit(crate::WindowEffect::NeedsYou),
         }
     }
 

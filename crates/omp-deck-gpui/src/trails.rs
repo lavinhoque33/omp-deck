@@ -306,6 +306,19 @@ impl Deck {
         }
     }
 
+    pub(crate) fn trails_toggle_raw(
+        &mut self,
+        key: (u64, u64),
+        item: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open) = self.trails_at(key)
+            && open.history.toggle_raw(item)
+        {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn trails_reader_select(
         &mut self,
         key: (u64, u64),

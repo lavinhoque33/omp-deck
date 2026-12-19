@@ -236,8 +236,14 @@ fn path_list(
 }
 
 /// A captioned, scrolled block of text (a reply, a report, a result) with a copy button.
-pub(super) fn text_block(id: SharedString, caption: String, color: u32, text: &str) -> Div {
-    let (shown, spans) = crate::live::markdown(text);
+pub(super) fn text_block(
+    id: SharedString,
+    caption: String,
+    color: u32,
+    text: &str,
+    prose: bool,
+) -> Div {
+    let preview_id = SharedString::from(format!("{id}-markdown"));
     column()
         .gap_1()
         .child(
@@ -262,7 +268,16 @@ pub(super) fn text_block(id: SharedString, caption: String, color: u32, text: &s
                 .bg(rgb(SURFACE))
                 .text_size(px(12.))
                 .line_height(px(17.))
-                .child(StyledText::new(shown).with_highlights(spans)),
+                .map(|d| {
+                    if prose && !text.trim_end().ends_with("\n[… truncated]") {
+                        d.child(crate::live::rich_markdown::document(
+                            preview_id,
+                            text.to_owned(),
+                        ))
+                    } else {
+                        d.whitespace_normal().child(text.to_owned())
+                    }
+                }),
         )
 }
 
@@ -429,6 +444,7 @@ pub(super) fn detail(id: SharedString, n: &Node, reply: bool, cx: &Context<Deck>
             format!("last report: {}", rep.kind),
             report_color(&rep.kind),
             &rep.text,
+            true,
         ));
     }
     if reply && let Some(r) = &n.result {
@@ -437,6 +453,7 @@ pub(super) fn detail(id: SharedString, n: &Node, reply: bool, cx: &Context<Deck>
             "latest reply".to_owned(),
             TEAL,
             r,
+            true,
         ));
     }
     d.child(commands(n, true, cx))

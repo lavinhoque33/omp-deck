@@ -14,8 +14,8 @@ fn topic(item: &Item) -> Option<Topic> {
     }
 }
 
-fn literal(item: &Item) -> bool {
-    matches!(item, Item::ToolCall { .. } | Item::ToolResult { .. })
+fn literal(entry: &Entry<'_>) -> bool {
+    entry.preview().is_none()
 }
 
 pub(super) fn transcript(
@@ -36,7 +36,7 @@ pub(super) fn transcript(
             if needle.is_some() {
                 let entry = Entry::new(item);
                 index.search(title, &entry.title, needle);
-                if literal(item) {
+                if literal(&entry) {
                     index.search(Place::at(row, 1, 0), entry.body, needle);
                 } else if !entry.body.is_empty() {
                     for (block, content) in parsed(&entry).0.iter().enumerate() {
@@ -85,7 +85,7 @@ pub(super) fn transcript_excerpt(items: &[Item], at: Place, topic: Option<Topic>
     if at.block == 0 {
         return excerpt(&entry.title, at);
     }
-    if literal(item) {
+    if literal(&entry) {
         return excerpt(entry.body, at);
     }
     parsed(&entry)

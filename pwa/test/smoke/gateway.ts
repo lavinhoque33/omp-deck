@@ -89,6 +89,7 @@ export class SmokeGateway {
   forkResumeFailure: string | null = null;
   uploadFailure: string | null = null;
   treeNav = false;
+  prose: ((session: string, entry: string | null) => string) | null = null;
   treeListing: ((op: Extract<api.Op, { op: 'tree' }>) => Extract<api.Resp, { type: 'tree' }>) | null = null;
   navigate: ((op: Extract<api.Op, { op: 'navigate' }>) => api.DoneView) | null = null;
   navigateDelay: Promise<void> | null = null;
@@ -146,6 +147,7 @@ export class SmokeGateway {
             api.FEATURE_BOOKMARKS,
             ...(this.editorDraft ? [api.FEATURE_EDITOR_DRAFT] : []),
             ...(this.treeNav ? [api.FEATURE_TREE_NAV] : []),
+            ...(this.prose ? [api.FEATURE_PROSE] : []),
           ]
         : [],
     };
@@ -420,6 +422,9 @@ export class SmokeConnection {
         return unit;
       case 'ping':
         return { ok: { type: 'pong' } };
+      case 'prose':
+        if (gw.prose === null) return { err: { code: 'unsupported' } };
+        return { ok: { type: 'text', text: gw.prose(op.session, op.entry), truncated: false } };
       case 'last_reply':
         return { ok: { type: 'text', text: fx.card(op.session).last_reply ?? '', truncated: false } };
       case 'editor_draft': {

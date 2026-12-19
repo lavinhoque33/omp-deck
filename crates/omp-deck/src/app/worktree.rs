@@ -232,7 +232,7 @@ impl App {
         }
     }
 
-    pub(super) fn validate_worktree(&mut self, ctx: &egui::Context) {
+    pub(super) fn validate_worktree(&mut self, ctx: &crate::runtime::Runtime) {
         let Some(dlg) = self.wt.dialog.as_mut() else {
             return;
         };
@@ -244,23 +244,14 @@ impl App {
             self.run_check(req);
         }
     }
-    pub(super) fn show_worktree_dialog(&mut self, ctx: &egui::Context) {
-        self.validate_worktree(ctx);
-        let Some(dlg) = self.wt.dialog.as_mut() else {
-            return;
-        };
-        let outcome = dlg.show(ctx, self.picker_available);
-        self.apply_worktree(outcome);
-    }
+
     pub(super) fn apply_worktree(&mut self, outcome: Outcome) {
         let Some(dlg) = self.wt.dialog.as_mut() else {
             return;
         };
         match outcome {
-            Outcome::Open => {}
             Outcome::Cancel => {
                 self.wt.dialog = None;
-                self.focus_pending = true;
             }
             Outcome::Browse => {
                 let id = self.wt.dialog_id;
@@ -282,7 +273,6 @@ impl App {
             }
             Outcome::Confirm(plan) => {
                 self.wt.dialog = None;
-                self.focus_pending = true;
                 self.run_plan(plan);
             }
         }

@@ -1,9 +1,8 @@
 //! "Open in chat view": a subagent of the agents dashboard is opened in the session's chat view,
-//! as omp's own agent hub does (`focus:<id>`, see `chat_view::ChatView::focus_agent`). The tab is
+//! as omp's own agent hub does (`focus:<id>`, see `chat_view::events::focus`). The tab is
 //! opened first when the session has none; the request is handed to the tab's chat view until it
 //! reports an outcome, and dropped after [`WAIT`].
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,7 +11,6 @@ use deck_core::config::SessionView;
 use super::App;
 use crate::agent_ctl::{self, Link};
 use crate::chat_view::FocusOutcome;
-use crate::dashboard_model::CardKey;
 use crate::tabs::{Tab, TabRole};
 
 /// How long a request may wait for the tab, its chat view and omp before it is given up.
@@ -51,21 +49,6 @@ impl App {
             .iter()
             .find(|t| t.role == TabRole::Session && t.session_path() == Some(session))
             .map_or(self.cfg.session_view, Tab::view)
-    }
-
-    /// The view each dashboard card's session is open in.
-    pub(super) fn dash_views(&self) -> HashMap<CardKey, SessionView> {
-        self.dash
-            .cards
-            .iter()
-            .map(|c| {
-                let view = c
-                    .session
-                    .as_deref()
-                    .map_or(self.cfg.session_view, |s| self.session_view_of(s));
-                (c.key.clone(), view)
-            })
-            .collect()
     }
 
     /// Why the subagent `id` of `session` cannot be opened in the chat view, if it cannot.

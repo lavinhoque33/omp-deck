@@ -362,20 +362,24 @@ impl Deck {
                                     .id("reply-body")
                                     .max_h(px(256.))
                                     .map(crate::scrollbar::vertical)
-                                    .child(quote(e.full.as_deref().unwrap_or(r), TEAL, 0)),
+                                    .child(quote(
+                                        e.full.as_deref().unwrap_or(r),
+                                        TEAL,
+                                        0,
+                                        Some("fleet-full-reply"),
+                                    )),
                             ),
-                            Some(e) => {
-                                section
-                                    .child(quote(r, LINE, 0))
-                                    .when(e.pending.is_none(), |c| {
-                                        c.child(label(if e.excerpt == r {
-                                            "Preview only · Open the session for more"
-                                        } else {
-                                            "Reply changed · Reopen to refresh"
-                                        }))
-                                    })
-                            }
-                            None => section.child(quote(r, LINE, 2)),
+                            Some(e) => section.child(quote(r, LINE, 0, None)).when(
+                                e.pending.is_none(),
+                                |c| {
+                                    c.child(label(if e.excerpt == r {
+                                        "Preview only · Open the session for more"
+                                    } else {
+                                        "Reply changed · Reopen to refresh"
+                                    }))
+                                },
+                            ),
+                            None => section.child(quote(r, LINE, 2, None)),
                         }
                     });
             }
@@ -880,7 +884,7 @@ impl Deck {
                         .id("full-assignment")
                         .max_h(px(218.))
                         .map(crate::scrollbar::vertical)
-                        .child(quote(&a.task, BLUE, 0))
+                        .child(quote(&a.task, BLUE, 0, Some("fleet-assignment")))
                         .into_any_element()
                 } else {
                     label(v.gist.clone()).line_clamp(2).into_any()
@@ -1110,7 +1114,20 @@ fn todo_block(i: usize, p: &deck_core::ctl::Progress) -> crate::scrollbar::Area 
         );
     }
     if let Some(goal) = &p.goal {
-        b = b.child(fact(g::TARGET, goal.objective.clone(), MUTED));
+        b = b.child(
+            row()
+                .items_start()
+                .gap_1()
+                .text_size(px(12.))
+                .text_color(rgb(MUTED))
+                .child(icon(g::TARGET).text_size(px(12.)).flex_shrink_0())
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(crate::live::rich_markdown::inline(&goal.objective)),
+                ),
+        );
     }
     for phase in &p.phases {
         b = b.child(
@@ -1140,7 +1157,7 @@ fn todo_block(i: usize, p: &deck_core::ctl::Progress) -> crate::scrollbar::Area 
                             .text_size(px(12.))
                             .line_height(px(17.))
                             .text_color(rgb(if color == MUTED { MUTED } else { INK }))
-                            .child(task.content.clone()),
+                            .child(crate::live::rich_markdown::inline(&task.content)),
                     ),
             );
         }

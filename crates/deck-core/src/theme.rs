@@ -10,11 +10,10 @@ use crate::config::UiStyle;
 mod native;
 pub use native::NativeTheme;
 
-/// Only the standalone GPUI workspace enables this, including its gateway binary.
+/// Enabled for desktop builds including their gateway binary.
 pub const NATIVE_THEMES: bool = cfg!(feature = "native-themes");
 
-/// An 8-bit colour with **premultiplied** alpha, i.e. component for component what
-/// `egui::Color32` stores. Every token is opaque except the Neon hover lines.
+/// An 8-bit colour with **premultiplied** alpha. Every token is opaque except the Neon hover lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rgba {
     pub r: u8,
@@ -44,7 +43,7 @@ impl Rgba {
 }
 
 /// Mixes `a` toward `b` by `t` (clamped to 0..=1) per premultiplied channel, in gamma space and
-/// rounding to nearest like `egui::Color32::lerp_to_gamma`.
+/// rounding to nearest.
 pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let t = t.clamp(0.0, 1.0);
     let ch = |x: u8, y: u8| {

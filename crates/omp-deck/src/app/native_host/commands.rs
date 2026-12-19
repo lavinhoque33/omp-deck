@@ -439,6 +439,8 @@ pub struct InboxRow {
     pub title: String,
     pub project: String,
     pub body: String,
+    /// Agent messages and review requests are prose; lifecycle and error bodies are literal.
+    pub body_markdown: bool,
     /// "just now", "5m ago".
     pub age: String,
     /// Leaves by itself when the review is answered: no dismiss.
@@ -577,6 +579,7 @@ impl Desktop {
                 title: e.title.clone(),
                 project: e.project.clone(),
                 body: e.body.clone(),
+                body_markdown: true,
                 age: age(now, e.at_unix_ms),
                 dismissable: false,
             });
@@ -600,6 +603,7 @@ impl Desktop {
                 title: e.title.clone(),
                 project: e.project.clone(),
                 body: e.body.clone(),
+                body_markdown: matches!(&e.kind, Kind::AgentMessage { .. }),
                 age: age(now, e.at_unix_ms),
                 dismissable: true,
             });

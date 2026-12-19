@@ -1,10 +1,9 @@
 //! Pure layout of the session tree view: which nodes are shown for a filter, how hidden nodes
 //! lift their visible descendants, which lane each row draws in (git-graph style) and the row
-//! model the view paints. No egui here; the view caches one [`Layout`] per (tree revision,
+//! model the view paints. The view caches one [`Layout`] per (tree revision,
 //! leaf, filter).
 
 mod fuzzy;
-
 use std::ops::Range;
 
 use deck_core::tree::{NodeKind, SessionTree, TreeNode};

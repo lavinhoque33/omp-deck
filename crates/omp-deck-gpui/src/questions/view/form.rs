@@ -78,7 +78,9 @@ pub(super) fn render(
                             .text_color(rgb(if reviewed { TEAL } else { MUTED })),
                     ),
             )
-            .when(show_title, |c| c.child(title(entry.question.clone())));
+            .when(show_title, |c| {
+                c.child(title("").child(crate::live::rich_markdown::inline(&entry.question)))
+            });
         let item = card().child(ui.disclosure(group, expanded, card_header));
         if !expanded {
             body = body.child(item.id(("decision-form-card", i)));

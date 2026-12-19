@@ -112,7 +112,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 				</KvGrid>
 			)}
 			{errorMsg && !resultTextOf(result) && <Note tone="err">{errorMsg}</Note>}
-			<ResultText result={result} maxLines={14} lang="markdown" />
+			<ResultText result={result} maxLines={14} lang="markdown" format="prose" />
 			{sources.length > 0 && (
 				<div className="tv-list">
 					{sources.map((source, i) => (

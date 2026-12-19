@@ -1,11 +1,6 @@
 //! Tern icon names → Lucide glyphs (the bundled icon font). Names without a match get a neutral
 //! dot; omp's private-use (Nerd Font) codepoints are never drawn.
 
-use egui::{Color32, FontFamily, FontId, Painter, Pos2, Rect, Ui, vec2};
-
-/// Family name of the bundled Lucide face.
-const LUCIDE: &str = "lucide";
-
 /// The Lucide glyph for a Tern icon `name`.
 pub fn lucide(name: &str) -> &'static str {
     let n = name.trim().to_ascii_lowercase();
@@ -116,46 +111,10 @@ pub fn lucide(name: &str) -> &'static str {
     }
 }
 
-/// A Lucide glyph of `size` px.
-pub fn font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(LUCIDE.into()))
-}
-
-/// Paints the icon `name` centred on `at`.
-pub fn paint(painter: &Painter, name: &str, at: Pos2, size: f32, color: Color32) {
-    painter.text(
-        at,
-        egui::Align2::CENTER_CENTER,
-        lucide(name),
-        font(size),
-        color,
-    );
-}
-
-/// Allocates a square of `size` and paints the icon in it; the response senses `sense`.
-pub fn icon(
-    ui: &mut Ui,
-    name: &str,
-    size: f32,
-    color: Color32,
-    sense: egui::Sense,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(size + 4.0, size + 4.0), sense);
-    if ui.is_rect_visible(rect) {
-        paint(ui.painter(), name, rect.center(), size, color);
-    }
-    resp
-}
-
 /// Whether `name` is a glyph [`lucide`] knows (everything else shows the neutral dot).
 #[cfg(test)]
-pub fn known(name: &str) -> bool {
+fn known(name: &str) -> bool {
     lucide(name) != lucide("")
-}
-
-/// Rect of a `size` square centred at `c`.
-pub fn square(c: Pos2, size: f32) -> Rect {
-    Rect::from_center_size(c, vec2(size, size))
 }
 
 #[cfg(test)]

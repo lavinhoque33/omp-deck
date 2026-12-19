@@ -7,6 +7,7 @@
 import { type ReactNode, useMemo, useState } from 'react';
 import type { api } from '../../remote/index.ts';
 import { useNav } from '../nav.ts';
+import { SessionProse } from '../ui/SessionProse.tsx';
 import { age, dollars, perform, shortModel, succeeded, tokens } from '../ui/format.ts';
 import { useCan, useClient, useFeed, useNow } from '../ui/hooks.ts';
 import { BookmarkMark, ConfirmSheet, Empty, NeedsS4, Sheet, StaleBanner, useBookmarks, useS4 } from '../ui/kit.tsx';
@@ -438,7 +439,8 @@ function DetailSheet({
   return (
     <Sheet title={entryTitle(entry)} icon="▤" onClose={onClose}>
       <Badges entry={entry} />
-      {entry.first_prompt !== null && entry.title !== null && <p className="node-text">{entry.first_prompt}</p>}
+      {(entry.first_prompt !== null || (stats?.user_messages ?? 0) > 0) &&
+        <SessionProse key={entry.id} source={{ op: 'prose', session: entry.id, entry: null }} fallback={entry.first_prompt ?? ''} />}
       <dl className="facts wide breakdown">
         {rows.map(([key, value]) => (
           <div key={key}>

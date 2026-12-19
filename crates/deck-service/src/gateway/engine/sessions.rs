@@ -16,7 +16,7 @@ use deck_core::ctl::{
 };
 use deck_core::mux::{Launch, Mux, MuxKind};
 use deck_core::status::{self as core_status, StatusTarget};
-use deck_term::{ClipboardPolicy, TermOptions, Terminal, WakeCallback};
+use deck_term::{ClipboardPolicy, TermOptions, Terminal, Wake};
 use serde::{Deserialize, Serialize};
 
 use super::{Engine, Fin, View, ViewOp};
@@ -709,7 +709,7 @@ fn open_terminal(
     launch: Launch,
     mux: Option<&Mux>,
     opts: TermOptions,
-    wake: WakeCallback,
+    wake: Wake,
 ) -> Result<Terminal, String> {
     match launch {
         Launch::Host(spec) => {
@@ -2756,7 +2756,7 @@ impl Engine {
             // ConPTY has no kitty keyboard protocol; the host answers `CSI ? u` there.
             kitty_keyboard: !cfg!(windows),
         };
-        let wake: WakeCallback = {
+        let wake: Wake = {
             let w = self.waker.clone();
             Arc::new(move |d: Duration| w.after(d))
         };

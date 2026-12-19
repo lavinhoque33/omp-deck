@@ -1,5 +1,5 @@
 //! Pure model of the agents dashboard: what a session card shows, which cards match the search and
-//! status filter, their order, and the responsive grid geometry. No egui here: the view
+//! status filter, and their order. The view
 //! (`dashboard.rs`) paints what this module computed once per change, never per frame.
 
 use std::cmp::Reverse;
@@ -292,19 +292,6 @@ impl Card {
             id_lc: src.id.to_lowercase(),
         }
     }
-
-    pub fn shape(&self, has_agents: bool) -> Shape {
-        Shape {
-            metrics: self.metrics.is_some(),
-            git: self.files.is_some(),
-            progress: self.progress.is_some(),
-            reply: self
-                .metrics
-                .as_ref()
-                .is_some_and(|m| m.last_reply.is_some()),
-            agents: has_agents,
-        }
-    }
 }
 
 /// The context meter: live control's numbers win over the file's.
@@ -378,140 +365,6 @@ pub fn visible<'a>(
 }
 
 // ------------------------------------------------------------------ geometry
-
-pub const GAP: f32 = 12.0;
-pub const MIN_CARD_W: f32 = 340.0;
-pub const MAX_COLS: usize = 4;
-pub const PAD: f32 = 14.0;
-pub const ROW_HEAD: f32 = 24.0;
-pub const ROW_PROJECT: f32 = 18.0;
-pub const ROW_MODEL: f32 = 24.0;
-pub const ROW_CTX: f32 = 20.0;
-pub const ROW_FILES: f32 = 20.0;
-pub const ROW_PROGRESS: f32 = 20.0;
-pub const REPLY_LINES: usize = 3;
-pub const REPLY_LINE_H: f32 = 16.0;
-pub const ROW_AGENTS: f32 = 28.0;
-pub const SECTION_GAP: f32 = 6.0;
-
-/// Which optional rows a card has.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Shape {
-    pub metrics: bool,
-    pub git: bool,
-    pub progress: bool,
-    pub reply: bool,
-    pub agents: bool,
-}
-
-/// Height of a card without its expanded subagent rows: a pure function of what it shows.
-pub fn card_height(s: Shape) -> f32 {
-    let mut h = PAD * 2.0 + ROW_HEAD + ROW_PROJECT;
-    if s.metrics {
-        h += SECTION_GAP + ROW_MODEL + ROW_CTX;
-    }
-    if s.git {
-        h += ROW_FILES;
-    }
-    if s.progress {
-        h += ROW_PROGRESS;
-    }
-    if s.reply {
-        h += SECTION_GAP + REPLY_LINES as f32 * REPLY_LINE_H;
-    }
-    if s.agents {
-        h += SECTION_GAP + ROW_AGENTS;
-    }
-    h
-}
-
-/// 1–4 columns: as many as fit [`MIN_CARD_W`] with [`GAP`] between.
-pub fn columns(width: f32) -> usize {
-    if !width.is_finite() || width <= 0.0 {
-        return 1;
-    }
-    (((width + GAP) / (MIN_CARD_W + GAP)).floor() as usize).clamp(1, MAX_COLS)
-}
-
-/// One card to place.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Item {
-    pub height: f32,
-    /// Takes a whole row (an expanded card).
-    pub wide: bool,
-}
-
-/// Where an item goes: the grid row's top `y`, its column and span, the row's height.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Slot {
-    pub col: usize,
-    pub span: usize,
-    pub y: f32,
-    pub h: f32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Grid {
-    pub slots: Vec<Slot>,
-    pub total: f32,
-}
-
-impl Grid {
-    /// Index range of the slots whose rows intersect `[top, bottom]` (slots are in y order).
-    pub fn visible(&self, top: f32, bottom: f32) -> std::ops::Range<usize> {
-        let first = self.slots.partition_point(|s| s.y + s.h < top);
-        let end = self.slots.partition_point(|s| s.y <= bottom);
-        first..end.max(first)
-    }
-}
-
-/// Row-major placement in `cols` columns; a wide item gets a row of its own. Every card of a grid
-/// row is as tall as the tallest of that row.
-pub fn layout(items: &[Item], cols: usize) -> Grid {
-    let cols = cols.max(1);
-    let mut slots = Vec::with_capacity(items.len());
-    let mut y = 0.0_f32;
-    let mut row_start = 0;
-    let flush = |slots: &mut Vec<Slot>, y: &mut f32, from: usize, to: usize| {
-        if from == to {
-            return;
-        }
-        let h = items[from..to]
-            .iter()
-            .map(|i| i.height)
-            .fold(0.0_f32, f32::max);
-        for (k, _) in items[from..to].iter().enumerate() {
-            slots.push(Slot {
-                col: k,
-                span: 1,
-                y: *y,
-                h,
-            });
-        }
-        *y += h + GAP;
-    };
-    for (i, item) in items.iter().enumerate() {
-        if item.wide || cols == 1 {
-            flush(&mut slots, &mut y, row_start, i);
-            slots.push(Slot {
-                col: 0,
-                span: cols,
-                y,
-                h: item.height,
-            });
-            y += item.height + GAP;
-            row_start = i + 1;
-        } else if i + 1 - row_start == cols {
-            flush(&mut slots, &mut y, row_start, i + 1);
-            row_start = i + 1;
-        }
-    }
-    flush(&mut slots, &mut y, row_start, items.len());
-    Grid {
-        slots,
-        total: (y - GAP).max(0.0),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -689,103 +542,6 @@ mod tests {
     }
 
     #[test]
-    fn columns_follow_width() {
-        assert_eq!(columns(0.0), 1);
-        assert_eq!(columns(f32::NAN), 1);
-        assert_eq!(columns(339.0), 1);
-        assert_eq!(columns(691.0), 1);
-        assert_eq!(columns(692.0), 2, "two cards plus the gap");
-        assert_eq!(columns(1043.0), 2);
-        assert_eq!(columns(1044.0), 3);
-        assert_eq!(columns(1396.0), 4);
-        assert_eq!(columns(5000.0), 4, "capped");
-    }
-
-    #[test]
-    fn grid_rows_share_height_and_wide_items_span() {
-        let it = |h: f32, wide| Item { height: h, wide };
-        let g = layout(
-            &[
-                it(100.0, false),
-                it(140.0, false),
-                it(90.0, false),
-                it(300.0, true),
-                it(50.0, false),
-            ],
-            2,
-        );
-        let s = &g.slots;
-        assert_eq!((s[0].col, s[0].span, s[0].y, s[0].h), (0, 1, 0.0, 140.0));
-        assert_eq!((s[1].col, s[1].y, s[1].h), (1, 0.0, 140.0));
-        // Third card is alone in its row when the next one is wide.
-        assert_eq!((s[2].col, s[2].y, s[2].h), (0, 140.0 + GAP, 90.0));
-        let wide_y = 140.0 + GAP + 90.0 + GAP;
-        assert_eq!((s[3].col, s[3].span, s[3].y, s[3].h), (0, 2, wide_y, 300.0));
-        assert_eq!(s[4].y, wide_y + 300.0 + GAP);
-        assert_eq!(g.total, wide_y + 300.0 + GAP + 50.0);
-        // One column: everything stacks.
-        let g = layout(&[it(10.0, false), it(20.0, false)], 1);
-        assert_eq!(g.slots[1].y, 10.0 + GAP);
-        assert_eq!(g.total, 10.0 + GAP + 20.0);
-        assert_eq!(layout(&[], 3), Grid::default());
-    }
-
-    #[test]
-    fn grid_visible_range_covers_the_viewport() {
-        let it = Item {
-            height: 100.0,
-            wide: false,
-        };
-        let g = layout(&[it; 8], 1);
-        let r = g.visible(0.0, 50.0);
-        assert_eq!(r, 0..1);
-        let r = g.visible(500.0, 700.0);
-        assert!(r.start >= 3 && r.end <= 8 && r.contains(&5), "{r:?}");
-        assert_eq!(g.visible(10_000.0, 11_000.0).len(), 0);
-    }
-
-    #[test]
-    fn card_height_grows_with_each_optional_row() {
-        let base = card_height(Shape::default());
-        let mut prev = base;
-        for s in [
-            Shape {
-                metrics: true,
-                ..Shape::default()
-            },
-            Shape {
-                metrics: true,
-                git: true,
-                ..Shape::default()
-            },
-            Shape {
-                metrics: true,
-                git: true,
-                progress: true,
-                ..Shape::default()
-            },
-            Shape {
-                metrics: true,
-                git: true,
-                progress: true,
-                reply: true,
-                ..Shape::default()
-            },
-            Shape {
-                metrics: true,
-                git: true,
-                progress: true,
-                reply: true,
-                agents: true,
-            },
-        ] {
-            let h = card_height(s);
-            assert!(h > prev, "{s:?}");
-            prev = h;
-        }
-    }
-
-    #[test]
     fn metrics_come_from_the_fleet_and_live_context_wins() {
         let fleet = FleetSession {
             session: PathBuf::from("/s/1.jsonl"),
@@ -878,12 +634,5 @@ mod tests {
         );
         let ctx = nowin.metrics.and_then(|m| m.ctx).expect("ctx");
         assert_eq!((ctx.frac, ctx.label.as_str()), (None, "100K tok"));
-    }
-
-    #[test]
-    fn a_card_without_fleet_data_has_no_metrics() {
-        let c = card(1, "new", Status::Idle, None);
-        assert!(c.metrics.is_none() && c.files.is_none());
-        assert_eq!(c.shape(false), Shape::default());
     }
 }

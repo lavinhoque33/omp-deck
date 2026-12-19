@@ -1,6 +1,6 @@
 //! What a native host's Backup and Sync pages and every backup / project-sync dialog read and
 //! change. The state is the app's own (`app/backup.rs`, `app/project_sync.rs`, the settings'
-//! server form); every control ends in the same `App` handler as its legacy egui twin, so the
+//! server form); every control uses its `App` handler, so the
 //! guards (one backup job at a time, restore safety copies, the overwrite choices of a restore,
 //! permanent deletions asking first, the confirmation of the app-level restore) stay one policy.
 //!

@@ -4,13 +4,12 @@
 
 use deck_service::controller::SessionTarget;
 use deck_service::gateway::protocol::{ClientState, Mutation};
-use egui::{UserAttentionType, ViewportCommand};
 
 use super::App;
 #[cfg(target_os = "linux")]
 use crate::notify::Signal;
 use crate::notify::WindowRaiser;
-use crate::notify_panel::{self, PanelAction};
+use crate::notify_panel::PanelAction;
 use crate::notify_view::NotifyAction;
 use crate::settings_page::OmpDeckPage;
 use crate::tabs::{ClosedTab, TabRole};
@@ -24,7 +23,7 @@ pub(super) struct NotifyUi {
 }
 
 impl NotifyUi {
-    pub(super) fn new(ctx: &egui::Context) -> NotifyUi {
+    pub(super) fn new(ctx: &crate::runtime::Runtime) -> NotifyUi {
         NotifyUi {
             raiser: WindowRaiser::start(ctx.clone()),
             #[cfg(target_os = "linux")]
@@ -40,10 +39,9 @@ impl NotifyUi {
 }
 
 impl App {
-    /// Per tick (from `App::logic`, so also while the window is minimized or on another
+    /// Per tick (from `App::tick`, so also while the window is minimized or on another
     /// desktop): tell the gateway whether this window is focused and which sessions it shows.
-    pub(super) fn drive_notifications(&mut self, ctx: &egui::Context) {
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+    pub(super) fn drive_notifications(&mut self, focused: bool) {
         let visible = self.visible_uids();
         let state = ClientState {
             focused,
@@ -74,9 +72,6 @@ impl App {
     where
         W: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle + ?Sized,
     {
-        if !self.hosted {
-            self.file_drops.attach_window(&self.ctx, window);
-        }
         if !self.notify.window_attached {
             self.notify.window_attached = true;
             self.notify.raiser.attach_window(window);
@@ -129,23 +124,18 @@ impl App {
     /// Bring the window to the front: the compositor's activation token on Wayland, else the
     /// windowing system's focus request.
     pub(super) fn raise_window(&mut self, token: Option<&str>) {
-        self.ctx
-            .send_viewport_cmd(ViewportCommand::Minimized(false));
-        self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.ctx.emit(crate::WindowEffect::Restore);
+        self.ctx.emit(crate::WindowEffect::Focus);
         let tried = token.is_some_and(|t| self.notify.raiser.raise_with_token(t));
         if !tried {
             self.raise_attention();
         }
-        self.focus_pending = true;
     }
 
     /// Windows' focus request is forceful enough; elsewhere ask the shell to flag the window.
     fn raise_attention(&self) {
         if !cfg!(windows) {
-            self.ctx
-                .send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                    UserAttentionType::Informational,
-                ));
+            self.ctx.emit(crate::WindowEffect::Attention);
         }
     }
 
@@ -205,16 +195,6 @@ impl App {
                 });
             }
         }
-    }
-
-    /// Opens the inbox popover under the bell.
-    pub(super) fn open_inbox_panel(&self) {
-        egui::Popup::open_id(&self.ctx, notify_panel::popup_id());
-    }
-
-    /// Opens the Needs-you popover (Ctrl+Shift+I, palette), also while nothing is pending.
-    pub(super) fn open_needs_you(&self) {
-        egui::Popup::open_id(&self.ctx, crate::needs_you::popup_id());
     }
 
     /// Answers a pending omp dialog in place (never switches tabs), or shows its session.

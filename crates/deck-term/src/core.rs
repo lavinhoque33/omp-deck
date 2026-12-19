@@ -1,7 +1,7 @@
 //! Terminal state: alacritty `Term` + the event listener, fed either by a local PTY child
 //! (Unix: alacritty tty + our PTY loop) or by a remote session host ([`crate::Remote`]) or, for
 //! a gateway frontend, by the gateway ([`crate::Frontend`]). Every output path runs through the
-//! terminal's [`Engine`]. No egui types except `egui::Context` (used only to wake the UI).
+//! terminal's [`Engine`].
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -33,8 +33,7 @@ use crate::remote::{self, Feeder, Remote, ScrollKeep};
 use crate::scan::{KeyModes, OutputScan, RunShared};
 use crate::theme::{self, Palette, TermTheme};
 use crate::tsp::{TspHandle, TspRefused, TspShared};
-use crate::wake::{Wake, WakeCallback};
-use crate::widget::ViewState;
+use crate::wake::Wake;
 
 /// Formats the reply to an OSC 52 read from the clipboard text.
 type ClipboardFormat = Arc<dyn Fn(&str) -> String + Sync + Send + 'static>;
@@ -159,7 +158,7 @@ impl RepaintGate {
             s.next = now.saturating_add(step);
             if visible {
                 drop(s);
-                wake.now();
+                wake(Duration::ZERO);
                 return;
             }
             s.scheduled = s.next;
@@ -169,7 +168,7 @@ impl RepaintGate {
         }
         let delay = Duration::from_micros(s.scheduled - now);
         drop(s);
-        wake.after(delay);
+        wake(delay);
     }
 
     /// Shown again: a hidden-mode slot must not delay the next output repaint.
@@ -253,7 +252,7 @@ impl EventListener for Listener {
             | Event::TextAreaSizeRequest(_)
             | Event::ClipboardLoad(..)) => {
                 let _ = self.tx.send(Notice::Term(e));
-                self.wake.now();
+                (self.wake)(Duration::ZERO);
             }
             e => {
                 let _ = self.tx.send(Notice::Term(e));
@@ -287,15 +286,9 @@ struct Parts {
 }
 
 impl Parts {
-    /// Initial size 80x24 until the first `TerminalView::show`. `serve`: an owner (retains
-    /// snapshot side state and images for output subscribers).
-    fn new(
-        opts: &TermOptions,
-        ctx: &egui::Context,
-        answers: bool,
-        wake: Wake,
-        serve: bool,
-    ) -> Parts {
+    /// Initial size is 80x24. Owners retain snapshot side state and encoded images for
+    /// subscribers; only terminals used for rendering decode pixels.
+    fn new(opts: &TermOptions, answers: bool, wake: Wake, serve: bool, decode: bool) -> Parts {
         let (cols, rows) = (80u16, 24u16);
         let window_size = WindowSize {
             num_lines: rows,
@@ -326,9 +319,7 @@ impl Parts {
             &TermSize::new(usize::from(cols), usize::from(rows)),
             listener.clone(),
         )));
-        // A headless owner never paints: its renderers decode the replayed uploads.
-        let decode = !(serve && matches!(wake, Wake::Headless(_)));
-        let graphics = Arc::new(Graphics::new(ctx.clone(), wake.clone(), decode));
+        let graphics = Arc::new(Graphics::new(wake.clone(), decode));
         let key_modes = Arc::new(KeyModes::default());
         let run_state = Arc::new(RunShared::default());
         let tsp = Arc::new(TspShared::new());
@@ -418,14 +409,16 @@ impl Parts {
             tsp: TspHandle(self.tsp),
             serving: self.serve,
             wake: self.wake,
-            view: ViewState::default(),
+            focused: false,
+            preedit: String::new(),
+            win32_mods: Mods::NONE,
         }
     }
 }
 
 /// One child with its terminal state: a local PTY child ([`Terminal::spawn`], Unix), a
 /// session on a remote host ([`Terminal::connect`]) or a gateway-owned session
-/// ([`Terminal::frontend`]). All behave alike towards the widget and the app.
+/// ([`Terminal::frontend`]). All behave alike towards the frontend.
 pub struct Terminal {
     pub(crate) term: SharedTerm,
     /// Every byte (and resize) to the child goes through here.
@@ -472,20 +465,17 @@ pub struct Terminal {
     /// This terminal owns its output (output subscribers, state publication).
     serving: bool,
     wake: Wake,
-    /// Per-terminal widget state (selection drag, blink timer, render buffers).
-    pub(crate) view: ViewState,
+    focused: bool,
+    pub(crate) preedit: String,
+    pub(crate) win32_mods: Mods,
 }
 
 impl Terminal {
     /// Spawns the PTY child (alacritty tty + our PTY loop thread). Initial size 80x24 until
-    /// the first `TerminalView::show`.
+    /// the frontend sets its size.
     #[cfg(unix)]
-    pub fn spawn(
-        spec: SpawnSpec,
-        opts: TermOptions,
-        ctx: egui::Context,
-    ) -> std::io::Result<Terminal> {
-        Self::spawn_with_wake(spec, opts, ctx.clone(), Wake::Gui(ctx))
+    pub fn spawn(spec: SpawnSpec, opts: TermOptions, wake: Wake) -> std::io::Result<Terminal> {
+        Self::spawn_pty(spec, opts, wake, true)
     }
 
     /// Spawns without a GUI event loop. The driver polls on output wakeups and the deadlines
@@ -494,21 +484,21 @@ impl Terminal {
     pub fn spawn_headless(
         spec: SpawnSpec,
         opts: TermOptions,
-        wake: WakeCallback,
+        wake: Wake,
     ) -> std::io::Result<Terminal> {
-        Self::spawn_with_wake(spec, opts, egui::Context::default(), Wake::Headless(wake))
+        Self::spawn_pty(spec, opts, wake, false)
     }
 
     #[cfg(unix)]
-    fn spawn_with_wake(
+    fn spawn_pty(
         spec: SpawnSpec,
         opts: TermOptions,
-        ctx: egui::Context,
         wake: Wake,
+        decode: bool,
     ) -> std::io::Result<Terminal> {
         use alacritty_terminal::tty::{self, Options, Shell};
 
-        let parts = Parts::new(&opts, &ctx, true, wake, true);
+        let parts = Parts::new(&opts, true, wake, true, decode);
         let tty_opts = Options {
             shell: Some(Shell::new(spec.program, spec.args)),
             working_directory: Some(spec.cwd),
@@ -534,40 +524,26 @@ impl Terminal {
     /// clipboard lives here, see [`Self::set_clipboard_policy`]). A
     /// [`crate::RemoteEvent::Snapshot`] resets the local `Term` and replays; the palette of
     /// `opts.theme` is sent at once (and again on [`Self::set_theme`]), the grid size on the
-    /// first `TerminalView::show`. `Displaced` shows `[attached elsewhere]` and stops input.
+    /// first resize. `Displaced` shows `[attached elsewhere]` and stops input.
     /// Dropping the terminal detaches (queued input is sent first), [`Self::kill`] kills the
     /// session.
-    pub fn connect(remote: Box<dyn Remote>, opts: TermOptions, ctx: egui::Context) -> Terminal {
-        Self::connect_with_wake(remote, opts, ctx.clone(), Wake::Gui(ctx), false)
+    pub fn connect(remote: Box<dyn Remote>, opts: TermOptions, wake: Wake) -> Terminal {
+        Self::connect_remote(remote, opts, wake, false, true)
     }
 
-    /// Connects a controller without exposing an egui context to the headless caller.
-    pub fn connect_headless(
-        remote: Box<dyn Remote>,
-        opts: TermOptions,
-        wake: WakeCallback,
-    ) -> Terminal {
-        Self::connect_with_wake(
-            remote,
-            opts,
-            egui::Context::default(),
-            Wake::Headless(wake),
-            false,
-        )
+    /// Connects a controller that does not decode graphics locally.
+    pub fn connect_headless(remote: Box<dyn Remote>, opts: TermOptions, wake: Wake) -> Terminal {
+        Self::connect_remote(remote, opts, wake, false, false)
     }
 
     /// Follows output without acquiring input, focus, palette, resize or process-kill rights.
-    /// Host geometry arrives through `RemoteEvent::Resize`; widget layout cannot change it.
-    pub fn observe(
-        observer: Box<dyn remote::Observer>,
-        opts: TermOptions,
-        ctx: egui::Context,
-    ) -> Terminal {
-        Self::connect_with_wake(
+    /// Host geometry arrives through `RemoteEvent::Resize`; frontend layout cannot change it.
+    pub fn observe(observer: Box<dyn remote::Observer>, opts: TermOptions, wake: Wake) -> Terminal {
+        Self::connect_remote(
             Box::new(remote::ObserverRemote(observer)),
             opts,
-            ctx.clone(),
-            Wake::Gui(ctx),
+            wake,
+            true,
             true,
         )
     }
@@ -576,25 +552,19 @@ impl Terminal {
     pub fn observe_headless(
         observer: Box<dyn remote::Observer>,
         opts: TermOptions,
-        wake: WakeCallback,
+        wake: Wake,
     ) -> Terminal {
-        Self::connect_with_wake(
-            Box::new(remote::ObserverRemote(observer)),
-            opts,
-            egui::Context::default(),
-            Wake::Headless(wake),
-            true,
-        )
+        Self::observe(observer, opts, wake)
     }
 
-    fn connect_with_wake(
+    fn connect_remote(
         remote: Box<dyn Remote>,
         opts: TermOptions,
-        ctx: egui::Context,
         wake: Wake,
         read_only: bool,
+        decode: bool,
     ) -> Terminal {
-        let parts = Parts::new(&opts, &ctx, false, wake, !read_only);
+        let parts = Parts::new(&opts, false, wake, !read_only, decode);
         let (rx, tx) = remote.split();
         let (cmds, writer) = remote::spawn_writer(tx, parts.progress.clone());
         // Before the feeder runs, so no clipboard reply can be dropped.
@@ -617,16 +587,12 @@ impl Terminal {
     /// [`InputMeta`] and is dropped (never queued) until the first snapshot, while the owner
     /// holds input ([`FrontendState::input_held`]) and while the link is
     /// [`crate::RemoteEvent::Disconnected`]. Geometry follows the owner's
-    /// [`crate::RemoteEvent::Resize`]; widget layout only requests a size. Focus and palette
+    /// [`crate::RemoteEvent::Resize`]; frontend layout only requests a size. Focus and palette
     /// are sent explicitly. OSC 52 stores/reads are served only while this frontend is the
     /// designated clipboard owner. A lost link leaves a stale view, never an exit; dropping
     /// the terminal only detaches this view.
-    pub fn frontend(
-        frontend: Box<dyn Frontend>,
-        opts: TermOptions,
-        ctx: egui::Context,
-    ) -> Terminal {
-        let parts = Parts::new(&opts, &ctx, false, Wake::Gui(ctx.clone()), false);
+    pub fn frontend(frontend: Box<dyn Frontend>, opts: TermOptions, wake: Wake) -> Terminal {
+        let parts = Parts::new(&opts, false, wake, false, true);
         let (rx, tx) = frontend.split();
         let (cmds, writer) = frontend::spawn_writer(tx, parts.progress.clone());
         parts.out.set_sink(Sink::Frontend(cmds));
@@ -675,7 +641,7 @@ impl Terminal {
                     if let Some(view) = &mut self.frontend {
                         view.state = state;
                         self.tmux_client = state.tmux_client;
-                        self.view.win32_mods = Mods::from_bits(state.win32_modifiers);
+                        self.win32_mods = Mods::from_bits(state.win32_modifiers);
                     }
                 }
             }
@@ -720,8 +686,8 @@ impl Terminal {
             self.banner = None;
         }
         if std::mem::take(&mut view.resync) {
-            view.focus_sent = Some(self.view.focused);
-            self.out.frontend_focus(self.view.focused);
+            view.focus_sent = Some(self.focused);
+            self.out.frontend_focus(self.focused);
             self.out.palette(self.palette.host_colors());
             if let Some((cols, rows, cell_width, cell_height)) = view.requested {
                 self.out.resize(WindowSize {
@@ -896,7 +862,7 @@ impl Terminal {
             self.note_ctrl_c();
         }
         if let Some(bits) = meta.win32_modifiers {
-            self.view.win32_mods = Mods::from_bits(bits);
+            self.win32_mods = Mods::from_bits(bits);
         }
         self.publish_state();
     }
@@ -928,27 +894,26 @@ impl Terminal {
         self.engine.set_state(FrontendState {
             tmux_client: self.tmux_client,
             input_held: self.input_hold.get().is_some_and(|u| Instant::now() < u),
-            win32_modifiers: self.view.win32_mods.bits(),
+            win32_modifiers: self.win32_mods.bits(),
             clipboard_owner: false,
         });
     }
 
     /// Records keyboard focus. On a change it updates the Term and, when the child enabled
-    /// focus reporting (DECSET 1004), writes `ESC[I` / `ESC[O`. [`crate::TerminalView`] uses
-    /// the same state, so calling `set_focused(false)` on a tab being hidden and showing it
-    /// again later yields exactly one out/in pair. A frontend sends its focus to the owner
+    /// focus reporting (DECSET 1004), writes `ESC[I` / `ESC[O` exactly once per transition.
+    /// A frontend sends its focus to the owner
     /// instead (once live; again after a reconnect), which reports it in the child's modes.
     ///
     /// Like every terminal-generated byte (query replies too), a report due less than 100 ms
     /// after a [`Self::write`] that ended with ESC is queued until that quiet time passed (sent
-    /// by a later [`Self::poll`], which the widget runs every frame; a repaint is requested)
+    /// by a later [`Self::poll`], which the frontend runs every frame; a repaint is requested)
     /// or until the next write that does not end with ESC, right behind its bytes. An out/in
     /// pair falling into the same quiet time cancels out.
     pub fn set_focused(&mut self, focused: bool) {
-        if focused == self.view.focused {
+        if focused == self.focused {
             return;
         }
-        self.view.focused = focused;
+        self.focused = focused;
         let mode = {
             let mut term = self.term.lock();
             term.is_focused = focused;
@@ -964,7 +929,11 @@ impl Terminal {
         {
             self.out.focus_report(bytes.to_vec());
         }
-        self.view.on_focus_change(focused);
+        if !focused {
+            self.preedit.clear();
+            // Keys released while unfocused are never seen.
+            self.win32_mods = Mods::NONE;
+        }
     }
 
     /// Ends the child at once. Local: Msg::Shutdown → the PTY thread drops the Pty, which
@@ -1018,8 +987,7 @@ impl Terminal {
         }
         let meta = InputMeta {
             ctrl_c,
-            win32_modifiers: (self.key_rules() == KeyRules::Win32)
-                .then(|| self.view.win32_mods.bits()),
+            win32_modifiers: (self.key_rules() == KeyRules::Win32).then(|| self.win32_mods.bits()),
         };
         self.out.write(bytes, meta);
     }
@@ -1125,8 +1093,7 @@ impl Terminal {
         self.input_hold.set(Some(until));
         self.publish_state();
         if self.serving {
-            self.wake
-                .after(until.saturating_duration_since(Instant::now()));
+            (self.wake)(until.saturating_duration_since(Instant::now()));
         }
     }
 
@@ -1299,18 +1266,16 @@ mod tests {
     use super::*;
 
     /// Every repaint request the gate makes, as its delay.
-    fn observed(ctx: &egui::Context) -> Arc<std::sync::Mutex<Vec<Duration>>> {
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    fn observed() -> (Wake, Arc<Mutex<Vec<Duration>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
-        ctx.set_repaint_observer(move |info| sink.lock().expect("lock").push(info.delay));
-        seen
+        let wake = Arc::new(move |delay| sink.lock().expect("lock").push(delay));
+        (wake, seen)
     }
 
     #[test]
     fn repaint_gate_coalesces_output_wakeups() {
-        let ctx = egui::Context::default();
-        let seen = observed(&ctx);
-        let wake = Wake::Gui(ctx);
+        let (wake, seen) = observed();
         let gate = RepaintGate::new();
 
         // Simulated clock (µs since the gate's epoch), so slot boundaries are exact.
@@ -1358,7 +1323,7 @@ mod tests {
                 env: vec![("TERM".into(), "xterm-256color".into())],
                 tmux_client: false,
             };
-            Terminal::spawn(spec, TermOptions::default(), egui::Context::default()).expect("spawn")
+            Terminal::spawn_headless(spec, TermOptions::default(), Arc::new(|_| {})).expect("spawn")
         }
 
         fn row_text(t: &Terminal, line: i32) -> String {
@@ -1470,8 +1435,7 @@ mod tests {
 
         #[test]
         fn set_visible_resets_hidden_window() {
-            let ctx = egui::Context::default();
-            let seen = observed(&ctx);
+            let (wake, seen) = observed();
             let t = Terminal::spawn(
                 SpawnSpec {
                     program: "sleep".into(),
@@ -1481,14 +1445,14 @@ mod tests {
                     tmux_client: false,
                 },
                 TermOptions::default(),
-                ctx.clone(),
+                wake.clone(),
             )
             .expect("spawn");
             t.set_visible(false);
-            t.gate.request(&Wake::Gui(ctx.clone()));
+            t.gate.request(&wake);
             t.set_visible(true);
             seen.lock().expect("lock").clear();
-            t.gate.request(&Wake::Gui(ctx));
+            t.gate.request(&wake);
             assert_eq!(*seen.lock().expect("lock"), [Duration::ZERO]);
         }
 

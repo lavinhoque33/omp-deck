@@ -254,9 +254,8 @@ fn meter(frac: f32, color: u32) -> Div {
         )
 }
 
-/// A recessed excerpt; only actionable reasons need a tinted keyline.
-fn quote(text: &str, color: u32, lines: usize) -> Div {
-    let (text, spans) = crate::live::markdown(text);
+/// A recessed excerpt or an expanded reading surface.
+fn quote(text: &str, color: u32, lines: usize, id: Option<&'static str>) -> Div {
     div()
         .px(px(8.))
         .py(px(5.))
@@ -268,7 +267,10 @@ fn quote(text: &str, color: u32, lines: usize) -> Div {
         .line_height(px(17.))
         .text_color(rgb(INK))
         .when(lines > 0, |d| d.line_clamp(lines))
-        .child(StyledText::new(text).with_highlights(spans))
+        .map(|d| match id {
+            Some(id) => d.child(crate::live::rich_markdown::document(id, text.to_owned())),
+            None => d.child(text.to_owned()),
+        })
 }
 
 /// A compact bordered action; `danger` is the destructive kind.
@@ -338,11 +340,8 @@ fn blank(glyph: &'static str, title: &str, hint: &str) -> Div {
 
 impl Deck {
     fn orch_command(&mut self, action: O, cx: &mut Context<Self>) {
-        if matches!(action, O::NeedsYou) {
-            self.command(desktop::NativeAction::NeedsYou, cx);
-        } else {
-            self.desktop.dashboard_action(A::Orch(action));
-        }
+        self.desktop.dashboard_action(A::Orch(action));
+        cx.notify();
     }
 
     fn reset_activity_scroll(&mut self) {

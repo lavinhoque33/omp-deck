@@ -6,7 +6,6 @@
 //! module sends the requests (the gateway runs omp and the backends) and owns the cleanup shared
 //! with the sidebar's single-session actions.
 
-#[cfg(feature = "gpui-host")]
 pub(super) mod native;
 mod resume;
 
@@ -21,7 +20,6 @@ use deck_core::platform::TreeMemory;
 use deck_core::sessions::{SessionEntry, abbreviate_home};
 use deck_service::gateway::protocol::{Answer, Done as Reply, Mutation, Query, Topic, TopicValue};
 use deck_service::statusfmt::Activity;
-use egui::{Key, Modifiers};
 
 use super::{App, PendingConfirm};
 use crate::app::human_size;
@@ -29,9 +27,9 @@ use crate::confirm::Confirm;
 use crate::resume_model::Epoch;
 use crate::running_model::{HubMode, RunModel, RunPoll};
 use crate::sessions_model::{Live, Model, plural};
-use crate::sessions_view::{self, OpProgress, SessionsAction, ViewInput, ViewState};
+use crate::sessions_view::{OpProgress, SessionsAction, ViewState};
 use crate::tabs::{Anchor, ClosedTab, MovedTab};
-use crate::transfer::{FolderDialog, Subject, TransferKind};
+use crate::transfer::{FolderDialog, TransferKind};
 use crate::worktree_ui;
 
 /// Statistics are requested in batches of this many sessions (newest first).
@@ -153,7 +151,6 @@ pub(super) struct SessionHub {
     pub(super) open: bool,
     /// How many times the hub was opened: a native host starts its own view state afresh when
     /// this moves.
-    #[cfg(feature = "gpui-host")]
     opened: u64,
     pub(super) model: Model,
     /// Ignore stale pin reads if an opening/refresh overlaps a completed bookmark edit.
@@ -181,7 +178,6 @@ pub(super) struct SessionHub {
     rename: Option<resume::RenameDialog>,
     /// The destination dialog of a bulk copy / move, while open (a hosted window asks for it
     /// natively instead of the legacy "Choose folder…" dialog).
-    #[cfg(feature = "gpui-host")]
     dest: Option<native::DestDialog>,
     /// Where the resume in flight goes (fixed when it was asked for).
     resume_dest: Option<resume::ResumeDest>,
@@ -209,11 +205,6 @@ pub(super) enum Done {
 // -------------------------------------------------------------------- impl
 
 impl App {
-    /// Ctrl+Shift+S.
-    pub(super) fn sessions_shortcut(&self, ctx: &egui::Context) -> bool {
-        ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S))
-    }
-
     pub(super) fn toggle_sessions(&mut self) {
         if self.sessions.open {
             self.close_sessions();
@@ -228,11 +219,9 @@ impl App {
         hub.drop_waits();
         hub.resume_origin = None;
         hub.open = true;
-        #[cfg(feature = "gpui-host")]
         {
             hub.opened += 1;
         }
-        hub.view.release_focus = true;
         hub.model.filter = Default::default();
         hub.model.sel.clear();
         hub.model.detail = None;
@@ -256,7 +245,6 @@ impl App {
         hub.open = false;
         hub.generation += 1;
         self.gw.unsubscribe(&Topic::Inventory);
-        self.focus_pending = true;
     }
 
     /// Reads the inventory again from the gateway (a refresh, or an operation just finished).
@@ -380,52 +368,18 @@ impl App {
 
     /// Per frame while the hub is open, whichever toolkit draws it: takes the gateway's inventory
     /// into the model, tells it what runs and polls the live sessions.
-    pub(super) fn hub_inputs(&mut self, ctx: &egui::Context) {
+    pub(super) fn hub_inputs(&mut self, ctx: &crate::runtime::Runtime) {
         self.sync_hub_inputs();
         self.drive_run_poll(ctx);
         // Ages tick over without any other event.
         ctx.request_repaint_after(Duration::from_secs(30));
     }
 
-    /// Per frame: draw the hub while it is open and run what it asks for. A hosted app draws it
-    /// in the host's toolkit (see [`native`]); only its inputs are kept current here.
-    pub(super) fn show_sessions(&mut self, ctx: &egui::Context) {
-        if !self.sessions.open || self.hosted {
-            return;
-        }
-        self.hub_inputs(ctx);
-        let blocked = self.confirm.is_some()
-            || self.folder_dialog.is_some()
-            || self.dialog.is_some()
-            || self.wt.dialog.is_some()
-            || self.palette.is_some()
-            || self.sessions.rename.is_some();
-        let (omp, can_stop) = (self.omp_found(), self.backends_available());
-        let hub = &mut self.sessions;
-        let here = resume::resume_here(hub.resume_origin.as_ref(), &self.tabs, &self.labels);
-        let input = ViewInput {
-            scanning: !hub.loaded,
-            loaded: hub.loaded,
-            mode: hub.mode,
-            op: hub.op.as_ref().map(|o| &o.progress),
-            blocked,
-            now: SystemTime::now(),
-            omp,
-            can_stop,
-            here,
-        };
-        let actions = sessions_view::show(ctx, &mut hub.model, &mut hub.run, &mut hub.view, &input);
-        for a in actions {
-            self.apply_sessions_action(a);
-        }
-        self.show_rename(ctx);
-    }
-
     // ------------------------------------------------------------ running
 
     /// Poll the live sessions: every 2 s in the Running view; in the Sessions view once on open
     /// and every 5 s while something runs (the RAM column). Never while the hub is closed.
-    fn drive_run_poll(&mut self, ctx: &egui::Context) {
+    fn drive_run_poll(&mut self, ctx: &crate::runtime::Runtime) {
         let can_stop = self.backends_available();
         let up = self.gw.is_up();
         let hub = &mut self.sessions;
@@ -630,15 +584,7 @@ impl App {
                             .filter_map(|p| self.sessions.model.row_by_path(p))
                             .map(|r| r.entry.cwd.as_path()),
                     );
-                    if self.hosted {
-                        // Only the native host sets `hosted`: it asks for the folder itself.
-                        #[cfg(feature = "gpui-host")]
-                        {
-                            self.sessions.dest = Some(native::DestDialog::new(kind, paths, cwd));
-                        }
-                    } else {
-                        self.folder_dialog = Some(FolderDialog::many(kind, paths, cwd));
-                    }
+                    self.sessions.dest = Some(native::DestDialog::new(kind, paths, cwd));
                 }
             },
             SessionsAction::Stop(paths) => self.request_stop_sessions(paths),
@@ -663,13 +609,10 @@ impl App {
         }
     }
 
-    /// The folder dialog was confirmed: continue the single-session or the bulk path.
+    /// The folder dialog was confirmed: transfer the selected session.
     pub(super) fn finish_folder_dialog(&mut self, d: FolderDialog, dest: PathBuf) {
         let kind = d.kind;
-        match d.subject {
-            Subject::One(entry) => self.begin_transfer(kind, entry, dest),
-            Subject::Many { paths, .. } => self.begin_hub_transfer(kind, paths, dest),
-        }
+        self.begin_transfer(kind, d.subject, dest);
     }
 
     fn begin_hub_transfer(&mut self, kind: TransferKind, paths: Vec<PathBuf>, dest: PathBuf) {
@@ -837,11 +780,9 @@ impl App {
                 format!("Could not {verb} {} of {total} — {why}.{tail}", o.failed),
             );
         }
-        self.focus_pending = true;
         self.start_scan();
         self.refresh_sessions();
     }
-
     // ------------------------------------------------------------- delete
 
     fn request_delete_sessions(&mut self, paths: &[PathBuf]) {

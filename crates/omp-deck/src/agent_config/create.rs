@@ -2,15 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use deck_core::agent_defs::{
-    self, AGENTS_DIR, AgentFile, Catalog, NewAgent, PROJECT_CONFIG_DIR, Scope,
-};
+use deck_core::agent_defs::{self, AGENTS_DIR, AgentFile, Catalog, PROJECT_CONFIG_DIR, Scope};
 use deck_core::sessions::abbreviate_home;
-use egui::{Context, Margin, RichText, TextEdit, Ui};
-
-use crate::confirm::{Dialog, show_dialog};
-use crate::icons::ICON_FILE_PLUS;
-use crate::theme::Palette;
 
 /// A directory a new (or customized) agent can be written to.
 #[derive(Clone, Debug, PartialEq)]
@@ -90,7 +83,6 @@ pub(super) struct CreateDialog {
     pub error: Option<String>,
     /// Created, waiting for the reply.
     pub busy: bool,
-    focused: bool,
 }
 
 impl CreateDialog {
@@ -100,11 +92,6 @@ impl CreateDialog {
             ..CreateDialog::default()
         }
     }
-}
-
-pub(super) enum Outcome {
-    Cancel,
-    Create { dir: PathBuf, agent: NewAgent },
 }
 
 /// What the name field says: why the name cannot be used, else what it means.
@@ -138,141 +125,4 @@ pub(super) fn name_check(
     } else {
         None
     })
-}
-
-pub(super) fn show(
-    ctx: &Context,
-    d: &mut CreateDialog,
-    targets: &[Target],
-    catalog: &Catalog,
-) -> Option<Outcome> {
-    let pal = Palette::of_ctx(ctx);
-    let name = d.name.trim().to_owned();
-    let check = name_check(&name, targets.get(d.target), catalog);
-    let ok = check.is_ok() && !d.description.trim().is_empty() && !d.busy;
-    let answer = show_dialog(
-        ctx,
-        &Dialog {
-            id: "agent-create",
-            title: "New agent",
-            width: 560.0,
-            confirm_label: "Create",
-            confirm_enabled: ok,
-            ctrl_enter_confirms: true,
-            icon: Some(ICON_FILE_PLUS),
-            subtitle: Some("A Markdown file omp reads as a task agent"),
-            ..Dialog::default()
-        },
-        |ui| {
-            field(ui, "Name");
-            let resp = ui.add(
-                TextEdit::singleline(&mut d.name)
-                    .id(egui::Id::unique("agent-create-name"))
-                    .hint_text("api-reviewer")
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 7)),
-            );
-            if !d.focused {
-                resp.request_focus();
-                d.focused = true;
-            }
-            let (text, color) = match (&check, name.is_empty()) {
-                (_, true) => (
-                    "Lowercase letters, digits and hyphens: also the file name".to_owned(),
-                    pal.weak,
-                ),
-                (Err(e), false) => (e.clone(), pal.danger),
-                (Ok(Some(note)), false) => (note.clone(), pal.accent_b),
-                (Ok(None), false) => match targets.get(d.target) {
-                    Some(t) => (abbreviate_home(&t.dir.join(format!("{name}.md"))), pal.weak),
-                    None => (String::new(), pal.weak),
-                },
-            };
-            ui.label(RichText::new(text).small().color(color));
-            ui.add_space(8.0);
-
-            field(ui, "Location");
-            let current = targets.get(d.target).map(Target::label).unwrap_or_default();
-            egui::ComboBox::from_id_salt("agent-create-target")
-                .selected_text(current)
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    for (i, t) in targets.iter().enumerate() {
-                        ui.selectable_value(&mut d.target, i, t.label())
-                            .on_hover_text(t.dir.display().to_string());
-                    }
-                });
-            let hint = match targets.get(d.target).map(|t| t.scope) {
-                Some(Scope::User) => "Every session can use it",
-                Some(_) => "Sessions in this project can use it",
-                None => "",
-            };
-            ui.label(RichText::new(hint).small().color(pal.weak));
-            ui.add_space(8.0);
-
-            field(ui, "Description");
-            ui.add(
-                TextEdit::multiline(&mut d.description)
-                    .id(egui::Id::unique("agent-create-description"))
-                    .hint_text("What it does and when to use it: the parent model reads this to pick the agent")
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 7)),
-            );
-            ui.add_space(8.0);
-
-            field(ui, "System prompt");
-            egui::ScrollArea::vertical()
-                .id_salt("agent-create-body")
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        TextEdit::multiline(&mut d.body)
-                            .id(egui::Id::unique("agent-create-body-edit"))
-                            .hint_text("Optional now: you can write it after creating the agent")
-                            .code_editor()
-                            .desired_rows(8)
-                            .desired_width(f32::INFINITY)
-                            .margin(Margin::symmetric(10, 7)),
-                    );
-                });
-            ui.label(
-                RichText::new("Pick its model once it is created")
-                    .small()
-                    .color(pal.weak),
-            );
-            if let Some(e) = &d.error {
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(RichText::new(e).small().color(pal.danger))
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-            }
-        },
-    );
-    match answer {
-        Some(true) if ok => {
-            let t = targets.get(d.target)?;
-            d.busy = true;
-            d.error = None;
-            Some(Outcome::Create {
-                dir: t.dir.clone(),
-                agent: NewAgent {
-                    name,
-                    description: d.description.trim().to_owned(),
-                    model: None,
-                    body: d.body.trim().to_owned(),
-                },
-            })
-        }
-        Some(false) if !d.busy => Some(Outcome::Cancel),
-        _ => None,
-    }
-}
-
-fn field(ui: &mut Ui, label: &str) {
-    let pal = Palette::of_ui(ui);
-    ui.label(RichText::new(label).strong().color(pal.text));
-    ui.add_space(2.0);
 }
