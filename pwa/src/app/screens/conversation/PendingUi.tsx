@@ -3,11 +3,12 @@
 // countdown when the request has a timeout; and an "answered on desktop" card when it leaves
 // unanswered.
 
-import { Fragment, type ReactNode, useState } from 'react';
+import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
+import { upload } from '../../transfer.ts';
 import { describeResult, perform } from '../../ui/format.ts';
 import { useCan, useClient, useNow } from '../../ui/hooks.ts';
-import { InlineProse } from '../../ui/Prose.tsx';
+import { InlineProse, Prose } from '../../ui/Prose.tsx';
 import {
   type AskDraft,
   type FormDraft,
@@ -66,6 +67,10 @@ export function PendingUiCard({
   const allowed = can({ op: 'answer_ui', live, request: request.request, value: { type: 'cancel' } }) && !busy;
 
   const answer = async (value: api.UiAnswer) => {
+    if (value.type === 'search') {
+      await perform(client, { op: 'answer_ui', live, request: request.request, value }, 'Search options');
+      return;
+    }
     setBusy(true);
     setError(null);
     onAnswered(request, null, true);
@@ -80,12 +85,17 @@ export function PendingUiCard({
   return (
     <section className={`approval ui-card kind-${request.kind}`} aria-label={request.title}>
       <header>
-        <span className="grow">△ {KIND_HEADER[request.kind]}</span>
+        <span className="grow">△ {request.extension?.kind === 'plan' ? 'PLAN REVIEW' : KIND_HEADER[request.kind]}</span>
         {request.timeout_ms !== null && <Countdown timeoutMs={request.timeout_ms} seenMs={seenMs} />}
       </header>
       <div className="approval-body">
         {request.title.length > 0 && request.title !== CTL_TITLE[request.kind] && <p className="ui-title"><RequestText request={request} text={request.title} /></p>}
-        {request.message !== null && request.kind !== 'input' && <p className="ui-message"><RequestText request={request} text={request.message} /></p>}
+        {request.message !== null && request.kind !== 'input' && (request.extension?.kind === 'plan' ? (
+          <details className="ui-plan" open>
+            <summary>Plan document</summary>
+            <Prose text={request.message} />
+          </details>
+        ) : <p className="ui-message"><RequestText request={request} text={request.message} /></p>)}
         <Editor request={request} allowed={allowed} onAnswer={(value) => void answer(value)} />
         {error !== null && (
           <p className="notice error ui-error" role="alert">
@@ -93,9 +103,11 @@ export function PendingUiCard({
           </p>
         )}
         <div className="ui-foot">
-          <button type="button" className="button ghost" disabled={!allowed} onClick={() => void answer({ type: 'cancel' })}>
-            {request.kind === 'form' ? 'Cancel' : 'Dismiss'}
-          </button>
+          {request.extension?.kind !== 'plan' && (
+            <button type="button" className="button ghost" disabled={!allowed} onClick={() => void answer({ type: 'cancel' })}>
+              {request.kind === 'form' ? 'Cancel' : 'Dismiss'}
+            </button>
+          )}
           {request.kind === 'form' && request.declinable === true && (
             <button type="button" className="button danger" disabled={!allowed} onClick={() => void answer({ type: 'decline' })}>
               Decline
@@ -139,7 +151,9 @@ function Editor({
 }): ReactNode {
   switch (request.kind) {
     case 'select':
-      return <SelectEditor request={request} allowed={allowed} onAnswer={onAnswer} />;
+      return request.extension?.kind === 'search'
+        ? <LiveSearch request={request} search={request.extension} allowed={allowed} onAnswer={onAnswer} />
+        : <SelectEditor key={request.extension?.kind === 'plan' ? request.extension.revision : undefined} request={request} allowed={allowed} onAnswer={onAnswer} />;
     case 'confirm':
       return (
         <div className="buttons">
@@ -159,8 +173,43 @@ function Editor({
     case 'approve':
       return request.approve === null ? null : <ApproveEditor view={request.approve} allowed={allowed} onAnswer={onAnswer} />;
     case 'form':
-      return request.form === undefined ? null : <FormEditor form={request.form} allowed={allowed} onAnswer={onAnswer} />;
+      return request.form === undefined ? null : <FormEditor form={request.form} rich={request.extension?.kind === 'rich_form'} allowed={allowed} onAnswer={onAnswer} />;
   }
+}
+
+function LiveSearch({ request, search, allowed, onAnswer }: {
+  request: api.UiRequestView;
+  search: Extract<api.UiExtension, { kind: 'search' }>;
+  allowed: boolean;
+  onAnswer: (value: api.UiAnswer) => void;
+}): ReactNode {
+  const [query, setQuery] = useState(search.query);
+  const send = useRef(onAnswer);
+  send.current = onAnswer;
+  const needsQuery = query !== search.query || search.revision === 0;
+  useEffect(() => {
+    if (!allowed || !needsQuery) return;
+    const timer = setTimeout(() => send.current({ type: 'search', query, more: false }), 250);
+    return () => clearTimeout(timer);
+  }, [query, allowed, needsQuery]);
+
+  return (
+    <>
+      <input className="input" type="search" aria-label="Search options" placeholder={search.placeholder} value={query}
+        maxLength={256} disabled={!allowed} onChange={(event) => setQuery(event.target.value)} />
+      {needsQuery || search.loading ? <p className="muted">Searching…</p> : search.error !== null ? (
+        <div>
+          <p role="alert">{search.error}</p>
+          <button type="button" className="button" disabled={!allowed} onClick={() => onAnswer({ type: 'search', query, more: false })}>Retry search</button>
+        </div>
+      ) : request.options.length === 0 ? <p className="muted">No matches.</p> : (
+        <SelectEditor key={search.revision} request={request} allowed={allowed} onAnswer={onAnswer} />
+      )}
+      {!needsQuery && !search.loading && search.more && (
+        <button type="button" className="button" disabled={!allowed} onClick={() => onAnswer({ type: 'search', query, more: true })}>Next page</button>
+      )}
+    </>
+  );
 }
 
 function SelectEditor({
@@ -173,15 +222,28 @@ function SelectEditor({
   onAnswer: (value: api.UiAnswer) => void;
 }): ReactNode {
   const [choice, setChoice] = useState<number | null>(request.initial);
+  const [query, setQuery] = useState('');
+  const [feedback, setFeedback] = useState('');
+  const extension = request.extension;
+  const refining = choice !== null && extension?.kind === 'plan' && choice === extension.refine;
+  const filter = extension === undefined && request.options.length > 5;
+  const term = query.trim().toLowerCase();
   const send = (index: number | null) => {
-    const value = index === null ? null : selectAnswer(request, index);
+    if (index === null) return;
+    const value = extension?.kind === 'plan'
+      ? { type: 'plan' as const, revision: extension.revision, index, feedback: refining ? feedback : null }
+      : extension?.kind === 'search'
+        ? { type: 'search_choice' as const, revision: extension.revision, index }
+        : selectAnswer(request, index);
     if (value !== null) onAnswer(value);
   };
   return (
     <>
       {request.multi && <p className="muted small ui-hint">Each tap toggles one option; omp then asks again with the list updated.</p>}
+      {filter && <input className="input" type="search" aria-label="Filter options" placeholder="Filter options…" value={query}
+        onChange={(event) => { setQuery(event.target.value); setChoice(null); }} />}
       <div className="option-list ui-options" role={request.multi ? 'group' : 'radiogroup'}>
-        {request.options.map((option, index) => (
+        {request.options.map((option, index) => !`${option.label} ${option.description ?? ''}`.toLowerCase().includes(term) ? null : (
           <button
             key={index}
             type="button"
@@ -203,9 +265,11 @@ function SelectEditor({
           </button>
         ))}
       </div>
+      {refining && <textarea className="input" aria-label="Plan feedback" placeholder="What should change?" rows={3} value={feedback}
+        maxLength={4096} disabled={!allowed} onChange={(event) => setFeedback(event.target.value)} />}
       {!request.multi && (
         <div className="buttons">
-          <button type="button" className="button primary" disabled={!allowed || choice === null} onClick={() => send(choice)}>
+          <button type="button" className="button primary" disabled={!allowed || choice === null || (refining && !feedback.trim())} onClick={() => send(choice)}>
             ✓ Choose{choice !== null && request.options[choice] !== undefined ? ` “${request.options[choice].label}”` : ''}
           </button>
         </div>
@@ -398,13 +462,23 @@ function Spans({ spans }: { spans: readonly api.UiSpan[] }): ReactNode {
  */
 function FormEditor({
   form,
-  allowed,
+  rich,
+  allowed: canAnswer,
   onAnswer,
 }: {
   form: api.UiFormView;
+  rich: boolean;
   allowed: boolean;
   onAnswer: (value: api.UiAnswer) => void;
 }): ReactNode {
+  const client = useClient();
+  const [notes, setNotes] = useState<api.UiFormNote[]>([]);
+  const [files, setFiles] = useState<ReadonlyMap<number, File[]>>(new Map());
+  const [transferError, setTransferError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const abort = useRef<AbortController | null>(null);
+  useEffect(() => () => abort.current?.abort(), []);
+  const allowed = canAnswer && !uploading;
   const [drafts, setDrafts] = useState<readonly FormDraft[]>(() => initialFormDrafts(form));
   const [cards, setCards] = useState<readonly (boolean | null)[]>(() => form.cards?.map(() => null) ?? []);
   // Errors show once a field was changed or Submit tried, not on a form just opened.
@@ -413,8 +487,43 @@ function FormEditor({
     setDrafts(drafts.map((entry, at) => (at === index ? draft : entry)));
     if (!touched.has(index)) setTouched(new Set(touched).add(index));
   };
-  const value = formAnswer(form, drafts, cards);
-  const failing = form.fields.filter((field, index) => formFieldError(field, drafts[index]) !== null).length;
+  const activeFiles = new Map([...files].filter(([index]) => {
+    const draft = drafts[index];
+    const field = form.fields[index];
+    return draft?.kind === 'text' || (field?.kind === 'choice' && draft?.kind === 'choice' &&
+      (field.multi || draft.otherPicked && draft.checked.length === 0));
+  }));
+  const counts = new Map([...activeFiles].map(([index, images]) => [index, images.length]));
+  const value = formAnswer(form, drafts, cards, counts);
+  const failing = form.fields.filter((field, index) => formFieldError(field, drafts[index], counts.get(index)) !== null).length;
+  const submit = async () => {
+    if (!allowed || value === null || abort.current !== null) return;
+    const written = notes.filter((note) => note.text.trim());
+    if (written.length === 0 && activeFiles.size === 0) { onAnswer(value); return; }
+    setTransferError(null);
+    const images: api.UiFormImages[] = [];
+    if (activeFiles.size > 0) {
+      const controller = new AbortController();
+      abort.current = controller;
+      setUploading(true);
+      try {
+        for (const [field, attachments] of activeFiles) {
+          const group: api.UiFormImages = { field, uploads: [] };
+          images.push(group);
+          for (const file of attachments) group.uploads.push(await upload(client, file, { signal: controller.signal }));
+        }
+      } catch (error) {
+        for (const group of images) for (const id of group.uploads) client.request({ op: 'upload_cancel', upload: id }).catch(() => undefined);
+        if (!controller.signal.aborted) setTransferError(error instanceof Error ? error.message : 'Could not upload images.');
+        return;
+      } finally {
+        abort.current = null;
+        if (!controller.signal.aborted) setUploading(false);
+      }
+      if (controller.signal.aborted) return;
+    }
+    onAnswer({ type: 'rich_form', fields: value.fields, cards: value.cards ?? [], notes: written, images });
+  };
   const sections = form.fields.length > 0 || !form.cards?.length ? form.sections : [];
   const placed = new Set(sections.flatMap((section) => section.blocks.flatMap((block) => (block.kind === 'field' ? [block.index] : []))));
 
@@ -422,15 +531,59 @@ function FormEditor({
     const view = form.fields[index];
     const draft = drafts[index];
     if (view === undefined || draft === undefined) return null;
+    const attached = files.get(index) ?? [];
+    const imageField = view.name !== '' && (view.kind === 'text' ? ['text', 'textarea'].includes(view.input_type) :
+      view.other && draft.kind === 'choice' && (view.multi || draft.otherPicked && draft.checked.length === 0));
+    const setAttached = (next: File[]) => {
+      const updated = new Map(files);
+      if (next.length) updated.set(index, next);
+      else updated.delete(index);
+      setFiles(updated);
+    };
     return (
-      <FormField
-        key={`f${index}`}
-        field={view}
-        draft={draft}
-        error={touched.has(index) ? formFieldError(view, draft) : null}
-        allowed={allowed}
-        onChange={(next) => update(index, next)}
-      />
+      <div key={`f${index}`}>
+        <FormField field={view} draft={draft} error={touched.has(index) ? formFieldError(view, draft, counts.get(index)) : null}
+          allowed={allowed} onChange={(next) => update(index, next)} />
+        {rich && view.kind === 'choice' && (
+          <details className="ui-form-notes">
+            <summary>Option notes (selected or not)</summary>
+            {view.options.map((option, at) => option.disabled ? null : (
+              <label key={at} className="ui-form-field">
+                <Spans spans={option.label} />
+                <textarea className="input" rows={2} maxLength={4096} disabled={!allowed} placeholder="Add a note"
+                  value={notes.find((note) => note.field === index && note.option === at)?.text ?? ''}
+                  onChange={(event) => {
+                    const text = event.target.value;
+                    setNotes((current) => [...current.filter((note) => note.field !== index || note.option !== at),
+                      ...(text ? [{ field: index, option: at, text }] : [])]);
+                  }} />
+              </label>
+            ))}
+          </details>
+        )}
+        {rich && imageField && (
+          <div className="ui-form-images">
+            <label className="ui-form-field">Answer images
+              <input type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp" disabled={!allowed}
+                onChange={(event) => {
+                  const selected = Array.from(event.currentTarget.files ?? []);
+                  event.currentTarget.value = '';
+                  if (selected.length === 0) return;
+                  const all = [...files.values()].flat().concat(selected);
+                  if (all.length > 8 || all.reduce((total, file) => total + file.size, 0) > 16 * 1024 * 1024 ||
+                    selected.some((file) => !['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type))) {
+                    setTransferError('Attach up to eight PNG, JPEG, GIF or WebP images, 16 MiB total.');
+                    return;
+                  }
+                  setTransferError(null);
+                  setAttached([...attached, ...selected]);
+                }} />
+            </label>
+            {attached.map((file, i) => <button key={i} type="button" className="button" disabled={!allowed}
+              onClick={() => setAttached(attached.filter((_, at) => at !== i))}>Remove {file.name}</button>)}
+          </div>
+        )}
+      </div>
     );
   };
 
@@ -502,7 +655,7 @@ function FormEditor({
       onSubmit={(event) => {
         event.preventDefault();
         setTouched(new Set(form.fields.keys()));
-        if (allowed && value !== null) onAnswer(value);
+        void submit();
       }}
     >
       {form.cards?.map((card, index) => (
@@ -552,8 +705,9 @@ function FormEditor({
       {form.fields.map((_, index) => (placed.has(index) ? null : field(index)))}
       <div className="buttons">
         <button type="submit" className="button primary" disabled={!allowed || value === null}>
-          ✓ Submit
+          {uploading ? 'Uploading images…' : '✓ Submit'}
         </button>
+        {transferError !== null && <p role="alert">{transferError}</p>}
         {failing > 0 && (
           <span className="chip warn">
             {failing} {failing === 1 ? 'field needs' : 'fields need'} an answer
@@ -580,6 +734,7 @@ function FormField({
   allowed: boolean;
   onChange: (draft: FormDraft) => void;
 }): ReactNode {
+  const [query, setQuery] = useState('');
   const label = field.label.length > 0 && (
     <span className="ui-form-label">
       <Spans spans={field.label} />
@@ -623,22 +778,28 @@ function FormField({
       />
     );
   } else if (field.kind === 'choice' && draft.kind === 'choice' && field.select && !field.multi) {
+    const term = query.trim().toLowerCase();
     control = (
-      <select
-        className="input ui-form-input"
-        value={draft.checked[0] === undefined ? '' : String(draft.checked[0])}
-        disabled={!allowed}
-        aria-label={question}
-        aria-invalid={error !== null}
-        onChange={(event) => onChange(pickFormOption(field, draft, event.target.value === '' ? null : Number(event.target.value)))}
-      >
-        <option value="">—</option>
-        {field.options.map((option, index) => (
-          <option key={index} value={String(index)} disabled={option.disabled}>
-            {option.label.map((span) => span.text).join('')}
-          </option>
-        ))}
-      </select>
+      <>
+        {field.options.length > 5 && <input className="input" type="search" value={query} disabled={!allowed}
+          aria-label={`Filter options for ${question}`} placeholder="Filter options…" onChange={(event) => setQuery(event.currentTarget.value)} />}
+        <select
+          className="input ui-form-input"
+          value={draft.checked[0] === undefined ? '' : String(draft.checked[0])}
+          disabled={!allowed}
+          aria-label={question}
+          aria-invalid={error !== null}
+          onChange={(event) => onChange(pickFormOption(field, draft, event.target.value === '' ? null : Number(event.target.value)))}
+        >
+          <option value="">—</option>
+          {field.options.map((option, index) => {
+            const text = option.label.map((span) => span.text).join('');
+            return index !== draft.checked[0] && !text.toLowerCase().includes(term) ? null : (
+              <option key={index} value={String(index)} disabled={option.disabled}>{text}</option>
+            );
+          })}
+        </select>
+      </>
     );
   } else if (field.kind === 'choice' && draft.kind === 'choice') {
     const role = field.multi ? 'checkbox' : 'radio';

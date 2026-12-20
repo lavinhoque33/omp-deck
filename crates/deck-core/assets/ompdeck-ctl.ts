@@ -10,11 +10,13 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { execFile } from "node:child_process";
 import { Type } from "@sinclair/typebox";
-import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { VERSION, type ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings";
+import type { readPlanFile } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 
 // Replaced by install_extension. Keep the identity in this loaded module: the installed
 // file may be replaced while this process is still serving the older build.
@@ -38,6 +40,7 @@ type DraftComposer = {
   richText(): readonly unknown[];
   clearDraft(options: { recall: boolean }): void;
   setDraft(text: string, images?: unknown[]): void;
+  setRichText?(text: readonly unknown[], images: unknown[]): void;
 };
 type ComposerController = { ctx?: { session?: object; composer?: DraftComposer } };
 // Mirror deck_remote::api::MAX_MOVED_TEXT: never clear a draft the phone cannot receive whole.
@@ -354,6 +357,11 @@ export default async function ompdeckCtl(api: any) {
       }
     } catch {}
     if (!formLib) log("html-form API unavailable");
+    const [major, minor, patch] = String(VERSION).split(".").map(Number);
+    const richForms = !!formLib && (major > 19 || major === 19 && (minor > 8 || minor === 8 && patch >= 4));
+    // Old omp builds do not export this plan helper. Only advertise a review we can revalidate.
+    let readPlan: typeof readPlanFile | undefined;
+    try { ({ readPlanFile: readPlan } = await import("@oh-my-pi/pi-coding-agent/plan-mode/plan-files")); } catch {}
     if (!AgentLifecycleManager || !AgentRegistry || typeof sessionFileBelongsToRoot !== "function") { log("internal API missing"); return; }
 
     // omp's TUI controller: every dialog the TUI opens reaches one of its dialog methods, including the ones omp opens
@@ -404,6 +412,9 @@ export default async function ompdeckCtl(api: any) {
     }
     for (const name of ["tool_execution_end", "goal_updated", "session_tree", "session_branch"]) {
       try { api.on(name, (_ev: unknown, ctx: ExtensionContext) => { try { if (isMain(ctx)) G.__ompdeckCtl?.schedule(); } catch (e) { log(name + " failed: " + e); } }); } catch (e) { log("on " + name + " failed: " + e); }
+    }
+    for (const event of ["plan_review_requested", "plan_review_resolved"]) {
+      try { api.on(event, (_ev: unknown, ctx: any) => { if (isMain(ctx)) G.__ompdeckCtl?.syncPlan(ctx); }); } catch {}
     }
     api.on("session_shutdown", (_ev: any, ctx: any) => { try { if (isMain(ctx)) stop(); } catch (e) { log("stop failed: " + e); } });
 
@@ -916,10 +927,64 @@ export default async function ompdeckCtl(api: any) {
       // Internal omp API: a `ctx.ui` member that is not a function is skipped and `uiHook` stays false (the gateway then lists no requests).
       // `formDialog` (omp >= 18.18, the html `ask`) is optional: when absent it is neither wrapped nor counted. So is
       // `declinableFormDialog` (omp >= 19.4.1, MCP elicitations): a form that can also be refused (`"decline"`).
-      type PendingEntry = { summary: any; resolve: (v: any) => void; form?: any };
+      type SearchOption = { label: string; description?: string };
+      type SearchItem = SearchOption & { value: unknown };
+      type SearchState = { items: SearchItem[]; run: (query: string, more: boolean) => void };
+      type PlanAnswer = { revision?: number; index?: number; feedback?: string };
+      type PendingEntry = { summary: any; resolve: (v: any) => void; form?: any; search?: SearchState; plan?: (value: PlanAnswer | null) => Promise<boolean> };
       const uiState = (G.__ompdeckUi ??= { pending: new Map<number, PendingEntry>(), seq: 0, hook: false, dialogs: 0, nesting: 0, parkHooks: new WeakSet<object>(), onChange: () => {} });
       const pendingUi: Map<number, PendingEntry> = uiState.pending;
       uiState.onChange = schedule;
+      let planId: number | undefined;
+      let planKey = "";
+      let planVersion = 0;
+      let updatedPlan: { id: string; body: string } | undefined;
+      const syncPlan = (ctx: ExtensionContext) => {
+        const request = ctx.getPendingPlanReview?.();
+        if (updatedPlan?.id !== request?.reviewId) updatedPlan = undefined;
+        const body = updatedPlan?.body ?? request?.planContent;
+        if (!readPlan || !request || typeof ctx.resolvePlanReview !== "function" || typeof body !== "string"
+          || Buffer.byteLength(body) > MAX_MOVED_TEXT) {
+          if (planId !== undefined) { pendingUi.delete(planId); planId = undefined; planKey = ""; schedule(); }
+          return;
+        }
+        const options = request.options.filter((o) => !o.disabled && o.id !== "save");
+        const key = JSON.stringify([request.reviewId, body, options]);
+        if (planKey === key) return;
+        planKey = key;
+        const id = planId ??= ++uiState.seq;
+        const revision = ++planVersion;
+        const refine = options.findIndex((o) => o.id === "refine");
+        pendingUi.set(id, {
+          summary: {
+            id, kind: "select", internal: true, title: str(request.title) ?? "Plan review",
+            message: body, options: options.map((o) => ({ label: str(o.label) ?? "" })),
+            extension: { kind: "plan", revision, refine: refine === -1 ? null : refine },
+          },
+          resolve: () => {},
+          plan: async (value) => {
+            if (!readPlan || value?.revision !== revision || value.index === undefined) return false;
+            const choice = options[value.index]?.id;
+            if (!choice) return false;
+            const sm = ctx.sessionManager;
+            const latest = await readPlan(request.planFilePath, {
+              localProtocolOptions: { getArtifactsDir: () => sm.getArtifactsDir(), getSessionId: () => sm.getSessionId() },
+              cwd: sm.getCwd(),
+            });
+            if (ctx.getPendingPlanReview()?.reviewId !== request.reviewId || latest === null || pendingUi.get(id)?.summary.extension.revision !== revision) return false;
+            if (latest !== body) updatedPlan = { id: request.reviewId, body: latest };
+            syncPlan(ctx);
+            if (pendingUi.get(id)?.summary.extension.revision !== revision) return false;
+            if (!ctx.resolvePlanReview(request.reviewId, choice, { feedback: value.feedback ?? undefined })) return false;
+            pendingUi.delete(id);
+            planId = undefined;
+            planKey = "";
+            schedule();
+            return true;
+          },
+        });
+        schedule();
+      };
       // formDialog(html, opts): the parsed form stays with the entry (option values and validation never leave the extension).
       // A `<booldeck>` form (omp >= 19.4) lists its yes/no cards too; omp draws such a form as a deck of only its cards.
       const FORM_CAPS = { sections: 20, blocks: 60, fields: 40, cards: 40, options: 100, items: 50, rows: 50, cols: 10 };
@@ -962,7 +1027,8 @@ export default async function ompdeckCtl(api: any) {
           name: str(c.name) ?? "", question: str(cardQuestion(c)) ?? "", yes: str(c.yes) ?? "Yes", no: str(c.no) ?? "No",
           blocks: (Array.isArray(c.blocks) ? c.blocks : []).slice(0, FORM_CAPS.blocks).map(block).filter((b: any) => b),
         }));
-        return { summary: { kind: "form", title: "Ask", timeoutMs, form: { sections, fields: fields.map(field), cards } }, form };
+        return { summary: { kind: "form", title: "Ask", timeoutMs,
+          ...(richForms ? { extension: { kind: "rich_form" } } : {}), form: { sections, fields: fields.map(field), cards } }, form };
       };
       // A phone answer `{fields:[{checked,other}|{text}], cards:[true|false|null]}` -> omp's `{data}`, validated with omp's own
       // `fieldError`. A card answers `true` (its yes side) or `false`; `null` skips it (omp then submits nothing for it).
@@ -973,18 +1039,51 @@ export default async function ompdeckCtl(api: any) {
         if (!Array.isArray(verdicts) || verdicts.length !== listedCards || !verdicts.every((v: any) => v === true || v === false || v === null)) return bad;
         const questions: Map<any, string> = formLib.fieldQuestions(form);
         const data: Record<string, any> = formLib.defaultFormData(form);
+        const images = new Map<string, ImageContent[]>();
+        const notes: Array<{ name: string; question: string; option: string; text: string; value?: string; unchosen?: true }> = [];
+        const attachments = new Map<number, ImageContent[]>();
+        let bytesLeft = 16 * 1024 * 1024;
+        if (value.notes !== undefined || value.images !== undefined) {
+          if (!richForms || !Array.isArray(value.notes) || !Array.isArray(value.images)) return bad;
+          try {
+            for (const { field, uploads } of value.images) {
+              const parts: ImageContent[] = [];
+              for (const filename of uploads) {
+                const fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+                try {
+                  const info = fs.fstatSync(fd);
+                  if (!info.isFile() || info.size < 12 || info.size > bytesLeft) throw new Error("invalid image size");
+                  const bytes = fs.readFileSync(fd);
+                  if (bytes.length !== info.size) throw new Error("image changed while reading");
+                  bytesLeft -= bytes.length;
+                  const mimeType = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? "image/png"
+                    : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? "image/jpeg"
+                    : /^(GIF87a|GIF89a)$/.test(bytes.toString("ascii", 0, 6)) ? "image/gif"
+                    : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" ? "image/webp" : undefined;
+                  if (!mimeType) throw new Error("invalid image format");
+                  parts.push({ type: "image", mimeType, data: bytes.toString("base64") });
+                } finally { fs.closeSync(fd); }
+              }
+              if (parts.length) attachments.set(field, parts);
+            }
+          } catch { return { ok: false, error: "Could not read answer images (PNG, JPEG, GIF or WebP; 16 MiB total)." }; }
+        }
+        const withImages = (text: string, parts?: ImageContent[]): string =>
+          parts ? `${text}${text ? "\n" : ""}${parts.map((_, i) => `[Image #${i + 1}]`).join(" ")}` : text;
         for (let i = 0; i < listed; i++) {
           const f = form.fields[i], a = value.fields[i];
           let v: any;
+          const parts = attachments.get(i);
           if (f.kind === "choice") {
             if (!Array.isArray(a?.checked) || !a.checked.every((n: any) => Number.isInteger(n) && n >= 0)) return bad;
             if (a.other !== undefined && a.other !== null && typeof a.other !== "string") return bad;
-            v = formLib.choiceValue(f, new Set<number>(a.checked), a.other ?? undefined);
+            v = formLib.choiceValue(f, new Set<number>(a.checked), a.other === undefined || a.other === null ? undefined : withImages(a.other, parts));
           } else {
             if (typeof a?.text !== "string") return bad;
-            v = formLib.textValue(f, a.text);
+            v = formLib.textValue(f, withImages(a.text, parts));
           }
           if (!f.name) continue;
+          if (parts) images.set(f.name, parts);
           if (v === undefined) delete data[f.name]; else data[f.name] = v;
         }
         for (let i = 0; i < listedCards; i++) {
@@ -996,7 +1095,16 @@ export default async function ompdeckCtl(api: any) {
           const err = formLib.fieldError(f, data[f.name]);
           if (err) return { ok: false, error: `${questions.get(f) ?? f.name}: ${err}` };
         }
-        return { ok: true, value: { data } };
+        const ordered = (value.notes ?? []).slice().sort((a: any, b: any) => a.field - b.field || a.option - b.option);
+        for (const { field, option, text } of ordered) {
+          const f = form.fields[field], o = f?.options?.[option];
+          if (typeof text !== "string" || !o || o.disabled) return bad;
+          if (!text.trim()) continue;
+          const chosen = value.fields[field].checked.includes(option);
+          notes.push({ name: f.name, question: questions.get(f) ?? f.name, option: formLib.spansText(o.label),
+            ...(chosen ? { value: o.value } : { unchosen: true }), text });
+        }
+        return { ok: true, value: { data, ...(notes.length ? { notes } : {}), ...(images.size ? { images } : {}) } };
       };
       const str = (v: any, max = 16384): string | undefined => typeof v === "string" ? (v.length > max ? v.slice(0, max) : v) : undefined;
       const opt = (o: any) => {
@@ -1046,7 +1154,58 @@ export default async function ompdeckCtl(api: any) {
         try {
           const flag = { ...(internal ? { internal: true } : {}), ...(kind === "declinableFormDialog" ? { declinable: true } : {}) };
           if (kind === "formDialog" || kind === "declinableFormDialog") { const f = summarizeForm(args); pendingUi.set(id, { summary: { id, ...f.summary, ...flag }, resolve: remote, form: f.form }); }
-          else pendingUi.set(id, { summary: { id, ...summarize(kind, args), ...flag }, resolve: remote });
+          else if (kind === "searchSelect") {
+            const source = args[1];
+            let task: AbortController | undefined;
+            let revision = 0;
+            let queryShown: string | undefined;
+            let next: string | undefined;
+            let remaining: SearchItem[] = [];
+            const placeholder = str(source.placeholder) ?? "Search…";
+            const summary = { id, kind: "select", internal: true, title: str(args[0]) ?? "", options: [] as SearchOption[],
+              extension: { kind: "search", query: "", revision: 0, more: false, error: null as string | null, placeholder, loading: false } };
+            const update = (query: string, items: SearchItem[], error: string | null, loading = false) => {
+              summary.options = items.map(({ label, description }) => ({ label: str(label) ?? "", description: str(description) }));
+              summary.extension = { kind: "search", query, revision, more: remaining.length > 0 || next !== undefined, error, placeholder, loading };
+              uiState.onChange();
+            };
+            const search: SearchState = {
+              items: [],
+              run(query, more) {
+                if (more && (query !== queryShown || (!remaining.length && next === undefined))) return;
+                task?.abort();
+                task = new AbortController();
+                const signal = AbortSignal.any([task.signal, o.signal]);
+                ++revision;
+                if (more && remaining.length) {
+                  search.items = remaining.splice(0, 50); // deck-remote MAX_UI_OPTIONS
+                  update(query, search.items, null);
+                  return;
+                }
+                const cursor = more ? next : undefined;
+                const trimmed = query.trim();
+                const effective = trimmed.length >= (source.minQueryLength ?? 1) ? trimmed : "";
+                next = undefined;
+                remaining = [];
+                search.items = [];
+                queryShown = query;
+                update(query, [], null, true);
+                void Promise.resolve().then(async () => {
+                  if (signal.aborted) return;
+                  const direct: SearchItem[] = cursor === undefined ? source.direct?.(trimmed) ?? [] : [];
+                  const page: { items: SearchItem[]; next?: string } = await source.search(effective, cursor, signal);
+                  if (signal.aborted) return;
+                  remaining = [...direct, ...page.items].filter((item) => typeof item?.label === "string");
+                  search.items = remaining.splice(0, 50);
+                  next = typeof page.next === "string" ? page.next : undefined;
+                  update(query, search.items, null);
+                }).catch((error: unknown) => {
+                  if (!signal.aborted) update(query, [], str(error instanceof Error ? error.message : undefined) ?? "Search failed");
+                });
+              },
+            };
+            pendingUi.set(id, { summary, resolve: remote, search });
+          } else pendingUi.set(id, { summary: { id, ...summarize(kind, args), ...flag }, resolve: remote });
         } catch (e) { log("ui summarize failed: " + e); }
         uiState.onChange();
         uiState.dialogs++;
@@ -1068,6 +1227,7 @@ export default async function ompdeckCtl(api: any) {
         ["showHookSelector", "select", 2], ["showHookConfirm", "confirm", 2], ["showHookInput", "input", 2], ["showHookEditor", "editor", 2],
         ["showAskDialog", "askDialog", 1], ["showCollabAwareApproval", "approve", 1], ["showFormDialog", "formDialog", 1],
         ["showDeclinableFormDialog", "declinableFormDialog", 1],
+        ["showSearchSelector", "searchSelect", 2],
       ];
       const MARK = Symbol.for("ompdeck.wrapped");
       const wrapController = () => {
@@ -1098,6 +1258,7 @@ export default async function ompdeckCtl(api: any) {
         let wrapped = 0;
         const members = Object.entries(sigAt);
         for (const m of ["formDialog", "declinableFormDialog"]) if (typeof ui[m] === "function") members.push([m, 1]); // optional: never counted in `wrapped`
+        if (typeof ui.searchSelect === "function") members.push(["searchSelect", 2]);
         for (const [m, at] of members) {
           const orig = ui[m];
           if (typeof orig !== "function") { log(`ui.${m} is not a function: not hooked`); continue; }
@@ -1146,6 +1307,35 @@ export default async function ompdeckCtl(api: any) {
 
       const sameRoot = (cmd: any): boolean => { const want = rootFile(); return typeof cmd.root === "string" && !!want && cmd.root === want; };
       const commandContext = (): any => registry.get("Main")?.session?.extensionRunner?.createCommandContext?.();
+      type MovedDraft = { editorText: string; editorImages: number; editorBlobs?: string[][] };
+      const restoreMovedDraft = (moved: { editorText?: string; editorRichText?: readonly unknown[]; editorImages?: unknown[] }) => {
+        if (String(mainCtx.ui?.getEditorText?.() ?? "").trim()) return;
+        const images = moved.editorImages ?? [];
+        if (moved.editorText === undefined && moved.editorRichText === undefined && !images.length) return;
+        const composer: DraftComposer | undefined = G.__ompdeckComposers?.get(mainSession());
+        if (composer?.pendingImages.length) return;
+        if (moved.editorRichText && composer?.setRichText) composer.setRichText(moved.editorRichText, images);
+        else if (composer?.setDraft) composer.setDraft(moved.editorText ?? "", images);
+        else if (!images.length && moved.editorText) mainCtx.ui?.setEditorText?.(moved.editorText);
+      };
+      const movedDraft = (text: string, images: readonly unknown[]): MovedDraft | undefined => {
+        const editorText = withoutAttachmentMarkers(text, images.length);
+        if (Buffer.byteLength(editorText) > MAX_MOVED_TEXT) return;
+        const editorBlobs: string[][] = [];
+        const digest = (data: string | Buffer) => crypto.createHash("sha256").update(data).digest("hex");
+        for (const image of images.slice(0, 8)) {
+          if (!object(image) || image.type !== "image" || typeof image.data !== "string") continue;
+          const { data } = image;
+          // The existing blob endpoint caps raster bytes at 20 MiB.
+          if (data.length > Math.ceil(20 * 1024 * 1024 / 3) * 4) continue;
+          const primary = digest(data).slice(0, 16);
+          // omp can inflate on-disk blob references before returning the draft. The
+          // blob endpoint still checks that the selected session names either id.
+          editorBlobs.push(data.startsWith("blob:sha256:") ? [primary] :
+            [primary, digest(`blob:sha256:${digest(Buffer.from(data, "base64"))}`).slice(0, 16)]);
+        }
+        return { editorText, editorImages: images.length, ...(editorBlobs.length ? { editorBlobs } : {}) };
+      };
       // Redraws omp's transcript after a session-level tree move (the command context does the drawing, but only for moves it
       // makes itself). A move that appended an entry (branch summary, re-answered ask) leaves the leaf on the file's last entry:
       // reload rebuilds the screen from it. A bare move is in memory only: undo it and replay it through the command context.
@@ -1154,7 +1344,7 @@ export default async function ompdeckCtl(api: any) {
         if (moved?.summaryEntry || moved?.askReanswerCommitted) {
           if (typeof cc?.reload !== "function") throw new Error("redraw unavailable");
           await cc.reload();
-          if (moved.editorText && typeof mainCtx.ui?.setEditorText === "function" && !String(mainCtx.ui.getEditorText?.() ?? "").trim()) mainCtx.ui.setEditorText(moved.editorText);
+          restoreMovedDraft(moved);
         } else {
           if (oldLeaf === null || typeof mainCtx.sessionManager.branch !== "function") throw new Error("redraw unavailable");
           mainCtx.sessionManager.branch(oldLeaf);
@@ -1251,10 +1441,28 @@ export default async function ompdeckCtl(api: any) {
       // breakdown (it is keyed by model) and push a snapshot ourselves.
       const refreshNow = () => { try { recompute(); } catch {} try { push(snapshot()); } catch {} };
       // == TUI `/switch <selector>` (builtin-modes.ts + selector-controller.ts switchSessionModel/#applySessionModel), minus the UI
-      // notice. Not gated on idle, like the slash command. The compact-first branch is the caller's: over context -> needs_compact.
+      // notice. Older selectors compact first; newer sessions own maintenance on the next prompt.
       // Both routes lean on omp internals: anything missing or unexpected answers "unsupported" before changing anything,
       // so the gateway falls back to the typed /switch / /effort.
       const UNSUPPORTED = { ok: false, error: "unsupported" };
+      // Only on picker open. Do not stream the model registry or account data in snapshots.
+      async function pickerInfo(): Promise<any> {
+        const sess = mainSession();
+        if (!sess?.settings?.getModelRoles) return UNSUPPORTED;
+        const roles = sess.settings.getModelRoles();
+        const included: string[] = [];
+        const providers: Record<string, string> = Object.create(null);
+        const auth = await import("@oh-my-pi/pi-catalog/compat/auth").catch(() => null);
+        const catalog = await import("@oh-my-pi/pi-catalog/compat/resolve").catch(() => null);
+        for (const m of sess.modelRegistry.getAvailable()) {
+          if (typeof m.provider !== "string" || typeof m.id !== "string") continue;
+          providers[m.provider] ??= auth?.providerDisplayName?.(m.provider) || m.provider;
+          if ((m.pricingStatus ?? catalog?.resolveCatalogAxis?.(m, "pricingStatus")) === "included") {
+            included.push(`${m.provider}/${m.id}`);
+          }
+        }
+        return { ok: true, value: { roles, providers, included, compactFirst: typeof sess.switchOverrunsNativeCompaction === "function" } };
+      }
       async function switchModel(cmd: any): Promise<any> {
         const sess = mainSession();
         const selector = typeof cmd.selector === "string" ? cmd.selector.trim() : "";
@@ -1271,11 +1479,15 @@ export default async function ompdeckCtl(api: any) {
           log("switch_model: omp internals missing: " + missing.join(", "));
           return UNSUPPORTED;
         }
-        let resolved: any;
+        let resolved: any, speed: string | undefined;
         try {
           const scoped = (Array.isArray(sess.scopedModels) ? sess.scopedModels : []).map((s: any) => s.model ?? s).filter(Boolean);
+          const token = selector.replace(/^\^/, "");
+          const split = fn(resolver, "splitCliModelSpeed")
+            ? resolver.splitCliModelSpeed(token, sess.modelRegistry.getAll()) : { base: token };
+          speed = split.speed;
           resolved = resolver.resolveCliModel({
-            cliModel: selector, modelRegistry: sess.modelRegistry, availableModels: scoped.length > 0 ? scoped : undefined,
+            cliModel: split.base, modelRegistry: sess.modelRegistry, availableModels: scoped.length > 0 ? scoped : undefined,
             settings: sess.settings, preferences: resolver.getModelMatchPreferences(sess.settings),
           });
         } catch (e) { log("resolveCliModel failed: " + e); return UNSUPPORTED; }
@@ -1287,11 +1499,20 @@ export default async function ompdeckCtl(api: any) {
         // usage, e.g. before the first reply, counts as 0); only a present non-number value is drift.
         const window = model.contextWindow ?? 0;
         if (typeof window !== "number" || Number.isNaN(window)) return UNSUPPORTED;
-        if (window > 0) {
+        if (speed) {
+          const tiers = await import("@oh-my-pi/pi-coding-agent/config/service-tier").catch(() => null);
+          if (!fn(tiers, "modelSpeedError") || !fn(sess, "setModelSpeed")) return UNSUPPORTED;
+          const error = tiers!.modelSpeedError(model, speed);
+          if (error) return { ok: false, error };
+        }
+        const compactFirst = fn(sess, "switchOverrunsNativeCompaction");
+        if (compactFirst || !fn(sess, "getPendingColdCompaction")) {
           let tokens: unknown;
           try { tokens = sess.getContextUsage()?.tokens ?? 0; } catch (e) { log("getContextUsage failed: " + e); return UNSUPPORTED; }
           if (typeof tokens !== "number" || Number.isNaN(tokens)) return UNSUPPORTED;
-          if (tokens > window) return { ok: false, error: "needs_compact" };
+          if ((window > 0 && tokens > window) || (compactFirst && sess.switchOverrunsNativeCompaction(model))) {
+            return { ok: false, error: "needs_compact" };
+          }
         }
         // The level without a `:level` suffix. omp <= 18.18 `#applySessionModel` borrowed the suffix of a role naming the
         // model (`resolveTemporaryModelThinkingLevel`); omp 19.0 removed that method: it passes the suffix as is and
@@ -1300,7 +1521,10 @@ export default async function ompdeckCtl(api: any) {
         if (level === undefined && fn(sess, "resolveTemporaryModelThinkingLevel")) {
           try { level = sess.resolveTemporaryModelThinkingLevel(model); } catch (e) { log("thinking level lookup failed: " + e); return UNSUPPORTED; }
         }
-        try { await sess.setModelTemporary(model, level); } catch (e: any) { return { ok: false, error: String(e?.message ?? e) }; }
+        try {
+          await sess.setModelTemporary(model, level);
+          if (speed) sess.setModelSpeed(speed);
+        } catch (e: any) { return { ok: false, error: `Model switch: ${e?.message ?? e}` }; }
         refreshNow();
         const key = `${model.provider}/${model.id}`;
         const note = `Session-only model: ${key}`;
@@ -1480,7 +1704,8 @@ export default async function ompdeckCtl(api: any) {
               const cc = commandContext();
               if (typeof cc?.navigateTree !== "function") return { ok: false, error: "navigation unavailable" };
               const oldLeaf = mainLeaf();
-              let value: { editorText: string; editorImages: number } | undefined;
+              let value: MovedDraft | undefined;
+              let beforePrompt: boolean | undefined;
               if (cmd.summarize === true) {
                 // The command context's navigateTree cannot carry custom instructions: run the session's own (what /tree does), then redraw.
                 const sess = mainSession();
@@ -1490,6 +1715,14 @@ export default async function ompdeckCtl(api: any) {
                 if (r?.aborted) return { ok: false, error: "summarization cancelled" };
                 if (r?.cancelled) return { ok: false, error: "navigation cancelled" };
                 await redraw(oldLeaf, id, r);
+                beforePrompt = r.editorText !== undefined || r.editorRichText !== undefined || (r.editorImages?.length ?? 0) > 0;
+                if (cmd.takeEditor === true && sameRoot(cmd) && beforePrompt) {
+                  let text = r.editorText ?? "";
+                  if (r.editorRichText) {
+                    try { text = draftText(r.editorRichText); } catch { /* old plain text remains available */ }
+                  }
+                  value = movedDraft(text, r.editorImages ?? []);
+                }
               } else {
                 const ui = mainCtx.ui;
                 let before: string | undefined;
@@ -1499,6 +1732,7 @@ export default async function ompdeckCtl(api: any) {
                 let hadOwnSetDraft = false;
                 let restored: { text: string; shown: string; images?: unknown[] } | undefined;
                 let editorText = "";
+                let images: unknown[] = [];
                 let editorImages = 0;
                 if (cmd.takeEditor === true) {
                   try {
@@ -1506,16 +1740,17 @@ export default async function ompdeckCtl(api: any) {
                     const content = entry.type === "message" ? entry.message?.content : entry.content;
                     if (typeof ui?.getEditorText === "function" && (Array.isArray(content) || typeof content === "string")) {
                       const draft = ui.getEditorText();
-                      if (typeof draft === "string") {
+                      if (typeof draft === "string" && (entry.type !== "message" || entry.message?.role === "user")) {
                         if (typeof content === "string") editorText = content;
                         else for (const part of content) {
                           if (part.type === "text") editorText += part.text ?? "";
-                          else if (part.type === "image") ++editorImages;
+                          else if (part.type === "image") images.push(part);
                         }
                         // omp restores into trim-empty drafts, even if one already has images.
                         if (!draft.trim() && Array.isArray(composer?.pendingImages) && (draft || composer.pendingImages.length)) {
                           savedImages = [...composer.pendingImages];
                         }
+                        editorImages = images.length;
                         before = draft;
                       }
                     }
@@ -1556,12 +1791,15 @@ export default async function ompdeckCtl(api: any) {
                         && (savedImages || typeof composer.clearDraft === "function")) {
                         if (savedImages) setDraft.call(composer, before, savedImages);
                         else composer.clearDraft({ recall: false });
-                        value = { editorText, editorImages };
+                        value = movedDraft(restored.text, restored.images ?? []);
                       }
                     } else {
                       editorText = withoutAttachmentMarkers(editorText, editorImages);
                       if (Buffer.byteLength(editorText) <= MAX_MOVED_TEXT) {
-                        if (setDraft || before.trim()) {
+                        if (editorImages > 0) {
+                          if (!restored && !before.trim() && !composer?.pendingImages.length) restoreMovedDraft({ editorText, editorImages: images });
+                          value = movedDraft(editorText, images);
+                        } else if (setDraft || before.trim()) {
                           value = { editorText, editorImages };
                         } else if (!composer && before === "" && editorImages === 0 && typeof ui.setEditorText === "function") {
                           // Older UI hooks can take text-only prompts. Leave image prompts in omp:
@@ -1577,7 +1815,9 @@ export default async function ompdeckCtl(api: any) {
               schedule();
               const leaf = mainLeaf(), tail = mainTail();
               if (leaf === oldLeaf && id === oldLeaf) return { ok: true, leaf, tail, message: "Already at this point" };
-              return value ? { ok: true, leaf, tail, value } : { ok: true, leaf, tail };
+              return value || beforePrompt !== undefined
+                ? { ok: true, leaf, tail, value: { ...value, beforePrompt } }
+                : { ok: true, leaf, tail };
             } finally {
               navigationInFlight = false;
             }
@@ -1612,6 +1852,18 @@ export default async function ompdeckCtl(api: any) {
           if (typeof cmd.pid === "number" && cmd.pid !== process.pid) return { ok: false, error: "no such request" };
           const p = pendingUi.get(Number(cmd.id));
           if (!p) return { ok: false, error: "no such request" };
+          if (p.plan) return await p.plan(cmd.value) ? { ok: true } : { ok: false, error: "The plan review changed or that choice is unavailable." };
+          if (p.search && cmd.value !== null && cmd.value !== undefined) {
+            const { query, more, revision, index } = cmd.value;
+            if (typeof query === "string" && Buffer.byteLength(query) <= 1024 && typeof more === "boolean") {
+              p.search.run(query, more);
+              return { ok: true };
+            }
+            const item = Number.isInteger(index) && p.search.items[index];
+            if (!item || revision !== p.summary.extension.revision) return { ok: false, error: "Search results changed." };
+            p.resolve(item.value);
+            return { ok: true };
+          }
           if (p.summary.declinable && (cmd.value === null || cmd.value === undefined || cmd.value === "decline")) {
             p.resolve(cmd.value === "decline" ? "decline" : "cancel"); // omp's ExtensionFormDismissal
             return { ok: true };
@@ -1662,6 +1914,7 @@ export default async function ompdeckCtl(api: any) {
         if (cmd.t === "reanswer_ask") return reanswerAsk(cmd);
         if (cmd.t === "advisor_config") return advisorConfig(cmd);
         if (cmd.t === "task_model_override") return taskModelOverride(cmd);
+        if (cmd.t === "picker_info") return pickerInfo();
         if (cmd.t === "switch_model") return switchModel(cmd);
         if (cmd.t === "set_effort") return setEffort(cmd);
         if (cmd.t !== "kill" && cmd.t !== "revive" && cmd.t !== "chat") return { ok: false, error: "unknown cmd" };
@@ -2047,6 +2300,7 @@ export default async function ompdeckCtl(api: any) {
         try { if (typeof offRegistry === "function") offRegistry(); } catch {}
         try { if (typeof offProgress === "function") offProgress(); } catch {}
         try { clearInterval(tick); clearTimeout(pending); trimClosed = true; clearTimeout(trimTimer); } catch {}
+        if (planId !== undefined) pendingUi.delete(planId);
         for (const entry of pendingTools.values()) entry.finish(toolResult("OmpDeck disconnected", true));
         try { server.stop(); } catch {}
         releaseEndpoint();
@@ -2060,14 +2314,17 @@ export default async function ompdeckCtl(api: any) {
           setCtx(c: any) {
             mainCtx = c;
             try { wrapUi(c.ui); } catch (e) { log("ui hook failed: " + e); uiState.hook = false; }
+            syncPlan(c);
             schedule();
           },
+          syncPlan,
           recompute: workEnded,
           schedule,
           close,
         };
       } catch (e) { log("setup failed: " + e); close(); return; }
       log("listening " + (PIPE ?? path.join(DIR!, "ctl.sock")));
+      syncPlan(mainCtx);
       recompute();
     }
     function stop() { const c = G.__ompdeckCtl; G.__ompdeckCtl = undefined; c?.close(); }

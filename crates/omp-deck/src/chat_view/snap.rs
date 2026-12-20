@@ -124,6 +124,8 @@ impl SNode {
 #[derive(Debug, Clone)]
 pub struct BlobBytes {
     pub bytes: Arc<[u8]>,
+    pub mime: Option<Arc<str>>,
+    seen: u64,
 }
 
 /// The copy of one surface.
@@ -230,6 +232,7 @@ impl Snap {
         };
         if self.sf != surface.id() || replaced {
             self.nodes.clear();
+            self.blobs.clear();
             self.sf = surface.id().to_owned();
             self.title = surface.title().unwrap_or_default().to_owned();
             self.resets += 1;
@@ -242,16 +245,7 @@ impl Snap {
         self.order.truncate(self.next_ord);
         let pass = self.pass;
         self.nodes.retain(|_, n| n.seen == pass);
-        // Blobs of images that are gone go with them.
-        if !self.blobs.is_empty() {
-            let used: std::collections::HashSet<&str> = self
-                .nodes
-                .values()
-                .filter(|n| n.kind == "image")
-                .filter_map(|n| n.str("blob"))
-                .collect();
-            self.blobs.retain(|id, _| used.contains(id.as_str()));
-        }
+        self.blobs.retain(|_, blob| blob.seen == pass);
         true
     }
 
@@ -287,7 +281,6 @@ impl Snap {
         }
         let pass = self.pass;
         let mut sub = 0;
-        let mut blob = None;
         if let Some(node) = self.nodes.get_mut(id) {
             node.seen = pass;
             node.ord = self.next_ord as u32;
@@ -297,8 +290,13 @@ impl Snap {
             if node.children.as_slice() != n.child_ids() {
                 node.children = n.child_ids().to_vec();
             }
-            if node.kind == "image" {
-                blob = node.str("blob").map(str::to_owned);
+            if node.kind == "image"
+                && let Some(blob) = node.str("blob")
+            {
+                Self::track_blob(&mut self.blobs, pass, doc, blob);
+            }
+            if let Some(hovercard) = node.get("hovercard") {
+                Self::hover_blobs(&mut self.blobs, pass, doc, hovercard);
             }
             sub = mix(node.gen_, node.children.len() as u64);
         }
@@ -311,17 +309,6 @@ impl Snap {
             None => self.order.push(id.to_owned()),
         }
         self.next_ord += 1;
-        if let Some(blob) = blob
-            && !self.blobs.contains_key(&blob)
-            && let Some(b) = doc.blob(&blob)
-        {
-            self.blobs.insert(
-                blob,
-                BlobBytes {
-                    bytes: Arc::clone(&b.bytes),
-                },
-            );
-        }
         for c in n.children() {
             let cs = self.sync_node(doc, c, Some(id));
             sub = mix(mix(sub, hash_str(c.id())), cs);
@@ -330,6 +317,52 @@ impl Snap {
             node.sub = sub;
         }
         sub
+    }
+
+    fn track_blob(blobs: &mut HashMap<String, BlobBytes>, pass: u64, doc: &Document, id: &str) {
+        if let Some(previous) = blobs.get_mut(id) {
+            if previous.seen == pass {
+                return;
+            }
+            if let Some(blob) = doc.blob(id)
+                && (!Arc::ptr_eq(&previous.bytes, &blob.bytes)
+                    || previous.mime.as_deref() != blob.mime.as_deref())
+            {
+                previous.bytes = Arc::clone(&blob.bytes);
+                previous.mime = blob.mime.as_deref().map(Arc::from);
+            }
+            // A referenced blob already pinned by the view survives the mirror's LRU.
+            previous.seen = pass;
+        } else if let Some(blob) = doc.blob(id) {
+            blobs.insert(
+                id.to_owned(),
+                BlobBytes {
+                    bytes: Arc::clone(&blob.bytes),
+                    mime: blob.mime.as_deref().map(Arc::from),
+                    seen: pass,
+                },
+            );
+        }
+    }
+
+    fn hover_blobs(
+        blobs: &mut HashMap<String, BlobBytes>,
+        pass: u64,
+        doc: &Document,
+        node: &Value,
+    ) {
+        if let Some(id) = node
+            .get("p")
+            .and_then(|props| props.get("blob"))
+            .and_then(Value::as_str)
+        {
+            Self::track_blob(blobs, pass, doc, id);
+        }
+        if let Some(children) = node.get("c").and_then(Value::as_array) {
+            for child in children {
+                Self::hover_blobs(blobs, pass, doc, child);
+            }
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<&SNode> {
@@ -526,6 +559,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_hover_only_image_blob_keeps_its_mime_until_the_hovercard_is_removed() {
+        let mut mirror = Mirror::new();
+        let now = Instant::now();
+        let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10"/>"#;
+        let id = deck_tsp::document::blob_id(bytes);
+        mirror.feed(
+            &deck_tsp::document::encode_blob(Some("image/svg+xml"), bytes, "preview"),
+            now,
+        );
+        mirror.feed(
+            &encode_message(
+                Verb::Open,
+                &[],
+                br#"{"id":"s","mode":"inline","role":"omp.session"}"#,
+            ),
+            now,
+        );
+        let frame = serde_json::json!({"sf":"s","s":1,"ops":[
+            ["add","main","s",null,{"id":"main","k":"col"}],
+            ["add","read","main",null,{"id":"read","k":"tool","p":{"hovercard":{"k":"col","c":[
+                {"k":"image","p":{"blob":id}}
+            ]}}}]
+        ]});
+        mirror.feed(
+            &encode_message(Verb::Frame, &[], &serde_json::to_vec(&frame).unwrap()),
+            now,
+        );
+        let mut snap = Snap::default();
+        sync_doc(&mut snap, &mirror);
+        let blob = snap.blob(&id).unwrap();
+        assert_eq!(blob.mime.as_deref(), Some("image/svg+xml"));
+        assert_eq!(blob.bytes.as_ref(), bytes);
+
+        mirror.feed(
+            &encode_message(
+                Verb::Frame,
+                &[],
+                br#"{"sf":"s","s":2,"ops":[["del","read"]]}"#,
+            ),
+            now,
+        );
+        sync_doc(&mut snap, &mirror);
+        assert!(snap.blob(&id).is_none());
+    }
+
+    #[test]
     fn a_snapshot_keeps_its_text_until_the_next_sync_even_at_the_same_receive_time() {
         use serde_json::json;
 
@@ -599,6 +678,8 @@ pub(crate) mod tests {
             "ghost".into(),
             BlobBytes {
                 bytes: Arc::from(vec![1u8]),
+                mime: None,
+                seen: s.pass,
             },
         );
         s.sync(m.document(), m.document().revision() + 2, 0);

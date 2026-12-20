@@ -114,8 +114,20 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   Shake runs omp's `/shake` to drop tool results/large blocks, images or thinking from the context.
   With omp 19.5.1 or later, **Stop** before the first output takes back your prompt, images and queued input.
   Check the editor before sending again. Once output has started, Stop interrupts the turn instead.
+  With omp 19.8.4, the model picker follows the session's role presets and can switch to a smaller context
+  window without clearing your draft. omp handles any necessary compaction on your next prompt.
+  When dictation is enabled in omp, hold its configured key in chat to speak and release it to stop.
+  For a `/live` call using your phone instead, tap **Voice** and allow one call before sending `/live`.
+  The phone sends audio directly to the voice provider. Leaving the chat disconnects it.
   On the phone, you can copy the idle desktop draft into the phone composer. Images stay on the desktop;
   copying doesn't send the message or clear either editor.
+  On compatible sessions, the phone can also add notes to any option, attach images to text answers,
+  search live choices, and request changes to a plan. In the session tree, **Go here** can summarize
+  the branch you leave and recover the selected prompt's images along with its text.
+
+  In desktop chat, pasted text goes through omp's secret checks and large-paste menu. Pasting a
+  command prefix such as `!` doesn't run it. Click a paste chip to inspect or edit it. For a mixed
+  clipboard, omp checks each text fragment separately and keeps the parts in order.
   In chat view, click a `/tan` or `/btw` heading to send follow-ups there. Click outside to return to Main.
   Hover a running job to show its details or cancel it. `/rewind` highlights the selected turn and dims later turns.
   Hovering the context meter shows omp's `/context` breakdown (system prompt, tools, skills, messages, free space,

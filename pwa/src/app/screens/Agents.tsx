@@ -192,11 +192,19 @@ const STATUS_TONE: Record<api.AgentStatus, string> = {
 function AgentList({ session, live }: { session: string; live: api.LiveSession }): ReactNode {
   const feed = useFeed({ feed: 'agents', session }, 'agents');
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
   if (feed === undefined) return <div className="subagent muted">Loading subagents…</div>;
   if (feed.agents.length === 0) return <div className="subagent muted">No subagents.</div>;
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const agents = feed.agents.filter((agent) => {
+    const task = `${agent.label} ${agent.id} ${agent.agent ?? ''}`.toLowerCase();
+    return terms.every((term) => task.includes(term));
+  });
   return (
     <div className="agent-list">
-      {feed.agents.map((agent) => (
+      <input className="input" type="search" aria-label="Filter subagents by task" placeholder="Filter by task…" value={query} onChange={(event) => setQuery(event.target.value)} />
+      {agents.length === 0 && <div className="subagent muted">No matching subagents.</div>}
+      {agents.map((agent) => (
         <AgentRow
           key={agent.id}
           agent={agent}

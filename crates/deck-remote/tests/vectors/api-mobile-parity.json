@@ -1,0 +1,10 @@
+{
+  "messages": [
+    { "type": "request", "case": "rich form with a note and uploaded image", "json": "{\"id\":1,\"seq\":21,\"op\":{\"op\":\"answer_ui\",\"live\":{\"key\":\"session\",\"generation\":1},\"request\":\"u-7\",\"value\":{\"type\":\"rich_form\",\"fields\":[{\"type\":\"choice\",\"checked\":[0],\"other\":null},{\"type\":\"text\",\"text\":\"\"}],\"cards\":[],\"notes\":[{\"field\":0,\"option\":1,\"text\":\"Not this one\"}],\"images\":[{\"field\":1,\"uploads\":[\"upload-1\"]}]}}}" },
+    { "type": "request", "case": "query a live selector", "json": "{\"id\":2,\"seq\":22,\"op\":{\"op\":\"answer_ui\",\"live\":{\"key\":\"session\",\"generation\":1},\"request\":\"u-8\",\"value\":{\"type\":\"search\",\"query\":\"parity\",\"more\":false}}}" },
+    { "type": "request", "case": "choose from a live selector revision", "json": "{\"id\":3,\"seq\":23,\"op\":{\"op\":\"answer_ui\",\"live\":{\"key\":\"session\",\"generation\":1},\"request\":\"u-8\",\"value\":{\"type\":\"search_choice\",\"revision\":2,\"index\":1}}}" },
+    { "type": "request", "case": "refine a plan with feedback", "json": "{\"id\":4,\"seq\":24,\"op\":{\"op\":\"answer_ui\",\"live\":{\"key\":\"session\",\"generation\":1},\"request\":\"u-9\",\"value\":{\"type\":\"plan\",\"revision\":1,\"index\":2,\"feedback\":\"Explain the rollback\"}}}" },
+    { "type": "request", "case": "navigate with custom branch summary", "json": "{\"id\":5,\"seq\":25,\"op\":{\"op\":\"navigate\",\"live\":{\"key\":\"session\",\"generation\":1},\"entry\":\"prompt\",\"summary\":{\"instructions\":\"Keep the test findings\"}}}" },
+    { "type": "event", "case": "rewind with text and recoverable image", "json": "{\"type\":\"outcome\",\"seq\":25,\"outcome\":{\"state\":\"done\",\"result\":{\"type\":\"moved\",\"leaf\":null,\"before_prompt\":true,\"editor_text\":\"Rewrite this\",\"dropped_images\":0,\"editor_blobs\":[[\"0123456789abcdef\"]],\"message\":null}}}" }
+  ]
+}

@@ -515,6 +515,7 @@ mod tests {
             timeout_ms: None,
             internal: false,
             declinable: false,
+            extension: None,
         }
     }
 

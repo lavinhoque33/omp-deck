@@ -67,6 +67,8 @@ export const FEATURE_FORM_CARDS = 'form_cards';
 export const FEATURE_PROGRESS = 'progress';
 /** Tree paging around the active leaf and structured `navigate` outcomes. */
 export const FEATURE_TREE_NAV = 'tree_nav';
+export const FEATURE_UI_RICH = 'ui_rich';
+export const FEATURE_TREE_RICH = 'tree_rich';
 /** One-step OmpDeck installs and relay updates. */
 export const FEATURE_UPDATES_V2 = 'updates_v2';
 /** Bookmarks (omp session pins): `bookmarked` flags on sessions, inventory and live entries, and `set_bookmark`. */
@@ -77,6 +79,7 @@ export const FEATURE_BOOKMARKS = 'bookmarks';
  * a device sends the op only when the Welcome lists it. Never carried on a feed.
  */
 export const FEATURE_EDITOR_DRAFT = 'editor_draft';
+export const FEATURE_LIVE_AUDIO = 'live_audio';
 export const FEATURE_PROSE = 'prose';
 /** `moved.editor_text` is cut by the gateway to at most this many bytes at a character boundary. */
 export const MAX_MOVED_TEXT = 64 * 1024;
@@ -240,6 +243,14 @@ export type UiFormAnswer =
   | { type: 'choice'; checked: number[]; other?: string | null }
   | { type: 'text'; text: string };
 
+export interface UiFormNote { field: number; option: number; text: string }
+export interface UiFormImages { field: number; uploads: string[] }
+
+export type UiExtension =
+  | { kind: 'rich_form' }
+  | { kind: 'search'; query: string; revision: number; more: boolean; error: string | null; placeholder: string; loading: boolean }
+  | { kind: 'plan'; revision: number; refine: number | null };
+
 /** An answer to a pending UI request (tag `type`). */
 export type UiAnswer =
   | { type: 'choice'; index: number }
@@ -248,6 +259,10 @@ export type UiAnswer =
   | { type: 'confirm'; yes: boolean }
   | { type: 'ask'; answers: UiAskAnswer[] }
   | { type: 'form'; fields: UiFormAnswer[]; cards?: (boolean | null)[] }
+  | { type: 'rich_form'; fields: UiFormAnswer[]; cards: (boolean | null)[]; notes: UiFormNote[]; images: UiFormImages[] }
+  | { type: 'search'; query: string; more: boolean }
+  | { type: 'search_choice'; revision: number; index: number }
+  | { type: 'plan'; revision: number; index: number; feedback: string | null }
   | { type: 'approve'; decision: ApproveDecision }
   | { type: 'decline' }
   | { type: 'cancel' };
@@ -352,7 +367,7 @@ export type Op =
   | { op: 'agent_revive'; live: LiveRef; agent: string }
   | { op: 'agent_chat'; live: LiveRef; agent: string; text: string }
   | { op: 'fork_at'; session: string; entry: string }
-  | { op: 'navigate'; live: LiveRef; entry: string }
+  | { op: 'navigate'; live: LiveRef; entry: string; summary?: { instructions: string | null } }
   | { op: 'new_session_in'; dir: string }
   | { op: 'running_kill'; ids: string[] }
   | { op: 'worktree_create'; project: string; branch: string; base?: string | null; open: boolean }
@@ -388,6 +403,7 @@ export type Op =
   // feature `bookmarks`: an omp session pin, desired state not a toggle
   | { op: 'set_bookmark'; session: string; bookmarked: boolean }
   // feature `editor_draft`: Control on a session under live control; not journaled, answers `editor_draft`
+  | { op: 'live_audio'; live: LiveRef; action: 'open' | 'poll' | 'offer' | 'answer' | 'mute' | 'close' | 'stop'; call: string; data: string; input: number; output: number }
   | { op: 'editor_draft'; live: LiveRef };
 
 export type OpName = Op['op'];
@@ -493,6 +509,7 @@ const OP_CLASS: { readonly [K in OpName]: Class } = {
   model_provider: 'control',
   set_bookmark: 'control',
   editor_draft: 'control',
+  live_audio: 'control',
 };
 
 /** Every op tag, in Rust `Op::NAMES` order. */
@@ -517,6 +534,7 @@ const UNJOURNALED: Partial<Record<OpName, true>> = {
   upload_cancel: true,
   update_check: true,
   editor_draft: true,
+  live_audio: true,
 };
 
 /** Whether a Control or Manage op needs a `seq` (transfers and other direct requests do not). */
@@ -933,6 +951,7 @@ export interface UiRequestView {
   form?: UiFormView;
   /** A form with a separate Decline action. */
   declinable?: boolean;
+  extension?: UiExtension;
 }
 
 /** Tag `type`. */
@@ -1382,7 +1401,7 @@ export type DoneView =
   | { type: 'text'; text: string }
   | { type: 'killed'; results: KillResult[] }
   | { type: 'restore_plan'; handle: number; plan: RestorePlanView; truncated: boolean }
-  | { type: 'moved'; leaf: string | null; before_prompt: boolean; editor_text: string | null; dropped_images: number; message: string | null };
+  | { type: 'moved'; leaf: string | null; before_prompt: boolean; editor_text: string | null; dropped_images: number; editor_blobs?: string[][]; message: string | null };
 
 /** Per running id, `null` = killed. */
 export interface KillResult {
@@ -1592,7 +1611,8 @@ export type Resp =
    * Feature `editor_draft`: omp's unsent desktop editor text, exactly as typed (multiline), and how many
    * images sit in that editor. Images stay on the desktop; only their count is sent.
    */
-  | { type: 'editor_draft'; text: string; images: number };
+  | { type: 'editor_draft'; text: string; images: number }
+  | { type: 'live_audio'; action: 'offer' | 'answer' | 'mute' | 'close'; call: string; data: string };
 
 /** A refused request (tag `code`). */
 export type ApiError =
@@ -1960,6 +1980,11 @@ const uiRequestView = struct<UiRequestView>({
   ),
   form: optional(uiFormView),
   declinable: optional(bool),
+  extension: optional(tagged<UiExtension, 'kind'>('kind', {
+    rich_form: {},
+    search: { query: str, revision: u32, more: bool, error: nullable(str), placeholder: str, loading: bool },
+    plan: { revision: u32, refine: nullable(u32) },
+  })),
 });
 const runningView = struct<RunningView>({
   id: str,
@@ -2464,7 +2489,7 @@ const doneView = tagged<DoneView, 'type'>('type', {
   text: { text: str },
   killed: { results: list(struct<KillResult>({ id: str, error: nullable(str) })) },
   restore_plan: { handle: u64, plan: restorePlanView, truncated: bool },
-  moved: { leaf: nullable(str), before_prompt: bool, editor_text: nullable(str), dropped_images: u32, message: nullable(str) },
+  moved: { leaf: nullable(str), before_prompt: bool, editor_text: nullable(str), dropped_images: u32, editor_blobs: optional(list(list(str))), message: nullable(str) },
 });
 const rejectedView = tagged<RejectedView, 'code'>('code', {
   stale: { current: nullable(liveRef) },
@@ -2520,6 +2545,7 @@ const resp = tagged<Resp, 'type'>('type', {
   sync_backups: { backups: list(syncBackupView), truncated: bool },
   upload: { upload: str },
   editor_draft: { text: str, images: u32 },
+  live_audio: { action: oneOf(['offer', 'answer', 'mute', 'close']), call: str, data: str },
 });
 const apiError = tagged<ApiError, 'code'>('code', {
   unsupported: {},
@@ -2603,6 +2629,10 @@ const approveDecision = tagged<ApproveDecision, 'type'>('type', {
   grant: { index: u32, always: bool },
 });
 const cardAnswers = list(nullable(bool));
+const formFields = list(tagged<UiFormAnswer, 'type'>('type', {
+  choice: { checked: list(u32), other: nullable(str) },
+  text: { text: str },
+}));
 const uiAnswer = tagged<UiAnswer, 'type'>('type', {
   choice: { index: u32 },
   choices: { indices: list(u32) },
@@ -2610,17 +2640,21 @@ const uiAnswer = tagged<UiAnswer, 'type'>('type', {
   confirm: { yes: bool },
   ask: { answers: list(struct<UiAskAnswer>({ id: str, selected: list(u32), custom: nullable(str) })) },
   form: {
-    fields: list(
-      tagged<UiFormAnswer, 'type'>('type', {
-        choice: { checked: list(u32), other: nullable(str) },
-        text: { text: str },
-      }),
-    ),
+    fields: formFields,
     cards: optional((value, path) => {
       const cards = cardAnswers(value, path);
       return cards.length === 0 ? undefined : cards;
     }),
   },
+  rich_form: {
+    fields: formFields,
+    cards: cardAnswers,
+    notes: list(struct<UiFormNote>({ field: u32, option: u32, text: str })),
+    images: list(struct<UiFormImages>({ field: u32, uploads: files })),
+  },
+  search: { query: str, more: bool },
+  search_choice: { revision: u32, index: u32 },
+  plan: { revision: u32, index: u32, feedback: nullable(str) },
   approve: { decision: approveDecision },
   decline: {},
   cancel: {},
@@ -2685,7 +2719,7 @@ const opV = tagged<Op, 'op'>('op', {
   agent_revive: { live: liveRef, agent: str },
   agent_chat: { live: liveRef, agent: str, text: str },
   fork_at: { session: str, entry: str },
-  navigate: { live: liveRef, entry: str },
+  navigate: { live: liveRef, entry: str, summary: optional(struct({ instructions: nullable(str) })) },
   new_session_in: { dir: str },
   running_kill: { ids: files },
   worktree_create: { project: str, branch: str, base: nullable(str), open: bool },
@@ -2718,6 +2752,7 @@ const opV = tagged<Op, 'op'>('op', {
   model_provider: { provider: nullable(str) },
   set_bookmark: { session: str, bookmarked: bool },
   editor_draft: { live: liveRef },
+  live_audio: { live: liveRef, action: oneOf(['open', 'poll', 'offer', 'answer', 'mute', 'close', 'stop']), call: str, data: str, input: int(0, 1000), output: int(0, 1000) },
 });
 const requestV = struct<Request>({ id: u64, seq: nullable(u64), op: opV });
 

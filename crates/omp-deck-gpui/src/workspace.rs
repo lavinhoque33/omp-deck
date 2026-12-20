@@ -1,7 +1,7 @@
 use super::{
     Composer, Deck, NativeAction,
     chrome::*,
-    composer::{DraftKey, Handoff, Intent},
+    composer::{DraftKey, Handoff, Intent, PasteHandoff},
 };
 use crate::chrome::ink as rgb;
 use desktop::{
@@ -796,6 +796,13 @@ impl Deck {
                         );
                     }
                 }
+                Intent::Paste => {
+                    if field.read(cx).paste_handoff() {
+                        d.sync_clipboard_handoff(uid, field, cx);
+                    } else {
+                        d.begin_clipboard_handoff(uid, field, cx);
+                    }
+                }
                 Intent::Complete { explicit } if field.read(cx).focused(window) => {
                     d.begin_handoff(uid, field, *explicit, cx);
                 }
@@ -906,11 +913,292 @@ impl Deck {
                     text,
                     cursor,
                     explicit,
+                    dictation: false,
+                    paste: None,
                     since: std::time::Instant::now(),
                     pending_key: None,
                 });
                 cx.notify();
             });
+        }
+    }
+
+    /// Voice input belongs to omp. Seed its empty editor without submitting the draft.
+    pub(super) fn prepare_dictation(&mut self, uid: u64, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self
+            .active
+            .map(|i| &self.tabs[i])
+            .filter(|tab| tab.uid == uid)
+        else {
+            return false;
+        };
+        if self.was_modal
+            || self.questions.open
+            || self.menu.is_some()
+            || self.needs_omp_controls()
+            || !self.desktop.drop_target(uid, &tab.target)
+        {
+            return false;
+        }
+        let Some(field) = self.drafts.get(&uid).cloned() else {
+            return false;
+        };
+        let Some((text, cursor)) = field.read(cx).dictation_candidate() else {
+            return false;
+        };
+        let snap = &self.live.snap;
+        let Some(node) = text_draft(snap, false).filter(|n| n.text().is_empty()) else {
+            return false;
+        };
+        if text.is_empty() {
+            return true;
+        }
+        let Some(stamp @ (_, epoch)) = snap.stamp.filter(|_| snap.can_edit) else {
+            return false;
+        };
+        let (surface, editor, target) = (snap.sf.clone(), node.id.clone(), tab.target.clone());
+        let event = replace_editor(snap, node, &text, cursor);
+        if !self.send_editor_edit(uid, Some(stamp), &event) {
+            return false;
+        }
+        field.update(cx, |c, cx| {
+            c.handoff = Some(Handoff {
+                target,
+                epoch,
+                surface,
+                editor,
+                text,
+                cursor,
+                explicit: false,
+                dictation: true,
+                paste: None,
+                since: std::time::Instant::now(),
+                pending_key: None,
+            });
+            cx.notify();
+        });
+        true
+    }
+
+    fn begin_clipboard_handoff(
+        &mut self,
+        uid: u64,
+        field: &Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) {
+        if !field.read(cx).clipboard_ready() {
+            return;
+        }
+        let Some(tab) = self
+            .active
+            .map(|i| &self.tabs[i])
+            .filter(|tab| tab.uid == uid)
+        else {
+            return;
+        };
+        let snap = &self.live.snap;
+        let available = !self.was_modal
+            && !self.questions.open
+            && self.menu.is_none()
+            && !self.needs_omp_controls()
+            && self.desktop.drop_target(uid, &tab.target);
+        let Some(node) = available
+            .then(|| text_draft(snap, false))
+            .flatten()
+            .filter(|node| node.text().is_empty())
+        else {
+            field.update(cx, |c, cx| {
+                c.clipboard_failed("omp input is unavailable. The paste is held in memory.", cx)
+            });
+            return;
+        };
+        let Some(stamp @ (_, epoch)) = snap.stamp else {
+            return;
+        };
+        let target = tab.target.clone();
+        let (text, cursor) = field.read(cx).clipboard_seed();
+        let (surface, editor) = (snap.sf.clone(), node.id.clone());
+        if !text.is_empty()
+            && (!snap.can_edit
+                || !self.send_editor_edit(
+                    uid,
+                    Some(stamp),
+                    &replace_editor(snap, node, &text, cursor),
+                ))
+        {
+            field.update(cx, |c, cx| {
+                c.clipboard_failed(
+                    "Could not move the local draft to omp. The paste was kept.",
+                    cx,
+                )
+            });
+            return;
+        }
+        let immediate = text.is_empty();
+        field.update(cx, |c, cx| {
+            c.handoff = Some(Handoff {
+                target,
+                epoch,
+                surface,
+                editor,
+                text,
+                cursor,
+                explicit: false,
+                dictation: false,
+                paste: Some(PasteHandoff::Seed),
+                since: std::time::Instant::now(),
+                pending_key: None,
+            });
+            cx.notify();
+        });
+        if immediate {
+            self.sync_clipboard_handoff(uid, field, cx);
+        }
+        if field
+            .read(cx)
+            .handoff
+            .as_ref()
+            .is_some_and(|handoff| matches!(handoff.paste, Some(PasteHandoff::Seed)))
+        {
+            Self::schedule_clipboard_deadline(field, cx);
+        }
+    }
+
+    fn schedule_clipboard_deadline(field: &Entity<Composer>, cx: &mut Context<Self>) {
+        let Some(since) = field.read(cx).handoff.as_ref().map(|handoff| handoff.since) else {
+            return;
+        };
+        let field = field.downgrade();
+        let deadline = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs(2));
+        cx.spawn(async move |deck, cx| {
+            deadline.await;
+            let _ =
+                deck.update(cx, |_, cx| {
+                    if field.upgrade().is_some_and(|field| {
+                        field.read(cx).handoff.as_ref().is_some_and(|handoff| {
+                            handoff.paste.is_some() && handoff.since == since
+                        })
+                    }) {
+                        cx.notify();
+                    }
+                });
+        })
+        .detach();
+    }
+
+    fn sync_clipboard_handoff(
+        &mut self,
+        uid: u64,
+        field: &Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) {
+        let composer = field.read(cx);
+        let Some(handoff) = composer.handoff.as_ref() else {
+            return;
+        };
+        let snap = &self.live.snap;
+        let same_session = self
+            .active
+            .is_some_and(|i| self.tabs[i].target == handoff.target)
+            && self.desktop.active() == Some(uid)
+            && self.desktop.drop_target(uid, &handoff.target)
+            && snap.sf == handoff.surface;
+        let expired = handoff.since.elapsed() >= std::time::Duration::from_secs(2);
+        let Some(stamp @ (rev, _)) = snap
+            .stamp
+            .filter(|(_, epoch)| *epoch == handoff.epoch && same_session)
+        else {
+            field.update(cx, |c, cx| {
+                c.clipboard_failed("omp input changed. Your local draft was kept.", cx)
+            });
+            return;
+        };
+        match handoff.paste.as_ref() {
+            Some(PasteHandoff::Sent { revision }) => {
+                let landed = rev != *revision
+                    && (text_draft(snap, true).is_none_or(|editor| {
+                        editor.id != handoff.editor || editor.text() != handoff.text.as_ref()
+                    }) || self.needs_omp_controls()
+                        && self.live.snap.region("dock").is_some_and(|dock| {
+                            self.live
+                                .snap
+                                .find(dock, &|n| !n.hidden() && n.role() == "omp.composer.chip")
+                                .is_some()
+                        }));
+                if landed {
+                    field.update(cx, |c, cx| c.clipboard_finished(cx));
+                    self.request_focus = true;
+                    cx.notify();
+                } else if expired {
+                    field.update(cx, |c, cx| {
+                        c.clipboard_failed(
+                            "omp did not show the paste. The paste and draft were kept.",
+                            cx,
+                        )
+                    });
+                }
+            }
+            Some(PasteHandoff::Seed) => {
+                if self.was_modal
+                    || self.questions.open
+                    || self.menu.is_some()
+                    || self.live.page.is_some()
+                {
+                    field.update(cx, |c, cx| {
+                        c.clipboard_failed("omp input changed. The paste was kept.", cx)
+                    });
+                    return;
+                }
+                let seeded = text_draft(snap, true)
+                    .filter(|node| {
+                        node.id == handoff.editor && node.text() == handoff.text.as_ref()
+                    })
+                    .is_some_and(|node| {
+                        node.num("cursor").unwrap_or_default() == handoff.cursor as f64
+                    });
+                if !seeded {
+                    if expired {
+                        field.update(cx, |c, cx| {
+                            c.clipboard_failed(
+                                "omp did not accept the local draft. The paste was kept.",
+                                cx,
+                            )
+                        });
+                    }
+                    return;
+                }
+                let sent = self.desktop.terminal_mut(uid).is_some_and(|term| {
+                    let live = term.tsp();
+                    if !live.live()
+                        || term.input_held()
+                        || !live.with_stamp(|_, rev, epoch| stamp == (rev, epoch))
+                    {
+                        return false;
+                    }
+                    if let Some(bytes) = composer
+                        .clipboard_bytes(|text| term.paste_bytes(text))
+                        .filter(|bytes| !bytes.is_empty())
+                    {
+                        term.write(&bytes);
+                        return true;
+                    }
+                    false
+                });
+                if sent {
+                    field.update(cx, |c, cx| c.clipboard_sent(rev, cx));
+                    Self::schedule_clipboard_deadline(field, cx);
+                } else if expired {
+                    field.update(cx, |c, cx| {
+                        c.clipboard_failed(
+                            "omp is not accepting bracketed paste. The paste was kept.",
+                            cx,
+                        )
+                    });
+                }
+            }
+            None => {}
         }
     }
 
@@ -937,6 +1225,10 @@ impl Deck {
         let Some(pending) = composer.handoff.as_ref() else {
             return;
         };
+        if pending.paste.is_some() {
+            self.sync_clipboard_handoff(uid, &field, cx);
+            return;
+        }
         let snap = &self.live.snap;
         let editor = (!self.was_modal
             && !self.questions.open
@@ -946,15 +1238,30 @@ impl Deck {
                 .is_some_and(|i| self.tabs[i].target == pending.target)
             && snap.stamp.is_some_and(|(_, epoch)| epoch == pending.epoch)
             && snap.sf == pending.surface)
-            .then(|| text_draft(snap, true))
+            .then(|| {
+                if pending.dictation {
+                    snap.composer()
+                        .filter(|node| !node.hidden() && !crate::omp_screen::secret(node))
+                } else {
+                    text_draft(snap, true)
+                }
+            })
             .flatten()
             .filter(|editor| editor.id == pending.editor);
         let Some(editor) = editor.filter(|editor| editor.text() == pending.text.as_ref()) else {
-            if editor.is_none() || pending.since.elapsed() > std::time::Duration::from_secs(2) {
+            if (!pending.dictation && editor.is_none())
+                || pending.since.elapsed() > std::time::Duration::from_secs(2)
+            {
                 field.update(cx, |composer, cx| composer.detach_handoff(cx));
             }
             return;
         };
+        if pending.dictation {
+            field.update(cx, |composer, cx| composer.finish_handoff(cx));
+            self.request_focus = true;
+            cx.notify();
+            return;
+        }
         let (text, cursor) = composer.handoff_current();
         if text != pending.text || cursor != pending.cursor {
             let event = replace_editor(snap, editor, &text, cursor);

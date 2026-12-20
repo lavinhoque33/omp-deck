@@ -25,6 +25,8 @@ export interface TransferOptions {
   /** Bytes done so far and the total; uploads add the estimated seconds left (pacing included). */
   onProgress?: (done: number, total: number, etaSeconds?: number) => void;
   signal?: AbortSignal;
+  /** Downloads only: do not buffer more than this many bytes. */
+  maxBytes?: number;
   /** Uploads only: the clock and sleep the pacer uses (tests). */
   pacing?: PacingClock;
   /** Saves only: the Android shell (default: the page's, if any); null forces the browser's `<a download>`. */
@@ -203,9 +205,10 @@ export async function download(
   op: Extract<api.Op, { op: 'blob' | 'export' }>,
   options: TransferOptions = {},
 ): Promise<Downloaded> {
-  const { signal, onProgress } = options;
+  const { signal, onProgress, maxBytes } = options;
   if (signal?.aborted) throw aborted();
   const handle = expect(await client.request(op), 'download');
+  if (maxBytes !== undefined && handle.size > maxBytes) throw new ClientError('invalid', 'This attachment is too large to recover.');
   const parts: Uint8Array<ArrayBuffer>[] = [];
   let offset = 0;
   onProgress?.(0, handle.size);
@@ -213,8 +216,9 @@ export async function download(
     if (signal?.aborted) throw aborted();
     const chunk = expect(await client.request({ op: 'download', download: handle.download, offset }), 'chunk');
     const bytes = fromBase64(chunk.data);
-    parts.push(bytes);
     offset += bytes.length;
+    if (maxBytes !== undefined && offset > maxBytes) throw new ClientError('invalid', 'This attachment is too large to recover.');
+    parts.push(bytes);
     onProgress?.(offset, Math.max(handle.size, offset));
     if (chunk.eof) break;
     if (bytes.length === 0) throw new ClientError('invalid', 'the desktop sent an empty chunk before the end');

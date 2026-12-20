@@ -2229,6 +2229,7 @@ pub enum Done {
         before_prompt: bool,
         editor_text: Option<String>,
         dropped_images: u32,
+        editor_blobs: Vec<Vec<String>>,
         message: Option<String>,
     },
     /// [`Mutation::KillNames`]: the sessions that failed, with why.

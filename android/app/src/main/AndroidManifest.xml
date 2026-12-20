@@ -3,6 +3,9 @@
 
     <!-- Relay traffic (wss) and the Firebase/FCM registration once the user imports a Firebase config. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Android 13+ runtime permission, requested only when the user enables push. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- User-confirmed APK updates, only through Android's per-app install permission and system installer. -->

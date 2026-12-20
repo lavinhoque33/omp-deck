@@ -320,13 +320,10 @@ fn navigate_takes_a_prompt_and_its_images_without_clobbering_existing_text() {
     let check_outcome = |reply: deck_core::ctl::CtlReply| {
         assert!(reply.ok, "{reply:?}");
         assert_eq!(reply.leaf.as_deref(), Some("before"));
-        assert_eq!(
-            NavigateOutcome::of(&reply),
-            NavigateOutcome {
-                editor_text: Some("prior prompt".into()),
-                editor_images: 1
-            },
-        );
+        let draft = NavigateOutcome::of(&reply);
+        assert_eq!(draft.editor_text.as_deref(), Some("prior prompt"));
+        assert_eq!(draft.editor_images, 1);
+        assert_eq!(draft.editor_blobs.len(), 1);
     };
     #[cfg(unix)]
     check_outcome(overlapping_navigations(&live, "prompt"));
@@ -455,13 +452,14 @@ fn navigate_takes_a_prompt_and_its_images_without_clobbering_existing_text() {
     );
     let native = navigate(&native_id);
     assert!(native.ok, "{native:?}");
-    assert_eq!(
-        NavigateOutcome::of(&native),
-        NavigateOutcome {
-            editor_text: Some(native_prompt.into()),
-            editor_images: 1,
-        },
-    );
+    let draft = NavigateOutcome::of(&native);
+    assert_eq!(draft.editor_text.as_deref(), Some(native_prompt));
+    assert_eq!(draft.editor_images, 1);
+    assert_eq!(draft.editor_blobs.len(), 1);
+    assert!(draft.editor_blobs[0].iter().any(|blob| {
+        deck_core::agents::read_blob(&live.session_file(), blob, 64 * 1024)
+            .is_ok_and(|data| data.is_some())
+    }));
     assert_eq!(
         live.ctl(CtlCommand::EditorState, TURN).editor_empty(),
         Some(true)
@@ -480,6 +478,33 @@ fn navigate_takes_a_prompt_and_its_images_without_clobbering_existing_text() {
         live.ctl(CtlCommand::EditorState, TURN).editor_empty(),
         Some(false),
         "leave the whole prompt in omp's editor",
+    );
+
+    // Submit a replacement rather than the oversized draft, leaving a branch to summarize.
+    turn(&live, "abandoned branch");
+    let summarized = live.ctl(
+        CtlCommand::Navigate {
+            root: live.session_file(),
+            entry_id: native_id,
+            summary: BranchSummary::Custom("Keep the key test result".into()),
+            take_editor: true,
+        },
+        TURN,
+    );
+    assert!(summarized.ok, "{summarized:?}");
+    let recovered = NavigateOutcome::of(&summarized);
+    assert_eq!(recovered.editor_blobs.len(), 1);
+    assert_eq!(recovered.editor_text.as_deref(), Some(native_prompt));
+    let desktop = read_draft();
+    assert!(desktop.ok, "{desktop:?}");
+    let value = desktop.value.unwrap();
+    assert_eq!(
+        value["images"], 1,
+        "the summarized desktop move restores the attachment"
+    );
+    assert_eq!(
+        value["text"].as_str().map(str::trim_start),
+        Some(native_prompt)
     );
 }
 
@@ -943,6 +968,8 @@ fn dialog_script(request: &Value) -> Reply {
                 <card name=\"b\"><p>Ship beta?</p></card></booldeck></form>"}),
         ),
         "ELICIT" => Reply::tool_call("elicit", &json!({})),
+        "SEARCH" => Reply::tool_call("find_fixture", &json!({})),
+        "RICHFORM" => Reply::tool_call("rich_fixture", &json!({})),
         _ => Reply::text("unscripted"),
     }
 }
@@ -956,6 +983,26 @@ export default function elicit(api: any) {
     execute: async (_id: string, _args: unknown, _signal: unknown, _update: unknown, ctx: any) => {
       const r = await ctx.ui.declinableFormDialog("<form><label>Name <input type=\"text\" name=\"who\"></label></form>");
       return { content: [{ type: "text", text: "elicit=" + JSON.stringify(r) }] };
+    },
+  });
+  api.registerTool({
+    name: "find_fixture", label: "Search fixture", description: "Choose an item.",
+    parameters: Type.Object({}), loadMode: "essential",
+    execute: async (_id: string, _args: unknown, _signal: unknown, _update: unknown, ctx: any) => {
+      const selected = await ctx.ui.searchSelect("Choose a branch", {
+        search: async (query: string, cursor: string | undefined) => cursor
+          ? { items: [{label: "Same label", value: { branch: query + "-second" }}] }
+          : { items: [{label: "Same label", value: { branch: query + "-first" }}], next: "more" },
+      });
+      return { content: [{ type: "text", text: JSON.stringify(selected) }] };
+    },
+  });
+  api.registerTool({
+    name: "rich_fixture", label: "Rich form fixture", description: "Answer a form.",
+    parameters: Type.Object({}), loadMode: "essential",
+    execute: async (_id: string, _args: unknown, _signal: unknown, _update: unknown, ctx: any) => {
+      const answer = await ctx.ui.formDialog('<form><label><input type="radio" name="pick" value="a"> Alpha</label><label><input type="radio" name="pick" value="b"> Beta</label><textarea name="explain" required></textarea></form>');
+      return { content: [{ type: "text", text: JSON.stringify({ data: answer.data, notes: answer.notes, image: answer.images.get("explain")[0].mimeType }) }] };
     },
   });
 }
@@ -1079,6 +1126,237 @@ fn a_declinable_form_is_declined_remotely() {
         })
     });
     assert_eq!(text, json!("elicit=\"decline\""));
+}
+
+fn supports_phone_parity() -> bool {
+    let Some(binary) = std::env::var_os("OMPDECK_TEST_OMP") else {
+        return false;
+    };
+    let version = std::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .expect("read omp version");
+    let output = String::from_utf8_lossy(&version.stdout);
+    let release = output.trim().strip_prefix("omp/").expect("omp release");
+    let mut parts = release
+        .split(['.', '-'])
+        .map_while(|n| n.parse::<u32>().ok());
+    let supported = (parts.next(), parts.next(), parts.next()) >= (Some(19), Some(8), Some(4));
+    if !supported {
+        eprintln!("skipping: {release} predates omp 19.8.4 mobile parity fixtures");
+    }
+    supported
+}
+
+#[test]
+fn phone_live_search_pages_and_rejects_a_stale_index() {
+    use deck_core::ctl::UiExtension;
+    if !supports_phone_parity() {
+        return;
+    }
+    let seed = |live: &Live| {
+        let dir = live.proj.join(".omp/extensions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dialogs.ts"), ELICIT_EXT).unwrap();
+    };
+    let Some(live) = Live::start("phone-search", dialog_script, seed, |_| None) else {
+        return;
+    };
+    live.send("SEARCH");
+    let (ui, root, pid) = pending_one(&live);
+    assert!(
+        matches!(ui.extension, Some(UiExtension::Search { .. })),
+        "{ui:?}"
+    );
+    let run = |value| {
+        live.ctl(
+            CtlCommand::AnswerUi {
+                id: ui.id,
+                root: root.clone(),
+                pid: Some(pid),
+                value,
+            },
+            TURN,
+        )
+    };
+    assert!(run(json!({"query": "feature", "more": false})).ok);
+    let page = |after| {
+        wait_for("phone search page", TURN, || {
+            let snapshot = live.client().latest()?;
+            let request = snapshot.pending_ui.iter().find(|r| r.id == ui.id)?;
+            match request.extension.as_ref()? {
+                UiExtension::Search {
+                    query,
+                    revision,
+                    loading: false,
+                    ..
+                } if query == "feature" && *revision > after => {
+                    assert_eq!(request.options[0].label, "Same label");
+                    Some(*revision)
+                }
+                _ => None,
+            }
+        })
+    };
+    let first = page(0);
+    assert!(run(json!({"query": "feature", "more": true})).ok);
+    let second = page(first);
+    assert!(!run(json!({"revision": first, "index": 0})).ok);
+    assert!(run(json!({"revision": second, "index": 0})).ok);
+    let result = wait_for("the selected value", TURN, || {
+        live.entries()
+            .into_iter()
+            .find(|e| e["message"]["toolName"] == "find_fixture")
+    });
+    assert_eq!(
+        result["message"]["content"][0]["text"],
+        json!("{\"branch\":\"feature-second\"}")
+    );
+}
+
+#[test]
+fn phone_form_keeps_unchosen_notes_and_image_only_text() {
+    use deck_core::ctl::UiExtension;
+    if !supports_phone_parity() {
+        return;
+    }
+    let seed = |live: &Live| {
+        let dir = live.proj.join(".omp/extensions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dialogs.ts"), ELICIT_EXT).unwrap();
+    };
+    let Some(live) = Live::start("phone-rich-form", dialog_script, seed, |_| None) else {
+        return;
+    };
+    // Isolated one-pixel GIF; the gateway normally supplies an already owner-checked path.
+    let image = live.proj.join("answer.gif");
+    use base64::Engine as _;
+    std::fs::write(
+        &image,
+        base64::engine::general_purpose::STANDARD
+            .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+            .unwrap(),
+    )
+    .unwrap();
+    live.send("RICHFORM");
+    let (ui, root, pid) = pending_one(&live);
+    assert_eq!(ui.extension, Some(UiExtension::RichForm));
+    let reply = live.ctl(CtlCommand::AnswerUi {
+        id: ui.id, root, pid: Some(pid),
+        value: json!({
+            "fields": [{"checked": [0]}, {"text": ""}],
+            "notes": [{"field": 0, "option": 0, "text": "Selected"}, {"field": 0, "option": 1, "text": "Not selected"}],
+            "images": [{"field": 1, "uploads": [image]}],
+        }),
+    }, TURN);
+    assert!(reply.ok, "{reply:?}");
+    let result = wait_for("the rich form answer", TURN, || {
+        live.entries()
+            .into_iter()
+            .find(|e| e["message"]["toolName"] == "rich_fixture")
+    });
+    let answer: Value =
+        serde_json::from_str(result["message"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(answer["data"], json!({"pick":"a","explain":"[Image #1]"}));
+    assert_eq!(answer["notes"][0]["value"], "a");
+    assert_eq!(answer["notes"][1]["unchosen"], true);
+    assert!(answer["notes"][1].get("value").is_none());
+    assert_eq!(answer["image"], "image/gif");
+}
+
+#[test]
+fn phone_plan_review_refuses_an_unseen_edit_then_applies_feedback() {
+    use deck_core::ctl::UiExtension;
+    if !supports_phone_parity() {
+        return;
+    }
+    const SEED: &str = r##"
+import { resolvePlanFilePath } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
+export default function fixture(api) {
+  api.registerCommand("seed-review", {
+    description: "Open a plan in an isolated test session",
+    handler: async (filename, ctx) => {
+      const result = await ctx.sessionModes.set({ mode: "plan", action: "enter" });
+      if (!result.ok) throw new Error("plan mode refused");
+      const sm = ctx.sessionManager;
+      const file = resolvePlanFilePath("local://fixture-plan.md", {
+        cwd: sm.getCwd(),
+        localProtocolOptions: { getArtifactsDir: () => sm.getArtifactsDir(), getSessionId: () => sm.getSessionId() },
+      });
+      await Bun.write(file, "# Test plan\n\nOriginal step");
+      await Bun.write(filename, file);
+      await ctx.openPlanReview();
+    },
+  });
+}
+"##;
+    let seed = |live: &Live| {
+        let dir = live.proj.join(".omp/extensions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plan-fixture.ts"), SEED).unwrap();
+        let config = live.agent.join("config.yml");
+        let settings = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            config,
+            settings + "\nextensionHandlers:\n  modeControl: true\nplan:\n  enabled: true\n",
+        )
+        .unwrap();
+    };
+    let Some(live) = Live::start("phone-plan-review", script, seed, |_| None) else {
+        return;
+    };
+    let file_marker = live.proj.join("plan-path");
+    live.send(&format!("/seed-review {}", file_marker.display()));
+    let (ui, root, pid) = pending_one(&live);
+    let Some(UiExtension::Plan {
+        revision,
+        refine: Some(index),
+    }) = ui.extension
+    else {
+        panic!("expected a plan review, received {ui:?}");
+    };
+    assert!(
+        ui.message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Original step")
+    );
+    let plan_path = std::fs::read_to_string(&file_marker).unwrap();
+    std::fs::write(plan_path, "# Test plan\n\nEdited step").unwrap();
+    let answer = |revision, index| {
+        live.ctl(CtlCommand::AnswerUi {
+        id: ui.id, root: root.clone(), pid: Some(pid),
+        value: json!({"revision": revision, "index": index, "feedback": "Document the rollback."}),
+    }, TURN)
+    };
+    assert!(!answer(revision, index).ok);
+    let (current, index) = wait_for("the changed plan", TURN, || {
+        let snapshot = live.client().latest()?;
+        let review = snapshot.pending_ui.iter().find(|r| r.id == ui.id)?;
+        match review.extension {
+            Some(UiExtension::Plan {
+                revision: now,
+                refine: Some(index),
+            }) if now != revision => {
+                assert!(
+                    review
+                        .message
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("Edited step")
+                );
+                Some((now, index))
+            }
+            _ => None,
+        }
+    });
+    let reply = answer(current, index);
+    assert!(reply.ok, "{reply:?}");
+    wait_for("the refinement reaches omp", TURN, || {
+        live.model.find(0, |request| {
+            fm::last_user_text(request).contains("Document the rollback.")
+        })
+    });
 }
 
 #[test]
@@ -1304,6 +1582,21 @@ fn switch_model_and_set_effort_match_the_typed_commands() {
     };
 
     // By provider/id, by @role, with a :level suffix.
+    let before = snapshot_model(&live);
+    let rejected = switch("^fake/fake-think:high:fast");
+    assert!(
+        !rejected.ok
+            && rejected
+                .error
+                .as_deref()
+                .is_some_and(|s| s.contains("speed")),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        snapshot_model(&live),
+        before,
+        "a refused speed changed the model"
+    );
     let by_id = switch("fake/fake-think");
     assert!(by_id.ok, "{by_id:?}");
     assert_eq!(by_id.value.as_ref().unwrap()["model"], "fake/fake-think");
@@ -1388,13 +1681,25 @@ fn switch_model_and_set_effort_match_the_typed_commands() {
         "same entry kind as the typed /effort"
     );
 
-    // Over context: the target's window is smaller than the transcript -> nothing changes.
+    // New omp applies the target now, then maintains its context on the next prompt.
+    let info = live.ctl(CtlCommand::PickerInfo, TURN);
+    assert!(info.ok, "{info:?}");
+    let picker = info.value.unwrap();
+    assert!(picker["roles"].is_object());
+    assert!(picker["providers"]["fake"].is_string());
     turn(&live, "fill the window");
     let before = (
         snapshot_model(&live),
         model_and_thinking_entries(&live.entries()),
     );
     let over = switch("fake/fake-small");
+    if picker["compactFirst"] == false {
+        assert!(over.ok, "{over:?}");
+        wait_for("the smaller model before the next prompt", TURN, || {
+            (snapshot_model(&live).0 == "fake/fake-small").then_some(())
+        });
+        return;
+    }
     assert_eq!(
         (over.ok, over.error.as_deref()),
         (false, Some("needs_compact")),

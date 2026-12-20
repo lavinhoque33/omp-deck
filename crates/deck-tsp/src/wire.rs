@@ -22,7 +22,7 @@ pub const DEFAULT_CREDITS: u32 = 2;
 
 /// Every component kind of the v1 vocabulary (`TSP_KINDS`, 45 entries at v18.15.0), in the
 /// tag's order.
-pub const KINDS: [&str; 45] = [
+pub const KINDS: [&str; 46] = [
     "col",
     "row",
     "card",
@@ -68,11 +68,12 @@ pub const KINDS: [&str; 45] = [
     "chart",
     "meter",
     "effort",
+    "doc",
 ];
 
 /// Kinds whose primary text the `text` and `splice` ops address (`TSP_TEXT_KINDS`).
-pub const TEXT_KINDS: [&str; 8] = [
-    "text", "md", "code", "ansi", "math", "editor", "input", "shimmer",
+pub const TEXT_KINDS: [&str; 9] = [
+    "text", "md", "code", "ansi", "math", "editor", "input", "shimmer", "doc",
 ];
 
 /// Fixed ids of a surface's three regions (`TSP_REGION_IDS`).
@@ -592,6 +593,22 @@ pub enum Query {
     Unknown,
 }
 
+/// Ephemeral WebRTC signaling, never part of a document or attach replay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "q", rename_all = "kebab-case")]
+pub enum AudioQuery {
+    LiveOffer { call: String, endpoint: String },
+    LiveAnswer { call: String, sdp: String },
+    LiveMute { call: String, muted: bool },
+    LiveClose { call: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioEndpoint {
+    pub id: String,
+    pub label: String,
+}
+
 /// Verb `r` (terminal → program).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "r", rename_all = "lowercase")]
@@ -626,12 +643,57 @@ pub enum Reply {
     Blobs {
         have: Vec<String>,
     },
+    #[serde(rename = "live-offer")]
+    LiveOffer {
+        call: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sdp: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    #[serde(rename = "live-answer")]
+    LiveAnswer {
+        call: String,
+    },
+    #[serde(rename = "live-mute")]
+    LiveMute {
+        call: String,
+    },
+    #[serde(rename = "live-close")]
+    LiveClose {
+        call: String,
+    },
+}
+
+/// The mutually exclusive payloads of TSP `change`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Change {
+    Document { text: String },
+    Item { item: String, value: Value },
+    Value { value: Value },
 }
 
 /// Verb `e` (terminal → program): every event of `TspEvent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "lowercase")]
 pub enum Event {
+    #[serde(rename = "audio-endpoints")]
+    AudioEndpoints {
+        endpoints: Vec<AudioEndpoint>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active: Option<String>,
+    },
+    #[serde(rename = "live-ended")]
+    LiveEnded {
+        call: String,
+    },
+    #[serde(rename = "live-levels")]
+    LiveLevels {
+        call: String,
+        input: f64,
+        output: f64,
+    },
     Ack {
         sf: String,
         s: u64,
@@ -682,13 +744,17 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mods: Option<Vec<String>>,
     },
-    /// A typed value changed by pointer; `null` resets to the default.
     Change {
         sf: String,
         id: String,
-        item: String,
-        #[serde(default)]
-        value: Value,
+        #[serde(flatten)]
+        data: Change,
+    },
+    Hold {
+        sf: String,
+        id: String,
+        key: String,
+        on: bool,
     },
     /// Replace UTF-16 `[from, to)` of an `editor`/`input` with `text`, caret to `cursor`;
     /// `len` is the text length the terminal saw (a mismatch makes the edit stale).
@@ -751,7 +817,7 @@ mod tests {
 
     #[test]
     fn kinds_match_the_tag_and_are_unique() {
-        assert_eq!(KINDS.len(), 45);
+        assert_eq!(KINDS.len(), 46);
         let mut sorted = KINDS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -837,6 +903,14 @@ mod tests {
             serde_json::from_str::<Query>(r#"{"q":"future"}"#).unwrap(),
             Query::Unknown
         );
+        for input in [
+            r#"{"ev":"change","sf":"s","id":"doc","text":"edited"}"#,
+            r#"{"ev":"change","sf":"s","id":"row","item":"on","value":false}"#,
+            r#"{"ev":"hold","sf":"s","id":"editor","key":"space","on":false}"#,
+        ] {
+            let e: Event = serde_json::from_str(input).unwrap();
+            assert_eq!(serde_json::to_string(&e).unwrap(), input);
+        }
         let ev = Event::Send {
             sf: "s1".into(),
             id: "e".into(),

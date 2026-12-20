@@ -31,9 +31,12 @@ export const DEVICE_FEATURES: readonly string[] = [
   api.FEATURE_FORM,
   api.FEATURE_PROGRESS,
   api.FEATURE_TREE_NAV,
+  api.FEATURE_UI_RICH,
+  api.FEATURE_TREE_RICH,
   api.FEATURE_FORM_CARDS,
   api.FEATURE_BOOKMARKS,
   api.FEATURE_EDITOR_DRAFT,
+  api.FEATURE_LIVE_AUDIO,
   api.FEATURE_PROSE,
 ];
 
@@ -120,10 +123,16 @@ function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
   if (!hasS4(welcome) && isS4Op(op)) return false;
   if (op.op === 'set_bookmark' && !hasBookmarks(welcome)) return false;
   if (op.op === 'editor_draft' && !hasEditorDraft(welcome)) return false;
+  if (op.op === 'live_audio' && !welcome?.features.includes(api.FEATURE_LIVE_AUDIO)) return false;
   if (op.op === 'prose' && !welcome?.features.includes(api.FEATURE_PROSE)) return false;
   if ((op.op === 'relay_update' || (op.op === 'app_update' && op.step === 'install')) && !hasUpdatesV2(welcome)) return false;
-  if (op.op === 'answer_ui' && (op.value.type === 'decline' || (op.value.type === 'form' && (op.value.cards?.length ?? 0) > 0))) {
-    return welcome?.features.includes(api.FEATURE_FORM) === true && welcome.features.includes(api.FEATURE_FORM_CARDS);
+  if (op.op === 'navigate' && op.summary !== undefined && !welcome?.features.includes(api.FEATURE_TREE_RICH)) return false;
+  if (op.op === 'answer_ui') {
+    const value = op.value;
+    if (['rich_form', 'search', 'search_choice', 'plan'].includes(value.type) && !welcome?.features.includes(api.FEATURE_UI_RICH)) return false;
+    if (value.type === 'decline' || ((value.type === 'form' || value.type === 'rich_form') && (value.cards?.length ?? 0) > 0)) {
+      return welcome?.features.includes(api.FEATURE_FORM) === true && welcome.features.includes(api.FEATURE_FORM_CARDS);
+    }
   }
   return true;
 }
@@ -285,7 +294,7 @@ export interface ClientState {
   feeds: ReadonlyMap<string, api.FeedValue>;
   transcripts: ReadonlyMap<string, TranscriptState>;
   /** Unsent text for each live session, kept when its conversation screen is covered. */
-  composerDrafts: ReadonlyMap<string, { live: api.LiveRef; text: string }>;
+  composerDrafts: ReadonlyMap<string, { live: api.LiveRef; text: string; images?: readonly DraftImage[] }>;
   /** Open requests first, then the recently finished ones (newest first). */
   requests: readonly RequestView[];
   confirms: readonly ConfirmView[];
@@ -461,6 +470,13 @@ interface OpenRequest {
 
 const EMPTY_FEEDS: ReadonlyMap<string, api.FeedValue> = new Map();
 const EMPTY_TRANSCRIPTS: ReadonlyMap<string, TranscriptState> = new Map();
+export interface DraftImage {
+  upload: string;
+  name: string;
+  mime: string;
+  size: number;
+}
+
 const EMPTY_DRAFTS: ClientState['composerDrafts'] = new Map();
 
 function statusOf(outcome: api.OutcomeView): RequestStatus {
@@ -581,14 +597,16 @@ export class Client {
     return copy;
   }
 
-  setComposerDraft(live: api.LiveRef, text: string, epoch: string | null): boolean {
+  setComposerDraft(live: api.LiveRef, text: string, epoch: string | null, images?: readonly DraftImage[]): boolean {
     // A delayed outcome must not re-create a draft pruned after a restart or /new.
     if (!this.acceptsLiveDraft(live, epoch)) return false;
     const key = composerDraftKey(live);
-    if ((this.#state.composerDrafts.get(key)?.text ?? '') === text) return true;
+    const current = this.#state.composerDrafts.get(key);
+    const nextImages = images ?? current?.images;
+    if ((current?.text ?? '') === text && current?.images === nextImages) return true;
     const composerDrafts = new Map(this.#state.composerDrafts);
-    if (text.length === 0) composerDrafts.delete(key);
-    else composerDrafts.set(key, { live, text });
+    if (text.length === 0 && !nextImages?.length) composerDrafts.delete(key);
+    else composerDrafts.set(key, nextImages?.length ? { live, text, images: nextImages } : { live, text });
     this.#set({ composerDrafts });
     return true;
   }

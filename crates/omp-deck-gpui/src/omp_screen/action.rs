@@ -5,6 +5,7 @@ pub(super) enum Gesture {
     Fold,
     Zoom,
     Close,
+    Outside,
     Models,
     Offered(String),
 }
@@ -109,6 +110,7 @@ pub(super) fn glyph(name: &str) -> Div {
     icon(desktop::chat_glyph(match name {
         "icon.git" => "git-branch",
         "tool.bash" => "terminal",
+        "pen" => "edit",
         other => other,
     }))
     .text_size(px(14.))
@@ -280,14 +282,18 @@ impl Surface<'_> {
                 else {
                     return;
                 };
-                if matches!(gesture, Gesture::Close) {
-                    d.live.hosted.dismissal = Some(Dismissal::new(
-                        uid,
-                        doc,
-                        Some(n),
-                        false,
-                        super::layers::close_action(n),
-                    ));
+                if matches!(gesture, Gesture::Close | Gesture::Outside) {
+                    let outside = n
+                        .obj("actions")
+                        .and_then(|actions| actions.get("outside"))
+                        .and_then(serde_json::Value::as_str);
+                    let action = if matches!(gesture, Gesture::Outside) {
+                        outside.or_else(|| super::layers::close_action(n))
+                    } else {
+                        super::layers::close_action(n).or(outside)
+                    };
+                    d.live.hosted.dismissal =
+                        Some(Dismissal::new(uid, doc, Some(n), false, action));
                     cx.stop_propagation();
                     d.return_to_omp(e, w, cx);
                     d.flush_omp_dismissal();
@@ -306,7 +312,7 @@ impl Surface<'_> {
                     }
                     Gesture::Fold => "toggle",
                     Gesture::Zoom => "zoom",
-                    Gesture::Close => return,
+                    Gesture::Close | Gesture::Outside => return,
                     Gesture::Models => "status.model",
                     Gesture::Offered(act) => act.as_str(),
                 };
@@ -319,7 +325,20 @@ impl Surface<'_> {
                     _ => {}
                 }
                 match chat_events::resolve_click(doc, n, act, n.flag("collapsed")) {
-                    Click::Toggle(event) | Click::Send(event) => d.desktop.chat_event(uid, event),
+                    Click::Toggle(event) | Click::Send(event) => {
+                        if act == "dictation.toggle"
+                            && !d.needs_omp_controls()
+                            && !d.prepare_dictation(uid, cx)
+                        {
+                            return;
+                        }
+                        if let deck_tsp::wire::Event::Action { ref act, .. } = event
+                            && act == "open-editor"
+                        {
+                            d.live.hosted.doc = None;
+                        }
+                        d.desktop.chat_event(uid, event);
+                    }
                     Click::Copy => {
                         let text = data::copy_text(doc, n);
                         if !text.is_empty() {

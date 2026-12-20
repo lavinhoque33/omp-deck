@@ -2047,6 +2047,10 @@ variants!(UiAnswer, Some("type"), {
         decision: ApproveDecision::Once {},
     },
     UiAnswer::Form { .. } => UiAnswer::Form { fields: vec![], cards: vec![] },
+    UiAnswer::RichForm { .. } => UiAnswer::RichForm { fields: vec![], cards: vec![], notes: vec![], images: vec![] },
+    UiAnswer::Search { .. } => UiAnswer::Search { query: String::new(), more: false },
+    UiAnswer::SearchChoice { .. } => UiAnswer::SearchChoice { revision: 1, index: 0 },
+    UiAnswer::Plan { .. } => UiAnswer::Plan { revision: 1, index: 0, feedback: None },
     UiAnswer::Decline {} => UiAnswer::Decline {},
     UiAnswer::Cancel {} => UiAnswer::Cancel {},
 });
@@ -2343,6 +2347,7 @@ variants!(Op, Some("op"), {
     Op::Navigate { .. } => Op::Navigate {
         live: live(),
         entry: e(),
+        summary: None,
     },
     Op::NewSessionIn { .. } => Op::NewSessionIn { dir: e() },
     Op::RunningKill { .. } => Op::RunningKill { ids: vec![] },
@@ -2417,6 +2422,7 @@ variants!(Op, Some("op"), {
         session: e(),
         bookmarked: true,
     },
+    Op::LiveAudio { .. } => Op::LiveAudio { live: live(), action: "open".into(), call:e(), data:e(),input:0,output:0 },
     Op::EditorDraft { .. } => Op::EditorDraft { live: live() },
 });
 
@@ -2652,6 +2658,7 @@ variants!(Resp, Some("type"), {
         text: e(),
         truncated: false,
     },
+    Resp::LiveAudio { .. } => Resp::LiveAudio { action:"offer".into(),call:"call-1".into(),data:e() },
     Resp::EditorDraft { .. } => Resp::EditorDraft { text: e(), images: 0 },
     Resp::Download { .. } => Resp::Download {
         download: e(),
@@ -2733,6 +2740,7 @@ variants!(DoneView, Some("type"), {
         before_prompt: false,
         editor_text: None,
         dropped_images: 0,
+        editor_blobs: vec![],
         message: None,
     },
 });
@@ -2899,7 +2907,7 @@ impl Seen {
                 self.add(value);
                 match value {
                     UiAnswer::Approve { decision } => self.add(decision),
-                    UiAnswer::Form { fields, .. } => {
+                    UiAnswer::Form { fields, .. } | UiAnswer::RichForm { fields, .. } => {
                         for f in fields {
                             self.add(f);
                         }
@@ -3116,6 +3124,24 @@ fn prose_previews_are_view_only_and_never_journaled() {
 
 /// Per type, every variant (tag or string) appears in the API vector files.
 #[test]
+fn mobile_parity_vectors_round_trip() {
+    let vectors: Value =
+        serde_json::from_str(include_str!("vectors/api-mobile-parity.json")).unwrap();
+    for message in vectors["messages"].as_array().unwrap() {
+        let text = message["json"].as_str().unwrap();
+        let encoded = if message["type"] == "request" {
+            let request: Request = serde_json::from_str(text).unwrap();
+            assert!(request.op.journaled());
+            assert_eq!(request.op.class(), Class::Control);
+            serde_json::to_string(&request).unwrap()
+        } else {
+            serde_json::to_string(&serde_json::from_str::<Event>(text).unwrap()).unwrap()
+        };
+        assert_eq!(encoded, text, "{}", message["case"]);
+    }
+}
+
+#[test]
 fn the_vectors_cover_every_variant() {
     let file: Value = serde_json::from_str(&std::fs::read_to_string(PATH).unwrap()).unwrap();
     let s4_file: Value = serde_json::from_str(&std::fs::read_to_string(s4::PATH).unwrap()).unwrap();
@@ -3136,21 +3162,34 @@ fn the_vectors_cover_every_variant() {
     let bookmarks_file: Value =
         serde_json::from_str(&std::fs::read_to_string(api_bookmarks::PATH).unwrap()).unwrap();
     let mut seen = Seen::default();
-    for m in file["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .chain(s4_file["messages"].as_array().unwrap())
-        .chain(form_file["messages"].as_array().unwrap())
-        .chain(form_cards_file["messages"].as_array().unwrap())
-        .chain(android_file["messages"].as_array().unwrap())
-        .chain(models_file["messages"].as_array().unwrap())
-        .chain(progress_file["messages"].as_array().unwrap())
-        .chain(treenav_file["messages"].as_array().unwrap())
-        .chain(updates_file["messages"].as_array().unwrap())
-        .chain(bookmarks_file["messages"].as_array().unwrap())
-        .chain(api_editor_draft::vectors()["messages"].as_array().unwrap())
-        .chain(prose_vectors()["messages"].as_array().unwrap())
+    for m in
+        file["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(s4_file["messages"].as_array().unwrap())
+            .chain(form_file["messages"].as_array().unwrap())
+            .chain(form_cards_file["messages"].as_array().unwrap())
+            .chain(android_file["messages"].as_array().unwrap())
+            .chain(models_file["messages"].as_array().unwrap())
+            .chain(progress_file["messages"].as_array().unwrap())
+            .chain(treenav_file["messages"].as_array().unwrap())
+            .chain(updates_file["messages"].as_array().unwrap())
+            .chain(bookmarks_file["messages"].as_array().unwrap())
+            .chain(api_editor_draft::vectors()["messages"].as_array().unwrap())
+            .chain(prose_vectors()["messages"].as_array().unwrap())
+            .chain(
+                serde_json::from_str::<Value>(include_str!("vectors/api-live-audio.json")).unwrap()
+                    ["messages"]
+                    .as_array()
+                    .unwrap(),
+            )
+            .chain(
+                serde_json::from_str::<Value>(include_str!("vectors/api-mobile-parity.json"))
+                    .unwrap()["messages"]
+                    .as_array()
+                    .unwrap(),
+            )
     {
         let text = m["json"].as_str().unwrap();
         match m["type"].as_str().unwrap() {

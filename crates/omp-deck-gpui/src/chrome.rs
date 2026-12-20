@@ -1329,6 +1329,8 @@ impl Render for Deck {
                 }
             })
             .capture_key_down(cx.listener(Self::shortcut))
+            .capture_key_up(cx.listener(Self::hold_up))
+            .capture_any_mouse_down(cx.listener(|d, _, w, cx| d.end_hold(w, cx)))
             .child(header)
             .children(self.connection_banners())
             .child(

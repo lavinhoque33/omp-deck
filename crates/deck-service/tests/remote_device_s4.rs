@@ -151,10 +151,13 @@ fn slice4_device_ops_through_the_relay() {
             api::FEATURE_FORM.to_owned(),
             api::FEATURE_PROGRESS.to_owned(),
             api::FEATURE_TREE_NAV.to_owned(),
+            api::FEATURE_UI_RICH.to_owned(),
+            api::FEATURE_TREE_RICH.to_owned(),
             api::FEATURE_FORM_CARDS.to_owned(),
             api::FEATURE_UPDATES_V2.to_owned(),
             api::FEATURE_BOOKMARKS.to_owned(),
             api::FEATURE_EDITOR_DRAFT.to_owned(),
+            api::FEATURE_LIVE_AUDIO.to_owned(),
             api::FEATURE_PROSE.to_owned(),
         ]
     );
@@ -1156,8 +1159,11 @@ exec sleep 120
                 "navigate" => match cmd["entryId"].as_str().unwrap() {
                     "u4" => {
                         assert_eq!(cmd["takeEditor"], true);
+                        if cmd["summarize"] == true {
+                            assert_eq!(cmd["customInstructions"], "Keep the test findings");
+                        }
                         reply["leaf"] = json!("a3");
-                        reply["value"] = json!({"editorText":"retry wording","editorImages":1});
+                        reply["value"] = json!({"editorText":"retry wording","editorImages":1,"editorBlobs":[["0123456789abcdef"]]});
                         // A preceding snapshot and the reply may arrive in the same read.
                         if writeln!(stream, "{snapshot}\n{reply}").is_err() {
                             break;
@@ -1288,7 +1294,12 @@ exec sleep 120
             &relay,
             &phone,
             "Tree phone",
-            &[api::FEATURE_S4, api::FEATURE_TREE_NAV, api::FEATURE_PROSE],
+            &[
+                api::FEATURE_S4,
+                api::FEATURE_TREE_NAV,
+                api::FEATURE_TREE_RICH,
+                api::FEATURE_PROSE,
+            ],
         );
         let mut seq = d.welcome.next_seq;
         let DoneView::Session { live } = done(journaled(
@@ -1387,14 +1398,18 @@ exec sleep 120
                 &mut seq,
                 Op::Navigate {
                     live: live.clone(),
-                    entry: "u4".into()
+                    entry: "u4".into(),
+                    summary: Some(api::TreeSummary {
+                        instructions: Some("Keep the test findings".into())
+                    }),
                 }
             )),
             DoneView::Moved {
                 leaf: Some("a3".into()),
                 before_prompt: true,
                 editor_text: Some("retry wording".into()),
-                dropped_images: 1,
+                dropped_images: 0,
+                editor_blobs: vec![vec!["0123456789abcdef".into()]],
                 message: None,
             }
         );
@@ -1486,6 +1501,7 @@ exec sleep 120
             Op::Navigate {
                 live: live.clone(),
                 entry: "missing".into(),
+                summary: None,
             },
         ) {
             OutcomeView::Failed { message } => assert_eq!(message, "no such entry"),
@@ -1497,6 +1513,18 @@ exec sleep 120
             ReplyResult::Err(ApiError::Unsupported {})
         ));
         let mut legacy_seq = legacy.welcome.next_seq;
+        assert!(matches!(
+            legacy.call(
+                &mut [&mut d],
+                Some(legacy_seq),
+                Op::Navigate {
+                    live: live.clone(),
+                    entry: "a1".into(),
+                    summary: Some(api::TreeSummary { instructions: None }),
+                }
+            ),
+            ReplyResult::Err(ApiError::Unsupported {})
+        ));
         assert_eq!(
             done(journaled(
                 &mut legacy,
@@ -1504,6 +1532,7 @@ exec sleep 120
                 Op::Navigate {
                     live: live.clone(),
                     entry: "a1".into(),
+                    summary: None,
                 }
             )),
             DoneView::Unit {}
@@ -1524,6 +1553,7 @@ exec sleep 120
                     Op::Navigate {
                         live: live.clone(),
                         entry: "u4".into(),
+                        summary: None,
                     }
                 )),
                 DoneView::Moved { .. }
@@ -1558,6 +1588,7 @@ exec sleep 120
             Op::Navigate {
                 live: live.clone(),
                 entry: "a3".into(),
+                summary: None,
             },
         ));
         assert!(matches!(moved, DoneView::Moved { leaf: Some(leaf), .. } if leaf == "a3"));

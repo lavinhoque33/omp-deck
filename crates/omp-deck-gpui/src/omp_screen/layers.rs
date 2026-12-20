@@ -132,11 +132,170 @@ pub(super) fn caret_field(n: &SNode) -> Option<&str> {
     n.get("anchor")?.get("caret")?.as_str()
 }
 
-pub(super) fn modal(n: &SNode) -> bool {
+fn node_anchor(n: &SNode) -> Option<(&str, Side)> {
+    let anchor = n.obj("anchor")?;
+    let id = anchor.get("node")?.as_str()?;
+    let side = if anchor.get("side").and_then(Value::as_str) == Some("below") {
+        Side::Below
+    } else {
+        Side::Above
+    };
+    Some((id, side))
+}
+
+pub(super) fn floating(n: &SNode) -> bool {
     n.kind == "picker"
         || (n.kind == "overlay"
-            && caret_field(n).is_none()
-            && (n.flag("modal") || n.str("anchor").is_none_or(|anchor| anchor == "center")))
+            && (caret_field(n).is_some()
+                || node_anchor(n).is_some()
+                || n.flag("modal")
+                || n.str("anchor").is_none_or(|anchor| anchor == "center")))
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Above,
+    Below,
+}
+
+type AnchorBounds = std::rc::Rc<RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>;
+
+#[derive(Default)]
+pub(crate) struct Anchors(AnchorBounds);
+
+fn watches(s: &Snap, n: &SNode) -> bool {
+    s.region("layer").is_some_and(|root| {
+        s.kids(root)
+            .any(|layer| !layer.hidden() && node_anchor(layer).is_some_and(|(id, _)| id == n.id))
+    })
+}
+
+impl Anchors {
+    pub(super) fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+
+    pub(super) fn hosted(&self, s: &Snap, n: &SNode, child: Div) -> Div {
+        if !watches(s, n) {
+            return child;
+        }
+        let target = n.id.clone();
+        let bounds = self.0.clone();
+        child.relative().child(
+            canvas(
+                move |extent, w, _| record(&bounds, target, extent, w),
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
+    pub(crate) fn watch<E: IntoElement>(&self, s: &Snap, n: &SNode, child: E) -> AnyElement {
+        let child = child.into_any_element();
+        if !watches(s, n) {
+            return child;
+        }
+        WatchAnchor {
+            child,
+            target: n.id.clone(),
+            bounds: self.0.clone(),
+        }
+        .into_any_element()
+    }
+}
+
+fn record(bounds: &AnchorBounds, target: String, extent: Bounds<Pixels>, w: &Window) {
+    let visible = extent.intersect(&w.content_mask().bounds);
+    if visible.size.width > px(0.) && visible.size.height > px(0.) {
+        bounds.borrow_mut().insert(target, visible);
+    }
+}
+
+struct WatchAnchor {
+    child: AnyElement,
+    target: String,
+    bounds: AnchorBounds,
+}
+
+impl Element for WatchAnchor {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(w, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        record(&self.bounds, self.target.clone(), bounds, w);
+        self.child.prepaint(w, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(w, cx);
+    }
+}
+
+fn sheet_origin(
+    pane: Bounds<Pixels>,
+    sheet: Size<Pixels>,
+    anchor: Option<(Bounds<Pixels>, Side)>,
+) -> Point<Pixels> {
+    let gap = px(6.);
+    let mut at = pane.center() - point(sheet.width * 0.5, sheet.height * 0.5);
+    if let Some((target, side)) = anchor {
+        // Flip if the other side has more room, then keep the entire sheet inside its pane.
+        let above = target.top() - pane.top();
+        let below = pane.bottom() - target.bottom();
+        let need = sheet.height + gap;
+        let use_above = match side {
+            Side::Above => above >= need || above >= below,
+            Side::Below => below < need && above > below,
+        };
+        at = point(
+            target.left(),
+            if use_above {
+                target.top() - need
+            } else {
+                target.bottom() + gap
+            },
+        );
+    }
+    point(
+        at.x.clamp(pane.left(), (pane.right() - sheet.width).max(pane.left())),
+        at.y.clamp(pane.top(), (pane.bottom() - sheet.height).max(pane.top())),
+    )
 }
 
 pub(super) fn close_action(n: &SNode) -> Option<&str> {
@@ -156,142 +315,156 @@ pub(super) fn close_action(n: &SNode) -> Option<&str> {
 }
 
 impl Surface<'_> {
-    pub(super) fn omp_layer(
-        &self,
-        s: &Snap,
-        n: &SNode,
-        viewport: Size<Pixels>,
-        cx: &Context<Deck>,
-    ) -> AnyElement {
-        let content = if n.role() == "omp.overlay.jobs" {
-            column()
-                .gap_2()
-                .children(s.kids(n).map(|c| self.omp_node(s, c, cx)))
+    pub(super) fn omp_layer(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> AnyElement {
+        let end = n
+            .str("end")
+            .and_then(|id| s.kids(n).find(|child| child.id == id));
+        let content = if n.kind == "overlay" {
+            column().gap_2().children(
+                s.kids(n)
+                    .filter(|child| end.is_none_or(|end| end.id != child.id))
+                    .map(|c| self.omp_node(s, c, cx)),
+            )
         } else {
             self.omp_node(s, n, cx)
         };
         let size = match n.str("size") {
+            Some("sm") => rems(25.),
             Some("lg") => rems(47.5),
-            Some("screen") => rems(62.5),
+            Some("full" | "screen") => rems(62.5),
             _ => rems(36.25),
         };
-        if let Some(field) = caret_field(n) {
-            let caret = self
-                .live
-                .remote_caret
-                .borrow()
-                .as_ref()
-                .filter(|(sf, id, _)| sf == &s.sf && id == field)
-                .map(|(_, _, point)| *point);
-            let surface = panel()
-                .id(("omp-completions", n.ord as usize))
-                .shadow_lg()
+        let node = node_anchor(n).map(|(id, side)| (id.to_owned(), side));
+        let caret = caret_field(n).map(|id| (s.sf.clone(), id.to_owned()));
+        let node_bounds = self.live.hosted.anchors.0.clone();
+        let caret_bounds = self.live.remote_caret.clone();
+        let backdrop = (n.flag("modal") || (node.is_none() && caret.is_none())).then(|| {
+            div()
+                .id(("omp-modal-backdrop", n.ord as usize))
                 .occlude()
-                .w(rems(23.5))
-                .max_w(viewport.width * 0.85)
-                .max_h(viewport.height * 0.46)
-                .map(crate::scrollbar::vertical)
-                .p_1()
-                .child(content);
-            return if let Some(caret) = caret {
-                div()
-                    .absolute()
-                    .child(deferred(
-                        anchored()
-                            .anchor(Anchor::BottomLeft)
-                            .attach(
-                                Bounds::new(caret, gpui::size(px(1.), px(18.))),
-                                Anchor::TopLeft,
-                            )
-                            .offset(point(px(0.), px(5.)))
-                            .child(surface),
-                    ))
-                    .into_any_element()
-            } else if s.get(field).is_some() {
-                // The editor will supply the caret on its first paint.
-                div().into_any_element()
-            } else {
-                div().child(surface).into_any_element()
-            };
-        }
-        if !modal(n) {
-            return content.into_any_element();
-        }
-        let dismissed = self.screen_gesture(s, n, Gesture::Close, cx);
-        let backdrop = div()
-            .id(("omp-modal-backdrop", n.ord as usize))
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(rgba(0x02060ab3))
-            .on_click(dismissed);
+                .when(node.is_none(), |d| d.bg(rgba(0x02060ab3)))
+                .on_click(self.screen_gesture(s, n, Gesture::Outside, cx))
+        });
         let sheet = panel()
             .id(("omp-sheet", n.ord as usize))
             .occlude()
-            .w(size)
-            .max_w(viewport.width * 0.90)
-            .max_h(viewport.height * 0.80)
+            .w(if caret.is_some() { rems(23.5) } else { size })
             .min_h_0()
             .shadow_lg()
             .overflow_hidden()
-            .child(
-                row()
-                    .px_3()
-                    .py_2()
-                    .bg(rgb(SELECT))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(
-                                n.get("title")
-                                    .and_then(data::value_text)
-                                    .or_else(|| n.get("head").and_then(data::value_text))
-                                    .unwrap_or_else(|| "Session controls".into_any_element()),
+            .when(caret.is_none(), |sheet| {
+                sheet.child(
+                    row()
+                        .px_3()
+                        .py_2()
+                        .bg(rgb(SELECT))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(
+                                    n.get("title")
+                                        .and_then(data::value_text)
+                                        .or_else(|| n.get("head").and_then(data::value_text))
+                                        .unwrap_or_else(|| "Session controls".into_any_element()),
+                                ),
+                        )
+                        .when_some(n.get("meta").and_then(data::value_text), |r, meta| {
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .text_color(rgb(MUTED))
+                                    .text_size(px(12.))
+                                    .truncate()
+                                    .child(meta),
+                            )
+                        })
+                        .when_some(end, |r, end| r.child(self.omp_node(s, end, cx)))
+                        .child(
+                            self.bind_screen_action(
+                                crate::chrome::danger_button(("omp-layer-close", n.ord as usize))
+                                    .aria_label("Close")
+                                    .tooltip(crate::inventory::tip("Close · Esc"))
+                                    .child(glyph("x")),
+                                s,
+                                n,
+                                Gesture::Close,
+                                cx,
                             ),
-                    )
-                    .child(
-                        self.bind_screen_action(
-                            crate::chrome::danger_button(("omp-layer-close", n.ord as usize))
-                                .aria_label("Close")
-                                .tooltip(crate::inventory::tip("Close · Esc"))
-                                .child(glyph("x")),
-                            s,
-                            n,
-                            Gesture::Close,
-                            cx,
                         ),
-                    ),
-            )
+                )
+            })
             .child(
                 column()
                     .id("omp-sheet-body")
                     .min_h_0()
                     .map(crate::scrollbar::vertical)
-                    .p_3()
+                    .when(caret.is_some(), |d| d.p_1())
+                    .when(caret.is_none(), |d| d.p_3())
                     .child(content),
             );
-        div()
-            .absolute()
-            .child(deferred(
-                anchored().position(point(px(0.), px(0.))).child(
-                    div()
-                        .w(viewport.width)
-                        .h(viewport.height)
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(backdrop)
-                        .child(sheet),
-                ),
-            ))
-            .into_any_element()
+        canvas(
+            move |_, w, cx| {
+                let mask = w.content_mask();
+                let pane = mask.bounds;
+                let sheet = sheet
+                    .max_w(pane.size.width * 0.90)
+                    .max_h(pane.size.height * 0.80)
+                    .into_any_element();
+                let backdrop =
+                    backdrop.map(|b| b.w(pane.size.width).h(pane.size.height).into_any_element());
+                let portal = canvas(
+                    move |_, w, cx| {
+                        // Resolve after the pane's normal content and earlier sheets have prepainted.
+                        let anchor = if let Some((id, side)) = node {
+                            Some((node_bounds.borrow().get(&id).copied()?, side))
+                        } else if let Some((sf, id)) = caret {
+                            let previous = caret_bounds.borrow();
+                            let (_, _, at) = previous.as_ref().filter(|(surface, field, at)| {
+                                *surface == sf && *field == id && pane.contains(at)
+                            })?;
+                            Some((Bounds::new(*at, gpui::size(px(1.), px(18.))), Side::Below))
+                        } else {
+                            None
+                        };
+                        let mut sheet = sheet;
+                        let mut backdrop = backdrop;
+                        if let Some(backdrop) = &mut backdrop {
+                            backdrop.prepaint_as_root(
+                                pane.origin,
+                                pane.size.map(AvailableSpace::Definite),
+                                w,
+                                cx,
+                            );
+                        }
+                        let extent =
+                            sheet.layout_as_root(pane.size.map(AvailableSpace::Definite), w, cx);
+                        sheet.prepaint_at(sheet_origin(pane, extent, anchor), w, cx);
+                        Some((sheet, backdrop))
+                    },
+                    |_, painted, w, cx| {
+                        if let Some((mut sheet, backdrop)) = painted {
+                            if let Some(mut backdrop) = backdrop {
+                                backdrop.paint(w, cx);
+                            }
+                            sheet.paint(w, cx);
+                        }
+                    },
+                );
+                // defer_draw starts at prepaint, even for a canvas created outside the layout tree.
+                let mut portal = portal.into_any_element();
+                portal.layout_as_root(pane.size.map(AvailableSpace::Definite), w, cx);
+                w.defer_draw(portal, Point::default(), 1, Some(mask));
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .into_any_element()
     }
 
     pub(super) fn jobs_split(&self, s: &Snap, root: &SNode, cx: &Context<Deck>) -> Div {
@@ -643,6 +816,22 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::prelude::v1::test;
+
+    #[test]
+    fn anchored_sheet_flips_and_clamps_inside_its_split_not_the_window() {
+        let pane = Bounds::new(point(px(600.), px(120.)), size(px(320.), px(420.)));
+        let sheet = size(px(230.), px(160.));
+        let high = Bounds::new(point(px(830.), px(154.)), size(px(43.), px(25.)));
+        assert_eq!(
+            sheet_origin(pane, sheet, Some((high, Side::Above))),
+            point(px(690.), px(185.))
+        );
+        let low = Bounds::new(point(px(642.), px(470.)), size(px(110.), px(24.)));
+        assert_eq!(
+            sheet_origin(pane, sheet, Some((low, Side::Above))),
+            point(px(642.), px(304.))
+        );
+    }
 
     #[test]
     fn rewind_follows_nested_pick_only_when_the_mark_changes() {

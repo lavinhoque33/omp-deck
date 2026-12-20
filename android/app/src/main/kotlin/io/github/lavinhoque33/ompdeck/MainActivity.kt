@@ -147,6 +147,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var microphone: PermissionRequest? = null
+    private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val request = microphone ?: return@registerForActivityResult
+        microphone = null
+        if (granted && started && !destroyed && UrlPolicy.isAppUrl(webView.url.orEmpty())) {
+            request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+        } else request.deny()
+    }
+
     private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         val next = permissionNext
         permissionNext = null
@@ -406,8 +415,20 @@ class MainActivity : ComponentActivity() {
             return true
         }
 
-        // The page never gets the camera, microphone or location.
-        override fun onPermissionRequest(request: PermissionRequest) = request.deny()
+        override fun onPermissionRequest(request: PermissionRequest) {
+            if (!activityResumed || microphone != null || request.origin.toString().trimEnd('/') != UrlPolicy.ORIGIN ||
+                !UrlPolicy.isAppUrl(webView.url.orEmpty()) ||
+                !request.resources.contentEquals(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))) {
+                request.deny()
+                return
+            }
+            microphone = request
+            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+
+        override fun onPermissionRequestCanceled(request: PermissionRequest) {
+            if (microphone === request) microphone = null
+        }
 
         override fun onGeolocationPermissionsShowPrompt(origin: String, callback: GeolocationPermissions.Callback) =
             callback.invoke(origin, false, false)

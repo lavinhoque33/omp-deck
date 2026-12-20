@@ -196,17 +196,18 @@ function isUrl(text: string): boolean {
  * Why a field's draft is not acceptable, or null: omp's `fieldError` (same messages), so the
  * card flags what omp would refuse. Unnamed fields submit nothing and are never checked.
  */
-export function formFieldError(field: api.UiFormFieldView, draft: FormDraft | undefined): string | null {
+export function formFieldError(field: api.UiFormFieldView, draft: FormDraft | undefined, images = 0): string | null {
   if (field.name === '') return null;
   if (field.kind === 'choice') {
     if (!field.required) return null;
     const choice = draft?.kind === 'choice' ? draft : undefined;
-    const picked = choice !== undefined && (choice.checked.some((index) => field.options[index]?.disabled === false) || otherChosen(field, choice));
+    const picked = choice !== undefined && (choice.checked.some((index) => field.options[index]?.disabled === false) || otherChosen(field, choice) || images > 0);
     if (picked) return null;
     // omp's `isArrayChoice`: a checkbox group or multi-select answers a list.
     return field.multi && field.options.length > 1 ? 'Select at least one' : 'Required';
   }
-  const text = textOf(field, draft?.kind === 'text' ? draft.text : '');
+  const raw = draft?.kind === 'text' ? draft.text : '';
+  const text = textOf(field, images === 0 ? raw : `${raw}${raw ? '\n' : ''}${Array.from({ length: images }, (_, i) => `[Image #${i + 1}]`).join(' ')}`);
   if (text.trim() === '') return field.required ? 'Required' : null;
   if (field.input_type === 'number' || field.input_type === 'range') {
     const number = Number(text);
@@ -229,11 +230,13 @@ export function formAnswer(
   form: api.UiFormView,
   drafts: readonly FormDraft[],
   cardDrafts: readonly (boolean | null)[] = [],
+  imageCounts?: ReadonlyMap<number, number>,
 ): Extract<api.UiAnswer, { type: 'form' }> | null {
   const fields: api.UiFormAnswer[] = [];
   for (const [index, field] of form.fields.entries()) {
     const draft = drafts[index];
-    if (formFieldError(field, draft) !== null) return null;
+    const images = imageCounts?.get(index) ?? 0;
+    if (formFieldError(field, draft, images) !== null) return null;
     if (field.kind === 'text') {
       fields.push({ type: 'text', text: draft?.kind === 'text' ? draft.text : field.value });
       continue;
@@ -241,7 +244,7 @@ export function formAnswer(
     const choice = draft?.kind === 'choice' ? draft : { kind: 'choice' as const, checked: [], other: '', otherPicked: false };
     const checked = choice.checked.filter((option) => field.options[option]?.disabled === false);
     if (!field.multi && checked.length > 1) return null;
-    fields.push({ type: 'choice', checked, other: otherChosen(field, choice) ? choice.other : null });
+    fields.push({ type: 'choice', checked, other: otherChosen(field, choice) || images > 0 ? choice.other : null });
   }
   if (form.cards !== undefined && form.cards.length > 0) {
     return { type: 'form', fields, cards: form.cards.map((_, index) => cardDrafts[index] ?? null) };

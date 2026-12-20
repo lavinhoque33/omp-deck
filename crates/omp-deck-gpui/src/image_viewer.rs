@@ -27,8 +27,13 @@ impl Picture {
     }
 }
 
+enum ViewerImage {
+    Picture(Picture),
+    Blob(crate::preview::BlobPicture),
+}
+
 pub(super) struct Viewer {
-    image: Picture,
+    image: ViewerImage,
     view: View,
     drag: Option<Drag>,
 }
@@ -39,10 +44,20 @@ impl From<Arc<Image>> for Viewer {
     }
 }
 
+impl From<crate::preview::BlobPicture> for Viewer {
+    fn from(image: crate::preview::BlobPicture) -> Self {
+        Self {
+            image: ViewerImage::Blob(image),
+            view: View::default(),
+            drag: None,
+        }
+    }
+}
+
 impl From<Picture> for Viewer {
     fn from(image: Picture) -> Self {
         Self {
-            image,
+            image: ViewerImage::Picture(image),
             view: View::default(),
             drag: None,
         }
@@ -171,7 +186,11 @@ impl Viewer {
             .left_0()
             .right_0()
             .overflow_hidden();
-        if let Some(decoded) = self.image.render_image(window, cx) {
+        let decoded = match &self.image {
+            ViewerImage::Picture(image) => image.render_image(window, cx),
+            ViewerImage::Blob(image) => image.render_image(window, cx),
+        };
+        if let Some(decoded) = decoded {
             let pixels = decoded.size(0);
             self.view.resize(frame, pixels, window.scale_factor());
             let view = &self.view;
@@ -256,10 +275,14 @@ impl Viewer {
                 .on_pinch(cx.listener(move |d, e: &PinchEvent, _, cx| {
                     Self::gesture(d, 1. + e.delta, e.position - center, cx)
                 }));
-        } else if let Picture::Encoded(image) = &self.image {
+        } else if let Some(source) = match &self.image {
+            ViewerImage::Picture(Picture::Encoded(image)) => Some(image.clone().into()),
+            ViewerImage::Blob(image) => Some(image.source()),
+            ViewerImage::Picture(Picture::Decoded(_)) => None,
+        } {
             toolbar = toolbar.child(label("Image preview")).child(div().flex_1());
             stage = stage.flex().items_center().justify_center().child(
-                img(image.clone())
+                img(source)
                     .with_loading(|| label("Loading image…").into_any_element())
                     .with_fallback(|| label("Could not decode image").into_any_element()),
             );

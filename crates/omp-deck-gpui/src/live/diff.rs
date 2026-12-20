@@ -203,14 +203,34 @@ fn columns(text: &str, rows: impl IntoIterator<Item = DiffRow>, paint: bool) -> 
     [old, new]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Auto,
+    Unified,
+    Split,
+}
+
+impl Mode {
+    fn split(self, wide: bool, streaming: bool) -> bool {
+        !streaming && (self == Self::Split || self == Self::Auto && wide)
+    }
+}
+
 impl Conversation {
-    pub(super) fn split_diff(&self, n: &SNode) -> bool {
-        // A reader column is at most 880px, below the two 60-column panes auto
-        // mode needs. Explicit Split wraps to the available pane width.
+    fn diff_mode(&self, n: &SNode) -> Mode {
         self.diff_modes
             .get(&n.id)
             .copied()
-            .unwrap_or(n.str("mode") == Some("split"))
+            .unwrap_or_else(|| match n.str("mode") {
+                Some("split") => Mode::Split,
+                Some("unified") => Mode::Unified,
+                _ => Mode::Auto,
+            })
+    }
+
+    pub(super) fn split_diff(&self, n: &SNode) -> bool {
+        self.diff_mode(n)
+            .split(self.wide_diff.get(), n.flag("stream"))
     }
 
     pub(super) fn diff_columns(&self, n: &SNode) -> [DiffColumn; 2] {
@@ -252,39 +272,48 @@ impl Conversation {
         let node: SharedString = n.id.clone().into();
         let generation = n.gen_;
         let reset = self.snap.resets;
-        let modes = [(false, "Unified"), (true, "Split")].map(|(choice, title)| {
+        let streaming = n.flag("stream");
+        let selected = if streaming {
+            Mode::Unified
+        } else {
+            self.diff_mode(n)
+        };
+        let modes = [
+            (Mode::Auto, "Auto"),
+            (Mode::Unified, "Unified"),
+            (Mode::Split, "Split"),
+        ]
+        .map(|(choice, title)| {
             let deck = deck.clone();
             let node = node.clone();
-            crate::chrome::choice(
-                (
-                    if choice { "diff-split" } else { "diff-unified" },
-                    n.ord as usize,
-                ),
-                split == choice,
-            )
-            .flex_shrink_0()
-            .px_2()
-            .py(px(2.))
-            .text_size(px(11.5))
-            .child(title)
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                deck.update(cx, |d, cx| {
-                    if uid.is_some()
-                        && d.desktop.active() == uid
-                        && d.live.snap.resets == reset
-                        && d.live
-                            .snap
-                            .get(node.as_ref())
-                            .is_some_and(|n| n.kind == "diff" && d.live.split_diff(n) != choice)
-                    {
-                        d.live.diff_modes.insert(node.to_string(), choice);
-                        d.live.clear_selection();
-                        d.live.remeasure(node.as_ref());
-                        cx.notify();
-                    }
-                });
-            })
+            crate::chrome::choice((title, n.ord as usize), selected == choice)
+                .flex_shrink_0()
+                .px_2()
+                .py(px(2.))
+                .text_size(px(11.5))
+                .child(title)
+                .when(streaming, |button| button.opacity(0.6).cursor_not_allowed())
+                .when(!streaming, |button| {
+                    button.on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        deck.update(cx, |d, cx| {
+                            if uid.is_some()
+                                && d.desktop.active() == uid
+                                && d.live.snap.resets == reset
+                                && d.live.snap.get(node.as_ref()).is_some_and(|n| {
+                                    n.kind == "diff"
+                                        && !n.flag("stream")
+                                        && d.live.diff_mode(n) != choice
+                                })
+                            {
+                                d.live.diff_modes.insert(node.to_string(), choice);
+                                d.live.clear_selection();
+                                d.live.remeasure(node.as_ref());
+                                cx.notify();
+                            }
+                        });
+                    })
+                })
         });
         let copy = button(("copy-diff", n.ord as usize))
             .px_2()
@@ -524,8 +553,18 @@ fn pane(
 
 #[cfg(test)]
 mod tests {
-    use super::columns;
+    use super::{Mode, columns};
     use crate::live::text::DiffInput;
+
+    #[test]
+    fn width_only_controls_auto_and_streaming_overrides_even_explicit_split() {
+        assert!(!Mode::Auto.split(false, false));
+        assert!(Mode::Auto.split(true, false));
+        assert!(Mode::Split.split(false, false));
+        assert!(!Mode::Unified.split(true, false));
+        assert!(!Mode::Split.split(true, true));
+        assert!(!Mode::Auto.split(true, true));
+    }
 
     #[test]
     fn split_copies_one_side_without_markers_or_padding() {

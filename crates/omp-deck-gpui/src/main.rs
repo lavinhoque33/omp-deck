@@ -13,6 +13,7 @@ mod extensions;
 mod feedback;
 mod fleet;
 mod frame;
+mod hold;
 mod image_viewer;
 mod inventory;
 mod live;
@@ -64,6 +65,7 @@ struct Deck {
     desktop: Desktop,
     tabs: Vec<NativeTab>,
     drafts: HashMap<u64, Entity<Composer>>,
+    hold: Option<hold::Hold>,
     detached_drafts: HashMap<composer::DraftKey, Entity<Composer>>,
     inserting: HashSet<u64>,
     live: live::Conversation,
@@ -170,8 +172,13 @@ impl Deck {
             cx.notify();
         })
         .detach();
-        cx.observe_window_activation(window, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_activation(window, |deck, w, cx| {
+            if !w.is_window_active() {
+                deck.end_hold(w, cx);
+            }
+            cx.notify();
+        })
+        .detach();
         // A configure event can precede the window manager's maximized-state
         // notification. Sample them together on the next draw, not mid-transition.
         cx.observe_window_bounds(window, |deck, _, cx| {
@@ -183,10 +190,19 @@ impl Deck {
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |deck, cx| deck.request_close(cx)).is_err()
         });
-        cx.on_release(|deck, _| deck.desktop.shutdown()).detach();
+        cx.on_release(|deck, _| {
+            if let Some(hold) = deck.hold.take()
+                && hold.started
+            {
+                deck.stop_voice(&hold);
+            }
+            deck.desktop.shutdown();
+        })
+        .detach();
         Self {
             desktop,
             drafts: HashMap::new(),
+            hold: None,
             detached_drafts: HashMap::new(),
             inserting: HashSet::new(),
             live: live::Conversation::default(),
@@ -358,6 +374,13 @@ impl Deck {
         let mut close = std::mem::take(&mut self.closing);
         let mut needs_you = false;
         let hidden = !window.visibility().is_visible();
+        if self
+            .hold
+            .as_ref()
+            .is_some_and(|h| hidden || close || self.desktop.active() != Some(h.uid))
+        {
+            self.end_hold(window, cx);
+        }
         // A minimized X11 window reports is_maximized() == false. Never let an
         // off-screen update replace its last visible geometry with that value.
         if !hidden && self.geometry_changed {

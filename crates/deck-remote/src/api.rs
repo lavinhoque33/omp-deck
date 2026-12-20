@@ -195,6 +195,10 @@ pub const FEATURE_FORM_CARDS: &str = "form_cards";
 pub const FEATURE_PROGRESS: &str = "progress";
 /// Tree paging around the active leaf and structured `navigate` outcomes.
 pub const FEATURE_TREE_NAV: &str = "tree_nav";
+/// Option notes, form images, live selectors and interactive plan review.
+pub const FEATURE_UI_RICH: &str = "ui_rich";
+/// Branch summaries and rich draft recovery.
+pub const FEATURE_TREE_RICH: &str = "tree_rich";
 /// One-step OmpDeck installs and relay updates.
 pub const FEATURE_UPDATES_V2: &str = "updates_v2";
 /// Bookmarks (omp session pins): `bookmarked` on [`SessionSummary`], [`InventoryView`] and
@@ -202,6 +206,8 @@ pub const FEATURE_UPDATES_V2: &str = "updates_v2";
 pub const FEATURE_BOOKMARKS: &str = "bookmarks";
 /// On-demand, read-only copy of the desktop draft, including a withdrawn turn.
 pub const FEATURE_EDITOR_DRAFT: &str = "editor_draft";
+/// A foreground Control phone may volunteer as a live audio endpoint.
+pub const FEATURE_LIVE_AUDIO: &str = "live_audio";
 /// Read a selected message or first prompt as prose; distinguish agent-authored inbox text.
 pub const FEATURE_PROSE: &str = "prose";
 /// Fields of a [`UiFormView`] at most.
@@ -782,7 +788,7 @@ fn names_unknown(op: &serde_json::Value) -> bool {
                         .and_then(|d| d.get("type")),
                     ApproveDecision::NAMES,
                 ),
-                Some("form") => each(
+                Some("form" | "rich_form") => each(
                     value.and_then(|v| v.get("fields")),
                     "type",
                     UiFormAnswer::NAMES,
@@ -919,6 +925,13 @@ pub enum TreeFilter {
 impl TreeFilter {
     /// Every value.
     pub const NAMES: &'static [&'static str] = &["conversation", "default", "all", "labeled"];
+}
+
+/// Summarize the abandoned branch before moving, optionally with the operator's instructions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeSummary {
+    pub instructions: Option<String>,
 }
 
 /// Where [`Op::OpenOnDesktop`] opens the session's tab.
@@ -1078,6 +1091,23 @@ pub enum UiAnswer {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cards: Vec<Option<bool>>,
     },
+    /// Form plus option notes and finished device uploads belonging to free-text fields.
+    RichForm {
+        fields: Vec<UiFormAnswer>,
+        cards: Vec<Option<bool>>,
+        notes: Vec<UiFormNote>,
+        images: Vec<UiFormImages>,
+    },
+    /// Request a page from the live selector source. The revised request arrives on the live feed.
+    Search { query: String, more: bool },
+    /// Choose from exactly the live-selector result revision shown on the phone.
+    SearchChoice { revision: u32, index: u32 },
+    /// Choose a plan review action against the displayed revision.
+    Plan {
+        revision: u32,
+        index: u32,
+        feedback: Option<String>,
+    },
     /// Refuse a [`UiRequestView::declinable`] form rather than cancel it.
     Decline {},
     /// Any kind: dismiss it (omp sees a cancel).
@@ -1087,8 +1117,35 @@ pub enum UiAnswer {
 impl UiAnswer {
     /// Every `type` tag.
     pub const NAMES: &'static [&'static str] = &[
-        "choice", "choices", "text", "confirm", "ask", "approve", "form", "decline", "cancel",
+        "choice",
+        "choices",
+        "text",
+        "confirm",
+        "ask",
+        "approve",
+        "form",
+        "rich_form",
+        "search",
+        "search_choice",
+        "plan",
+        "decline",
+        "cancel",
     ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiFormNote {
+    pub field: u32,
+    pub option: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiFormImages {
+    pub field: u32,
+    pub uploads: Vec<String>,
 }
 
 /// The answer to one [`UiFormFieldView`] (tag `type`, the field's kind).
@@ -1402,6 +1459,8 @@ pub enum Op {
     Navigate {
         live: LiveRef,
         entry: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<TreeSummary>,
     },
     /// A new session in the folder of a dir token: [`DoneView::Session`].
     NewSessionIn {
@@ -1534,6 +1593,15 @@ pub enum Op {
         session: String,
         bookmarked: bool,
     },
+    /// Ephemeral signaling only. `input` and `output` are RMS in thousandths.
+    LiveAudio {
+        live: LiveRef,
+        action: String,
+        call: String,
+        data: String,
+        input: u16,
+        output: u16,
+    },
     /// Control, non-journaled. Requires [`FEATURE_EDITOR_DRAFT`] at both ends.
     EditorDraft {
         live: LiveRef,
@@ -1638,6 +1706,7 @@ impl Op {
         "model_favorite",
         "model_provider",
         "set_bookmark",
+        "live_audio",
         "editor_draft",
     ];
 
@@ -1734,6 +1803,7 @@ impl Op {
             Op::ModelFavorite { .. } => "model_favorite",
             Op::ModelProvider { .. } => "model_provider",
             Op::SetBookmark { .. } => "set_bookmark",
+            Op::LiveAudio { .. } => "live_audio",
             Op::EditorDraft { .. } => "editor_draft",
         }
     }
@@ -1815,6 +1885,7 @@ impl Op {
             | Op::ModelFavorite { .. }
             | Op::ModelProvider { .. }
             | Op::SetBookmark { .. }
+            | Op::LiveAudio { .. }
             | Op::EditorDraft { .. } => Class::Control,
             Op::DeleteSessions { .. }
             | Op::CopySession { .. }
@@ -1850,6 +1921,7 @@ impl Op {
             | Op::UploadBegin { .. }
             | Op::UploadChunk { .. }
             | Op::UploadCancel { .. }
+            | Op::LiveAudio { .. }
             | Op::EditorDraft { .. }
             | Op::Blob { .. }
             | Op::Download { .. }
@@ -1866,6 +1938,23 @@ impl Op {
     pub fn check(&self) -> Result<(), String> {
         match self {
             Op::Subscribe { feed } | Op::Unsubscribe { feed } => feed.check(),
+            Op::LiveAudio {
+                action,
+                call,
+                data,
+                input,
+                output,
+                ..
+            } if !matches!(
+                action.as_str(),
+                "open" | "poll" | "offer" | "answer" | "mute" | "close" | "stop"
+            ) || call.len() > 128
+                || data.len() > 24576
+                || *input > 1000
+                || *output > 1000 =>
+            {
+                Err("invalid audio signal".into())
+            }
             Op::Tree { limit, .. } if !(1..=MAX_TREE_LIMIT).contains(limit) => {
                 Err(format!("tree limit must be 1..={MAX_TREE_LIMIT}"))
             }
@@ -2638,6 +2727,11 @@ pub enum Resp {
         text: String,
         truncated: bool,
     },
+    LiveAudio {
+        action: String,
+        call: String,
+        data: String,
+    },
     /// Whole plain text (at most [`MAX_MOVED_TEXT`] bytes); images stay in omp.
     EditorDraft {
         text: String,
@@ -2773,6 +2867,9 @@ pub enum DoneView {
         editor_text: Option<String>,
         /// Images of that prompt not carried over to the device.
         dropped_images: u32,
+        /// One list of candidate transcript blob ids per recoverable image.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        editor_blobs: Vec<Vec<String>>,
         /// omp's own status, e.g. "Already at this point" when nothing moved.
         message: Option<String>,
     },
@@ -2897,6 +2994,26 @@ pub struct UiRequestView {
     /// A form that can be refused rather than answered or cancelled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declinable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<UiExtension>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UiExtension {
+    RichForm,
+    Search {
+        query: String,
+        revision: u32,
+        more: bool,
+        error: Option<String>,
+        placeholder: String,
+        loading: bool,
+    },
+    Plan {
+        revision: u32,
+        refine: Option<u32>,
+    },
 }
 
 /// omp's parsed HTML form (`parseHtmlForm`), capped by the `MAX_FORM_*` bounds; strings at most

@@ -450,6 +450,7 @@ impl Composer {
         self.loading
             || self.inflight.is_some()
             || self.attaching != 0
+            || self.clipboard_pending()
             || self.picking
             || !self.text.is_empty()
             || !self.attachments.is_empty()
@@ -462,6 +463,7 @@ impl Composer {
     pub(crate) fn can_evict_detached(&self) -> bool {
         !self.loading
             && !self.picking
+            && !self.clipboard_pending()
             && self.attaching == 0
             && self.inflight.is_none()
             && self.saved_version == self.save_version
@@ -507,6 +509,9 @@ impl Composer {
                     let attachments = std::mem::take(&mut composer.loading_attachments);
                     composer.attach_checked(attachments, cx);
                     composer.insert_paths(&input, window, cx);
+                    if composer.clipboard_ready() {
+                        cx.emit(super::Intent::Paste);
+                    }
                     cx.notify();
                 })
             });

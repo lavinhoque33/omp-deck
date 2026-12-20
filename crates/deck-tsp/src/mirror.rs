@@ -19,6 +19,7 @@ use crate::stream::Splitter;
 pub struct Mirror {
     splitter: Splitter,
     document: Document,
+    audio: Option<std::collections::VecDeque<crate::wire::AudioQuery>>,
 }
 
 impl Mirror {
@@ -32,10 +33,28 @@ impl Mirror {
     pub fn feed(&mut self, bytes: &[u8], now: Instant) -> bool {
         let before = self.document.revision();
         for msg in self.splitter.feed(bytes, now) {
+            if msg.verb == crate::stream::Verb::Query
+                && let Some(queue) = &mut self.audio
+                && queue.len() < 8
+                && msg.body.len() <= 32768
+                && let Ok(query) = serde_json::from_slice(&msg.body)
+            {
+                queue.push_back(query);
+                continue;
+            }
             // Acks and errors are the host terminal's business; a mirror drops them.
             self.document.apply(&msg, now);
         }
         self.document.revision() != before
+    }
+
+    /// Only the gateway's owner mirror with an explicitly connected viewer listens.
+    pub fn listen_audio(&mut self, on: bool) {
+        self.audio = on.then(Default::default);
+    }
+
+    pub fn take_audio(&mut self) -> Option<crate::wire::AudioQuery> {
+        self.audio.as_mut()?.pop_front()
     }
 
     pub fn document(&self) -> &Document {
@@ -80,6 +99,36 @@ impl Mirror {
 mod tests {
     use super::*;
     use crate::stream::{Verb, encode_message};
+
+    #[test]
+    fn voice_queries_require_a_listener_and_never_survive_a_replay() {
+        use crate::wire::AudioQuery;
+        let mut mirror = Mirror::new();
+        let now = Instant::now();
+        let q = encode_message(
+            Verb::Query,
+            &[],
+            br#"{"q":"live-offer","call":"a","endpoint":"phone"}"#,
+        );
+        mirror.feed(&q, now);
+        mirror.listen_audio(true);
+        assert_eq!(mirror.take_audio(), None);
+        for chunk in q.chunks(3) {
+            mirror.feed(chunk, now);
+        }
+        assert_eq!(
+            mirror.take_audio(),
+            Some(AudioQuery::LiveOffer {
+                call: "a".into(),
+                endpoint: "phone".into()
+            })
+        );
+        mirror.feed(&q, now);
+        mirror.reset();
+        assert_eq!(mirror.take_audio(), None);
+        mirror.feed(&q, now);
+        assert_eq!(mirror.take_audio(), None);
+    }
 
     fn o(id: &str, role: Option<&str>) -> Vec<u8> {
         let mut body = serde_json::json!({"id": id, "mode": "inline"});

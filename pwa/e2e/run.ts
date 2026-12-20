@@ -14,7 +14,7 @@ import * as fixtures from '../test/smoke/fixtures.ts';
 
 const OUT = process.env['E2E_OUT'] ?? '/tmp/pwa-smoke/e2e';
 const TIMEOUT = 15_000;
-const group = ['tree', 'draft', 'images', 'agents', 'rich', 'attachments', 'pairing'].find((name) => process.argv.includes(`--${name}`));
+const group = ['tree', 'draft', 'images', 'agents', 'rich', 'attachments', 'pairing', 'audio'].find((name) => process.argv.includes(`--${name}`));
 const only = group ? `${group}:` : null;
 mkdirSync(OUT, { recursive: true });
 
@@ -79,6 +79,11 @@ try {
     await page.setViewportSize({ width: 320, height: 720 });
     await page.getByRole('button', { name: /6 subagents/ }).click();
     const row = page.locator('.agent-row', { hasText: 'phone-dashboard-expanded-02.png' });
+    const filter = page.getByRole('searchbox', { name: 'Filter subagents by task' }).first();
+    await filter.fill('phone-dashboard-expanded-02.png');
+    await row.waitFor();
+    if (await page.locator('.agent-row').count() !== 1) throw new Error('task search did not narrow the agent list');
+    await filter.clear();
     const button = row.locator('.subagent');
     await button.waitFor();
     await page.evaluate(() => document.fonts.ready);
@@ -567,7 +572,7 @@ try {
         await page.getByRole('button', { name: /Session tree/ }).click();
         await page.getByRole('button', { name: 'You: Window entry 42', exact: true }).click();
         await page.getByRole('button', { name: /Go here/ }).click();
-        await page.getByRole('button', { name: /Go here/, disabled: true }).waitFor();
+        await page.getByRole('button', { name: 'Moving…', disabled: true }).waitFor();
         await page.goBack();
         await page.getByRole('button', { name: '± Changes', exact: true }).click();
         await page.getByText('Changes', { exact: true }).waitFor();
@@ -1169,6 +1174,100 @@ try {
   const draftConversation = `route=conversation&session=${draftSession}&title=${encodeURIComponent(draftTitle)}`;
   const copyIcon = (page: Page) => page.locator('.compose-tools button[aria-label="Copy desktop draft"]');
   const copyOffer = (page: Page) => page.locator('.draft-offer button', { hasText: 'Copy desktop draft' });
+  await scenario('draft: unselected notes, plan feedback and live search retain their targets', draftConversation, async page => {
+    await page.getByLabel('Message').waitFor();
+    const present = (request: api.UiRequestView) => {
+      gw.pendingUi.set(draftSession, request);
+      gw.changed('live');
+    };
+    const card = page.locator('.ui-card');
+    const base = fixtures.UI_REQUESTS.select;
+    try {
+      present({ ...base, request: 'u-101', kind: 'form', title: 'Choose deployment', options: [], extension: { kind: 'rich_form' },
+        form: { sections: [{ title: [], blocks: [{ kind: 'field', index: 0 }] }], fields: [{
+          kind: 'choice', name: 'target', question: 'Deploy where?', label: [], multi: false, select: false, other: false, required: true,
+          options: ['Local', 'Production'].map((text, i) => ({ label: [{ text, style: null }], checked: i === 0, disabled: false })),
+        }] } });
+      await card.getByText('Option notes (selected or not)').click();
+      await card.getByPlaceholder('Add a note').last().fill('Not before review');
+      await page.screenshot({ path: join(OUT, 'form-note.png') });
+      await card.getByRole('button', { name: /Submit/ }).click();
+      await card.waitFor({ state: 'detached' });
+      const form = gw.lastUiAnswer;
+      if (form?.type !== 'rich_form' || form.notes[0]?.option !== 1 || form.notes[0]?.text !== 'Not before review') throw new Error('unselected note lost');
+      present({ ...base, request: 'u-102', title: 'Review plan', extension: { kind: 'plan', revision: 7, refine: 1 },
+        options: ['Approve', 'Refine'].map(label => ({ label, description: null })) });
+      await card.getByRole('radio', { name: 'Refine' }).tap();
+      await card.getByLabel('Plan feedback').fill('Test rollback first');
+      await page.screenshot({ path: join(OUT, 'plan-review.png') });
+      await card.getByRole('button', { name: /Choose/ }).click();
+      await card.waitFor({ state: 'detached' });
+      const plan = gw.lastUiAnswer;
+      if (plan?.type !== 'plan' || plan.feedback !== 'Test rollback first' || plan.revision !== 7) throw new Error('plan feedback lost');
+      present({ ...base, request: 'u-103', title: 'Pick branch', options: [], extension: { kind: 'search', query: '', revision: 1, more: false, error: null, placeholder: 'Branch', loading: false } });
+      await card.getByLabel('Search options').fill('release');
+      await card.getByRole('radio', { name: 'Match release' }).tap();
+      await card.getByRole('button', { name: /Choose/ }).click();
+      await card.waitFor({ state: 'detached' });
+      const choice = gw.lastUiAnswer;
+      if (choice?.type !== 'search_choice' || choice.revision !== 2 || choice.index !== 0) throw new Error('wrong search page');
+    } finally {
+      gw.pendingUi.set(draftSession, null);
+      gw.activity.set(draftSession, 'idle');
+    }
+  });
+  if (!group || group === 'audio') {
+    const peer = await browser.newPage();
+    const received: string[] = [];
+    let answer = '';
+    let muted = false;
+    gw.audio = async signal => {
+      received.push(signal.action);
+      const call = 'test-voice';
+      if (signal.action === 'poll') {
+        if (!signal.call) return { type: 'live_audio', action: 'offer', call, data: '' };
+        if (answer) {
+          const data = answer;
+          answer = '';
+          return { type: 'live_audio', action: 'answer', call, data };
+        }
+        if (muted) {
+          muted = false;
+          return { type: 'live_audio', action: 'mute', call, data: 'true' };
+        }
+      }
+      if (signal.action === 'offer') {
+        answer = await peer.evaluate(async sdp => {
+          const pc = new RTCPeerConnection();
+          await pc.setRemoteDescription({ type: 'offer', sdp });
+          await pc.setLocalDescription(await pc.createAnswer());
+          if (pc.iceGatheringState !== 'complete') await new Promise<void>(resolve => {
+            pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') resolve(); };
+          });
+          return pc.localDescription!.sdp;
+        }, signal.data);
+      }
+      return { type: 'unit' };
+    };
+    await scenario('audio: single-call consent, real WebRTC answer, mute and stop', draftConversation, async (page, context) => {
+      await context.grantPermissions(['microphone']);
+      const button = page.getByRole('button', { name: 'Phone audio for /live' });
+      await button.tap();
+      const allow = page.getByRole('button', { name: 'Allow one call' });
+      await allow.waitFor();
+      if (received.length) throw new Error('voice started without consent');
+      await page.screenshot({ path: join(OUT, 'voice-permission.png') });
+      await allow.tap();
+      await page.getByText('Mic on · Stop').waitFor();
+      muted = true;
+      await page.getByText('Muted · Stop').tap();
+      await button.waitFor();
+      await page.waitForTimeout(400);
+      if (!received.includes('answer') || !received.includes('mute') || received.at(-1) !== 'stop') throw new Error(`unexpected voice lifecycle: ${received}`);
+    });
+    gw.audio = null;
+    await peer.close();
+  }
   const resetDraftGateway = (): void => {
     gw.editorDraft = true;
     gw.editorDrafts.clear();

@@ -46,7 +46,15 @@ static FONTS: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
 });
 
 pub(super) fn render(source: &str, palette: Palette) -> Result<Vec<u8>, &'static str> {
-    if source.len() > MAX_SOURCE {
+    render_with_limit(source, palette, MAX_SOURCE)
+}
+
+pub(super) fn render_with_limit(
+    source: &str,
+    palette: Palette,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if source.len() > limit {
         return Err(TOO_COMPLEX);
     }
     let doc = parse(source)?;

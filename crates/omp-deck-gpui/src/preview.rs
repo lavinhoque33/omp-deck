@@ -1,5 +1,7 @@
-//! Static previews only. Visible rows own their work and images, rather than
-//! retaining a conversation-long cache of decoded media.
+//! Safe embedded previews. Visible markup blocks own their work and images;
+//! TSP pictures share one bounded decode across the thumbnail, hover, and viewer.
+mod blob;
+pub(crate) use blob::BlobPicture;
 mod html;
 pub(crate) mod markup;
 mod raster;

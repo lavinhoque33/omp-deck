@@ -41,6 +41,7 @@ use crate::session_actions::{Action, CompactMode};
 use crate::status::TabStatus;
 use crate::statusfmt::Activity;
 
+mod audio;
 mod dirs;
 mod previews;
 mod s4;
@@ -70,6 +71,7 @@ pub(super) struct Devices {
     created: Vec<CreatedFile>,
     /// At most one outstanding private read per connection. Never a job or a feed.
     pub(super) drafts: Vec<DraftRead>,
+    audio: Vec<audio::Lease>,
     /// Canonical forms of the folders and files the projections compare.
     canon: Canon,
     /// Slice-4 sources: caches the s4 feeds and ops read.
@@ -202,6 +204,10 @@ impl DeviceConn {
         self.features.contains(api::FEATURE_TREE_NAV)
     }
 
+    fn tree_rich(&self) -> bool {
+        self.tree_nav() && self.features.contains(api::FEATURE_TREE_RICH)
+    }
+
     /// The device shows bookmarks ([`api::FEATURE_BOOKMARKS`]).
     pub(super) fn bookmarks(&self) -> bool {
         self.features.contains(api::FEATURE_BOOKMARKS)
@@ -225,6 +231,7 @@ impl DeviceConn {
     fn gates(&self) -> Gates {
         Gates {
             form: self.form_support(),
+            rich_ui: self.features.contains(api::FEATURE_UI_RICH),
             progress: self.progress(),
             bookmarks: self.bookmarks(),
             prose: self.features.contains(api::FEATURE_PROSE),
@@ -387,6 +394,7 @@ fn projects(groups: &[ProjectGroup], canon: &Canon) -> Vec<api::Project> {
 #[derive(Clone, Copy)]
 pub(super) struct Gates {
     form: views::FormSupport,
+    rich_ui: bool,
     progress: bool,
     bookmarks: bool,
     prose: bool,
@@ -396,6 +404,7 @@ impl Gates {
     /// A v1 device's shapes (no feature-gated additions).
     pub(super) const NONE: Gates = Gates {
         form: views::FormSupport::None,
+        rich_ui: false,
         progress: false,
         bookmarks: false,
         prose: false,
@@ -1196,10 +1205,13 @@ impl Engine {
             api::FEATURE_FORM.to_owned(),
             api::FEATURE_PROGRESS.to_owned(),
             api::FEATURE_TREE_NAV.to_owned(),
+            api::FEATURE_UI_RICH.to_owned(),
+            api::FEATURE_TREE_RICH.to_owned(),
             api::FEATURE_FORM_CARDS.to_owned(),
             api::FEATURE_UPDATES_V2.to_owned(),
             api::FEATURE_BOOKMARKS.to_owned(),
             api::FEATURE_EDITOR_DRAFT.to_owned(),
+            api::FEATURE_LIVE_AUDIO.to_owned(),
             api::FEATURE_PROSE.to_owned(),
         ];
         if self.notify.push.android_configured() {
@@ -1286,6 +1298,7 @@ impl Engine {
         self.sync_devices();
         let now = Instant::now();
         self.step_s4_sources(now);
+        self.expire_audio(now);
         let mut i = 0;
         while i < self.devices.drafts.len() {
             let read = &self.devices.drafts[i];
@@ -1544,7 +1557,7 @@ impl Engine {
                 if let Some(link) = m.live.as_ref().filter(|l| l.client.ui_hook())
                     && let Some(snap) = link.client.latest()
                 {
-                    s.pending_ui = views::pending_ui(&snap.pending_ui, gates.form);
+                    s.pending_ui = views::pending_ui(&snap.pending_ui, gates.form, gates.rich_ui);
                 }
                 s.bookmarked = gates.bookmarks
                     && s.session
@@ -1836,13 +1849,22 @@ impl Engine {
             return;
         };
         let s4 = link.s4();
-        let tree_nav = link.tree_nav();
+        let tree_nav = (link.tree_nav(), link.tree_rich());
         let gated = match &req.op {
             Op::Subscribe { feed } | Op::Unsubscribe { feed } => s4::s4_feed(feed),
             op => s4::s4_op(op),
         };
         if gated && !s4
+            || matches!(
+                req.op,
+                Op::Navigate {
+                    summary: Some(_),
+                    ..
+                }
+            ) && !link.tree_rich()
             || matches!(req.op, Op::Prose { .. }) && !link.features.contains(api::FEATURE_PROSE)
+            || matches!(req.op, Op::LiveAudio { .. })
+                && !link.features.contains(api::FEATURE_LIVE_AUDIO)
             || matches!(req.op, Op::EditorDraft { .. })
                 && !link.features.contains(api::FEATURE_EDITOR_DRAFT)
         {
@@ -1851,12 +1873,23 @@ impl Engine {
         if let Err(need) = req.op.allowed(api_permissions(perms)) {
             return self.device_answer(conn, id, Err(ApiError::NotAllowed { need }));
         }
-        if let Op::AnswerUi { value, .. } = &req.op
-            && (matches!(value, api::UiAnswer::Decline {})
-                || matches!(value, api::UiAnswer::Form { cards, .. } if !cards.is_empty()))
-            && link.form_support() != views::FormSupport::Cards
-        {
-            return self.device_answer(conn, id, Err(ApiError::Unsupported {}));
+        if let Op::AnswerUi { value, .. } = &req.op {
+            let rich = matches!(
+                value,
+                api::UiAnswer::RichForm { .. }
+                    | api::UiAnswer::Search { .. }
+                    | api::UiAnswer::SearchChoice { .. }
+                    | api::UiAnswer::Plan { .. }
+            );
+            let cards = matches!(value, api::UiAnswer::Decline {})
+                || matches!(value, api::UiAnswer::Form { cards, .. } | api::UiAnswer::RichForm { cards, .. } if !cards.is_empty());
+            if rich && !link.features.contains(api::FEATURE_UI_RICH)
+                || cards && link.form_support() != views::FormSupport::Cards
+                || matches!(value, api::UiAnswer::RichForm { .. })
+                    && link.form_support() == views::FormSupport::None
+            {
+                return self.device_answer(conn, id, Err(ApiError::Unsupported {}));
+            }
         }
         if req.op.journaled() {
             let Some(seq) = req.seq else {
@@ -1914,6 +1947,10 @@ impl Engine {
                 self.device_answer(conn, id, Ok(Resp::Outcome { outcome }));
             }
             Op::Models {} => self.on_query(conn, id, Query::Models),
+            op @ Op::LiveAudio { .. } => {
+                let result = self.audio_request(conn, op);
+                self.device_answer(conn, id, result);
+            }
             Op::EditorDraft { live } => {
                 if let Err(e) = self.read_device_draft(conn, id, &live) {
                     self.device_answer(conn, id, Err(e));
@@ -2454,6 +2491,7 @@ impl Engine {
             | Op::Unsubscribe { .. }
             | Op::Outcome { .. }
             | Op::Models {}
+            | Op::LiveAudio { .. }
             | Op::EditorDraft { .. }
             | Op::Diff { .. }
             | Op::Attach { .. }
@@ -2507,7 +2545,7 @@ impl Engine {
         o: &Outcome,
         key: Option<&RequestKey>,
         s4: bool,
-        tree_nav: bool,
+        tree_nav: (bool, bool),
     ) -> api::OutcomeView {
         use api::OutcomeView as O;
         match o {
@@ -2537,7 +2575,7 @@ impl Engine {
         d: &Done,
         key: Option<&RequestKey>,
         s4: bool,
-        tree_nav: bool,
+        tree_nav: (bool, bool),
     ) -> api::DoneView {
         use api::DoneView as D;
         if let Some(v) = s4.then(|| s4::s4_done(self, d, key)).flatten() {
@@ -2570,12 +2608,22 @@ impl Engine {
                 before_prompt,
                 editor_text,
                 dropped_images,
+                editor_blobs,
                 message,
-            } if tree_nav => D::Moved {
+            } if tree_nav.0 => D::Moved {
                 leaf: leaf.clone(),
                 before_prompt: *before_prompt,
                 editor_text: editor_text.clone(),
-                dropped_images: *dropped_images,
+                dropped_images: dropped_images.saturating_sub(if tree_nav.1 {
+                    editor_blobs.len() as u32
+                } else {
+                    0
+                }),
+                editor_blobs: if tree_nav.1 {
+                    editor_blobs.clone()
+                } else {
+                    Vec::new()
+                },
                 message: message.as_deref().map(|m| self.devices.canon.scrub(m)),
             },
             _ => D::Unit {},
@@ -2590,7 +2638,7 @@ impl Engine {
                 duplicate: a.duplicate,
             }),
             Ok(Answer::Outcome(o)) => ReplyResult::Ok(Resp::Outcome {
-                outcome: self.outcome_view(&o, None, d.s4(), d.tree_nav()),
+                outcome: self.outcome_view(&o, None, d.s4(), (d.tree_nav(), d.tree_rich())),
             }),
             Ok(Answer::Models(list)) => models_reply(&list, &self.settings.snapshot().config),
             Ok(Answer::Diff(d)) => ReplyResult::Ok(Resp::Diff { diff: diff(&d) }),
@@ -2604,7 +2652,12 @@ impl Engine {
         match ev {
             ServerEvent::Outcome { key, outcome } => Some(Event::Outcome {
                 seq: key.seq,
-                outcome: self.outcome_view(outcome, Some(key), d.s4(), d.tree_nav()),
+                outcome: self.outcome_view(
+                    outcome,
+                    Some(key),
+                    d.s4(),
+                    (d.tree_nav(), d.tree_rich()),
+                ),
             }),
             ServerEvent::Progress { key, progress } => Some(Event::Progress {
                 seq: key.seq,

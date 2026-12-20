@@ -1,0 +1,7 @@
+{
+  "features": ["live_audio"],
+  "messages": [
+    {"case":"offer a phone endpoint","type":"request","json":"{\"id\":711,\"seq\":null,\"op\":{\"op\":\"live_audio\",\"live\":{\"key\":\"host:local:phone\",\"generation\":7},\"action\":\"open\",\"call\":\"\",\"data\":\"\",\"input\":0,\"output\":0}}"},
+    {"case":"ask the phone for an offer","type":"reply","json":"{\"id\":712,\"ok\":{\"type\":\"live_audio\",\"action\":\"offer\",\"call\":\"call-1\",\"data\":\"\"}}"}
+  ]
+}

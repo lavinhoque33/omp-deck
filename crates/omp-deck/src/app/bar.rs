@@ -315,7 +315,28 @@ impl App {
 
     pub(super) fn apply_picker_action(&mut self, action: PickerAction) {
         match action {
-            PickerAction::Refresh => self.reload_models(),
+            PickerAction::Refresh => {
+                self.reload_models();
+                let request = self.models.reset_session();
+                if let Some(target) = self.active_target()
+                    && self.ctl_link() == crate::agent_ctl::Link::Live
+                {
+                    self.ctl_command_to(
+                        target.clone(),
+                        CtlCommand::PickerInfo,
+                        move |app, result| {
+                            if app.active_target().as_ref() == Some(&target)
+                                && let Ok(reply) = result
+                                && reply.ok
+                                && let Some(info) = reply.value
+                            {
+                                app.models.apply_session(request, info);
+                                app.ctx.request_repaint();
+                            }
+                        },
+                    );
+                }
+            }
             PickerAction::Switch { selector, level } => {
                 self.queue_change(&selector, level.as_deref());
             }

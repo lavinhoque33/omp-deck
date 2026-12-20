@@ -34,10 +34,26 @@ const vectors: FormVectors = JSON.parse(
   readFileSync(new URL('../../crates/deck-remote/tests/vectors/api-form.json', import.meta.url), 'utf8'),
 );
 
+const richVectors: Pick<FormVectors, 'messages'> = JSON.parse(
+  readFileSync(new URL('../../crates/deck-remote/tests/vectors/api-mobile-parity.json', import.meta.url), 'utf8'),
+);
+
+for (const vector of richVectors.messages) {
+  test(vector.case, () => {
+    if (vector.type === 'request') {
+      const request: Request = JSON.parse(vector.json);
+      expect(checkRequest(request)).toBeNull();
+      expect(requestJson(request)).toBe(vector.json);
+    } else {
+      expect(JSON.stringify(decodeEvent(utf8(vector.json)))).toBe(vector.json);
+    }
+  });
+}
+
 test('protocol version and original form features stay frozen', () => {
   expect(vectors.protocol).toBe(PROTOCOL);
   expect(vectors.features).toEqual([FEATURE_S4, FEATURE_FORM]);
-  expect(DEVICE_FEATURES).toEqual([...vectors.features, FEATURE_PROGRESS, 'tree_nav', FEATURE_FORM_CARDS, 'bookmarks', 'editor_draft', 'prose']);
+  expect(DEVICE_FEATURES).toEqual([...vectors.features, FEATURE_PROGRESS, 'tree_nav', 'ui_rich', 'tree_rich', FEATURE_FORM_CARDS, 'bookmarks', 'editor_draft', 'live_audio', 'prose']);
 });
 
 describe('form answers encode canonically', () => {

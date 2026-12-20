@@ -420,7 +420,7 @@ fn assert_security_headers(r: &Resp) {
     assert_eq!(r.header("x-frame-options"), Some("DENY"));
     assert_eq!(
         r.header("permissions-policy"),
-        Some("camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+        Some("camera=(), microphone=(self), geolocation=(), payment=(), usb=()")
     );
     // Plain HTTP (behind a TLS proxy): HSTS is the proxy's business.
     assert_eq!(r.header("strict-transport-security"), None);

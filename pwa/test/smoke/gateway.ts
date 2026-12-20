@@ -73,6 +73,7 @@ export class SmokeGateway {
   readonly editorDrafts = new Map<string, { text: string; images: number }>();
   /** How many `editor_draft` requests arrived (a copy is only ever the user's tap). */
   editorDraftAsks = 0;
+  audio: ((signal: Extract<api.Op, { op: 'live_audio' }>) => Promise<api.Resp>) | null = null;
   /** While set, `editor_draft` answers wait for it (an old answer arriving late). */
   editorDraftHold: Promise<void> | null = null;
   /** Draft-clear confirmations omp is waiting on, by session id (listed on the live feed's `requests`). */
@@ -80,6 +81,7 @@ export class SmokeGateway {
   /** The answers given to those confirmations: `proceed` true = clear and run. */
   readonly confirmAnswers: { request: number; proceed: boolean }[] = [];
   readonly pendingUi = new Map<string, api.UiRequestView | null>(fx.LIVE.map((spec) => [spec.session, spec.ui]));
+  lastUiAnswer: api.UiAnswer | null = null;
   readonly activity = new Map<string, fx.LiveSpec['state']>(fx.LIVE.map((spec) => [spec.session, spec.state]));
   readonly extraItems = new Map<string, api.Item[]>();
   permissions: api.Permissions = { control: true, manage: true };
@@ -143,9 +145,11 @@ export class SmokeGateway {
         ? [
             api.FEATURE_S4,
             api.FEATURE_FORM,
+            api.FEATURE_UI_RICH,
             api.FEATURE_PROGRESS,
             api.FEATURE_BOOKMARKS,
             ...(this.editorDraft ? [api.FEATURE_EDITOR_DRAFT] : []),
+            ...(this.audio ? [api.FEATURE_LIVE_AUDIO] : []),
             ...(this.treeNav ? [api.FEATURE_TREE_NAV] : []),
             ...(this.prose ? [api.FEATURE_PROSE] : []),
           ]
@@ -427,6 +431,8 @@ export class SmokeConnection {
         return { ok: { type: 'text', text: gw.prose(op.session, op.entry), truncated: false } };
       case 'last_reply':
         return { ok: { type: 'text', text: fx.card(op.session).last_reply ?? '', truncated: false } };
+      case 'live_audio':
+        return gw.audio ? gw.audio(op).then(ok => ({ ok })) : { err: { code: 'unsupported' } };
       case 'editor_draft': {
         gw.editorDraftAsks++;
         if (!gw.editorDraft) return { err: { code: 'unsupported' } };
@@ -633,6 +639,15 @@ export class SmokeConnection {
       case 'answer_ui': {
         const spec = gw.specByLive(op.live);
         if (spec === undefined) return { state: 'rejected', reason: { code: 'stale', current: null } };
+        gw.lastUiAnswer = op.value;
+        if (op.value.type === 'search') {
+          const current = gw.pendingUi.get(spec.session);
+          if (current?.extension?.kind !== 'search') return ok({ type: 'answered', applied: false });
+          gw.pendingUi.set(spec.session, { ...current, options: [{ label: `Match ${op.value.query}`, description: null }],
+            extension: { ...current.extension, query: op.value.query, revision: current.extension.revision + 1 } });
+          gw.changed('live');
+          return ok({ type: 'answered', applied: true });
+        }
         // Like the desktop: the outcome event goes out first, the live feed refresh follows.
         setTimeout(() => {
           gw.pendingUi.set(spec.session, null);

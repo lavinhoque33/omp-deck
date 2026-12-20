@@ -41,6 +41,7 @@ impl App {
             _ => None,
         };
         if want != self.live.key {
+            self.models.reset_session();
             // Requests belong to the old session; their replies are ignored from now on.
             self.ctl_reqs.clear();
             self.ctl_errors.clear();

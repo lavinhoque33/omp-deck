@@ -21,7 +21,7 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsa
                    img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; \
                    manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; \
                    frame-ancestors 'none'";
-const PERMISSIONS: &str = "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
+const PERMISSIONS: &str = "camera=(), microphone=(self), geolocation=(), payment=(), usb=()";
 const HSTS: &str = "max-age=31536000";
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 const NO_CACHE: &str = "no-cache";

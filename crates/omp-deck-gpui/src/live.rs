@@ -13,7 +13,7 @@ use std::{
 
 mod cards;
 pub(super) use cards::MONO_SIZE as OUTPUT_SIZE;
-pub(crate) use cards::{spinner, tint};
+pub(crate) use cards::{media::image_size, spinner, tint};
 mod diff;
 pub(crate) mod directives;
 pub(crate) mod explorer;
@@ -129,11 +129,6 @@ pub(super) fn collapsible(n: &SNode) -> bool {
     n.flag("collapsible") || n.role_under("omp.thinking") || n.click() == Some("toggle")
 }
 
-struct CachedImage {
-    source: std::sync::Weak<[u8]>,
-    image: Arc<Image>,
-}
-
 struct ColdReader {
     epoch: u64,
     anchor: Option<(String, Pixels)>,
@@ -168,7 +163,7 @@ pub(super) struct Conversation {
     phases: HashSet<(String, usize)>,
     /// The model each assistant block started under, kept when the composer's model changes.
     bylines: RefCell<HashMap<String, String>>,
-    images: RefCell<HashMap<String, CachedImage>>,
+    images: RefCell<HashMap<String, crate::preview::BlobPicture>>,
     pub(super) page: Option<Snap>,
     pub(super) redirects: desktop::Latch,
     pub(super) hosted: crate::omp_screen::HostedState,
@@ -189,7 +184,8 @@ pub(super) struct Conversation {
     selection_hits: interaction::Hits,
     bash_windows: RefCell<cards::BashWindows>,
     measured_output_family: std::cell::Cell<Option<&'static str>>,
-    diff_modes: HashMap<String, bool>,
+    diff_modes: HashMap<String, diff::Mode>,
+    wide_diff: Rc<std::cell::Cell<bool>>,
     hovered_cards: HashSet<String>,
     finder: RefCell<explorer::Finder>,
     tool_runs: explorer::ToolRuns,
@@ -356,30 +352,21 @@ impl Conversation {
     }
     /// Blob ids belong to the document, shared between chat and fullscreen.
     /// Check allocation identity too: a replacement document can reuse ids.
-    pub(crate) fn surface_image(&self, snap: &Snap, id: &str) -> Option<Arc<Image>> {
-        let bytes = &snap.blob(id)?.bytes;
+    pub(crate) fn surface_image(
+        &self,
+        snap: &Snap,
+        id: &str,
+    ) -> Option<crate::preview::BlobPicture> {
+        let blob = snap.blob(id)?;
         let mut cache = self.images.borrow_mut();
-        if let Some(cached) = cache.get(id)
-            && std::ptr::eq(cached.source.as_ptr(), Arc::as_ptr(bytes))
+        if let Some(picture) = cache.get(id)
+            && picture.matches(&blob.bytes, blob.mime.as_deref())
         {
-            return Some(cached.image.clone());
+            return Some(picture.clone());
         }
-        let format = if bytes.starts_with(b"RIFF") {
-            ImageFormat::Webp
-        } else if bytes.starts_with(&[255, 216]) {
-            ImageFormat::Jpeg
-        } else {
-            ImageFormat::Png
-        };
-        let image = Arc::new(Image::from_bytes(format, bytes.to_vec()));
-        cache.insert(
-            id.to_owned(),
-            CachedImage {
-                source: Arc::downgrade(bytes),
-                image: image.clone(),
-            },
-        );
-        Some(image)
+        let picture = crate::preview::BlobPicture::new(blob.bytes.clone(), blob.mime.clone());
+        cache.insert(id.to_owned(), picture.clone());
+        Some(picture)
     }
 
     pub(super) fn sync(&mut self, handle: &deck_term::TspHandle) {
@@ -411,6 +398,7 @@ impl Conversation {
             self.snap.sync(doc, rev, epoch);
         });
         let doc = self.page.as_ref().unwrap_or(&self.snap);
+        self.hosted.sync_doc(doc);
         self.side_bounds.get_mut().retain(|id, _| {
             self.snap
                 .get(id)
@@ -669,9 +657,23 @@ impl Conversation {
         })
         .flex_1()
         .min_h_0();
+        let wide_diff = self.wide_diff.clone();
         column()
             .relative()
             .flex_1()
+            .child(
+                canvas(
+                    move |bounds, w, _| {
+                        // Keep the two code gutters plus roughly 52 monospace columns per side.
+                        let available = (bounds.size.width - w.rem_size() * 1.5)
+                            .min(crate::workspace::CHAT_WIDTH);
+                        wide_diff.set(available >= px(790.));
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .min_h_0()
             .children(
                 active

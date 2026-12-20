@@ -30,6 +30,10 @@ pub struct ModelsCache {
     index: HashMap<String, usize>,
     /// The quick roles of omp's `modelRoles` config (see [`roles_from_config`]).
     roles: Vec<RoleEntry>,
+    session_roles: Option<Vec<RoleEntry>>,
+    provider_names: HashMap<String, String>,
+    included: std::collections::HashSet<String>,
+    picker_request: u64,
     /// The task-agent model omp's config names (`task.agentModelOverrides.task`).
     task_model: Option<String>,
     /// Bumps whenever `list` or the roles change (invalidates cached rows and views).
@@ -45,6 +49,10 @@ impl Default for ModelsCache {
             providers: Vec::new(),
             index: HashMap::new(),
             roles: Vec::new(),
+            session_roles: None,
+            provider_names: HashMap::new(),
+            included: Default::default(),
+            picker_request: 0,
             task_model: None,
             generation: 0,
         }
@@ -102,7 +110,45 @@ impl ModelsCache {
 
     /// The quick roles, `@default`, `@smol`, `@slow` first; empty until omp's settings are read.
     pub fn roles(&self) -> &[RoleEntry] {
-        &self.roles
+        self.session_roles.as_deref().unwrap_or(&self.roles)
+    }
+
+    pub(crate) fn reset_session(&mut self) -> u64 {
+        self.picker_request = self.picker_request.wrapping_add(1);
+        if self.session_roles.take().is_some() {
+            self.provider_names.clear();
+            self.included.clear();
+            self.generation += 1;
+        }
+        self.picker_request
+    }
+
+    pub(crate) fn apply_session(&mut self, request: u64, info: Value) {
+        if request != self.picker_request || !info["roles"].is_object() {
+            return;
+        }
+        self.session_roles = Some(roles_from_config(info.get("roles")));
+        self.provider_names = info["providers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+            .collect();
+        self.included = info["included"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        self.generation += 1;
+    }
+
+    pub fn provider_label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.provider_names.get(id).map_or(id, String::as_str)
+    }
+
+    pub fn included(&self, model: &ModelInfo) -> bool {
+        model.pricing == Some(Pricing::Included) || self.included.contains(&model.selector)
     }
 
     /// Takes the roles and the configured task-agent model of a freshly read settings catalog.
@@ -454,7 +500,11 @@ pub fn model_facts(m: &ModelInfo) -> Vec<(&'static str, String)> {
     if let Some(t) = m.max_tokens {
         facts.push(("Max output", format!("{} tokens", fmt_tokens(t))));
     }
-    let price = match pricing_word(m.pricing) {
+    let list_price = m.pricing == Some(Pricing::Included)
+        && m.cost_input
+            .zip(m.cost_output)
+            .is_some_and(|(i, o)| i > 0. || o > 0.);
+    let price = match pricing_word(m.pricing).filter(|_| !list_price) {
         Some(word) => Some(word.to_owned()),
         None => m.cost_input.zip(m.cost_output).map(|(i, o)| {
             let mut s = format!("${} in · ${} out", fmt_price(i), fmt_price(o));
@@ -782,6 +832,38 @@ mod roles_and_task_tests {
             name: id.to_owned(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_late_preset_cannot_replace_the_current_sessions_roles_or_included_prices() {
+        let mut cache = ModelsCache::default();
+        let old = cache.reset_session();
+        let current = cache.reset_session();
+        cache.apply_session(current, json!({"roles":{"slow":"subq/fast:high"},"providers":{"subq":"SubQ"},"included":["subq/fast"]}));
+        cache.apply_session(old, json!({"roles":{"slow":"other/model"}}));
+        assert_eq!(
+            cache
+                .roles()
+                .iter()
+                .find(|r| r.role == "slow")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("subq/fast:high")
+        );
+        assert_eq!(cache.provider_label("subq"), "SubQ");
+        let mut m = model("subq", "fast");
+        assert!(cache.included(&m));
+        cache.reset_session();
+        assert!(!cache.included(&m));
+        m.pricing = Some(Pricing::Included);
+        m.cost_input = Some(1.);
+        m.cost_output = Some(4.);
+        assert!(
+            model_facts(&m)
+                .iter()
+                .any(|(k, v)| *k == "Price" && v.contains("$1") && v.contains("$4"))
+        );
     }
 
     fn catalog_with(settings: Vec<(&str, SettingKind, Value)>) -> SettingsCatalog {

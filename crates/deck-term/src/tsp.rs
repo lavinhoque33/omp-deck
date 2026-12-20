@@ -121,6 +121,14 @@ impl TspShared {
 pub struct TspHandle(pub(crate) Arc<TspShared>);
 
 impl TspHandle {
+    pub fn listen_audio(&self, on: bool) {
+        self.0.lock().listen_audio(on);
+    }
+
+    pub fn take_audio(&self) -> Option<deck_tsp::wire::AudioQuery> {
+        self.0.lock().take_audio()
+    }
+
     /// Changes so far: moves whenever a message changed the document or a new snapshot
     /// replaced it. Compare with the value seen last to know whether to redraw.
     pub fn revision(&self) -> u64 {

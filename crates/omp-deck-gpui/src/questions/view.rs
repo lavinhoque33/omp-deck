@@ -371,6 +371,15 @@ fn queue(
     for (index, (controller, request)) in source
         .iter()
         .flat_map(|c| c.pending_ui.iter().map(move |p| (c, p)))
+        .filter(|(_, p)| {
+            !matches!(
+                p.extension,
+                Some(
+                    deck_core::ctl::UiExtension::Search { .. }
+                        | deck_core::ctl::UiExtension::Plan { .. }
+                )
+            )
+        })
         .enumerate()
     {
         let key = (controller.target.clone(), request.id);

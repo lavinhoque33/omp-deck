@@ -7,6 +7,8 @@
 
 use crate::chrome::ink as rgb;
 mod area;
+mod attachment;
+pub(crate) mod paste;
 mod recall;
 mod storage;
 mod text;
@@ -20,9 +22,7 @@ use std::{
     time::Instant,
 };
 
-use deck_service::{
-    attachments::AttachmentStore, controller::Command, inject::ComposeMode, session_actions::Action,
-};
+use deck_service::{controller::Command, inject::ComposeMode, session_actions::Action};
 use gpui::{prelude::*, *};
 
 use self::{
@@ -90,6 +90,7 @@ pub(super) enum Edit {
 pub(super) enum Intent {
     /// Run this command in the tab's session, then answer with [`Composer::finish`].
     Submit(Command),
+    Paste,
     Complete {
         explicit: bool,
     },
@@ -142,8 +143,15 @@ pub(super) struct Handoff {
     pub(super) text: SharedString,
     pub(super) cursor: usize,
     pub(super) explicit: bool,
+    pub(super) dictation: bool,
+    pub(super) paste: Option<PasteHandoff>,
     pub(super) since: Instant,
     pub(super) pending_key: Option<(&'static str, deck_term::input::Mods)>,
+}
+
+pub(super) enum PasteHandoff {
+    Seed,
+    Sent { revision: u64 },
 }
 
 pub(super) struct Composer {
@@ -170,6 +178,11 @@ pub(super) struct Composer {
     reveal: bool,
     layout: Option<Layout>,
     attachments: Vec<PathBuf>,
+    attachment_work: std::collections::VecDeque<Option<attachment::Loaded>>,
+    attachment_head: usize,
+    annotation: Option<Entity<attachment::Annotation>>,
+    clipboard: Vec<paste::Part>,
+    preparing_clipboard: bool,
     picking: bool,
     attaching: usize,
     queued_submission: Option<(SharedString, bool)>,
@@ -217,6 +230,11 @@ impl Composer {
             reveal: false,
             layout: None,
             attachments: Vec::new(),
+            attachment_work: Default::default(),
+            attachment_head: 0,
+            annotation: None,
+            clipboard: Vec::new(),
+            preparing_clipboard: false,
             picking: false,
             attaching: 0,
             queued_submission: None,
@@ -404,6 +422,9 @@ impl Composer {
             }
             Err(error) => self.error = Some(error.into()),
         }
+        if self.clipboard_ready() {
+            cx.emit(Intent::Paste);
+        }
         cx.notify();
     }
 
@@ -434,6 +455,11 @@ impl Composer {
         } else {
             None
         }
+    }
+
+    pub(super) fn dictation_candidate(&self) -> Option<(SharedString, usize)> {
+        (self.available_for_delivery() && self.marked.is_none() && self.attachments.is_empty())
+            .then(|| (self.text.clone(), utf16_offset(&self.text, self.caret)))
     }
 
     pub(super) fn handoff_current(&self) -> (SharedString, usize) {
@@ -467,6 +493,9 @@ impl Composer {
     /// True when there is no idle draft to clear and Ctrl+C belongs to omp.
     pub(super) fn clear_or_interrupt(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         self.queued_submission = None;
+        if self.clipboard_pending() || self.annotation.is_some() {
+            return false;
+        }
         if self.busy || (self.text.is_empty() && self.attachments.is_empty() && self.attaching == 0)
         {
             return self.enabled;
@@ -518,6 +547,8 @@ impl Composer {
             && !self.picking
             && self.inflight.is_none()
             && self.handoff.is_none()
+            && self.annotation.is_none()
+            && !self.clipboard_pending()
     }
 
     fn can_submit(&self) -> bool {
@@ -528,6 +559,7 @@ impl Composer {
     /// Enter: send when idle, steer when busy. `follow_up` queues for after the turn instead.
     fn submit(&mut self, follow_up: bool, cx: &mut Context<Self>) {
         if self.attaching != 0
+            && !self.clipboard_pending()
             && self.enabled
             && !self.loading
             && !self.picking
@@ -611,7 +643,7 @@ impl Composer {
     // ----- attachments -----
 
     fn attach(&mut self, cx: &mut Context<Self>) {
-        if self.picking {
+        if self.picking || self.transfer_holds_editor() {
             return;
         }
         self.picking = true;
@@ -635,6 +667,9 @@ impl Composer {
                     }
                     _ => cx.notify(),
                 }
+                if composer.clipboard_ready() {
+                    cx.emit(Intent::Paste);
+                }
             })
             .ok();
         })
@@ -646,6 +681,9 @@ impl Composer {
         paths: impl IntoIterator<Item = PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        if self.transfer_holds_editor() {
+            return;
+        }
         let mut paths: Vec<_> = paths.into_iter().collect();
         let total = paths.len();
         if total == 0 {
@@ -653,27 +691,50 @@ impl Composer {
             return;
         }
         self.queued_submission = None;
-        let checked = cx.background_executor().spawn(async move {
+        self.load_attachments(cx, async move {
             paths.retain(|path| path.is_absolute() && path.is_file());
-            paths
+            let skipped = total - paths.len();
+            let error = (skipped > 0).then(|| {
+                format!("Skipped {skipped} item(s): only existing files can be attached").into()
+            });
+            (paths, error)
         });
+    }
+
+    fn load_attachments(
+        &mut self,
+        cx: &mut Context<Self>,
+        load: impl Future<Output = attachment::Loaded> + Send + 'static,
+    ) {
+        let result = cx.background_executor().spawn(load);
+        let ticket = self.attachment_head + self.attachment_work.len();
+        self.attachment_work.push_back(None);
         self.attaching += 1;
         self.cancel_recall_load();
         cx.notify();
         let pending = storage::begin_paste(cx);
         cx.spawn(async move |this, cx| {
-            let paths = checked.await;
-            let skipped = total - paths.len();
+            let result = result.await;
             let _ = this.update(cx, |composer, cx| {
-                composer.attaching -= 1;
-                composer.attach_checked(paths, cx);
-                if skipped > 0 {
-                    composer.error = Some(
-                        format!("Skipped {skipped} item(s): only existing files can be attached")
-                            .into(),
-                    );
+                composer.attachment_work[ticket - composer.attachment_head] = Some(result);
+                let mut succeeded = true;
+                let mut failure = None;
+                while let Some(Some((paths, error))) =
+                    composer.attachment_work.front_mut().map(Option::take)
+                {
+                    composer.attachment_work.pop_front();
+                    composer.attachment_head += 1;
+                    composer.attaching -= 1;
+                    composer.attach_checked(paths, cx);
+                    if error.is_some() {
+                        failure = error;
+                        succeeded = false;
+                    }
                 }
-                composer.finish_attachment(skipped == 0, cx);
+                if failure.is_some() {
+                    composer.error = failure;
+                }
+                composer.finish_attachment(succeeded, cx);
             });
             drop(pending);
         })
@@ -683,6 +744,9 @@ impl Composer {
     fn finish_attachment(&mut self, succeeded: bool, cx: &mut Context<Self>) {
         if !succeeded {
             self.queued_submission = None;
+        }
+        if self.attaching == 0 && self.clipboard_ready() {
+            cx.emit(Intent::Paste);
         }
         if self.attaching == 0
             && let Some((text, follow_up)) = self.queued_submission.take()
@@ -713,7 +777,8 @@ impl Composer {
     }
 
     fn detach(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.attachments.len() {
+        if !self.transfer_holds_editor() && self.annotation.is_none() && ix < self.attachments.len()
+        {
             self.queued_submission = None;
             self.end_recall();
             self.attachments.remove(ix);
@@ -725,32 +790,15 @@ impl Composer {
     /// Stores a pasted image in the attachment store and attaches the stored file.
     fn attach_image(&mut self, image: Image, cx: &mut Context<Self>) {
         self.queued_submission = None;
-        self.attaching += 1;
-        self.cancel_recall_load();
-        cx.notify();
-        let pending = storage::begin_paste(cx);
-        let name = format!("pasted-{}.{}", image.id, image.format.extension());
-        let stored = cx.background_executor().spawn(async move {
-            AttachmentStore::open()
-                .and_then(|store| store.store(ATTACHMENT_OWNER, &name, &image.bytes))
+        self.load_attachments(cx, async move {
+            match paste::store_image(&image) {
+                Ok(path) => (vec![path], None),
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!("Attaching the pasted image failed: {error}").into()),
+                ),
+            }
         });
-        cx.spawn(async move |this, cx| {
-            let stored = stored.await;
-            let _ = this.update(cx, |composer, cx| {
-                composer.attaching -= 1;
-                let succeeded = stored.is_ok();
-                match stored {
-                    Ok(path) => composer.attach_checked([path], cx),
-                    Err(error) => {
-                        composer.error =
-                            Some(format!("Attaching the pasted image failed: {error}").into());
-                    }
-                }
-                composer.finish_attachment(succeeded, cx);
-            });
-            drop(pending);
-        })
-        .detach();
     }
 
     // ----- editing -----
@@ -917,6 +965,9 @@ impl Composer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.transfer_holds_editor() {
+            return;
+        }
         if self.loading {
             if composition.is_none() {
                 self.loading_input.push_str(&normalize(text));
@@ -1001,30 +1052,42 @@ impl Composer {
     }
 
     fn paste(&mut self, item: ClipboardItem, window: &Window, cx: &mut Context<Self>) {
-        let mut paths = Vec::new();
-        let mut text = String::new();
-        let mut image = None;
-        for entry in item.into_entries() {
-            match entry {
-                ClipboardEntry::ExternalPaths(external) => {
-                    paths.extend(external.paths().iter().cloned())
-                }
-                ClipboardEntry::String(string) => text.push_str(&string.text),
-                ClipboardEntry::Image(pasted) => image = Some(pasted),
-            }
-        }
-        if self.field && text.is_empty() {
+        let mut parts = paste::parts(item);
+        if parts.is_empty() {
             return;
         }
-        if !self.field && !paths.is_empty() {
-            self.add_attachments(paths, cx);
-        } else if !self.field
-            && let Some(image) = image
-        {
-            self.attach_image(image, cx);
-        } else if !text.is_empty() {
-            self.replace(self.selection(), &text, None, window, cx);
+        if self.field {
+            let mut text = String::new();
+            for part in parts {
+                if let paste::Part::Text(part) = part {
+                    text.push_str(&part);
+                }
+            }
+            if !text.is_empty() {
+                self.replace(self.selection(), &text, None, window, cx);
+            }
+            return;
         }
+        if self
+            .handoff
+            .as_ref()
+            .is_some_and(|handoff| !matches!(handoff.paste, Some(PasteHandoff::Seed)))
+        {
+            self.error = Some("Wait for omp to take input, then paste again.".into());
+            cx.notify();
+            return;
+        }
+        if self.handoff.is_none() && !self.clipboard_pending() && parts.len() == 1 {
+            match parts.pop().unwrap() {
+                paste::Part::Paths(paths) => return self.add_attachments(paths, cx),
+                paste::Part::Image(image) => return self.attach_image(image, cx),
+                part => parts.push(part),
+            }
+        }
+        self.queued_submission = None;
+        self.cancel_recall_load();
+        self.clipboard.extend(parts);
+        self.retry_paste(cx);
     }
 
     /// The start or end of the caret's visual row, and the affinity that draws it there.
@@ -1071,6 +1134,12 @@ impl Composer {
             || (self.marked.is_some() && matches!(*command, Up | Down | SelectUp | SelectDown))
         {
             cx.propagate();
+            return;
+        }
+        if self.transfer_holds_editor() {
+            if *command == PasteText && self.paste_handoff() {
+                self.clipboard_edit(PasteText, window, cx);
+            }
             return;
         }
         if self.loading {
@@ -1348,6 +1417,9 @@ impl Composer {
         if !self.focused(w) {
             return;
         }
+        if self.transfer_holds_editor() {
+            return;
+        }
         let k = &event.keystroke;
         if keyboard_open(k) {
             let position = self.layout().map_or_else(
@@ -1582,7 +1654,15 @@ impl Composer {
                 |name| name.to_string_lossy().into_owned(),
             )
             .into();
-        let image = image_format(path).is_some();
+        let format = image_format(path);
+        let image = format.is_some();
+        let can_modify = self.annotation.is_none() && !self.transfer_holds_editor();
+        let annotate = can_modify
+            && matches!(
+                format,
+                Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Webp)
+            );
+        let play = attachment::playable(path);
         row()
             .id(("attachment", ix))
             .min_w_0()
@@ -1622,24 +1702,52 @@ impl Composer {
                 )
             })
             .child(div().min_w_0().max_w(px(220.)).truncate().child(name))
-            .child(
-                div()
-                    .id(("detach", ix))
-                    .size(px(18.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_color(rgb(MUTED))
-                    .hover(|style| style.bg(rgb(LINE)).text_color(rgb(INK)))
-                    .child(icon("\u{e1b2}").text_size(px(12.)))
-                    .on_click(cx.listener(move |composer, _, window, cx| {
-                        composer.detach(ix, cx);
-                        composer.focus(window, cx);
-                    })),
-            )
+            .when(annotate, |chip| {
+                chip.child(
+                    button(("annotate-attachment", ix))
+                        .size(px(20.))
+                        .p_0()
+                        .justify_center()
+                        .tooltip(tip("Annotate image"))
+                        .child(icon("\u{e109}").text_size(px(13.)))
+                        .on_click(cx.listener(move |composer, _, _, cx| {
+                            composer.annotate_attachment(ix, cx)
+                        })),
+                )
+            })
+            .when(play, |chip| {
+                chip.child(
+                    button(("play-attachment", ix))
+                        .size(px(20.))
+                        .p_0()
+                        .justify_center()
+                        .tooltip(tip("Play in the default media player"))
+                        .child(icon("\u{e04a}").text_size(px(13.)))
+                        .on_click(
+                            cx.listener(move |composer, _, _, cx| composer.play_attachment(ix, cx)),
+                        ),
+                )
+            })
+            .when(can_modify, |chip| {
+                chip.child(
+                    div()
+                        .id(("detach", ix))
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(rgb(MUTED))
+                        .hover(|style| style.bg(rgb(LINE)).text_color(rgb(INK)))
+                        .child(icon("\u{e1b2}").text_size(px(12.)))
+                        .on_click(cx.listener(move |composer, _, window, cx| {
+                            composer.detach(ix, cx);
+                            composer.focus(window, cx);
+                        })),
+                )
+            })
     }
 }
 
@@ -1768,7 +1876,9 @@ impl Render for Composer {
         let can_insert = self.can_insert();
         let stopping = matches!(self.inflight, Some(Inflight::Stop));
 
-        let send = if self.attaching != 0 {
+        let send = if self.clipboard_pending() || self.paste_handoff() {
+            primary("\u{e296}", "Pasting…", false)
+        } else if self.attaching != 0 {
             primary("\u{e296}", "Attaching…", false)
         } else if pending && !stopping {
             primary("\u{e296}", "Sending…", false)
@@ -1985,6 +2095,40 @@ impl Render for Composer {
                                 cx.emit(Intent::CancelCompaction);
                             })),
                     )
+                })
+                .when(self.clipboard_pending() && !self.paste_handoff(), |card| {
+                    card.child(
+                        row()
+                            .px_3()
+                            .pt_2()
+                            .gap_2()
+                            .child(label(if self.preparing_clipboard {
+                                "Preparing clipboard attachments…"
+                            } else {
+                                "Clipboard held for omp (not saved to the local draft)"
+                            }))
+                            .when(!self.preparing_clipboard, |bar| {
+                                bar.child(button("retry-paste").child("Paste in omp").on_click(
+                                    cx.listener(|composer, _, window, cx| {
+                                        composer.focus(window, cx);
+                                        composer.retry_paste(cx);
+                                    }),
+                                ))
+                                .child(
+                                    button("cancel-paste").child("Cancel paste").on_click(
+                                        cx.listener(|composer, _, window, cx| {
+                                            composer.clipboard.clear();
+                                            composer.error = None;
+                                            composer.focus(window, cx);
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
+                })
+                .when_some(self.annotation.as_ref(), |card, annotation| {
+                    card.child(self.annotation_card(annotation, cx))
                 })
                 .when(!self.attachments.is_empty(), |card| {
                     card.child(

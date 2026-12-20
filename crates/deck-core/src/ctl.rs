@@ -520,6 +520,27 @@ pub struct PendingUi {
     /// or a cancel, it can be refused (`"decline"`).
     #[serde(default)]
     pub declinable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<UiExtension>,
+}
+
+/// Optional data for richer clients. Search and plan requests have no generic answer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UiExtension {
+    RichForm,
+    Search {
+        query: String,
+        revision: u32,
+        more: bool,
+        error: Option<String>,
+        placeholder: String,
+        loading: bool,
+    },
+    Plan {
+        revision: u32,
+        refine: Option<u32>,
+    },
 }
 
 /// A run of inline text of a form; `\n` inside `text` is a hard line break.
@@ -882,11 +903,13 @@ pub enum CtlCommand {
         root: Option<PathBuf>,
         model: Option<String>,
     },
+    /// Session-effective role assignments and display metadata of available models.
+    PickerInfo,
     /// omp's TUI `/switch <selector>` on the main session, minus the UI notice (never gated on
     /// idle, like the slash command): the session-only model change. Reply `value`
     /// `{model: "provider/id", thinking}`, `message` `Session-only model: provider/id` (plus the
     /// resolver's warning). `Unknown model: <selector>` when nothing matches; error
-    /// `needs_compact` (nothing changed) when the transcript exceeds the target's context window.
+    /// `needs_compact` (nothing changed) when an older omp requires compaction before switching.
     SwitchModel {
         selector: String,
     },
@@ -994,6 +1017,7 @@ impl DeleteOutcome {
 pub struct NavigateOutcome {
     pub editor_text: Option<String>,
     pub editor_images: u32,
+    pub editor_blobs: Vec<Vec<String>>,
 }
 
 impl NavigateOutcome {
@@ -1011,6 +1035,29 @@ impl NavigateOutcome {
                 .and_then(|v| v.as_u64())
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or_default(),
+            editor_blobs: value
+                .get("editorBlobs")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .take(8)
+                .filter_map(|row| {
+                    let ids = row
+                        .as_array()?
+                        .iter()
+                        .take(2)
+                        .filter_map(|id| id.as_str())
+                        .filter(|id| {
+                            id.len() == 16
+                                && id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    (!ids.is_empty()).then_some(ids)
+                })
+                .collect(),
         }
     }
 }
@@ -1558,6 +1605,7 @@ fn encode(rid: u64, cmd: &CtlCommand) -> Vec<u8> {
         CtlCommand::TaskModelOverride { root, model } => {
             serde_json::json!({"rid": rid, "t": "task_model_override", "root": root, "model": model})
         }
+        CtlCommand::PickerInfo => serde_json::json!({"rid": rid, "t": "picker_info"}),
         CtlCommand::SwitchModel { selector } => {
             serde_json::json!({"rid": rid, "t": "switch_model", "selector": selector})
         }
@@ -2714,7 +2762,8 @@ mod tests {
             NavigateOutcome::of(&reply(value)),
             NavigateOutcome {
                 editor_text: Some(String::new()),
-                editor_images: 2
+                editor_images: 2,
+                editor_blobs: vec![],
             },
         );
     }

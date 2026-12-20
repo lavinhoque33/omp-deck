@@ -142,9 +142,20 @@ pub(super) enum FormSupport {
 }
 
 /// At most [`api::MAX_PENDING_UI`] requests this device can render and answer.
-pub(super) fn pending_ui(pending: &[PendingUi], form: FormSupport) -> Vec<api::UiRequestView> {
+pub(super) fn pending_ui(
+    pending: &[PendingUi],
+    form: FormSupport,
+    rich: bool,
+) -> Vec<api::UiRequestView> {
+    use deck_core::ctl::UiExtension;
     pending
         .iter()
+        .filter(|u| {
+            rich || !matches!(
+                u.extension,
+                Some(UiExtension::Search { .. } | UiExtension::Plan { .. })
+            )
+        })
         .filter(|u| {
             u.kind != PendingUiKind::Form
                 || match form {
@@ -156,11 +167,18 @@ pub(super) fn pending_ui(pending: &[PendingUi], form: FormSupport) -> Vec<api::U
                 }
         })
         .take(api::MAX_PENDING_UI)
-        .map(ui_request)
+        .map(|u| {
+            let mut view = ui_request(u);
+            if !rich {
+                view.extension = None;
+            }
+            view
+        })
         .collect()
 }
 
 fn ui_request(u: &PendingUi) -> api::UiRequestView {
+    use deck_core::ctl::UiExtension;
     let t = |s: &str| cut(s, api::MAX_UI_TEXT);
     let options = |list: &[deck_core::ctl::UiOption]| -> Vec<api::UiOption> {
         list.iter()
@@ -183,7 +201,13 @@ fn ui_request(u: &PendingUi) -> api::UiRequestView {
             PendingUiKind::Form => api::UiKind::Form,
         },
         title: t(&u.title),
-        message: u.message.as_deref().map(t),
+        message: u.message.as_deref().map(|s| {
+            if matches!(u.extension, Some(UiExtension::Plan { .. })) {
+                cut(s, api::MAX_MOVED_TEXT)
+            } else {
+                t(s)
+            }
+        }),
         timeout_ms: u.timeout_ms,
         options: options(&u.options),
         multi: u.multi,
@@ -219,6 +243,28 @@ fn ui_request(u: &PendingUi) -> api::UiRequestView {
         }),
         form: u.form.as_ref().map(ui_form),
         declinable: u.declinable,
+        extension: u.extension.as_ref().map(|ext| match ext {
+            UiExtension::RichForm => api::UiExtension::RichForm,
+            UiExtension::Search {
+                query,
+                revision,
+                more,
+                error,
+                placeholder,
+                loading,
+            } => api::UiExtension::Search {
+                query: t(query),
+                revision: *revision,
+                more: *more,
+                error: error.as_deref().map(t),
+                placeholder: t(placeholder),
+                loading: *loading,
+            },
+            UiExtension::Plan { revision, refine } => api::UiExtension::Plan {
+                revision: *revision,
+                refine: *refine,
+            },
+        }),
     }
 }
 
@@ -395,8 +441,22 @@ pub(super) fn ui_request_id(request: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-pub(super) fn ui_answer(a: api::UiAnswer) -> crate::ui_answer::UiAnswer {
-    use crate::ui_answer::{ApproveDecision as D, AskAnswer, FormAnswer, UiAnswer as U};
+pub(super) fn ui_answer(
+    a: api::UiAnswer,
+    images: Vec<crate::ui_answer::FormImages>,
+) -> crate::ui_answer::UiAnswer {
+    use crate::ui_answer::{ApproveDecision as D, AskAnswer, FormAnswer, FormNote, UiAnswer as U};
+    let form_fields = |fields: Vec<api::UiFormAnswer>| {
+        fields
+            .into_iter()
+            .map(|f| match f {
+                api::UiFormAnswer::Choice { checked, other } => {
+                    FormAnswer::Choice { checked, other }
+                }
+                api::UiFormAnswer::Text { text } => FormAnswer::Text { text },
+            })
+            .collect()
+    };
     match a {
         api::UiAnswer::Choice { index } => U::Choice { index },
         api::UiAnswer::Choices { indices } => U::Choices { indices },
@@ -421,16 +481,37 @@ pub(super) fn ui_answer(a: api::UiAnswer) -> crate::ui_answer::UiAnswer {
             },
         },
         api::UiAnswer::Form { fields, cards } => U::Form {
-            fields: fields
+            fields: form_fields(fields),
+            cards,
+        },
+        api::UiAnswer::RichForm {
+            fields,
+            cards,
+            notes,
+            ..
+        } => U::RichForm {
+            fields: form_fields(fields),
+            cards,
+            notes: notes
                 .into_iter()
-                .map(|f| match f {
-                    api::UiFormAnswer::Choice { checked, other } => {
-                        FormAnswer::Choice { checked, other }
-                    }
-                    api::UiFormAnswer::Text { text } => FormAnswer::Text { text },
+                .map(|n| FormNote {
+                    field: n.field,
+                    option: n.option,
+                    text: n.text,
                 })
                 .collect(),
-            cards,
+            images,
+        },
+        api::UiAnswer::Search { query, more } => U::Search { query, more },
+        api::UiAnswer::SearchChoice { revision, index } => U::SearchChoice { revision, index },
+        api::UiAnswer::Plan {
+            revision,
+            index,
+            feedback,
+        } => U::Plan {
+            revision,
+            index,
+            feedback,
         },
         api::UiAnswer::Decline {} => U::Decline,
         api::UiAnswer::Cancel {} => U::Cancel,
@@ -1137,6 +1218,7 @@ mod tests {
             timeout_ms: Some(5000),
             internal: false,
             declinable: false,
+            extension: None,
         };
         let v = ui_request(&ui);
         assert_eq!(v.request, "u-3");
@@ -1234,6 +1316,7 @@ mod tests {
             timeout_ms: None,
             internal: false,
             declinable: false,
+            extension: None,
         }
     }
 
@@ -1304,6 +1387,7 @@ mod tests {
             timeout_ms: None,
             internal: false,
             declinable: false,
+            extension: None,
         };
         let form = PendingUi {
             id: 4,
@@ -1327,7 +1411,7 @@ mod tests {
         let many = std::iter::repeat_n(deck.clone(), api::MAX_PENDING_UI);
         let pending: Vec<_> = many.chain([decline, deck, form, select]).collect();
         let ids = |support| -> Vec<String> {
-            pending_ui(&pending, support)
+            pending_ui(&pending, support, false)
                 .into_iter()
                 .map(|u| u.request)
                 .collect()
@@ -1335,7 +1419,7 @@ mod tests {
         assert_eq!(ids(FormSupport::None), ["u-3"]);
         assert_eq!(ids(FormSupport::Fields), ["u-4", "u-3"]);
         assert_eq!(ids(FormSupport::Cards), vec!["u-6"; api::MAX_PENDING_UI]);
-        let views = pending_ui(&pending[api::MAX_PENDING_UI..], FormSupport::Cards);
+        let views = pending_ui(&pending[api::MAX_PENDING_UI..], FormSupport::Cards, false);
         assert!(views[0].declinable);
         assert_eq!(views[1].form.as_ref().expect("deck").cards.len(), 1);
     }
@@ -1390,17 +1474,26 @@ mod tests {
         use crate::ui_answer::{FormAnswer, UiAnswer};
 
         assert_eq!(
-            ui_answer(api::UiAnswer::Form {
-                fields: vec![api::UiFormAnswer::Text { text: "x".into() }],
-                cards: vec![Some(true), None, Some(false)],
-            }),
+            ui_answer(
+                api::UiAnswer::Form {
+                    fields: vec![api::UiFormAnswer::Text { text: "x".into() }],
+                    cards: vec![Some(true), None, Some(false)],
+                },
+                vec![]
+            ),
             UiAnswer::Form {
                 fields: vec![FormAnswer::Text { text: "x".into() }],
                 cards: vec![Some(true), None, Some(false)],
             }
         );
-        assert_eq!(ui_answer(api::UiAnswer::Decline {}), UiAnswer::Decline);
-        assert_eq!(ui_answer(api::UiAnswer::Cancel {}), UiAnswer::Cancel);
+        assert_eq!(
+            ui_answer(api::UiAnswer::Decline {}, vec![]),
+            UiAnswer::Decline
+        );
+        assert_eq!(
+            ui_answer(api::UiAnswer::Cancel {}, vec![]),
+            UiAnswer::Cancel
+        );
     }
 
     #[test]

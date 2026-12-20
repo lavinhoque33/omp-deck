@@ -74,6 +74,35 @@
 .ui-card .ui-hint {
   margin: 0 0 8px;
 }
+.ui-plan,
+.ui-form-notes,
+.ui-form-images {
+  padding: 8px;
+  margin: 0 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-inset);
+}
+.ui-plan summary,
+.ui-form-notes summary {
+  cursor: pointer;
+  color: var(--strong);
+  font-weight: 500;
+}
+.ui-plan .prose {
+  max-height: 45dvh;
+  overflow-y: auto;
+  margin-top: 8px;
+}
+.ui-form-notes label,
+.ui-form-images label {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+}
+.ui-form-images input {
+  max-width: 100%;
+}
 .ui-options {
   margin-bottom: 10px;
 }

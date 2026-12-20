@@ -166,20 +166,101 @@ fn blob_dimensions(snap: &Snap, id: &str) -> Option<(f32, f32)> {
     Some((positive(f64::from(w))?, positive(f64::from(h))?))
 }
 
+pub(crate) fn image_size(snap: &Snap, n: &SNode, fallback: (f32, f32)) -> (f32, f32) {
+    let max = n.get("max").map_or(fallback, |max| limits(Some(max)));
+    let original = n
+        .num("w")
+        .and_then(positive)
+        .zip(n.num("h").and_then(positive))
+        .or_else(|| n.str("blob").and_then(|id| blob_dimensions(snap, id)));
+    fit(original.unwrap_or(max), max)
+}
+
+struct HoverPicture {
+    image: crate::preview::BlobPicture,
+    dims: Option<(f32, f32)>,
+    caption: SharedString,
+}
+
+impl Render for HoverPicture {
+    fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let viewport = w.viewport_size();
+        let bounds = (
+            (f32::from(viewport.width) * 0.62).min(640.),
+            (f32::from(viewport.height) * 0.65).min(540.),
+        );
+        let (width, height) = fit(self.dims.unwrap_or(bounds), bounds);
+        panel()
+            .max_w(px(bounds.0) + w.rem_size())
+            .shadow_lg()
+            .p_2()
+            .gap_1()
+            .child(
+                img(self.image.source())
+                    .w(px(width))
+                    .h(px(height))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(label(self.caption.clone()).truncate())
+    }
+}
+
 impl Conversation {
+    pub(crate) fn image_hover(
+        &self,
+        snap: &Snap,
+        n: &SNode,
+    ) -> Option<impl Fn(&mut Window, &mut App) -> AnyView + 'static + use<>> {
+        let root = n.get("hovercard")?;
+        let children = root
+            .get("c")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let find = |kind| {
+            std::iter::once(root).chain(children).find_map(|node| {
+                (node.get("k").and_then(Value::as_str) == Some(kind))
+                    .then(|| node.get("p"))
+                    .flatten()
+            })
+        };
+        let props = find("image")?;
+        let id = props.get("blob")?.as_str()?;
+        let image = self.surface_image(snap, id)?;
+        let caption: SharedString = find("text")
+            .and_then(|p| p.get("text"))
+            .or_else(|| props.get("alt"))
+            .and_then(Value::as_str)
+            .unwrap_or("Image")
+            .to_owned()
+            .into();
+        let dims = props
+            .get("w")
+            .and_then(Value::as_f64)
+            .and_then(positive)
+            .zip(props.get("h").and_then(Value::as_f64).and_then(positive))
+            .or_else(|| blob_dimensions(snap, id));
+        Some(move |_: &mut Window, cx: &mut App| {
+            cx.new(|_| HoverPicture {
+                image: image.clone(),
+                dims,
+                caption: caption.clone(),
+            })
+            .into()
+        })
+    }
+
     pub(super) fn inline_image(&self, n: &SNode, p: &Pass) -> AnyElement {
         let blob = n.str("blob");
         let alt = n
             .str("alt")
             .filter(|alt| !alt.trim().is_empty())
             .unwrap_or("Image");
-        let max = limits(n.get("max"));
-        let original = n
-            .num("w")
-            .and_then(positive)
-            .zip(n.num("h").and_then(positive))
-            .or_else(|| blob.and_then(|id| blob_dimensions(&self.snap, id)));
-        let (w, h) = fit(original.unwrap_or(max), max);
+        let fallback = if n.role() == "omp.reads.image" {
+            (240., 150.)
+        } else {
+            limits(None)
+        };
+        let (w, h) = image_size(&self.snap, n, fallback);
         let ready = blob.and_then(|id| self.surface_image(&self.snap, id));
         let mut frame = div()
             .id(("inline-image", n.ord as usize))
@@ -193,8 +274,12 @@ impl Conversation {
             .rounded_lg()
             .border_1()
             .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
-            .tooltip(crate::inventory::tip(alt));
+            .bg(rgb(PANEL));
+        frame = if let Some(preview) = self.image_hover(&self.snap, n) {
+            frame.tooltip(preview)
+        } else {
+            frame.tooltip(crate::inventory::tip(alt))
+        };
         let Some(image) = ready else {
             return frame
                 .child(
@@ -209,8 +294,10 @@ impl Conversation {
                 )
                 .into_any_element();
         };
+        let fallback: SharedString = alt.to_owned().into();
         frame = frame.child(
-            img(image.clone())
+            img(image.source())
+                .with_fallback(move || label(fallback.clone()).truncate().into_any_element())
                 .absolute()
                 .inset_0()
                 .size_full()

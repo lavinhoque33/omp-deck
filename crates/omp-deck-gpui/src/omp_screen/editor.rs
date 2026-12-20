@@ -72,6 +72,53 @@ impl Deck {
         let m = k.modifiers;
         let paste = (m.control && k.key == "v") || (m.shift && k.key == "insert");
         let snap = self.remote_doc();
+        if paste {
+            let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                return true;
+            };
+            let text = if snap.composer().is_some_and(|n| snap.holds_keys(&n.id)) {
+                crate::composer::paste::literal(&text)
+            } else {
+                std::borrow::Cow::Borrowed(text.as_str())
+            };
+            let edit = self
+                .live
+                .field_selection
+                .as_ref()
+                .filter(|sel| {
+                    snap.can_edit
+                        && !sel.is_empty()
+                        && snap.holds_keys(&sel.node)
+                        && snap.get(&sel.node).is_some_and(|n| {
+                            sel.is_for(&n.id, n.text())
+                                && !n.hidden()
+                                && !n.flag("disabled")
+                                && !n.flag("readonly")
+                                && !secret(n)
+                        })
+                })
+                .map(|sel| sel.replace(&snap.sf, ""));
+            let stamp = snap.stamp;
+            let Some(bytes) = self
+                .desktop
+                .terminal_mut(uid)
+                .filter(|term| term.tsp().live() && !term.input_held())
+                .and_then(|term| term.paste_bytes(&text))
+                .filter(|bytes| !bytes.is_empty())
+            else {
+                return true;
+            };
+            // The selection is Deck-local. Delete it first, then let omp process the
+            // actual paste (including its secret and large-paste policies) at that caret.
+            if let Some(edit) = edit {
+                self.send_editor_edit(uid, stamp, &edit);
+            }
+            self.live.field_selection = None;
+            if let Some(term) = self.desktop.terminal_mut(uid) {
+                term.write(&bytes);
+            }
+            return true;
+        }
         if k.key == "a"
             && m.control
             && !m.alt
@@ -107,17 +154,10 @@ impl Deck {
                     return true;
                 }
             }
-            let clip = if paste {
-                cx.read_from_clipboard().and_then(|c| c.text())
-            } else {
-                None
-            };
             let replacement = if (m.control && k.key == "x")
                 || matches!(k.key.as_str(), "backspace" | "delete")
             {
                 Some("")
-            } else if paste {
-                clip.as_deref()
             } else if !m.control && !m.alt && !m.platform {
                 k.key_char
                     .as_deref()
@@ -162,14 +202,6 @@ impl Deck {
         }
         if !matches!(k.key.as_str(), "shift" | "control" | "alt" | "ctrl") {
             self.live.field_selection = None;
-        }
-        if paste
-            && let Some(term) = self.desktop.terminal_mut(uid)
-            && term.tsp().live()
-            && !term.input_held()
-        {
-            term.paste_clipboard();
-            return true;
         }
         false
     }
@@ -250,9 +282,8 @@ impl Deck {
             s.kids(root)
                 .any(|n| !n.hidden() && super::layers::caret_field(n) == Some(id.as_str()))
         });
-        if (focused || anchored)
-            && let Some(focus) = live.remote_focus.clone()
-        {
+        if anchored || focused && live.remote_focus.is_some() {
+            let focus = live.remote_focus.clone();
             let view = deck.clone();
             let field = id.clone();
             let marked = live.preedit.encode_utf16().count();
@@ -277,12 +308,12 @@ impl Deck {
                                 w.request_animation_frame();
                             }
                         }
-                        if focused {
+                        if focused && let Some(focus) = &focus {
                             if focus.is_focused(w) {
                                 w.paint_quad(fill(caret, rgb(BLUE)));
                             }
                             w.handle_input(
-                                &focus,
+                                focus,
                                 RemoteIme {
                                     view,
                                     uid,

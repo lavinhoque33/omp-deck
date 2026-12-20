@@ -39,7 +39,15 @@ use crate::wire::{DEFAULT_APC_LIMIT, DEFAULT_CREDITS, Event, KINDS, Query, Reply
 /// `term` of the hello reply.
 pub const TERM_NAME: &str = "omp-deck";
 /// Terminal features of the hello reply (see the module docs).
-pub const FEATURES: [&str; 5] = ["blobs", "settle", "adopt", "reduce-motion", "jobs"];
+pub const FEATURES: [&str; 7] = [
+    "blobs",
+    "settle",
+    "adopt",
+    "reduce-motion",
+    "jobs",
+    "hold",
+    "live-audio",
+];
 /// Errors held before the hello is answered, at most (older ones are kept, newer dropped).
 const MAX_HELD_ERRORS: usize = 256;
 
@@ -383,7 +391,7 @@ mod tests {
         let expected = json!({
             "r": "hello", "v": 1, "term": "omp-deck", "ver": env!("CARGO_PKG_VERSION"),
             "kinds": kinds,
-            "features": ["blobs", "settle", "adopt", "reduce-motion", "jobs"],
+            "features": ["blobs", "settle", "adopt", "reduce-motion", "jobs", "hold", "live-audio"],
             "apc": 65536, "credits": 2, "cols": 120, "dark": true, "reduceMotion": false,
             "hour12": false,
         });
@@ -399,7 +407,7 @@ mod tests {
             (Some("omp"), Some("18.15.0"))
         );
         assert!(p.supports("send") && p.supports("edit") && !p.supports("nope"));
-        assert_eq!(kinds.len(), 43);
+        assert_eq!(kinds.len(), 44);
         assert!(!kinds.contains(&"json"));
         assert!(!kinds.contains(&"media"));
     }

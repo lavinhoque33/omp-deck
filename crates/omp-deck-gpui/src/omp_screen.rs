@@ -11,8 +11,9 @@ use desktop::{
 use gpui::{prelude::*, *};
 mod action;
 mod data;
+mod doc;
 mod editor;
-mod layers;
+pub(crate) mod layers;
 mod picker;
 
 use action::{Dismissal, Gesture, NodeFence, glyph};
@@ -24,10 +25,18 @@ pub(crate) struct HostedState {
     hud: Option<NodeFence>,
     hud_phases: std::collections::HashMap<usize, bool>,
     rewind: layers::Rewind,
+    pub(crate) anchors: layers::Anchors,
+    doc: Option<doc::DocEdit>,
     clock_wake: std::cell::RefCell<Option<(std::time::Instant, Task<()>)>>,
 }
 
 impl HostedState {
+    pub(crate) fn sync_doc(&mut self, snap: &Snap) {
+        if self.doc.as_ref().is_some_and(|doc| !doc.valid(snap)) {
+            self.doc = None;
+        }
+    }
+
     pub(crate) fn hides(&self, n: &SNode) -> bool {
         matches!(&self.hidden, Some(desktop::RedirectSurface::Node(id)) if id == &n.id)
     }
@@ -140,6 +149,44 @@ impl Deck {
             mods,
         );
     }
+    /// In local-draft mode the native input replaces omp's entire composer.
+    /// Keep its configured extras (including plan, goal and loop) in document order.
+    pub(super) fn composer_status(&self, cx: &Context<Self>) -> Option<Div> {
+        let uid = self.desktop.active()?;
+        let s = &self.live.snap;
+        if self.needs_omp_controls()
+            || self.raw_fallback
+            || self.active.is_none_or(|i| self.tabs[i].terminal)
+        {
+            return None;
+        }
+        let bar = s.find(s.region("dock")?, &|n| {
+            n.role() == "omp.composer.bar" && !n.hidden()
+        })?;
+        let surface = Surface {
+            deck: self,
+            live: &self.live,
+            uid,
+        };
+        let mut children = s
+            .kids(bar)
+            .filter(|n| {
+                !n.hidden()
+                    && matches!(
+                        n.role(),
+                        "omp.composer.extras" | "omp.composer.dictation" | "omp.composer.rate"
+                    )
+            })
+            .peekable();
+        children.peek()?;
+        Some(
+            row()
+                .flex_shrink_0()
+                .gap_1()
+                .children(children.map(|n| surface.omp_node(s, n, cx))),
+        )
+    }
+
     pub(super) fn omp_dock(&self, cx: &Context<Self>) -> Div {
         let snap = &self.live.snap;
         let mut body = column().gap_1();
@@ -224,6 +271,7 @@ impl Deck {
                 .find(|n| n.role() == "omp.app.git" && n.kind == "row")
         });
         let shown = |n: &&SNode| surface.shows(n);
+        self.live.hosted.anchors.clear();
         let layer = snap.region("layer");
         let content = column()
             .id(("omp-controls", uid))
@@ -247,7 +295,7 @@ impl Deck {
                     .into_iter()
                     .flat_map(|root| snap.kids(root))
                     .filter(shown)
-                    .filter(|n| layers::caret_field(n).is_none() && !layers::modal(n))
+                    .filter(|n| !layers::floating(n))
                     .map(|n| surface.omp_node(snap, n, cx)),
             )
             .when(!page_open, |d| {
@@ -266,14 +314,13 @@ impl Deck {
                 .when_some(rewind, |d, handle| d.track_scroll(&handle))
                 .into_any_element()
         };
-        let viewport = w.viewport_size();
         let overlays = layer
             .into_iter()
             .flat_map(|root| snap.kids(root))
             .filter(shown)
-            .filter(|n| layers::caret_field(n).is_some() || layers::modal(n))
+            .filter(|n| layers::floating(n))
             .filter(|_| !self.was_modal && !self.questions.open)
-            .map(|n| surface.omp_layer(snap, n, viewport, cx));
+            .map(|n| surface.omp_layer(snap, n, cx));
         let name = if page_open {
             if snap.title.trim().is_empty() {
                 snap.region("main")
@@ -322,7 +369,6 @@ impl Deck {
                     .rounded_xl()
                     .border_1()
                     .shadow_md()
-                    .overflow_hidden()
             })
             .on_mouse_down(MouseButton::Left, move |_, w, cx| take.focus(w, cx))
             .on_key_down(cx.listener(move |d, e: &KeyDownEvent, w, cx| {
@@ -336,6 +382,20 @@ impl Deck {
                 let k = &e.keystroke;
                 let m = &k.modifiers;
                 let at_omp = keys.is_focused(w);
+                if d.live
+                    .hosted
+                    .doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.focused(w, cx))
+                {
+                    if k.key == "escape" && !m.modified() && !e.is_held {
+                        d.live.hosted.doc = None;
+                        keys.focus(w, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
                 if !m.control && !m.alt && !m.platform {
                     if k.key == "f6" {
                         // Tab belongs to omp (completion, fields and page navigation).
@@ -483,6 +543,12 @@ impl Deck {
         // An inactive split does not run the active redirect latch, but still must not
         // paint its redirected screen. Actual Esc and native routing wait for activation.
         let caught_layer = (!page).then(|| desktop::catch_layer(snap)).flatten();
+        let shown = |n: &&SNode| {
+            surface.shows(n) && !caught_layer.as_ref().is_some_and(|caught| {
+                matches!(&caught.surface, desktop::RedirectSurface::Node(id) if id == &n.id)
+            })
+        };
+        live.hosted.anchors.clear();
         let mut body = column()
             .id(("pane-controls", uid))
             .gap_1()
@@ -502,12 +568,10 @@ impl Deck {
                 continue;
             }
             if let Some(root) = snap.region(region) {
-                for node in snap.kids(root).filter(|n| surface.shows(n)).filter(|n| {
-                    !caught_layer.as_ref().is_some_and(|caught| {
-                        matches!(&caught.surface, desktop::RedirectSurface::Node(id) if id == &n.id)
-                    })
-                }) {
-                    if !page && !interactive && node.role_under("omp.editor") {
+                for node in snap.kids(root).filter(shown) {
+                    if (region == "layer" && layers::floating(node))
+                        || (!page && !interactive && node.role_under("omp.editor"))
+                    {
                         continue;
                     }
                     body = body.child(surface.omp_node(snap, node, cx));
@@ -520,6 +584,15 @@ impl Deck {
             .min_h_0()
             .when(page, |d| d.flex_1())
             .child(body)
+            .children(
+                snap.region("layer")
+                    .into_iter()
+                    .flat_map(|root| snap.kids(root))
+                    .filter(shown)
+                    .filter(|n| layers::floating(n))
+                    .filter(|_| !self.was_modal && !self.questions.open)
+                    .map(|n| surface.omp_layer(snap, n, cx)),
+            )
     }
 }
 impl Surface<'_> {
@@ -528,6 +601,11 @@ impl Surface<'_> {
     }
 
     fn omp_node(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Div {
+        let body = self.omp_node_body(s, n, cx);
+        self.live.hosted.anchors.hosted(s, n, body)
+    }
+
+    fn omp_node_body(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Div {
         if !self.shows(n)
             || (matches!(n.role(), "omp.ask.card" | "omp.editor.ask")
                 && self.live.hosted_page().is_none()
@@ -610,6 +688,9 @@ impl Surface<'_> {
                 _ => {}
             }
         }
+        if n.kind == "doc" {
+            return self.document(s, n, cx);
+        }
         if n.kind == "list" {
             return self.grouped_list(s, n, cx);
         }
@@ -664,6 +745,7 @@ impl Surface<'_> {
             "elapsed" => return self.elapsed(s, n, cx),
             "rate" => return data::rate(n),
             "shimmer" => return data::shimmer(n),
+            "progress" | "meter" => return data::meter(n),
             "kbd" if !action => return data::keycaps(n.arr("keys")),
             _ => {}
         }
@@ -711,17 +793,34 @@ impl Surface<'_> {
                 .overflow_hidden()
                 .border_1()
                 .border_color(rgb(LINE))
-                .aria_label(alt.to_owned())
-                .tooltip(crate::inventory::tip(alt));
+                .aria_label(alt.to_owned());
+            let content = if let Some(preview) = self.live.image_hover(s, n) {
+                content.tooltip(preview)
+            } else {
+                content.tooltip(crate::inventory::tip(alt))
+            };
             let content = if let Some(image) = image {
-                let height = n.num("h").map_or(200., |h| (h as f32).clamp(24., 220.));
-                let body = img(image)
+                let (width, height) = crate::live::image_size(s, n, (480., 220.));
+                let fallback: SharedString = alt.to_owned().into();
+                let body = img(image.source())
                     .object_fit(ObjectFit::Contain)
-                    .max_w_full()
-                    .h(px(height));
-                let content = content.child(body);
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .with_fallback(move || label(fallback.clone()).truncate().into_any_element());
+                let content = content
+                    .relative()
+                    .w(px(width))
+                    .aspect_ratio(width / height)
+                    .child(body);
                 if n.flag("disabled") {
                     content.opacity(0.5)
+                } else if !action
+                    && s.parent_of(&n.id)
+                        .is_some_and(|p| p.click() == Some("preview"))
+                {
+                    // An unannotatable picture on a chip opens the chip's preview, not a separate zoom.
+                    content
                 } else {
                     self.bind_screen_action(
                         content.cursor_pointer().hover(lift),
@@ -858,7 +957,7 @@ impl Surface<'_> {
                 if let Some(head) = head_ref {
                     bar = bar.child(div().min_w_0().flex_1().child(self.omp_node(s, head, cx)));
                 }
-                if action && n.click() != Some("toggle") {
+                if action && !matches!(n.click(), Some("toggle" | "preview")) {
                     bar = bar.child(self.screen_button(s, n, cx));
                 }
                 frame = frame.child(bar.children(offered));
@@ -871,6 +970,21 @@ impl Surface<'_> {
                         .when(!section, |d| d.p_2())
                         .children(data)
                         .children(kids().map(|c| self.omp_node(s, c, cx))),
+                );
+            }
+            if n.click() == Some("preview") && !n.flag("disabled") {
+                return row().min_w_0().max_w(rems(20.)).child(
+                    self.bind_screen_action(
+                        frame
+                            .id(("omp-chip", n.ord as usize))
+                            .cursor_pointer()
+                            .hover(lift)
+                            .aria_label(n.get("head").map(desktop::prop_value).unwrap_or_default()),
+                        s,
+                        n,
+                        Gesture::Click,
+                        cx,
+                    ),
                 );
             }
             return frame;

@@ -7,7 +7,7 @@ use serde_json::Value;
 
 mod agent_facts;
 mod bash;
-mod media;
+pub(crate) mod media;
 pub(super) use bash::{BashWindows, bash_fold};
 
 pub(super) struct Pass<'a> {
@@ -468,6 +468,11 @@ impl Conversation {
         } else {
             self.node(n, &p, Flow::default())
                 .unwrap_or_else(|| div().into_any_element())
+        };
+        let body = if user || assistant {
+            self.hosted.anchors.watch(&self.snap, n, body)
+        } else {
+            body
         };
         let surface = div().w_full().min_w_0().py(px(if user { 7. } else { 3. }));
         if let Some(uid) = p.uid
@@ -1127,9 +1132,13 @@ impl Conversation {
             } else {
                 card
             };
-            Some(menu::wire_card(card, p.deck, uid, n, generic_fold).into_any_element())
+            Some(self.hosted.anchors.watch(
+                &self.snap,
+                n,
+                menu::wire_card(card, p.deck, uid, n, generic_fold),
+            ))
         } else {
-            Some(body)
+            Some(self.hosted.anchors.watch(&self.snap, n, body))
         }
     }
 
@@ -2220,7 +2229,13 @@ impl Conversation {
                             p.deck,
                         )
                         .id(("tool-title", n.ord as usize))
-                        .tooltip(title_tip),
+                        .map(|title| {
+                            if let Some(preview) = self.image_hover(&self.snap, n) {
+                                title.tooltip(preview)
+                            } else {
+                                title.tooltip(title_tip)
+                            }
+                        }),
                     )
                     .children(if progress.is_none() && identity.is_none() {
                         self.target(n, accent, has_command_body, p)

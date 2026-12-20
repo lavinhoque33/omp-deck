@@ -73,7 +73,11 @@ impl Deck {
                 catalog
                     .providers()
                     .iter()
-                    .filter(|(name, _)| query.is_empty() || name.to_lowercase().contains(&query))
+                    .filter(|(name, _)| {
+                        query.is_empty()
+                            || name.to_lowercase().contains(&query)
+                            || catalog.provider_label(name).to_lowercase().contains(&query)
+                    })
                     .map(|(name, n)| (Some(name.clone()), *n)),
             )
             .collect()
@@ -286,8 +290,14 @@ impl Deck {
                                 .min_w_0()
                                 .when(focused && i == index, |b| b.border_color(rgb(BLUE)))
                                 .child(
-                                    dock_text(name.clone().unwrap_or_else(|| "All models".into()))
-                                        .flex_1(),
+                                    dock_text(
+                                        name.as_deref()
+                                            .map_or("All models", |id| {
+                                                deck.desktop.catalog().provider_label(id)
+                                            })
+                                            .to_owned(),
+                                    )
+                                    .flex_1(),
                                 )
                                 .child(label(count.to_string()).flex_shrink_0())
                                 .on_click(cx.listener(move |d, _, w, cx| {
@@ -400,6 +410,8 @@ impl Deck {
                 );
             }
             for (name, value) in desktop::model_facts(m) {
+                let included = name == "Price" && cat.included(m);
+                let list = included && value.starts_with('$');
                 body = body.child(
                     column()
                         .border_t_1()
@@ -407,7 +419,17 @@ impl Deck {
                         .pt_1()
                         .gap_1()
                         .child(label(name))
-                        .child(div().text_size(px(13.)).child(value)),
+                        .when(list, |d| d.child(crate::inventory::pill("Included", TEAL)))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .when(list, |d| d.line_through().text_color(rgb(MUTED)))
+                                .child(if included && !list {
+                                    "Included".into()
+                                } else {
+                                    value
+                                }),
+                        ),
                 );
             }
         }

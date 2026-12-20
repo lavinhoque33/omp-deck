@@ -374,6 +374,7 @@ pub fn requests() -> Vec<(&'static str, Request)> {
                 Op::Navigate {
                     live: live(),
                     entry: s("a1b2c3d4"),
+                    summary: None,
                 },
             ),
         ),
@@ -1195,6 +1196,7 @@ pub fn ui(request: &str, kind: UiKind) -> UiRequestView {
         approve: None,
         form: None,
         declinable: false,
+        extension: None,
     }
 }
 

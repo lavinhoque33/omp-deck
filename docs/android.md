@@ -10,7 +10,9 @@ The APK wraps the existing React phone UI in an Android WebView. It bundles the 
 
 Install the APK, open it, and paste the desktop's **Mobile access → Devices → Pair device** link. Compare fingerprints before approving. Browser pairings are separate and are not imported or removed. Each desktop retains its own pairing and notification preferences.
 
-The app uses the system file picker/camera for attachments and the system save dialog for downloads. It does not request broad storage or direct camera/microphone access. External links open in their system handler, outside the privileged WebView.
+The app uses the system file picker/camera for attachments and the system save dialog for downloads. It does not request broad storage or direct camera access. External links open in their system handler, outside the privileged WebView.
+
+**Voice** in a chat offers this phone as the microphone and speaker for one `/live` call. Only a paired phone with Control can connect. Choose **Allow one call**, send `/live` within 90 seconds and grant the microphone prompt. Audio travels directly to the session's voice provider over WebRTC. The encrypted relay carries signaling, not audio. Tap **Stop**, leave the chat or background the app to disconnect.
 
 Desktop updates must include `android_push`. Replacing the gateway with a build lacking it disables native delivery and can discard the saved native registration. Pairing remains intact; the APK restores its registration on reconnect to a compatible gateway.
 

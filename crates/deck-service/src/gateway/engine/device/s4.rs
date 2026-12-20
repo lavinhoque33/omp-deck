@@ -268,6 +268,7 @@ pub(super) fn s4_op(op: &Op) -> bool {
             | Op::ModelFavorite { .. }
             | Op::ModelProvider { .. }
             | Op::SetBookmark { .. }
+            | Op::LiveAudio { .. }
             | Op::EditorDraft { .. }
     )
 }
@@ -2001,11 +2002,38 @@ impl Engine {
                 live,
                 request,
                 value,
-            } => Mutation::AnswerUi {
-                target: self.live_target(&live)?,
-                request: views::ui_request_id(&request).ok_or_else(|| bad("not a UI request"))?,
-                answer: views::ui_answer(value),
-            },
+            } => {
+                let target = self.live_target(&live)?;
+                let request =
+                    views::ui_request_id(&request).ok_or_else(|| bad("not a UI request"))?;
+                let mut resolved = Vec::new();
+                if let api::UiAnswer::RichForm { images, .. } = &value {
+                    if images.len() > 8
+                        || images
+                            .iter()
+                            .any(|i| i.uploads.is_empty() || i.uploads.len() > 8)
+                        || images.iter().map(|i| i.uploads.len()).sum::<usize>() > 8
+                    {
+                        return Err(bad("a form takes at most eight images"));
+                    }
+                    for item in images {
+                        let uploads = self.devices.uploads.attachments(
+                            &key.client,
+                            &item.uploads,
+                            Instant::now(),
+                        )?;
+                        resolved.push(crate::ui_answer::FormImages {
+                            field: item.field,
+                            uploads,
+                        });
+                    }
+                }
+                Mutation::AnswerUi {
+                    target,
+                    request,
+                    answer: views::ui_answer(value, resolved),
+                }
+            }
             Op::AgentKill { live, agent } => {
                 let (target, root) = self.ctl_root(&live, &agent)?;
                 Mutation::Ctl {
@@ -2038,15 +2066,35 @@ impl Engine {
                 file: resolve_session(&groups, &session)?.path.clone(),
                 entry_id: entry,
             },
-            Op::Navigate { live, entry } => {
+            Op::Navigate {
+                live,
+                entry,
+                summary,
+            } => {
                 let target = self.live_target(&live)?;
                 let root = self.managed_root(&target)?;
+                let summary = match summary {
+                    None => deck_core::ctl::BranchSummary::None,
+                    Some(api::TreeSummary { instructions: None }) => {
+                        deck_core::ctl::BranchSummary::Summarize
+                    }
+                    Some(api::TreeSummary {
+                        instructions: Some(text),
+                    }) if !text.trim().is_empty() && text.len() <= 16384 => {
+                        deck_core::ctl::BranchSummary::Custom(text)
+                    }
+                    _ => {
+                        return Err(bad(
+                            "branch summary instructions must be nonempty and no more than 16 KiB",
+                        ));
+                    }
+                };
                 Mutation::Ctl {
                     target,
                     command: deck_core::ctl::CtlCommand::Navigate {
                         root,
                         entry_id: entry,
-                        summary: deck_core::ctl::BranchSummary::None,
+                        summary,
                         take_editor: self.device_conn(conn).is_some_and(DeviceConn::tree_nav),
                     },
                 }

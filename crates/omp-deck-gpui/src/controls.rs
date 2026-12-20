@@ -1296,6 +1296,11 @@ impl Deck {
             }
             return;
         }
+        if self.hold_down(ev, window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.transcript_menu_key(k, window, cx) {
             return;
         }
@@ -1446,7 +1451,21 @@ impl Deck {
             .id("metrics-scroll")
             .map(crate::scrollbar::horizontal)
             .gap(px(5.))
-            .child(dock_tip(
+            .children(self.composer_status(cx));
+        let host = self
+            .live
+            .snap
+            .region("dock")
+            .and_then(|n| self.live.snap.find(n, &|c| c.role() == "omp.composer.bar"))
+            .filter(|n| {
+                n.get("hostChips").is_some() && self.active.is_some_and(|i| !self.tabs[i].terminal)
+            });
+        let offered = |id: &str| {
+            host.is_none_or(|n| n.arr("hostChips").iter().any(|v| v.as_str() == Some(id)))
+        };
+        let git = git.filter(|_| offered("git"));
+        if git.is_some() || offered("place") {
+            details = details.child(dock_tip(
                 dock_chip(
                     "git",
                     if git.is_some() {
@@ -1497,7 +1516,13 @@ impl Deck {
                     )
                 },
             ));
-        if let Some((label, url)) = git.and_then(|g| g.pr.as_ref()) {
+        }
+        if let Some((label, url)) = b
+            .git
+            .as_ref()
+            .and_then(|g| g.pr.as_ref())
+            .filter(|_| offered("pull"))
+        {
             let url = url.clone();
             details = details.child(
                 offset_tip(
@@ -1936,7 +1961,14 @@ impl Deck {
         let cat = self.desktop.catalog();
         let line = row().w_full().h(px(44.)).py(px(2.)).gap_1();
         let (selector, name, detail, glyph, star, enabled) = match r {
-            Header(name) => return catalog_heading(line, "\u{e4ff}", name.clone(), BLUE),
+            Header(name) => {
+                return catalog_heading(
+                    line,
+                    "\u{e4ff}",
+                    cat.provider_label(name).to_owned(),
+                    BLUE,
+                );
+            }
             FavoritesHeader => return catalog_heading(line, "\u{e176}", "Favorites", GOLD),
             RolesHeader => return catalog_heading(line, "\u{e180}", "Roles", TEAL),
             Role(j) => {

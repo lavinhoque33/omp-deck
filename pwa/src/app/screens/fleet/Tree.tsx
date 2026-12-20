@@ -6,7 +6,8 @@
 
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../../remote/index.ts';
-import { composerDraftKey } from '../../client.ts';
+import { ClientError, type DraftImage, composerDraftKey } from '../../client.ts';
+import { download, rasterBlob, upload } from '../../transfer.ts';
 import { SessionProse } from '../../ui/SessionProse.tsx';
 import { useNav, useScreenNavigationGuard } from '../../nav.ts';
 import { age, dollars, perform, succeeded } from '../../ui/format.ts';
@@ -287,6 +288,11 @@ function NodeSheet({
   const client = useClient();
   const can = useCan();
   const [busy, setBusy] = useState<'forking' | 'starting' | 'moving' | null>(null);
+  const rich = useClientState((state) => state.welcome?.features.includes(api.FEATURE_TREE_RICH) === true);
+  const [summary, setSummary] = useState<'none' | 'branch' | 'custom'>('none');
+  const [instructions, setInstructions] = useState('');
+  const transfer = useRef<AbortController | null>(null);
+  useEffect(() => () => transfer.current?.abort(), []);
   const node = row.node;
   const [glyph, kind] = KIND[node.kind];
   const forkWhy = forkRefusal(node, live);
@@ -305,31 +311,67 @@ function NodeSheet({
     if (live === null) return;
     const epoch = client.getState().welcome?.epoch ?? null;
     setBusy('moving');
-    const view = await perform(client, { op: 'navigate', live: live.live, entry: node.id }, 'Go to this entry');
-    setBusy(null);
+    const view = await perform(client, {
+      op: 'navigate', live: live.live, entry: node.id,
+      ...(rich && summary !== 'none' ? { summary: { instructions: summary === 'custom' ? instructions.trim() : null } } : {}),
+    }, summary === 'none' ? 'Go to this entry' : 'Summarize branch and move');
     const result = doneResult(view);
     if (result?.type !== 'moved') {
+      setBusy(null);
       if (succeeded(view)) onLegacyMoved();
       return;
     }
     if (result.message !== null) {
+      setBusy(null);
       client.notify(result.message);
       return;
     }
-    const state = client.getState();
-    const feed = state.feeds.get('live');
     const target = live.live;
-    const current = client.acceptsLiveDraft(target, epoch) && feed?.feed === 'live' &&
-      feed.sessions.some((entry) => entry.session === session && entry.status.state !== 'exited' &&
-        entry.live.key === target.key && entry.live.generation === target.generation);
-    let decision = treeMove(result, current);
-    let restore = current;
-    if (decision.prefill !== null) {
-      const draft = state.composerDrafts.get(composerDraftKey(target))?.text ?? '';
-      restore = client.setComposerDraft(target, mergeComposerPrefill(draft, decision.prefill), epoch);
-      if (!restore) decision = treeMove(result, false);
+    const current = () => {
+      const feed = client.getState().feeds.get('live');
+      return client.acceptsLiveDraft(target, epoch) && feed?.feed === 'live' &&
+        feed.sessions.some((entry) => entry.session === session && entry.status.state !== 'exited' &&
+          entry.live.key === target.key && entry.live.generation === target.generation);
+    };
+    const images: DraftImage[] = [];
+    const already = client.getState().composerDrafts.get(composerDraftKey(target))?.images ?? [];
+    let availableBytes = api.MAX_UPLOAD_TOTAL - already.reduce((total, image) => total + image.size, 0);
+    const refs = result.editor_blobs ?? [];
+    const controller = new AbortController();
+    transfer.current = controller;
+    if (current()) {
+      for (const candidates of refs) {
+        if (controller.signal.aborted || !current() || availableBytes <= 0 || already.length + images.length >= api.MAX_UPLOADS) break;
+        for (const blob of candidates) {
+          try {
+            const file = await download(client, { op: 'blob', session, blob }, { signal: controller.signal, maxBytes: Math.min(api.MAX_UPLOAD_FILE, availableBytes) });
+            const image = rasterBlob(file);
+            if (image === null) break;
+            const name = `Recovered image ${images.length + 1}.${image.type === 'image/jpeg' ? 'jpg' : image.type.slice(6)}`;
+            const id = await upload(client, new File([image], name, { type: image.type }), { signal: controller.signal });
+            images.push({ upload: id, name, mime: image.type, size: image.size });
+            availableBytes -= image.size;
+            break;
+          } catch (error) {
+            // A blob may have been externalized; try its equivalent session-scoped id.
+            if (!(error instanceof ClientError && error.api?.code === 'not_found')) break;
+          }
+        }
+      }
     }
-    client.notify(decision.notice);
+    transfer.current = null;
+    const restore = !controller.signal.aborted && current();
+    const latest = client.getState().composerDrafts.get(composerDraftKey(target));
+    if (restore && (result.editor_text !== null || images.length > 0)) {
+      client.setComposerDraft(target, mergeComposerPrefill(latest?.text ?? '', result.editor_text ?? ''), epoch,
+        images.length > 0 ? [...(latest?.images ?? []), ...images] : latest?.images);
+    } else {
+      for (const image of images) client.request({ op: 'upload_cancel', upload: image.upload }).catch(() => undefined);
+    }
+    if (controller.signal.aborted) return;
+    setBusy(null);
+    const decision = treeMove({ ...result, dropped_images: result.dropped_images + refs.length - images.length }, restore);
+    client.notify(images.length > 0 ? `${decision.notice} ${images.length} image${images.length === 1 ? '' : 's'} copied to your draft.` : decision.notice);
     onMoved(restore ? target.key : null);
   };
 
@@ -374,16 +416,32 @@ function NodeSheet({
           <small className={forkWhy === null ? 'muted' : 'refusal'}>{forkWhy ?? 'Starts a new session branching off at this entry.'}</small>
         </div>
         <div className="action-block">
+          {rich && goWhy === null && (
+            <label className="ui-form-field">Branch you’re leaving
+              <select className="input" value={summary} disabled={busy !== null} onChange={(event) => {
+                const value = event.currentTarget.value;
+                setSummary(value === 'custom' || value === 'branch' ? value : 'none');
+              }}>
+                <option value="none">Move without a summary</option>
+                <option value="branch">Summarize before moving</option>
+                <option value="custom">Summarize with instructions</option>
+              </select>
+              {summary === 'custom' && <textarea className="input" rows={3} maxLength={4096} aria-label="Summary instructions"
+                value={instructions} disabled={busy !== null} onChange={(event) => setInstructions(event.currentTarget.value)} />}
+            </label>
+          )}
           <button
             type="button"
             className="button block"
-            disabled={busy !== null || goWhy !== null || live === null || !can({ op: 'navigate', live: live.live, entry: node.id })}
+            disabled={busy !== null || goWhy !== null || live === null || (summary === 'custom' && !instructions.trim()) || !can({ op: 'navigate', live: live.live, entry: node.id })}
             onClick={() => void go()}
           >
-            ↪ Go here
+            {busy === 'moving' ? 'Moving…' : summary !== 'none' ? 'Summarize and go here' : '↪ Go here'}
           </button>
           <small className={goWhy === null ? 'muted' : 'refusal'}>
-            {goWhy ?? (node.kind === 'user' ? 'Move just before this prompt so you can edit it.' : 'Continue the running session from this point.')}
+            {goWhy ?? (node.kind === 'user'
+              ? rich ? 'Move before this prompt and copy its text and images into your phone draft.' : 'Move just before this prompt so you can edit it.'
+              : 'Continue the running session from this point.')}
           </small>
         </div>
       </div>

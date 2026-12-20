@@ -531,6 +531,7 @@ fn interactive_paths_with_a_real_omp() {
             api::FEATURE_S4,
             api::FEATURE_FORM,
             api::FEATURE_EDITOR_DRAFT,
+            api::FEATURE_LIVE_AUDIO,
         ],
     );
     let mut seq = a.welcome.next_seq;
@@ -587,13 +588,73 @@ fn interactive_paths_with_a_real_omp() {
         |s| s.live_control && !s.busy && s.activity == Activity::Idle,
     );
 
+    // Register a viewer without starting a call or accessing a microphone.
+    let voice = |action: &str| Op::LiveAudio {
+        live: live.clone(),
+        action: action.into(),
+        call: String::new(),
+        data: String::new(),
+        input: 0,
+        output: 0,
+    };
+    assert!(matches!(
+        a.call(&mut [], None, voice("open")),
+        ReplyResult::Err(_)
+    ));
+    let presence = |visible| Op::Presence { visible };
+    assert!(matches!(
+        a.call(&mut [], None, presence(true)),
+        ReplyResult::Ok(Resp::Unit {})
+    ));
+    let registered = a.call(&mut [], None, voice("open"));
+    let version = std::process::Command::new("omp")
+        .arg("--version")
+        .output()
+        .unwrap();
+    if String::from_utf8_lossy(&version.stdout).starts_with("omp/19.8.4") {
+        assert!(
+            matches!(registered, ReplyResult::Ok(Resp::Unit {})),
+            "{registered:?}"
+        );
+    }
+    match registered {
+        ReplyResult::Ok(Resp::Unit {}) => {
+            assert!(matches!(
+                a.call(&mut [], None, voice("poll")),
+                ReplyResult::Ok(Resp::Unit {})
+            ));
+            assert!(matches!(
+                a.call(&mut [], None, voice("open")),
+                ReplyResult::Err(_)
+            ));
+        }
+        ReplyResult::Err(ApiError::Unsupported {}) => {}
+        other => panic!("voice registration: {other:?}"),
+    }
+    assert!(matches!(
+        a.call(&mut [], None, presence(false)),
+        ReplyResult::Ok(Resp::Unit {})
+    ));
+    assert!(matches!(
+        a.call(&mut [], None, voice("poll")),
+        ReplyResult::Err(_)
+    ));
+
     // -- (f) permissions: View-only refused Control, Control refused Manage --
     {
         let mut v = Device::connect_with(
             &relay,
             &viewer,
             "Viewer",
-            &[api::FEATURE_S4, api::FEATURE_EDITOR_DRAFT],
+            &[
+                api::FEATURE_S4,
+                api::FEATURE_EDITOR_DRAFT,
+                api::FEATURE_LIVE_AUDIO,
+            ],
+        );
+        not_allowed(
+            v.call(&mut [&mut a], None, voice("open")),
+            api::Class::Control,
         );
         not_allowed(
             v.call(&mut [&mut a], None, Op::EditorDraft { live: live.clone() }),
@@ -1455,6 +1516,7 @@ fn exercise_live_tree(a: &mut Device, seq: &mut u64, project: String, model: &Fa
         Op::Navigate {
             live: live.clone(),
             entry: first_reply.clone(),
+            summary: None,
         },
     ));
     assert_eq!(
@@ -1464,6 +1526,7 @@ fn exercise_live_tree(a: &mut Device, seq: &mut u64, project: String, model: &Fa
             before_prompt: false,
             editor_text: None,
             dropped_images: 0,
+            editor_blobs: vec![],
             message: None,
         }
     );
@@ -1507,6 +1570,7 @@ fn exercise_live_tree(a: &mut Device, seq: &mut u64, project: String, model: &Fa
         Op::Navigate {
             live,
             entry: second_prompt,
+            summary: None,
         },
     ));
     assert!(

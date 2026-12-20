@@ -626,6 +626,10 @@ room secret access to content or control.
 
 ## Protocol v1 freeze (R5, 2026-10-29)
 
+`api-mobile-parity.json` adds `ui_rich` answers and `tree_rich` navigation recovery.
+`api-live-audio.json` adds `live_audio` for foreground, Control-only WebRTC signaling.
+All require negotiation; no existing vector changes. Audio signaling is never journaled.
+
 `prose` (`api-prose.json`) adds a View request on an `s4` connection that advertises it at both ends.
 `entry: null` reads the session's first user prompt; an entry id reads a user or assistant message,
 compaction or branch summary. The reply is bounded `text`, not raw journal JSON. The existing attention

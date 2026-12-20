@@ -58,6 +58,49 @@ pub(super) fn badge(text: impl IntoElement, tone: u32) -> Div {
     crate::chrome::badge_face(tone).flex_none().child(text)
 }
 
+pub(super) fn meter(n: &SNode) -> Div {
+    let caption = n.get("label").and_then(value_text);
+    let peaks = n.arr("peaks");
+    if n.str("style") == Some("wave") && !peaks.is_empty() {
+        let stride = peaks.len().div_ceil(32);
+        return row()
+            .h(px(24.))
+            .gap(px(2.))
+            .px_1()
+            .children(peaks.chunks(stride).map(|part| {
+                let peak = part
+                    .iter()
+                    .filter_map(Value::as_f64)
+                    .fold(0_f64, f64::max)
+                    .clamp(0., 1.) as f32;
+                div()
+                    .w(px(2.))
+                    .h(px(2. + 18. * peak))
+                    .rounded_full()
+                    .bg(rgb(BLUE))
+            }))
+            .children(caption);
+    }
+    let value = n.num("value").map(|n| n.clamp(0., 1.) as f32);
+    row().gap_2().children(caption).child(
+        div()
+            .h(px(5.))
+            .w(rems(7.))
+            .max_w_full()
+            .rounded_full()
+            .bg(rgb(LINE))
+            .when_some(value, |track, value| {
+                track.child(
+                    div()
+                        .h_full()
+                        .w(relative(value))
+                        .rounded_full()
+                        .bg(rgb(TEAL)),
+                )
+            }),
+    )
+}
+
 fn header(name: impl Into<SharedString>, glyph: &str) -> Div {
     row()
         .px_2()

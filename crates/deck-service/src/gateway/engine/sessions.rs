@@ -3166,6 +3166,7 @@ fn navigate_result(reply: CtlReply, entry: &str) -> Result<Done, GatewayError> {
     let NavigateOutcome {
         mut editor_text,
         editor_images,
+        editor_blobs,
     } = NavigateOutcome::of(&reply);
     if let Some(text) = &mut editor_text
         && text.len() > deck_remote::api::MAX_MOVED_TEXT
@@ -3174,10 +3175,16 @@ fn navigate_result(reply: CtlReply, entry: &str) -> Result<Done, GatewayError> {
         text.shrink_to_fit();
     }
     Ok(Done::Navigated {
-        before_prompt: reply.message.is_none() && reply.leaf.as_deref() != Some(entry),
+        before_prompt: reply
+            .value
+            .as_ref()
+            .and_then(|v| v.get("beforePrompt"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| reply.message.is_none() && reply.leaf.as_deref() != Some(entry)),
         leaf: reply.leaf,
         editor_text,
         dropped_images: editor_images,
+        editor_blobs,
         message: reply.message,
     })
 }

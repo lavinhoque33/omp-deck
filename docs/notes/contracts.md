@@ -3870,9 +3870,11 @@ draft and never touches it (text, caret, pasted blocks, images stay).
   - `CtlCommand::SwitchModel { selector: String }` — exactly omp's TUI `/switch <selector>` minus the UI notice:
     `resolveCliModel({cliModel, modelRegistry: sess.modelRegistry, availableModels: scoped models or undefined,
     settings: sess.settings, preferences: getModelMatchPreferences(sess.settings)})`; no model → error
-    `Unknown model: <selector>` (resolver `warning` → `CtlReply.message`); **over context** (`contextWindow > 0 &&
-    getContextUsage().tokens > contextWindow`) → `ok:false, error:"needs_compact"` without changing anything;
-    else `level = resolved.thinkingLevel`, and on omp ≤ 18.18 `?? sess.resolveTemporaryModelThinkingLevel(model)`
+    `Unknown model: <selector>` (resolver `warning` → `CtlReply.message`). Split speed suffixes only after
+    checking literal IDs, validate the tier before changing the model and apply speed after switching.
+    Older omp (19.5.1) returns `needs_compact` without changing anything when over context or when the switch
+    overruns native compaction. In 19.8.4 the session handles maintenance on the next prompt.
+    Use `level = resolved.thinkingLevel`, and on omp ≤ 18.18 `?? sess.resolveTemporaryModelThinkingLevel(model)`
     (omp 19.0 removed that method: `/switch` passes the suffix as is and `setModelTemporary(model, undefined)` carries
     the session's level over, clamped to the model; the method is therefore optional, never a reason for `unsupported`),
     `await sess.setModelTemporary(model, level)` (thrown error → error text). Reply `value`: `{model:"provider/id",
@@ -6087,3 +6089,21 @@ there is no alternate renderer or relaunch. Older renderer notes below and above
   reconnect. Display metadata only, not an authorization or protocol decision.
 - The latest-omp canary captures sandbox TSP screens and exercises GPUI chat input.
   Newly unsupported interactive controls block the run; cosmetic-only drift is informational.
+
+## omp 19.8.4 — native input and phone audio
+
+- GPUI uses omp's active session role settings, not only saved defaults. An included model's
+  list rates are struck out, not shown as a new charge. Model selectors remain provider IDs.
+- Composer status extras follow omp's order. `hold` belongs only to a focused field that offers
+  the key. Releasing it or leaving the window stops push-to-talk. `doc` changes send `text`.
+- `live_audio` is a negotiated Control operation without a sequence or journal. A phone offers
+  one foreground `/live` call at a time. `live-audio` queries are ephemeral; no viewer endpoint
+  exists until consent. The session generation, connection, visibility and permission fence
+  signaling. The peer closes on disconnect, loss of visibility, leaving chat or explicit Stop.
+  The provider and the phone are the media peers; only signaling goes over the encrypted relay.
+- Desktop chat hands off the typed draft before a bracketed paste. Clipboard text is not persisted
+  as a local draft. Mixed text and image clips keep their order; text thresholds apply per fragment.
+- `ui_rich` carries option notes even for unselected answers, uploaded images for text answers,
+  paged search and plan review. A search choice or plan response belongs to the revision shown.
+  `tree_rich` adds optional branch summaries and prompt image recovery. Old clients retain text-only
+  jumps and the missing-image notice.

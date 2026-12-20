@@ -31,6 +31,14 @@ const PINNED: &[(&str, &str)] = &[
         "698b04f4778364de272ce68b5e9b18b0c0c2caa0d48f25e429a8d1acee117337",
     ),
     (
+        "api-live-audio.json",
+        "767527b9402e30192a813b39c294f922112bcb4e678e22f3dad8c2844e9cdde9",
+    ),
+    (
+        "api-mobile-parity.json",
+        "81b81f67ef0dc7ffb23d04f20965a63c75bb761a300b5c6b5b0c813bd2a67d97",
+    ),
+    (
         "api-models.json",
         "d16806c7cff85a2bf34210283151e4e1cb7e7525a3896f555b7829b75e041478",
     ),

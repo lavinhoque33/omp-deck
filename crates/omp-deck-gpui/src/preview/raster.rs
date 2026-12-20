@@ -3,7 +3,7 @@ use deck_core::platform::{
     project_image_mime, project_image_relative, read_outside_image, read_project_image,
 };
 use gpui::{RenderImage, SharedString};
-use image::{ImageFormat, ImageReader};
+use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader};
 use scraper::{Html, Selector};
 use std::{
     io::Cursor,
@@ -119,31 +119,82 @@ fn format(mime: &str) -> Option<ImageFormat> {
 }
 
 fn decode(mime: &str, bytes: &[u8]) -> Result<Arc<RenderImage>, &'static str> {
-    let format = format(mime).ok_or(INVALID)?;
-    if bytes.len() as u64 > MAX_BYTES {
+    decode_raster(Some(mime), bytes, MAX_BYTES, MAX_PIXELS, false)
+}
+
+pub(super) fn decode_blob(
+    mime: Option<&str>,
+    bytes: &[u8],
+) -> Result<Arc<RenderImage>, &'static str> {
+    // Original files from the read gallery, not thumbnail dimensions.
+    decode_raster(mime, bytes, 16 * 1024 * 1024, 16 * 1024 * 1024, true)
+}
+
+fn decode_raster(
+    mime: Option<&str>,
+    bytes: &[u8],
+    max_bytes: u64,
+    max_pixels: u64,
+    animate: bool,
+) -> Result<Arc<RenderImage>, &'static str> {
+    if bytes.len() as u64 > max_bytes {
         return Err(LIMITED);
     }
-    if image::guess_format(bytes).ok() != Some(format) {
-        return Err(INVALID);
-    }
+    let actual = image::guess_format(bytes).map_err(|_| INVALID)?;
+    let format = match mime {
+        None | Some("application/octet-stream")
+            if matches!(
+                actual,
+                ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+            ) =>
+        {
+            actual
+        }
+        Some(mime) if format(mime) == Some(actual) => actual,
+        _ => return Err(INVALID),
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(64 * 1024 * 1024);
     let reader = || {
         let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_SIDE);
-        limits.max_image_height = Some(MAX_SIDE);
-        limits.max_alloc = Some(64 * 1024 * 1024);
-        reader.limits(limits);
+        reader.limits(limits.clone());
         reader
     };
     let (width, height) = reader().into_dimensions().map_err(|_| INVALID)?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > max_pixels {
         return Err(LIMITED);
     }
-    // Decode one static frame, not an animation. The GPUI atlas consumes BGRA.
-    let mut rgba = reader().decode().map_err(|_| INVALID)?.into_rgba8();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+    let bgra = |pixels: &mut image::RgbaImage| {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+    };
+    if animate && format == ImageFormat::Gif {
+        let mut decoder =
+            image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|_| INVALID)?;
+        decoder.set_limits(limits).map_err(|_| LIMITED)?;
+        let budget = (MAX_PIXELS / (u64::from(width) * u64::from(height))).clamp(1, 120) as usize;
+        let mut frames = Vec::new();
+        for frame in decoder.into_frames().take(budget + 1) {
+            // Oversized animations keep their first frame rather than retaining a partial loop.
+            if frames.len() == budget {
+                frames.truncate(1);
+                break;
+            }
+            let mut frame = frame.map_err(|_| INVALID)?;
+            bgra(frame.buffer_mut());
+            frames.push(frame);
+        }
+        return if frames.is_empty() {
+            Err(INVALID)
+        } else {
+            Ok(Arc::new(RenderImage::new(frames)))
+        };
     }
+    let mut rgba = reader().decode().map_err(|_| INVALID)?.into_rgba8();
+    bgra(&mut rgba);
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
 }
 
@@ -153,6 +204,32 @@ mod tests {
     use base64::Engine;
     use image::{DynamicImage, ImageFormat, RgbaImage};
     use std::io::Cursor;
+
+    #[test]
+    fn gif_wire_blobs_keep_native_size_and_real_animation_frames() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            encoder
+                .encode_frame(image::Frame::new(RgbaImage::from_pixel(
+                    7,
+                    3,
+                    image::Rgba([255, 0, 0, 255]),
+                )))
+                .unwrap();
+            encoder
+                .encode_frame(image::Frame::new(RgbaImage::from_pixel(
+                    7,
+                    3,
+                    image::Rgba([0, 255, 0, 255]),
+                )))
+                .unwrap();
+        }
+        let image = super::decode_blob(Some("image/gif"), &bytes).unwrap();
+        assert_eq!(image.frame_count(), 2);
+        assert_eq!((image.size(0).width.0, image.size(0).height.0), (7, 3));
+        assert!(super::decode_blob(Some("image/png"), &bytes).is_err());
+    }
 
     #[test]
     fn svg_data_uses_the_same_bounded_markup_for_both_url_encodings() {

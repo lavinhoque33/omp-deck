@@ -2,7 +2,7 @@
 //! extension hands the dialog function ([`deck_core::ctl::CtlCommand::AnswerUi`]). Every client
 //! answers through the same translation, validated against the request it answers.
 
-use deck_core::ctl::{PendingUi, PendingUiKind, UiForm, UiFormField, UiOption};
+use deck_core::ctl::{PendingUi, PendingUiKind, UiExtension, UiForm, UiFormField, UiOption};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -10,18 +10,30 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UiAnswer {
     /// `select` (single): the option index.
-    Choice { index: u32 },
+    Choice {
+        index: u32,
+    },
     /// `select` with checkboxes: the option to toggle. omp's checkbox select returns one toggled
     /// label per answer and asks again, so exactly one index is accepted.
-    Choices { indices: Vec<u32> },
+    Choices {
+        indices: Vec<u32>,
+    },
     /// `input` / `editor`.
-    Text { text: String },
+    Text {
+        text: String,
+    },
     /// `confirm`.
-    Confirm { yes: bool },
+    Confirm {
+        yes: bool,
+    },
     /// `ask`: one answer per question.
-    Ask { answers: Vec<AskAnswer> },
+    Ask {
+        answers: Vec<AskAnswer>,
+    },
     /// `approve`.
-    Approve { decision: ApproveDecision },
+    Approve {
+        decision: ApproveDecision,
+    },
     /// `form`: one answer per listed field, in order, and one per listed card (`true` = its yes
     /// side, `false` = its no side, `None` = skipped).
     Form {
@@ -29,10 +41,42 @@ pub enum UiAnswer {
         #[serde(default)]
         cards: Vec<Option<bool>>,
     },
+    RichForm {
+        fields: Vec<FormAnswer>,
+        cards: Vec<Option<bool>>,
+        notes: Vec<FormNote>,
+        images: Vec<FormImages>,
+    },
+    Search {
+        query: String,
+        more: bool,
+    },
+    SearchChoice {
+        revision: u32,
+        index: u32,
+    },
+    Plan {
+        revision: u32,
+        index: u32,
+        feedback: Option<String>,
+    },
     /// A declinable `form` ([`PendingUi::declinable`]): refuse it (omp sees `"decline"`).
     Decline,
     /// Any kind: dismiss it (omp sees a cancel).
     Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FormNote {
+    pub field: u32,
+    pub option: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FormImages {
+    pub field: u32,
+    pub uploads: Vec<std::path::PathBuf>,
 }
 
 /// The answer to one field of a `form` dialog, of the field's kind.
@@ -132,6 +176,42 @@ fn label(options: &[UiOption], index: u32) -> Result<&str, AnswerError> {
 /// `"decline"` (`form`), or `null` (cancel).
 pub fn value_for(ui: &PendingUi, answer: &UiAnswer) -> Result<Value, AnswerError> {
     let wrong = || AnswerError::WrongKind(kind_name(ui.kind));
+    match &ui.extension {
+        Some(UiExtension::Search { revision, .. }) => {
+            return match answer {
+                UiAnswer::Search { query, more } if query.len() <= 1024 => {
+                    Ok(json!({"query": query, "more": more}))
+                }
+                UiAnswer::SearchChoice {
+                    revision: seen,
+                    index,
+                } if seen == revision => {
+                    label(&ui.options, *index)?;
+                    Ok(json!({"revision": seen, "index": index}))
+                }
+                UiAnswer::Cancel => Ok(Value::Null),
+                _ => Err(wrong()),
+            };
+        }
+        Some(UiExtension::Plan { revision, refine }) => {
+            return match answer {
+                UiAnswer::Plan {
+                    revision: seen,
+                    index,
+                    feedback,
+                } if seen == revision
+                    && feedback.as_ref().is_none_or(|s| s.len() <= 16384)
+                    && refine.is_some_and(|i| i == *index)
+                        == feedback.as_ref().is_some_and(|s| !s.trim().is_empty()) =>
+                {
+                    label(&ui.options, *index)?;
+                    Ok(json!({"revision": seen, "index": index, "feedback": feedback}))
+                }
+                _ => Err(wrong()),
+            };
+        }
+        _ => {}
+    }
     match (ui.kind, answer) {
         (_, UiAnswer::Cancel) => Ok(Value::Null),
         (PendingUiKind::Form, UiAnswer::Decline) if ui.declinable => Ok(json!("decline")),
@@ -148,6 +228,70 @@ pub fn value_for(ui: &PendingUi, answer: &UiAnswer) -> Result<Value, AnswerError
         (PendingUiKind::Ask, UiAnswer::Ask { answers }) => ask_value(ui, answers),
         (PendingUiKind::Form, UiAnswer::Form { fields, cards }) => {
             form_value(ui.form.as_ref().ok_or_else(wrong)?, fields, cards)
+        }
+        (
+            PendingUiKind::Form,
+            UiAnswer::RichForm {
+                fields,
+                cards,
+                notes,
+                images,
+            },
+        ) if ui.extension == Some(UiExtension::RichForm) => {
+            let form = ui.form.as_ref().ok_or_else(wrong)?;
+            let mut value = form_value(form, fields, cards)?;
+            if notes.len() > 400 || images.len() > form.fields.len() {
+                return Err(wrong());
+            }
+            let mut note_keys = std::collections::HashSet::new();
+            for note in notes {
+                let field = note.field as usize;
+                let Some(UiFormField::Choice { options, .. }) = form.fields.get(field) else {
+                    return Err(AnswerError::FieldKind(field));
+                };
+                if options.get(note.option as usize).is_none_or(|o| o.disabled) {
+                    return Err(AnswerError::NoSuchOption(note.option));
+                }
+                if note.text.len() > 16384 || !note_keys.insert((note.field, note.option)) {
+                    return Err(wrong());
+                }
+            }
+            let mut image_fields = std::collections::HashSet::new();
+            let mut count = 0;
+            for images in images {
+                let field = images.field as usize;
+                let valid = match (form.fields.get(field), fields.get(field)) {
+                    (
+                        Some(UiFormField::Text {
+                            name, input_type, ..
+                        }),
+                        _,
+                    ) => !name.is_empty() && matches!(input_type.as_str(), "text" | "textarea"),
+                    (
+                        Some(UiFormField::Choice {
+                            name,
+                            multi,
+                            other: true,
+                            ..
+                        }),
+                        Some(FormAnswer::Choice {
+                            checked,
+                            other: Some(_),
+                        }),
+                    ) => !name.is_empty() && (*multi || checked.is_empty()),
+                    _ => false,
+                };
+                if !valid || !image_fields.insert(field) {
+                    return Err(AnswerError::FieldKind(field));
+                }
+                count += images.uploads.len();
+                if count > 8 {
+                    return Err(wrong());
+                }
+            }
+            value["notes"] = json!(notes);
+            value["images"] = json!(images);
+            Ok(value)
         }
         (PendingUiKind::Approve, UiAnswer::Approve { decision }) => {
             let approve = ui.approve.as_ref().ok_or_else(wrong)?;
@@ -299,6 +443,7 @@ mod tests {
             timeout_ms: None,
             internal: false,
             declinable: false,
+            extension: None,
         }
     }
 
@@ -621,6 +766,94 @@ mod tests {
                 {"checked": [], "other": null},
                 {"text": "99"},
             ], "cards": []}))
+        );
+    }
+
+    #[test]
+    fn rich_form_validates_notes_even_when_the_option_is_not_selected() {
+        let mut ui = form();
+        ui.extension = Some(UiExtension::RichForm);
+        let answer = |option| UiAnswer::RichForm {
+            fields: vec![picked(&[0], None), picked(&[], None), typed("3")],
+            cards: vec![],
+            notes: vec![FormNote {
+                field: 0,
+                option,
+                text: "No for now".into(),
+            }],
+            images: vec![],
+        };
+        assert_eq!(
+            value_for(&ui, &answer(1)).unwrap()["notes"][0],
+            json!({"field": 0, "option": 1, "text": "No for now"})
+        );
+        assert_eq!(
+            value_for(&ui, &answer(99)),
+            Err(AnswerError::NoSuchOption(99))
+        );
+        ui.extension = None;
+        assert_eq!(
+            value_for(&ui, &answer(1)),
+            Err(AnswerError::WrongKind("form"))
+        );
+    }
+
+    #[test]
+    fn live_search_and_plan_reject_answers_for_a_different_revision() {
+        let mut ui = select(false);
+        ui.extension = Some(UiExtension::Search {
+            query: "pending".into(),
+            placeholder: "".into(),
+            revision: 3,
+            loading: false,
+            more: true,
+            error: None,
+        });
+        assert_eq!(
+            value_for(
+                &ui,
+                &UiAnswer::SearchChoice {
+                    revision: 2,
+                    index: 0
+                }
+            ),
+            Err(AnswerError::WrongKind("select"))
+        );
+        assert_eq!(
+            value_for(
+                &ui,
+                &UiAnswer::SearchChoice {
+                    revision: 3,
+                    index: 1
+                }
+            ),
+            Ok(json!({"revision": 3, "index": 1}))
+        );
+        assert_eq!(
+            value_for(&ui, &UiAnswer::Choice { index: 1 }),
+            Err(AnswerError::WrongKind("select"))
+        );
+
+        ui.extension = Some(UiExtension::Plan {
+            revision: 4,
+            refine: Some(1),
+        });
+        let answer = |revision, feedback| UiAnswer::Plan {
+            revision,
+            index: 1,
+            feedback,
+        };
+        assert_eq!(
+            value_for(&ui, &answer(4, None)),
+            Err(AnswerError::WrongKind("select"))
+        );
+        assert_eq!(
+            value_for(&ui, &answer(3, Some("Review the risks".into()))),
+            Err(AnswerError::WrongKind("select"))
+        );
+        assert_eq!(
+            value_for(&ui, &answer(4, Some("Review the risks".into()))),
+            Ok(json!({"revision": 4, "index": 1, "feedback": "Review the risks"}))
         );
     }
 

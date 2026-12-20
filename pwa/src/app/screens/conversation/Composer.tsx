@@ -10,6 +10,7 @@ import { upload } from '../../transfer.ts';
 import { UNOBSERVED_TEXT, describeDelivery, perform, succeeded } from '../../ui/format.ts';
 import { useCan, useClient, useClientState } from '../../ui/hooks.ts';
 import { DraftRecoveryBar, useEditorDraft } from '../../ui/draft.tsx';
+import { LiveAudio } from './LiveAudio.tsx';
 import { useS4 } from '../../ui/kit.tsx';
 import {
   type Attachment,
@@ -63,7 +64,12 @@ export function Composer({
   const [interrupted, setInterrupted] = useState(false);
   const [sending, setSending] = useState(false);
   const [outcome, setOutcome] = useState<{ text: string; tone: 'ok' | 'warn' } | null>(null);
-  const [attachments, dispatch] = useReducer(attachmentsReducer, []);
+  const [localAttachments, dispatch] = useReducer(attachmentsReducer, []);
+  const recovered = draft?.images;
+  const attachments: readonly Attachment[] = recovered?.length ? [
+    ...recovered.map((image, i): Attachment => ({ ...image, id: -i - 1, sent: image.size, status: 'done', error: null })),
+    ...localAttachments,
+  ] : localAttachments;
   const aborts = useRef(new Map<number, AbortController>());
   const nextId = useRef(1);
   const area = useRef<HTMLTextAreaElement>(null);
@@ -159,7 +165,12 @@ export function Composer({
     if (entry.status === 'done' && entry.upload !== null) {
       client.request({ op: 'upload_cancel', upload: entry.upload }).catch(() => undefined);
     }
-    dispatch({ type: 'remove', id: entry.id });
+    if (entry.id < 0) {
+      const latest = client.getState().composerDrafts.get(draftKey);
+      client.setComposerDraft(live.live, latest?.text ?? '', epoch, latest?.images?.filter((image) => image.upload !== entry.upload) ?? []);
+    } else {
+      dispatch({ type: 'remove', id: entry.id });
+    }
   };
 
   const send = async () => {
@@ -184,7 +195,11 @@ export function Composer({
     const result = view?.outcome?.state === 'done' ? view.outcome.result : null;
     const delivery = result?.type === 'submitted' ? result.delivery : null;
     // Only what was submitted goes: text typed and files attached during the send survive.
-    if (client.getState().composerDrafts.get(draftKey) === draft) client.setComposerDraft(live.live, '', epoch);
+    const latest = client.getState().composerDrafts.get(draftKey);
+    if (latest === draft || latest?.images?.some((image) => submittedUploads.includes(image.upload))) {
+      client.setComposerDraft(live.live, latest === draft ? '' : latest?.text ?? '', epoch,
+        latest?.images?.filter((image) => !submittedUploads.includes(image.upload)) ?? []);
+    }
     dispatch({ type: 'remove_sent', uploads: submittedUploads });
     setInterrupted(false);
     setOutcome(
@@ -267,6 +282,7 @@ export function Composer({
             <button type="button" className="attach-btn" disabled={exited} onClick={() => camera.current?.click()} aria-label="Take a photo">
               ◉
             </button>
+            {!exited && <LiveAudio key={`${epoch}:${draftKey}`} live={live.live} />}
             {recovery.offered && (
               <button
                 type="button"
