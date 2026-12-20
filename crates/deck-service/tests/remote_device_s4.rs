@@ -1362,10 +1362,14 @@ fn session_index_pages_the_desktop_session_list() {
     }
     let sb = Sandbox::new("rdi", OMP_CONFIG);
     sb.report_failures();
+    // Windows resolves the profile through Known Folders, not the sandbox's USERPROFILE.
+    // These are header labels only; neither project directory needs to exist.
+    let home = dirs::home_dir().expect("desktop home");
+    let main_cwd = home.join("index-project");
+    let old_cwd = home.join("old-project");
     for i in 0..501 {
-        sb.seed_session(&format!("row-{i:03}"));
+        sb.seed_session_in(&format!("row-{i:03}"), &main_cwd);
     }
-    let old_cwd = sb.proj().with_file_name("old-project");
     let old_file = sb.profile.sessions_root.join("--old--/old.jsonl");
     std::fs::create_dir_all(old_file.parent().unwrap()).unwrap();
     let header = |id: &str| serde_json::json!({"type":"session","id":id,"cwd":old_cwd,"timestamp":"2025-01-01T00:00:00Z"});
@@ -1479,7 +1483,7 @@ fn session_index_pages_the_desktop_session_list() {
             .iter()
             .any(|e| e.session.id == "row-500" && e.session.bookmarked)
     };
-    let main = api::project_id(sb.proj().to_string_lossy().as_bytes());
+    let main = api::project_id(main_cwd.to_string_lossy().as_bytes());
     let old = api::project_id(old_cwd.to_string_lossy().as_bytes());
     subscribe(&mut d, 0);
     let (_, first_revision, mut entries) = page(&mut d, 0, |total, _, _| total == 502);
@@ -1517,7 +1521,7 @@ fn session_index_pages_the_desktop_session_list() {
     no_path_in(&entries, &sb.root.to_string_lossy());
 
     // Follow an add and a remove on an already subscribed page.
-    sb.seed_session("row-999");
+    sb.seed_session_in("row-999", &main_cwd);
     let (_, added_revision, _) = page(&mut d, 0, |total, _, _| total == 503);
     assert_ne!(added_revision, revision);
     std::fs::remove_file(sb.profile.sessions_root.join("--proj--/row-999.jsonl")).unwrap();

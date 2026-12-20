@@ -145,12 +145,17 @@ impl Sandbox {
 
     /// A session of the sandbox project in the store, so the project has an id.
     pub fn seed_session(&self, id: &str) {
+        self.seed_session_in(id, &self.proj());
+    }
+
+    /// Only the header names `cwd`; the session file always stays in the sandbox.
+    pub fn seed_session_in(&self, id: &str, cwd: &std::path::Path) {
         let dir = self.profile.sessions_root.join("--proj--");
         std::fs::create_dir_all(&dir).expect("store dir");
         let header = serde_json::json!({
             "type": "session",
             "id": id,
-            "cwd": self.proj().to_string_lossy(),
+            "cwd": cwd.to_string_lossy(),
             "timestamp": "2026-10-29T00:00:00Z",
         });
         let title = serde_json::json!({ "type": "title", "title": "Seeded" });
