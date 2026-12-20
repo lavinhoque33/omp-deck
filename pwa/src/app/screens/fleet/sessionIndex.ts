@@ -1,9 +1,32 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
-import { hasSessionIndex } from '../../client.ts';
+import { type Client, hasS4, hasSessionIndex } from '../../client.ts';
 import type { Preferences } from '../../preferences.ts';
-import { useClientState, useFeed } from '../../ui/hooks.ts';
-import { type RunningRow, entryTitle } from './logic.ts';
+import { useClient, useClientState, useFeed } from '../../ui/hooks.ts';
+import { type RunningOrder, type RunningRow, entryTitle, runningRows } from './logic.ts';
+
+// Screens remount when switching tabs. Keep only the last displayed ranks for this
+// desktop connection, not session payloads or a permanent history of closed sessions.
+const orders = new WeakMap<Client, { epoch: string; ranks: RunningOrder }>();
+
+export function useRunningRows(live: readonly api.LiveSession[] | undefined, enabled = true) {
+  const client = useClient();
+  const welcome = useClientState(state => state.welcome);
+  const running = useFeed(enabled && hasS4(welcome) ? { feed: 'running' } : null, 'running');
+  const epoch = welcome?.epoch;
+  const rows = useMemo(() => {
+    if (!enabled || !live) return [];
+    const last = orders.get(client);
+    return runningRows(live, running?.sessions ?? [], last && last.epoch === epoch ? last.ranks : undefined);
+  }, [client, enabled, live, running, epoch]);
+  useLayoutEffect(() => {
+    // Do not freeze provisional feed order before the first recency snapshot arrives.
+    if (!enabled || !live || !welcome || (hasS4(welcome) && !running)) return;
+    const ranks = new Map(rows.map(({ key, active }, index) => [key, { active, index }]));
+    orders.set(client, { epoch: welcome.epoch, ranks });
+  }, [client, enabled, live, welcome, running, rows]);
+  return { rows, running };
+}
 
 type Page = Extract<api.FeedValue, { feed: 'session_index' }>;
 export type Entry = Pick<api.SessionIndexEntry, 'project' | 'display' | 'session' | 'model'>;

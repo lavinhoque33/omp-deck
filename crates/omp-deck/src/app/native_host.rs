@@ -91,7 +91,6 @@ pub struct DockSession<'a> {
 /// Application state driven by the GPUI window.
 pub struct Desktop {
     pub(super) app: App,
-    dock: crate::sidebar::running::RunningCache,
 }
 
 impl Desktop {
@@ -99,7 +98,6 @@ impl Desktop {
         let ctx = crate::runtime::Runtime::new(wake);
         Desktop {
             app: App::create(&ctx, init),
-            dock: Default::default(),
         }
     }
 
@@ -803,30 +801,20 @@ impl Desktop {
     }
 
     /// Same live sessions, attribution and ordering as the desktop sidebar.
-    pub fn sync_dock(&mut self) -> usize {
-        let Some(running) = self.running() else {
+    pub fn dock_count(&mut self) -> usize {
+        if self.running().is_none() {
             return 0;
-        };
-        let groups = self.sessions();
+        }
         self.app.progress_index.refresh(self.app.gw.controllers());
-        self.dock
-            .sync_dock(&crate::sidebar::running::DockInput {
-                groups: groups.as_deref().map(Vec::as_slice),
-                generation: self.app.gw.sessions_generation(),
-                running: &running,
-                tabs: &self.app.tabs,
-                active_tab: self.app.active,
-                scope: self.app.scope.as_deref(),
-            })
-            .len()
+        self.app.dock.rows.len()
     }
 
     pub fn dock_ranks(&self) -> &std::collections::HashMap<(usize, usize), usize> {
-        &self.dock.ranks
+        &self.app.dock.ranks
     }
 
     pub fn dock_row(&self, index: usize) -> Option<DockSession<'_>> {
-        let row = self.dock.rows.get(index)?;
+        let row = self.app.dock.rows.get(index)?;
         Some(DockSession {
             name: &row.name,
             tab: row.tab,

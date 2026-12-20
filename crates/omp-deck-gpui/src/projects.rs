@@ -308,6 +308,15 @@ fn index(root: SessionsRoot, shared: &Shared, wake: &dyn Fn()) {
             &running.files,
             |name| running.activity_of(name),
         );
+        // A newly started or detached host may not yet report an open file. The dock
+        // already resolved its canonical session id; give that row the same live status.
+        for &(group, index) in projection.rank.keys() {
+            let session = &groups[group].sessions[index];
+            if !live.contains_key(&session.path) {
+                let name = deck_core::mux::session_name_for(&session.id);
+                live.insert(session.path.clone(), running.activity_of(&name));
+            }
+        }
         for path in attached.iter() {
             if !live.contains_key(path) {
                 live.insert(path.clone(), Activity::Unknown);

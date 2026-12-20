@@ -136,9 +136,15 @@ export function filterInventory(
   sort: InventorySort,
   ascending: boolean,
   now: number,
+  running?: ReadonlyMap<string, number>,
 ): api.InventoryView[] {
   const kept = entries.filter((entry) => matchesFilter(entry, filter, now));
   return kept.sort((a, b) => {
+    if (sort === 'activity' && !ascending && running) {
+      const first = running.get(a.id) ?? Infinity;
+      const second = running.get(b.id) ?? Infinity;
+      if (first !== second) return first - second;
+    }
     const delta = sortValue(a, sort) - sortValue(b, sort);
     if (delta !== 0) return ascending ? delta : -delta;
     return b.modified_unix_ms - a.modified_unix_ms;
@@ -193,6 +199,7 @@ export function forksOf(entries: readonly api.InventoryView[], id: string): api.
 
 export interface RunningRow {
   key: string;
+  project: string | null;
   live: api.LiveSession | null;
   active: boolean;
   recent: number | null;
@@ -202,8 +209,14 @@ export interface RunningRow {
   display: string;
 }
 
-/** Live sessions and backend processes, active first and newest first, with stable ties. */
-export function runningRows(live: readonly api.LiveSession[], running: readonly api.RunningView[]): RunningRow[] {
+/** Initial recency seeds each group. A changing timestamp must not swap two ongoing turns. */
+export type RunningOrder = ReadonlyMap<string, { active: boolean; index: number }>;
+
+export function runningRows(
+  live: readonly api.LiveSession[],
+  running: readonly api.RunningView[],
+  previous?: RunningOrder,
+): RunningRow[] {
   const byKey = new Map(live.map((entry) => [entry.live.key, entry]));
   const represented = new Set<string>();
   const rows: RunningRow[] = [];
@@ -217,6 +230,7 @@ export function runningRows(live: readonly api.LiveSession[], running: readonly 
     rows.push({
       key: entry.live.key,
       live: entry,
+      project: entry.project,
       active: entry.busy || entry.status.state === 'busy' || entry.status.state === 'attention',
       recent: process?.recent_unix_ms ?? null,
       activity: null,
@@ -232,6 +246,7 @@ export function runningRows(live: readonly api.LiveSession[], running: readonly 
     rows.push({
       key: entry.id,
       live: null,
+      project: entry.project,
       active: entry.activity === 'busy' || entry.activity === 'attention',
       recent: entry.recent_unix_ms ?? null,
       activity: entry.activity ?? null,
@@ -240,7 +255,14 @@ export function runningRows(live: readonly api.LiveSession[], running: readonly 
       display: entry.display ?? 'No working folder',
     });
   }
-  return rows.sort((a, b) => Number(b.active) - Number(a.active) || (b.recent ?? -1) - (a.recent ?? -1));
+  // New arrivals and sessions changing groups lead their group, newest first.
+  // Use ranks for all incumbents, never mix pairwise timestamp and rank comparisons.
+  const rank = (row: RunningRow) => {
+    const old = previous?.get(row.key);
+    return old?.active === row.active ? old.index : -1;
+  };
+  return rows.sort((a, b) => Number(b.active) - Number(a.active)
+    || rank(a) - rank(b) || (b.recent ?? -1) - (a.recent ?? -1));
 }
 
 /** A running mux session no session file maps to (a bare tool, or omp before its first save). */

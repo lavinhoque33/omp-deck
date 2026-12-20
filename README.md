@@ -70,7 +70,9 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   Projects stay alphabetical by folder name, even while agents in different projects produce output. Only the
   active tab's project expands automatically. Within each project, bookmarks come first; within the bookmarked
   and unbookmarked sections, live sessions follow the Running dock's order (in a turn or waiting for input first,
-  by turn start; then idle, by latest activity). Stopped sessions follow by last file update.
+  by turn start; then idle, by latest activity). Once ranked, sessions keep their relative places
+  until a turn starts or ends. The Agents dashboard and Session Manager's default activity sort
+  follow that order too. Stopped sessions follow by last file update.
   Each session hangs off its project folder on a branch line, with its title, relative age
   and a status marker on the branch (running, the tab's working spinner or needs-input badge), worktree branches on a
   second line. The folder scope sits at the top with the filter box; a resizable, collapsible **Running** dock at the
@@ -901,8 +903,13 @@ In **Notifications**, control agent messages and their lock-screen titles separa
 from desktop** uses this phone's push subscription, not a local preview. On Android press Home
 within ten seconds so the foreground app doesn't suppress the test.
 In **Sessions**, swipe the running card left or right to change sessions, then tap to open one.
-**Sessions** and **Agents** show working and waiting sessions first by turn start, then idle
-sessions by last activity. Swiping keeps your chosen card in view as that order changes.
+**Sessions**, **Agents** and conversation tabs start with working and waiting sessions ordered by
+turn start, then idle sessions by last activity. Updates don't shuffle sessions within either group.
+A new turn moves to the front; a finished turn moves to the start of the idle group.
+The same order applies to live project groups, Quick switch and the default Session Manager list.
+Tabs show a spinner while working, an exclamation mark when input is needed and a green light when idle.
+Tap the model and effort button on the right below the tabs to switch models. For long drafts,
+the message scrolls independently so the send button stays above the keyboard.
 With an updated desktop, **Recents** and **Projects** search the full saved session list,
 including older projects. Bookmarks lead each project in the default order.
 **Projects**, **Recents** and **Bookmarks** remember your last view. **Attention** appears only while

@@ -14,8 +14,8 @@ import { BookmarkMark, ConfirmSheet, ConnectionPill, Empty, InstallHint, NativeU
 import { ProgressCount } from '../ui/progress.tsx';
 import { InlineProse } from '../ui/Prose.tsx';
 import { doneResult } from './fleet/common.ts';
-import { type RunningRow, type WorktreeLink, entryTitle, nestWorktrees, plural, runningRows } from './fleet/logic.ts';
-import { type Entry, matches, runningIndex, sessionOrder, useSessionIndex } from './fleet/sessionIndex.ts';
+import { type RunningRow, type WorktreeLink, entryTitle, nestWorktrees, plural } from './fleet/logic.ts';
+import { type Entry, matches, runningIndex, sessionOrder, useRunningRows, useSessionIndex } from './fleet/sessionIndex.ts';
 import { RunningCard, type SessionPosition, needsAttention, projectLabel } from './fleet/SessionFocus.tsx';
 import { ProjectPicker, SessionActionsSheet } from './fleet/SessionActions.tsx';
 import '../../styles/fleet.css';
@@ -103,9 +103,8 @@ export function SessionsScreen({ standalone, position }: { standalone: boolean; 
   const s4 = useS4();
   const projectsFeed = useFeed({ feed: 'projects' }, 'projects');
   const liveFeed = useFeed({ feed: 'live' }, 'live');
-  const running = useFeed(s4 ? { feed: 'running' } : null, 'running');
+  const { rows, running } = useRunningRows(liveFeed?.sessions);
   const bookmarks = useBookmarks();
-  const rows = useMemo(() => runningRows(liveFeed?.sessions ?? [], running?.sessions ?? []), [liveFeed, running]);
   const attention = useMemo(() => rows.filter(needsAttention), [rows]);
   const prefs = usePreferences();
   const desktop = useDesktopsState(state => state.activeId);
@@ -154,10 +153,23 @@ export function SessionsScreen({ standalone, position }: { standalone: boolean; 
   const links = useWorktreeLinks(projects);
   const groups = useMemo(() => {
     const nested = nestWorktrees(projects, links);
+    // A stable row is still a moving target if its whole project jumps on every write.
+    const ranks = new Map<string, number>();
+    for (const [index, { project }] of rows.entries()) {
+      if (!project || ranks.has(project)) continue;
+      ranks.set(project, index);
+      const primary = links.get(project)?.primary;
+      if (primary && !ranks.has(primary)) ranks.set(primary, index);
+    }
+    const priority = (id: string) => ranks.get(id) ?? Infinity;
+    for (const { children } of nested) {
+      if (children.length > 1) children.sort((a, b) => priority(a.project.id) - priority(b.project.id));
+    }
     const newest = (group: typeof nested[number]) =>
       Math.max(group.project.modified_unix_ms, group.children[0]?.project.modified_unix_ms ?? 0);
-    return nested.sort((a, b) => newest(b) - newest(a));
-  }, [projects, links]);
+    return nested.sort((a, b) => priority(a.project.id) - priority(b.project.id)
+      || newest(b) - newest(a));
+  }, [projects, links, rows]);
   const open = expanded ?? groups.slice(0, FIRST_EXPANDED).map((group) => group.project.id);
   const { rank, live: liveBySession, detached } = useMemo(() => runningIndex(rows), [rows]);
 

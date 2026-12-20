@@ -283,7 +283,6 @@ impl Deck {
         let next = self.desktop.changed_tabs(&self.tabs);
         let tabs = next.as_deref().unwrap_or(&self.tabs);
         if let (Some(groups), Some(running)) = (self.desktop.sessions(), self.desktop.running()) {
-            self.desktop.sync_dock();
             self.sessions.publish(
                 groups,
                 running,

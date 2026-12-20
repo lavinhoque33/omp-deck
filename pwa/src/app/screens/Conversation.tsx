@@ -16,12 +16,15 @@ import { usePreferences, writeIds } from '../preferences.ts';
 import { ConfirmSheet, Empty, Sheet, StaleBanner, useS4 } from '../ui/kit.tsx';
 import { ProgressPill, ProgressSheet } from '../ui/progress.tsx';
 import '../../styles/convo.css';
+import '../../styles/focus.css';
 import { Composer } from './conversation/Composer.tsx';
 import { ContextSheet } from './conversation/ContextSheet.tsx';
 import { ModelSheet } from './conversation/ModelSheet.tsx';
 import { GoneCard, PendingUiCard } from './conversation/PendingUi.tsx';
 import { EMPTY_TRACKER, GONE_MS, dismissGone, noteAnswer, noteSending, trackPending } from './conversation/pending.ts';
 import { doneResult, resumeFork } from './fleet/common.ts';
+import { sessionSignal } from './fleet/SessionFocus.tsx';
+import { useRunningRows } from './fleet/sessionIndex.ts';
 import { TranscriptList } from './Transcript.tsx';
 import { QuickButton } from '../ui/QuickAccess.tsx';
 
@@ -155,17 +158,28 @@ export function ConversationScreen({
     return () => observer.disconnect();
   }, []);
   const title = live?.title ?? routeTitle;
-  const tabs = useMemo(() => sessions?.filter(entry =>
-    entry.kind === 'session' && (entry === live || entry.status.state !== 'exited')
-  ), [sessions, live]);
-  const showTabs = prefs.tabs && live?.kind === 'session' && tabs !== undefined && tabs.length > 1;
+  const showTabs = prefs.tabs && live?.kind === 'session' && !!sessions?.some(entry =>
+    entry !== live && entry.kind === 'session' && entry.status.state !== 'exited');
+  const { rows } = useRunningRows(sessions, showTabs);
+  const tabs = useMemo(() => {
+    if (!showTabs) return [];
+    const ordered: api.LiveSession[] = [];
+    for (const row of rows) {
+      if (row.live?.kind === 'session') ordered.push(row.live);
+    }
+    // Running lists omit exited sessions; keep the conversation being read accessible.
+    if (live?.status.state === 'exited') ordered.push(live);
+    return ordered;
+  }, [showTabs, rows, live]);
+  const selectedIndex = live ? tabs.indexOf(live) : -1;
   const selectedTab = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
     selectedTab.current?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-  }, [showTabs, live?.live.key]);
+  }, [selectedIndex, live?.live.key]);
   const model = live?.model ?? card?.model ?? null;
   const modelInfo = findModel(models?.models, model);
   const effort = card?.thinking ?? null;
+  const showPicker = prefs.picker && live !== null && live.status.state !== 'exited';
   const contextWindow = modelInfo?.context_window ?? null;
   const contextShare =
     card?.context_tokens != null && contextWindow !== null && contextWindow > 0 ? card.context_tokens / contextWindow : null;
@@ -211,11 +225,14 @@ export function ConversationScreen({
           <nav className="session-tabs" aria-label="Open sessions">
             {tabs.map(entry => {
               const label = entry.title ?? entry.label;
+              const signal = sessionSignal({ live: entry });
               return entry === live ? (
-                <h2 key={entry.live.key} ref={selectedTab} aria-current="page" title={title}>{title}</h2>
+                <h2 key={entry.live.key} ref={selectedTab} aria-current="page" title={title} aria-description={signal.label}>
+                  {signal.light}{title}
+                </h2>
               ) : (
-                <button key={entry.live.key} type="button" title={`${entry.display} · ${statusLabel(entry)}`}
-                  data-state={entry.status.state}
+                <button key={entry.live.key} type="button" title={`${entry.display} · ${signal.label}`}
+                  aria-description={signal.label}
                   onClick={() => {
                     if (hasUploads) {
                       client.notify('Send or remove attached files before switching sessions.', 'warn');
@@ -223,16 +240,29 @@ export function ConversationScreen({
                     }
                     nav.replace({ kind: 'conversation', session: entry.session, liveKey: entry.live.key, title: label });
                   }}>
-                  {label}
+                  {signal.light}{label}
                 </button>
               );
             })}
           </nav>
         )}
-        {(live?.desktop_controlled || live?.progress != null || (prefs.labels && (live === null || live.status.state === 'exited'))) && (
-          <div className="line wrap chat-details">
-            {live?.desktop_controlled && <span className="pill warn">Desktop has control</span>}
+        {(showPicker || live?.progress != null || (prefs.labels && (live === null || live.status.state === 'exited'))) && (
+          <div className="line chat-details">
             {live?.progress != null && <ProgressPill progress={live.progress} onClick={() => setSheet('progress')} />}
+            {showPicker && (
+              <button type="button" className="compose-model" onClick={() => setSheet('model')}
+                aria-label="Model and effort" aria-haspopup="dialog" aria-description={[model, effort].filter(Boolean).join(' · ')}
+                title={model ?? 'Choose model'}>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
+                  <path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5" />
+                </svg>
+                <span>{shortModel(model)}</span>
+                {effort && <strong>{effort}</strong>}
+                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                  <path d="m4 6 4 4 4-4" />
+                </svg>
+              </button>
+            )}
             {prefs.labels && (live === null || live.status.state === 'exited') && <span className="pill">{shortModel(model)}{effort && ` · ${effort}`}</span>}
           </div>
         )}
@@ -288,8 +318,7 @@ export function ConversationScreen({
         </div>
       </div>
       {live !== null && live.status.state !== 'exited' ? (
-        <Composer live={live} busy={busy} share={contextShare} onMeter={() => setSheet('meter')}
-          model={shortModel(model)} effort={effort} onModel={() => setSheet('model')} onUploads={setHasUploads} />
+        <Composer live={live} busy={busy} share={contextShare} onMeter={() => setSheet('meter')} onUploads={setHasUploads} />
       ) : session !== null ? (
         <div className="composer">
           <div className="line spread">

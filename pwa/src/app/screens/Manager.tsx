@@ -32,6 +32,7 @@ import {
   selectionTotals,
 } from './fleet/logic.ts';
 import { ProjectPicker, SessionActionsSheet } from './fleet/SessionActions.tsx';
+import { runningIndex, useRunningRows } from './fleet/sessionIndex.ts';
 import '../../styles/fleet.css';
 
 const LIMIT = 500;
@@ -61,14 +62,11 @@ export function ManagerScreen(): ReactNode {
 
   const entries = inventory?.entries ?? [];
   const byId = useMemo(() => new Map(entries.map((entry) => [entry.id, entry])), [entries]);
-  const shown = useMemo(() => filterInventory(entries, filter, sort, ascending, now), [entries, filter, sort, ascending, now]);
+  const { rows } = useRunningRows(liveFeed?.sessions);
+  const { rank, live: liveBySession } = useMemo(() => runningIndex(rows), [rows]);
+  const shown = useMemo(() => filterInventory(entries, filter, sort, ascending, now, rank), [entries, filter, sort, ascending, now, rank]);
   const chosen = entries.filter((entry) => selected.has(entry.id));
   const totals = selectionTotals(chosen);
-  const liveBySession = useMemo(() => {
-    const map = new Map<string, api.LiveSession>();
-    for (const live of liveFeed?.sessions ?? []) if (live.session !== null && live.status.state !== 'exited') map.set(live.session, live);
-    return map;
-  }, [liveFeed]);
   const runningChosen = chosen.flatMap((entry) => {
     const live = liveBySession.get(entry.id);
     return live === undefined ? [] : [live];

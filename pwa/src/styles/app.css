@@ -1343,6 +1343,15 @@ textarea.input {
   box-shadow: var(--shadow);
   z-index: 4;
 }
+/* Let uploads and the draft scroll independently, never the send row. */
+.composer:has(.compose-text) {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 58%;
+  overflow: hidden;
+}
 .compose-text {
   width: 100%;
   min-height: 37px;
@@ -1365,11 +1374,27 @@ textarea.input {
   opacity: 0.75;
   margin: 2px 0 6px;
 }
-.compose-tools {
+.compose-tools, .compose-actions {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+}
+.compose-tools { flex: none; min-width: 0; }
+.compose-actions {
+  flex: 1;
+  min-width: 0;
+  gap: inherit;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-block: 3px;
+}
+.compose-actions > button { flex: none; white-space: nowrap; }
+.compose-tools .send {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 14px;
+  box-shadow: 0 3px 9px color-mix(in srgb, var(--accent) 20%, transparent), inset 0 1px #ffffff40;
 }
 .attach {
   font-size: 18px;

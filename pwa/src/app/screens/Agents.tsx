@@ -11,7 +11,7 @@ import { ConnectionPill, Empty, Sheet, StaleBanner, useS4 } from '../ui/kit.tsx'
 import { AgentInspector, type AgentDrafts } from './fleet/AgentInspector.tsx';
 import { AgentParent, ParentDetails, ParentModel, type ParentSession } from './fleet/AgentParent.tsx';
 import { type SessionPosition, useSessionPager } from './fleet/SessionFocus.tsx';
-import { runningRows } from './fleet/logic.ts';
+import { useRunningRows } from './fleet/sessionIndex.ts';
 import '../../styles/focus.css';
 import '../../styles/agents.css';
 
@@ -94,7 +94,7 @@ export function AgentsScreen({ position, drafts }: {
   const nav = useNav();
   const s4 = useS4();
   const live = useFeed({ feed: 'live' }, 'live');
-  const running = useFeed(s4 ? { feed: 'running' } : null, 'running');
+  const { rows, running } = useRunningRows(live?.sessions);
   const team = useClientState(state => state.welcome?.features.includes(api.FEATURE_TEAM));
   const online = useClientState(state => state.conn.phase === 'online');
   const epoch = useClientState(state => state.welcome?.epoch);
@@ -113,9 +113,8 @@ export function AgentsScreen({ position, drafts }: {
   useEffect(() => {
     if (online) client.loadModels().catch(() => undefined);
   }, [client, online]);
-  const sessions = useMemo(() => runningRows(live?.sessions ?? [], running?.sessions ?? [])
-    .map(row => row.live).filter((entry): entry is api.LiveSession & { session: string } =>
-      entry?.kind === 'session' && entry.session !== null), [live, running]);
+  const sessions = useMemo(() => rows.map(row => row.live).filter((entry): entry is api.LiveSession & { session: string } =>
+    entry?.kind === 'session' && entry.session !== null), [rows]);
   const ids = useMemo(() => [...new Set(sessions.map(entry => entry.session))].sort(), [sessions]);
   const cards = useFeed(ids.length ? { feed: 'cards', sessions: ids.slice(0, api.MAX_CARDS) } : null, 'cards');
   const parents = useMemo(() => {

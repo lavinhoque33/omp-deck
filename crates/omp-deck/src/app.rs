@@ -455,6 +455,7 @@ pub struct App {
     dash_index: agents::DashIndex,
     /// Todo / goal progress of every managed session, rebuilt when the controller list changes.
     progress_index: crate::progress_view::ProgressIndex,
+    dock: crate::sidebar::running::RunningCache,
     popup: Option<PopupState>,
     /// An "Open in chat view" waiting for its tab's chat view.
     pending_focus: Option<chat_focus::PendingFocus>,
@@ -643,6 +644,7 @@ impl App {
             dash: DashState::default(),
             dash_index: agents::DashIndex::default(),
             progress_index: crate::progress_view::ProgressIndex::default(),
+            dock: Default::default(),
             popup: None,
             pending_focus: None,
             tree: None,
@@ -2866,6 +2868,17 @@ impl App {
             self.open_deferred();
         }
         self.refresh_sessions_cache();
+        if let Some(running) = self.gw.running() {
+            let groups = self.groups();
+            self.dock.sync_dock(&crate::sidebar::running::DockInput {
+                groups: groups.as_deref().map(Vec::as_slice),
+                generation: self.gw.sessions_generation(),
+                running: &running,
+                tabs: &self.tabs,
+                active_tab: self.active,
+                scope: self.scope.as_deref(),
+            });
+        }
         self.tick_omp();
         self.tick_omp_update();
         self.backup_tick(ctx);

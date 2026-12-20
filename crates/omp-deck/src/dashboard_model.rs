@@ -81,14 +81,11 @@ impl Status {
         matches!(self, Status::Attention | Status::Exited { clean: false })
     }
 
-    /// Sort rank: attention first, then busy, then the rest.
     fn rank(self) -> u8 {
-        if self.needs_attention() {
-            0
-        } else if self == Status::Busy {
-            1
-        } else {
-            2
+        match self {
+            Status::Exited { clean: false } => 0,
+            Status::Attention | Status::Busy => 1,
+            _ => 2,
         }
     }
 }
@@ -215,6 +212,7 @@ pub struct Card {
     pub id: String,
     pub status: Status,
     pub activity_at: Option<SystemTime>,
+    pub(crate) running_rank: Option<usize>,
     /// `3m`, `2h`… of the last activity; empty when unknown.
     pub age: String,
     pub active: bool,
@@ -279,6 +277,7 @@ impl Card {
             id: src.id.to_owned(),
             status: src.status,
             activity_at: src.activity_at,
+            running_rank: None,
             age: src
                 .activity_at
                 .map_or_else(String::new, |t| format_age(now, t)),
@@ -344,8 +343,7 @@ pub fn matches(card: &Card, agents: &[AgentSummary], q: &Query, filter: StatusFi
         })
 }
 
-/// Indices of the cards that match, in display order: attention, busy, then the most recent
-/// activity; equal → title.
+/// Crashes first, then the Running dock order. Direct tabs without a backend keep strip order.
 pub fn visible<'a>(
     cards: &[Card],
     q: &Query,
@@ -357,9 +355,15 @@ pub fn visible<'a>(
         .collect();
     out.sort_by(|&a, &b| {
         let (a, b) = (&cards[a], &cards[b]);
-        (a.status.rank(), Reverse(a.activity_at))
-            .cmp(&(b.status.rank(), Reverse(b.activity_at)))
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        let key = |card: &Card| {
+            let exited = matches!(card.status, Status::Exited { .. });
+            (
+                card.status.rank(),
+                card.running_rank.unwrap_or(usize::MAX),
+                Reverse(exited.then_some(card.activity_at)),
+            )
+        };
+        key(a).cmp(&key(b))
     });
     out
 }
@@ -454,8 +458,8 @@ mod tests {
     }
 
     #[test]
-    fn order_is_attention_busy_then_most_recent() {
-        let cards = vec![
+    fn running_rank_beats_changes_to_activity_and_attention() {
+        let mut cards = vec![
             card(1, "idle old", Status::Idle, Some(10)),
             card(2, "busy", Status::Busy, Some(5)),
             card(3, "idle new", Status::Idle, Some(99)),
@@ -463,19 +467,24 @@ mod tests {
             card(5, "crashed", Status::Exited { clean: false }, Some(2)),
             card(6, "no activity", Status::Running, None),
         ];
+        cards[0].running_rank = Some(3);
+        cards[1].running_rank = Some(0);
+        cards[2].running_rank = Some(2);
+        cards[3].running_rank = Some(1);
+        cards[3].activity_at = at(999);
         let order = visible(&cards, &Query::default(), StatusFilter::All, |_| &[]);
         let titles: Vec<&str> = order.iter().map(|&i| cards[i].title.as_str()).collect();
         assert_eq!(
             titles,
             [
                 "crashed",
-                "attention",
                 "busy",
+                "attention",
                 "idle new",
                 "idle old",
                 "no activity"
             ],
-            "attention (newest first), busy, then recency, unknown last"
+            "a waiting session retains its place even with a newer file"
         );
     }
 

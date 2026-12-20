@@ -1,4 +1,4 @@
-//! Running dock rows: sessions in a turn come first, then each group is ordered newest first.
+//! Running order for desktop session lists. Recency seeds each group; updates keep peers in place.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -31,11 +31,19 @@ fn is_active(status: TabStatus) -> bool {
     matches!(status, TabStatus::Busy | TabStatus::Attention)
 }
 
-/// Sessions in a turn first, then newest recency instant first (none last), then by name.
-fn order(rows: &mut [Row]) {
+type Positions = HashMap<String, (bool, usize)>;
+
+/// New turns and newly idle sessions lead their group. Busy ↔ attention is not a new turn.
+fn order(rows: &mut [Row], positions: &Positions) {
+    let previous = |row: &Row| {
+        positions
+            .get(&row.name)
+            .and_then(|&(active, index)| (active == row.active).then_some(index))
+    };
     rows.sort_by(|a, b| {
         b.active
             .cmp(&a.active)
+            .then_with(|| previous(a).cmp(&previous(b)))
             .then(b.recent.cmp(&a.recent))
             .then_with(|| a.name.cmp(&b.name))
     });
@@ -51,7 +59,7 @@ pub(crate) struct RunningCache {
     pub(crate) rows: Vec<Row>,
     /// Dock order before folder filtering: a worktree may be outside the scope of its primary.
     pub(crate) ranks: HashMap<(usize, usize), usize>,
-    pub(super) revision: u64,
+    positions: Positions,
 }
 
 pub(crate) struct DockInput<'a> {
@@ -64,6 +72,27 @@ pub(crate) struct DockInput<'a> {
 }
 
 impl RunningCache {
+    pub(crate) fn rank(&self, name: &str) -> Option<usize> {
+        self.positions.get(name).map(|&(_, index)| index)
+    }
+
+    pub(crate) fn session_rank(
+        &self,
+        snap: &RunningSnapshot,
+        id: &str,
+        path: &Path,
+    ) -> Option<usize> {
+        if let Some(name) = snap.holder(path) {
+            return self.rank(name);
+        }
+        let name = session_name_for(id);
+        if snap.files_of(&name).is_empty() {
+            self.rank(&name)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn sync_dock(&mut self, input: &DockInput<'_>) -> &[Row] {
         let key = (
             (
@@ -74,8 +103,7 @@ impl RunningCache {
             fingerprint(input),
         );
         if self.key.as_ref() != Some(&key) {
-            self.rows = build(input, &mut self.ranks);
-            self.revision += 1;
+            self.rows = build(input, &mut self.ranks, &mut self.positions);
             self.key = Some(key);
         }
         &self.rows
@@ -83,7 +111,7 @@ impl RunningCache {
 }
 
 /// What the rows depend on besides the sessions snapshot: which sessions live, hold which files,
-/// are in a turn and how recent they are (order independent), and the tab strip's session names,
+/// are in a turn (order independent), and the tab strip's session names,
 /// folders and turn flags. Allocates nothing: it runs every frame.
 fn fingerprint(input: &DockInput<'_>) -> u64 {
     let snap = input.running;
@@ -91,7 +119,6 @@ fn fingerprint(input: &DockInput<'_>) -> u64 {
         let mut h = DefaultHasher::new();
         name.hash(&mut h);
         snap.files_of(name).hash(&mut h);
-        snap.recent_of(name).hash(&mut h);
         is_active(TabStatus::of(None, snap.activity_of(name), false)).hash(&mut h);
         acc.wrapping_add(h.finish())
     });
@@ -106,9 +133,14 @@ fn fingerprint(input: &DockInput<'_>) -> u64 {
     h.finish()
 }
 
-fn build(input: &DockInput<'_>, ranks: &mut HashMap<(usize, usize), usize>) -> Vec<Row> {
+fn build(
+    input: &DockInput<'_>,
+    ranks: &mut HashMap<(usize, usize), usize>,
+    positions: &mut Positions,
+) -> Vec<Row> {
     ranks.clear();
     if input.running.blind || input.running.alive.is_empty() {
+        positions.clear();
         return Vec::new();
     }
     let snap = input.running;
@@ -165,8 +197,14 @@ fn build(input: &DockInput<'_>, ranks: &mut HashMap<(usize, usize), usize>) -> V
     for row in &mut rows {
         row.active = is_active(row_status(input.tabs, input.active_tab, input.running, row));
     }
-    order(&mut rows);
+    order(&mut rows, positions);
+    positions.retain(|name, _| snap.alive.contains(name));
     for (rank, row) in rows.iter().enumerate() {
+        if let Some(previous) = positions.get_mut(&row.name) {
+            *previous = (row.active, rank);
+        } else {
+            positions.insert(row.name.clone(), (row.active, rank));
+        }
         if let Some(loc) = row.loc {
             ranks.entry(loc).or_insert(rank);
         }
@@ -272,7 +310,7 @@ mod tests {
             row("omp-idle-b", None, false, Some(300)),
             row("omp-idle-a", None, false, Some(300)),
         ];
-        order(&mut rows);
+        order(&mut rows, &Positions::new());
         assert_eq!(
             names(&rows),
             [
@@ -289,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_starting_or_a_newer_instant_resorts_the_cached_rows() {
+    fn only_group_changes_move_running_peers() {
         let idle = snapshot(
             &["omp-a", "omp-b", "omp-c"],
             &[("omp-a", Activity::Idle), ("omp-b", Activity::Busy)],
@@ -308,18 +346,26 @@ mod tests {
         let after = with_input(&turn, |i| names(cache.sync_dock(i)).join(","));
         assert_eq!(after, "omp-a,omp-b,omp-c");
 
-        // Back to idle, then only an instant moves (an idle session wrote): the key changes and
-        // the rows follow without anything else differing.
+        // Both are still active. A new scan, a question and a later write cannot swap them.
+        let update = snapshot(
+            &["omp-b", "omp-a", "omp-c"],
+            &[("omp-a", Activity::Busy), ("omp-b", Activity::Attention)],
+            &[("omp-b", 900), ("omp-a", 300), ("omp-c", 200)],
+        );
+        with_input(&update, |i| {
+            let input = DockInput {
+                generation: 2,
+                ..*i
+            };
+            assert_eq!(names(cache.sync_dock(&input)), ["omp-a", "omp-b", "omp-c"]);
+        });
+        // Finishing places a at the head of idle. Idle file writes cannot shuffle it back.
         let back = with_input(&idle, |i| names(cache.sync_dock(i)).join(","));
-        assert_eq!(back, before);
+        assert_eq!(back, "omp-b,omp-a,omp-c");
         let wrote = snapshot(
             &["omp-a", "omp-b", "omp-c"],
             &[("omp-a", Activity::Idle), ("omp-b", Activity::Busy)],
-            &[("omp-a", 400), ("omp-b", 50), ("omp-c", 200)],
-        );
-        assert_ne!(
-            with_input(&idle, fingerprint),
-            with_input(&wrote, fingerprint)
+            &[("omp-a", 100), ("omp-b", 50), ("omp-c", 400)],
         );
         let rows = with_input(&wrote, |i| names(cache.sync_dock(i)).join(","));
         assert_eq!(rows, "omp-b,omp-a,omp-c");

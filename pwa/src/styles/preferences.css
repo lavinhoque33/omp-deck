@@ -38,18 +38,25 @@ html[data-density]:not([data-density='Comfortable']) {
   & .chat-content { padding-block: var(--list-pad); }
   & .transcript-list .turn { margin-block: var(--list-pad); }
 }
-/* Landscape IMEs can leave less than 160 CSS pixels. Keep the input and its actions
-   on the same row, even when the composer itself scrolls for uploads or recovery. */
-@media (orientation: landscape) and (max-height: 480px) {
-  html[data-theme] .screen.chat:has(.compose-text) .chat-content { padding-block: 0; }
+/* Keyboard and suggestion rows reduce the available screen, even in portrait. */
+@media (max-height: 520px) {
+  html[data-theme] .screen.chat:has(.compose-text) {
+    & .chat-content { padding-block: 0; }
+    & .composer { margin-block: 0; padding-block: 3px calc(3px + env(safe-area-inset-bottom)); }
+    & .compose-text { font-size: 16px; }
+    & .compose-hint.mode-help { display: none; }
+  }
 }
+/* Landscape IMEs can leave less than 160 CSS pixels. Keep the input and its actions
+   on the same row and let the area above them scroll. */
 @media (orientation: landscape) and (max-height: 360px) {
   html[data-theme] .screen.chat:has(.compose-text) {
     & .conversation-tools .chat-details { display: none; }
     & .conversation-tools { padding-block: env(safe-area-inset-top) 2px; }
     & .composer {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 45%);
+      grid-template-rows: minmax(0, auto) auto auto;
       align-items: center;
       column-gap: 8px;
       max-height: calc(100dvh / var(--phone-scale, 1) - 56px);
@@ -57,9 +64,9 @@ html[data-density]:not([data-density='Comfortable']) {
       padding: 3px 10px calc(3px + env(safe-area-inset-bottom));
     }
     & .composer > * { grid-column: 1 / -1; }
-    & .compose-options { margin-bottom: 0; }
-    & .compose-text { grid-column: 1; min-width: 0; max-height: 48px; font-size: 16px; }
-    & .compose-tools { grid-column: 2; flex-wrap: nowrap; gap: 3px; }
+    & .compose-extras { grid-row: 1; max-height: none; }
+    & .compose-text { grid-area: 2 / 1; min-width: 0; max-height: 48px; font-size: 16px; }
+    & .compose-tools { grid-area: 2 / 2; gap: 3px; }
     & .compose-tools button { min-height: 40px; min-width: 40px; }
     & .compose-hint { order: 1; margin: 0 3px; }
   }

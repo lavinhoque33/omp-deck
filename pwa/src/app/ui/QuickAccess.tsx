@@ -6,6 +6,7 @@ import { SETTINGS_SECTIONS, TABS, useNav, type Screen } from '../nav.ts';
 import { readIds, usePreferences, writeIds } from '../preferences.ts';
 import { destination, scopes, search, settingKeywords, settingTitles, type Command, type ConversationCommands, type Scope, type SearchItem } from '../quick.ts';
 import { entryTitle, lastPart } from '../screens/fleet/logic.ts';
+import { useRunningRows } from '../screens/fleet/sessionIndex.ts';
 import { SettingIcon } from '../screens/settings/common.tsx';
 import { useAdminSupport } from '../screens/settings/Admin.tsx';
 import { useWorkspaceSupport } from '../screens/settings/Workspace.tsx';
@@ -113,6 +114,7 @@ function Finder({ initial, drawer, conversation, close }: {
   const native = useNativeUpdate();
   const live = useFeed({ feed: 'live' }, 'live');
   const sessions = live?.sessions ?? empty;
+  const { rows: running } = useRunningRows(live?.sessions);
   const projects = useFeed({ feed: 'projects' }, 'projects');
   const inventory = useFeed(s4 && !project ? { feed: 'inventory', limit: api.MAX_INVENTORY_LIMIT } : null, 'inventory');
   const folder = useFeed(project && { feed: 'sessions', project: project.id, limit: api.MAX_SESSIONS_LIMIT }, 'sessions');
@@ -176,8 +178,8 @@ function Finder({ initial, drawer, conversation, close }: {
     }
   }
   const known = new Map<string, string>();
-  for (const entry of sessions) {
-    if (project && entry.project !== project.id) continue;
+  for (const { live: entry } of running) {
+    if (!entry || (project && entry.project !== project.id)) continue;
     const title = entry.title ?? entry.label;
     if (entry.session && known.has(entry.session)) continue;
     if (entry.session) known.set(entry.session, title);

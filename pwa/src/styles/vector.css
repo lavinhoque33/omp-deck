@@ -176,8 +176,7 @@ html[data-theme^='vector'] {
   & .compose-modes { background: none; border: 0; gap: 2px; padding: 0; }
   & .compose-modes button { padding: 0 7px; min-height: 40px; font-size: 12px; flex: auto; }
   & .compose-modes [aria-pressed='true'] { border: 0; background: var(--raised); box-shadow: none; }
-  & .compose-model { min-height: 40px; font-size: 13px; }
-  & .compose-options { margin-bottom: 5px; }
+  & .chat-details .compose-model { font-size: 13px; }
   & .compose-text { display: block; min-height: 34px; padding: 4px 3px; font-size: 16px; }
   & .compose-hint { font-size: 12px; margin: 2px 3px 7px; opacity: 1; }
   & .compose-tools { gap: 5px; }
@@ -196,7 +195,7 @@ html[data-theme^='vector'] {
     & .chat .top { padding-block: env(safe-area-inset-top) 2px; }
     & .chat .session-tabs { margin-block: 0 -2px; }
     & .chat-details { margin-top: 0; padding-block: 2px; }
-    & .compose-options { margin-bottom: 0; }
+    & .compose-modes { margin-bottom: 0; }
     & .composer { padding-block: 3px calc(3px + env(safe-area-inset-bottom)); }
   }
   @media (max-width: 380px) {

@@ -31,7 +31,7 @@ impl Deck {
     }
 
     pub(super) fn running_dock(&mut self, viewport: Pixels, cx: &Context<Self>) -> Div {
-        let count = self.desktop.sync_dock();
+        let count = self.desktop.dock_count();
         if count == 0 {
             return div();
         }

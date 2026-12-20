@@ -56,18 +56,12 @@ export function Composer({
   busy,
   share,
   onMeter,
-  model,
-  effort,
-  onModel,
   onUploads,
 }: {
   live: api.LiveSession;
   busy: boolean;
   share: number | null;
   onMeter: () => void;
-  model: string;
-  effort: string | null;
-  onModel: () => void;
   onUploads: (present: boolean) => void;
 }): ReactNode {
   const client = useClient();
@@ -147,6 +141,20 @@ export function Composer({
     element.style.height = 'auto';
     element.style.height = `${Math.min(element.scrollHeight, 140)}px`;
   }, [text]);
+
+  // Keyboard suggestions and upload chips can shrink the editor without changing its text.
+  // Follow the final line only while typing there; don't pull a mid-draft edit to the end.
+  useLayoutEffect(() => {
+    const element = area.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => {
+      if (element === document.activeElement && element.selectionStart === element.value.length) {
+        element.scrollTop = element.scrollHeight;
+      }
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
 
   const modes = s4 ? modesFor(phase) : phase === 'idle' ? (['send'] as api.ComposeMode[]) : [];
   const effective: api.ComposeMode = modes.includes(mode) ? mode : (modes[0] ?? 'send');
@@ -272,7 +280,7 @@ export function Composer({
 
   return (
     <div className={`composer mode-${effective}`}>
-      <div className="compose-options">
+      <div className="compose-extras">
         {s4 && modes.length > 1 && (
           <div className="segmented compose-modes" role="radiogroup" aria-label="Send mode">
             {modes.map((entry) => (
@@ -282,31 +290,28 @@ export function Composer({
             ))}
           </div>
         )}
-        {prefs.picker && <button type="button" className="compose-model" onClick={onModel} aria-label="Model and effort" title={model}>
-          <span>{model}</span>{effort && <strong>{effort}</strong>}<span aria-hidden="true">⌄</span>
-        </button>}
+        {attachments.length > 0 && (
+          <div className="attach-chips">
+            {attachments.map((entry) => (
+              <span key={entry.id} className={`attach-chip ${entry.status}`} title={entry.error ?? undefined}>
+                <span className="attach-bar" style={{ width: `${Math.round(progress(entry) * 100)}%` }} aria-hidden="true" />
+                <span className="attach-name">{entry.mime.startsWith('image/') ? '▣' : '▤'} {entry.name}</span>
+                <small>
+                  {entry.status === 'uploading'
+                    ? `${Math.round(progress(entry) * 100)}% · ${fileSize(entry.size)}${etaText(entry.eta) === null ? '' : ` · ${etaText(entry.eta)}`}`
+                    : entry.status === 'error'
+                      ? (entry.error ?? 'failed')
+                      : fileSize(entry.size)}
+                </small>
+                <button type="button" className="attach-x" onClick={() => remove(entry)} aria-label={`Remove ${entry.name}`}>
+                  ✕
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <DraftRecoveryBar recovery={recovery} interrupted={interrupted} onDismissOffer={() => setInterrupted(false)} />
       </div>
-      {attachments.length > 0 && (
-        <div className="attach-chips">
-          {attachments.map((entry) => (
-            <span key={entry.id} className={`attach-chip ${entry.status}`} title={entry.error ?? undefined}>
-              <span className="attach-bar" style={{ width: `${Math.round(progress(entry) * 100)}%` }} aria-hidden="true" />
-              <span className="attach-name">{entry.mime.startsWith('image/') ? '▣' : '▤'} {entry.name}</span>
-              <small>
-                {entry.status === 'uploading'
-                  ? `${Math.round(progress(entry) * 100)}% · ${fileSize(entry.size)}${etaText(entry.eta) === null ? '' : ` · ${etaText(entry.eta)}`}`
-                  : entry.status === 'error'
-                    ? (entry.error ?? 'failed')
-                    : fileSize(entry.size)}
-              </small>
-              <button type="button" className="attach-x" onClick={() => remove(entry)} aria-label={`Remove ${entry.name}`}>
-                ✕
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
-      <DraftRecoveryBar recovery={recovery} interrupted={interrupted} onDismissOffer={() => setInterrupted(false)} />
       <textarea
         ref={area}
         className="compose-text"
@@ -325,69 +330,71 @@ export function Composer({
         }}
         aria-label="Message"
       />
-      <div className={`compose-hint${showOutcome ? ` ${outcome.tone}` : ''}`}>{hint}</div>
+      <div className={`compose-hint${showOutcome ? ` ${outcome.tone}` : hint === MODE_HINT[effective] ? ' mode-help' : ''}`}>{hint}</div>
       <div className="compose-tools">
-        {s4 && (
-          <>
-            <button type="button" className="attach-btn" disabled={exited} onClick={() => files.current?.click()} aria-label="Attach files">
-              <ComposerIcon path="M4 12h16M12 4v16" />
-            </button>
-            <button type="button" className="attach-btn" disabled={exited} onClick={() => camera.current?.click()} aria-label="Take a photo">
-              <ComposerIcon path="M3 7h4l2-3h6l2 3h4v13H3zM16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0" />
-            </button>
-            {!exited && <LiveAudio key={`${epoch}:${draftKey}`} live={live.live} />}
-            {recovery.offered && (
-              <button
-                type="button"
-                className="attach-btn"
-                disabled={!recovery.ready}
-                title={recovery.blocked ?? 'Copy the text omp holds unsent on the desktop into this message'}
-                onClick={recovery.copy}
-                aria-label="Copy desktop draft"
-              >
-                {recovery.copying ? <span className="busy" /> : <ComposerIcon path="M9 9h11v12H9zM5 15H3V3h11v2" />}
+        <div className="compose-actions">
+          {s4 && (
+            <>
+              <button type="button" className="attach-btn" disabled={exited} onClick={() => files.current?.click()} aria-label="Attach files">
+                <ComposerIcon path="M4 12h16M12 4v16" />
               </button>
-            )}
-            <input
-              ref={files}
-              type="file"
-              multiple
-              hidden
-              onChange={(event) => {
-                addFiles(event.target.files);
-                event.target.value = '';
-              }}
-            />
-            <input
-              ref={camera}
-              type="file"
-              accept="image/*"
-              capture="environment"
-              hidden
-              onChange={(event) => {
-                addFiles(event.target.files);
-                event.target.value = '';
-              }}
-            />
-          </>
-        )}
-        {busy && (
-          <button
-            type="button"
-            className="button danger small-btn"
-            disabled={!can({ op: 'interrupt', live: live.live })}
-            onClick={() => prefs.confirmInterrupt ? setConfirming(true) : void interrupt()}
-            aria-label="Interrupt"
-          >
-            <ComposerIcon path="M6 6h12v12H6z" />
-          </button>
-        )}
-        {confirming && busy && <ConfirmSheet title="Interrupt this turn?" message="Stop the current response without closing the session."
-          facts={[['Session', live.title ?? live.label]]} confirm="Interrupt" disabled={!can({ op: 'interrupt', live: live.live })}
-          onCancel={() => setConfirming(false)} onConfirm={() => { setConfirming(false); void interrupt(); }} />}
-        {prefs.counters !== 'Hidden' && <button type="button" className="meterchip" onClick={onMeter} aria-label="Context usage">
-          ◔ {share === null ? 'ctx' : `${Math.round(share * 100)}%`}
-        </button>}
+              <button type="button" className="attach-btn" disabled={exited} onClick={() => camera.current?.click()} aria-label="Take a photo">
+                <ComposerIcon path="M3 7h4l2-3h6l2 3h4v13H3zM16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0" />
+              </button>
+              {!exited && <LiveAudio key={`${epoch}:${draftKey}`} live={live.live} />}
+              {recovery.offered && (
+                <button
+                  type="button"
+                  className="attach-btn"
+                  disabled={!recovery.ready}
+                  title={recovery.blocked ?? 'Copy the text omp holds unsent on the desktop into this message'}
+                  onClick={recovery.copy}
+                  aria-label="Copy desktop draft"
+                >
+                  {recovery.copying ? <span className="busy" /> : <ComposerIcon path="M9 9h11v12H9zM5 15H3V3h11v2" />}
+                </button>
+              )}
+              <input
+                ref={files}
+                type="file"
+                multiple
+                hidden
+                onChange={(event) => {
+                  addFiles(event.target.files);
+                  event.target.value = '';
+                }}
+              />
+              <input
+                ref={camera}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                hidden
+                onChange={(event) => {
+                  addFiles(event.target.files);
+                  event.target.value = '';
+                }}
+              />
+            </>
+          )}
+          {busy && (
+            <button
+              type="button"
+              className="button danger small-btn"
+              disabled={!can({ op: 'interrupt', live: live.live })}
+              onClick={() => prefs.confirmInterrupt ? setConfirming(true) : void interrupt()}
+              aria-label="Interrupt"
+            >
+              <ComposerIcon path="M6 6h12v12H6z" />
+            </button>
+          )}
+          {confirming && busy && <ConfirmSheet title="Interrupt this turn?" message="Stop the current response without closing the session."
+            facts={[['Session', live.title ?? live.label]]} confirm="Interrupt" disabled={!can({ op: 'interrupt', live: live.live })}
+            onCancel={() => setConfirming(false)} onConfirm={() => { setConfirming(false); void interrupt(); }} />}
+          {prefs.counters !== 'Hidden' && <button type="button" className="meterchip" onClick={onMeter} aria-label="Context usage">
+            ◔ {share === null ? 'ctx' : `${Math.round(share * 100)}%`}
+          </button>}
+        </div>
         <button
           type="button"
           className="button primary send"

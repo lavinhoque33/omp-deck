@@ -48,6 +48,7 @@ const NOW_BUCKET_SECS: u64 = 15;
 /// One card's inputs, borrowed from the app state.
 struct Src<'a> {
     card: CardSrc<'a>,
+    backend: Option<&'a str>,
     /// The session's omp process is running (decides how the fleet reports unfinished agents).
     owner_alive: bool,
     /// Live todo / goal progress (the gateway's controller record).
@@ -91,6 +92,7 @@ fn collect_sources<'a>(
                 activity_at: entry.map(|e| e.modified).or(Some(bucket_time)),
                 active: i == active,
             },
+            backend: t.mux_name(),
             owner_alive: !t.terminal().is_exited(),
             progress: t.info().and_then(|i| i.progress.as_ref()),
         });
@@ -124,6 +126,7 @@ fn collect_sources<'a>(
                 activity_at: entry.map(|e| e.modified),
                 active: false,
             },
+            backend: Some(name),
             owner_alive: true,
             progress: progress.of_name(name),
         });
@@ -227,7 +230,14 @@ impl App {
                 &self.progress_index,
                 now,
             );
-            let cards = build_cards(&srcs, fleet.as_deref(), &self.models, live_ctx, now);
+            let cards = build_cards(
+                &srcs,
+                fleet.as_deref(),
+                &self.models,
+                live_ctx,
+                now,
+                &self.dock,
+            );
             let targets: Vec<FleetTarget> = srcs
                 .iter()
                 .filter_map(|s| {
@@ -547,6 +557,7 @@ fn build_cards(
     models: &crate::model_picker::ModelsCache,
     live_ctx: Option<(u64, u64)>,
     now: SystemTime,
+    dock: &crate::sidebar::running::RunningCache,
 ) -> Vec<Card> {
     let by_path: HashMap<&Path, &FleetSession> = fleet
         .map(|f| {
@@ -568,7 +579,9 @@ fn build_cards(
                 live_ctx: live_ctx.filter(|_| s.card.active),
                 progress: s.progress.cloned(),
             };
-            Card::build(&s.card, session, &extra, now)
+            let mut card = Card::build(&s.card, session, &extra, now);
+            card.running_rank = s.backend.and_then(|name| dock.rank(name));
+            card
         })
         .collect()
 }

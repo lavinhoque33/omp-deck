@@ -144,7 +144,6 @@ export function RunningScreen(): ReactNode {
                         {live.kind === 'tool' ? 'tool' : shortModel(live.model)} · {statusLabel(live)}
                       </span>
                     )}
-                    {live?.desktop_controlled === true && <span className="chip">desktop control</span>}
                     <ProgressCount progress={live?.progress} />
                     {entry.live === null && <span className="chip">not attachable</span>}
                   </div>

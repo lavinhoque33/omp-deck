@@ -75,6 +75,57 @@ try {
     await page.getByText(/Connected/).first().waitFor();
   });
 
+  await scenario('draft: busy chat keeps progress beside the model and Steer above the keyboard', 'route=conversation&session=s-convo&theme=vector-amoled', async page => {
+    await page.setViewportSize({ width: 320, height: 387 });
+    await page.getByLabel('Message', { exact: true }).fill('Steer this turn.\n'.repeat(12));
+    const progress = await page.getByRole('button', { name: 'Session progress' }).boundingBox();
+    const picker = await page.getByRole('button', { name: 'Model and effort' }).boundingBox();
+    if (!progress || !picker || progress.x + progress.width > picker.x || picker.x + picker.width > 320 ||
+        Math.abs(progress.y - picker.y) > 5 || await page.getByText('Desktop has control').count()) {
+      throw new Error('Progress and model picker do not share the header');
+    }
+    const steer = page.locator('.compose-tools .send[aria-label="Steer"]');
+    await steer.waitFor();
+    if (!await steer.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      return box.bottom <= innerHeight && el.contains(document.elementFromPoint(box.x + 15, box.y + 15));
+    })) throw new Error('Steer is covered');
+    await page.screenshot({ path: join(OUT, 'busy-keyboard.png'), scale: 'css' });
+  });
+
+  await scenario('draft: portrait keyboard and suggestions keep the final line and Send visible', 'route=conversation&session=s-idle&theme=vector-amoled', async page => {
+    const picker = page.locator('.chat-details').getByRole('button', { name: 'Model and effort' });
+    await picker.tap();
+    await page.getByRole('dialog').getByPlaceholder('Filter models').waitFor();
+    await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).tap();
+    await page.locator('.composer input[type=file]:not([capture])').setInputFiles({
+      name: 'screenshot.png', mimeType: 'image/png', buffer: await page.screenshot(),
+    });
+    const message = page.getByLabel('Message', { exact: true });
+    await message.fill('Long draft with an attachment.\n'.repeat(16) + 'Last visible line');
+    const send = page.locator('.compose-tools .send:enabled');
+    await send.waitFor();
+    for (const height of [452, 407, 371, 452]) {
+      await page.setViewportSize({ width: 362, height });
+      await page.waitForFunction(() => {
+        const el = document.querySelector<HTMLTextAreaElement>('.compose-text')!;
+        return el.scrollTop + el.clientHeight >= el.scrollHeight - 1;
+      });
+      for (const control of [message, send]) {
+        if (!await control.evaluate(el => {
+          const box = el.getBoundingClientRect();
+          return box.bottom <= innerHeight + 1 && box.top >= 0 &&
+            el.contains(document.elementFromPoint(box.x + box.width / 2, box.bottom - 6));
+        })) throw new Error(`Keyboard obscured a control at ${height}px`);
+      }
+      if (height === 407) await page.screenshot({ path: join(OUT, 'keyboard-suggestions.png'), scale: 'css' });
+    }
+    await message.press('Enter');
+    await message.press('x');
+    await send.tap();
+    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('.compose-text')?.value === '');
+  });
+
   await scenario('draft: landscape keyboard keeps message and send visible at maximum scale', 'route=settings&section=appearance', async page => {
     await page.getByLabel('Application scale').selectOption({ label: '130%' });
     await page.goto('about:blank');
@@ -105,8 +156,18 @@ try {
       await tabs.getByRole('button', { name: title }).tap();
       await tabs.getByRole('heading', { name: title }).waitFor();
     };
+    const working = tabs.getByRole('button', { name: 'Ship mobile relay' });
+    await working.locator('.busy').waitFor();
+    await tabs.locator('[aria-current] .dot:not(.off)').waitFor();
+    await tabs.getByRole('button', { name: 'Cut the 0.10 release' }).locator('.focus-alert').waitFor();
     await message.fill('Keep this draft');
     await switchTo('Ship mobile relay');
+    const spinner = tabs.locator('[aria-current] .busy');
+    await spinner.waitFor();
+    if (!await spinner.evaluate(el => el.getAnimations().some(a => a.playState === 'running'))) {
+      throw new Error('Working tab lost its spinner animation when selected');
+    }
+    await page.screenshot({ path: join(OUT, 'session-tabs.png'), scale: 'css' });
     if (await message.inputValue() !== '') throw new Error('other session received the draft');
     await switchTo('Refactor tmux launcher');
     if (await message.inputValue() !== 'Keep this draft') throw new Error('draft lost after a round trip');
@@ -525,8 +586,11 @@ try {
     await page.locator('button.desktop-option', { hasText: 'Laptop' }).tap();
     await page.getByRole('button', { name: 'Desktop Laptop. Switch desktop' }).waitFor();
     await find.tap();
-    await page.locator('.quick-row', { hasText: 'Refactor tmux launcher' }).waitFor();
+    // The idle session is below the active-first shortcut limit, but remains searchable.
+    await page.locator('.quick-row').first().getByText('Ship mobile relay').waitFor();
     if (await page.getByText('Clear recent').count()) throw new Error('previous desktop leaked recent destinations');
+    await page.locator('.quick input[type=search]').fill('Refactor tmux launcher');
+    await page.getByRole('button', { name: /^Refactor tmux launcher Idle/ }).waitFor();
   });
 
   await scenario('quick: pending attachments block switching but not inspection', 'route=conversation&session=s-idle', async page => {
@@ -2146,6 +2210,47 @@ try {
     }
   });
 
+  gw.holdRunning = true;
+  try {
+    await scenario('draft: live tab order follows late recency without switching conversations', 'route=conversation&session=s-convo&theme=vector-amoled', async page => {
+      const tabs = page.locator('.session-tabs > *');
+      await tabs.first().locator('.busy').waitFor();
+      gw.runningRecency.set('s-idle', gw.t0);
+      gw.runningRecency.set('s-ui-input', gw.t0 - 10);
+      gw.runningRecency.set('s-convo', gw.t0 - 20);
+      gw.holdRunning = false;
+      gw.changed('running');
+      await page.locator('.session-tabs > :first-child', { hasText: 'Tag the release' }).locator('.focus-alert').waitFor();
+      await page.locator('.session-tabs > [aria-current]:nth-child(2)', { hasText: 'Ship mobile relay' }).locator('.busy').waitFor();
+      await page.locator('.session-tabs > :last-child', { hasText: 'Refactor tmux launcher' }).locator('.dot').waitFor();
+      await page.screenshot({ path: join(OUT, 'ranked-tabs.png'), scale: 'css' });
+      const peer = gw.liveSessions().find(s => s.session === 's-ui-input')!;
+      gw.liveOverrides.set('s-ui-input', { ...peer, busy: true, status: { state: 'busy' }, activity: 'busy', pending_ui: [] });
+      gw.changed('live');
+      await tabs.first().locator('.busy').waitFor();
+      gw.runningRecency.set('s-convo', gw.t0);
+      gw.changed('running');
+      // Navigate away and back after the recency reversal: both busy tabs must keep their slots.
+      await tabs.first().tap();
+      await page.locator('.session-tabs > [aria-current]', { hasText: 'Tag the release' }).waitFor();
+      await page.getByRole('navigation', { name: 'Open sessions' }).getByRole('button', { name: 'Ship mobile relay' }).tap();
+      const current = page.locator('.session-tabs > [aria-current]:nth-child(2)', { hasText: 'Ship mobile relay' });
+      await current.waitFor();
+      if (!await current.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.left >= 0 && rect.right <= innerWidth + 1;
+      })) throw new Error('Selected tab scrolled out of view after reordering');
+      await page.screenshot({ path: join(OUT, 'steady-tabs.png'), scale: 'css' });
+      gw.liveOverrides.set('s-ui-input', { ...peer, busy: false, status: { state: 'idle' }, activity: 'idle', pending_ui: [] });
+      gw.changed('live');
+      await page.locator('.session-tabs > [aria-current]:first-child', { hasText: 'Ship mobile relay' }).waitFor();
+    });
+  } finally {
+    gw.liveOverrides.delete('s-ui-input');
+    gw.holdRunning = false;
+    gw.runningRecency.clear();
+  }
+
   for (const route of ['sessions', 'agents']) {
     gw.holdRunning = true;
     try {
@@ -2167,13 +2272,19 @@ try {
         await card.getByText('Ship mobile relay').waitFor();
         gw.runningRecency.set('s-ui-select', gw.t0);
         gw.changed('running');
-        await page.locator('.focus-pager').getByText(/^3 \//).waitFor();
+        await page.locator('.focus-pager').getByText(/^2 \//).waitFor();
         await card.getByText('Ship mobile relay').waitFor();
+        if (route === 'sessions') {
+          await card.tap();
+          await page.locator('.session-tabs > [aria-current]:nth-child(2)', { hasText: 'Ship mobile relay' }).waitFor();
+          await page.getByRole('button', { name: 'Back', exact: true }).tap();
+          await page.locator('.focus-list .session').first().getByText('Tag the release').waitFor();
+        }
         if (route === 'agents') {
           await page.getByRole('button', { name: 'Agent views' }).tap();
           await page.getByRole('dialog').getByText('All sessions').tap();
           const groups = page.locator('.agent-parent-row');
-          await groups.first().getByText('Cut the 0.10 release').waitFor();
+          await groups.first().getByText('Tag the release').waitFor();
           await groups.last().getByText('Refactor tmux launcher').waitFor();
         }
       });
@@ -2373,6 +2484,21 @@ try {
     await page.getByRole('button', { name: /^Remove bookmark\b/ }).click();
     await project.locator('.bookmark-mark').first().waitFor({ state: 'detached' });
     if ((await titles())[0] === 'Theme mockups round 3') throw new Error('still leads its project after the removal');
+  });
+
+  await scenario('focus: session manager keeps working peers steady during updates', 'route=manager', async page => {
+    const cards = page.locator('.inv-card');
+    await cards.first().getByText('Ship mobile relay').waitFor();
+    try {
+      gw.runningRecency.set('s-ui-select', gw.t0);
+      gw.changed('running');
+      await page.getByLabel('Sort by').selectOption('size');
+      await page.getByLabel('Sort by').selectOption('activity');
+      await cards.first().getByText('Ship mobile relay').waitFor();
+      await cards.nth(1).getByText('Cut the 0.10 release').waitFor();
+    } finally {
+      gw.runningRecency.clear();
+    }
   });
 
   await scenario('session manager: bookmark from the detail sheet, Bookmarked filter', 'route=manager', async (page) => {

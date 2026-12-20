@@ -680,7 +680,7 @@ async function steps(live: LiveRun, stack: Stack, page: Page): Promise<void> {
   await switchModel('Fake One', 'fake-1');
   await switchModel('Fake Two', 'fake-2');
   await live.ctl('/desktop-view', { method: 'POST', body: 'true' });
-  await page.getByText('Desktop has control', { exact: true }).waitFor();
+  await page.locator('.chat-details').getByRole('button', { name: 'Model and effort' }).waitFor();
   await switchModel('Fake One', 'fake-1');
   await switchModel('Fake Two', 'fake-2');
   await live.ctl('/desktop-view', { method: 'POST', body: 'true' });

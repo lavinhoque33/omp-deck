@@ -144,7 +144,6 @@ export function SessionActionsSheet({
           <>
             <span className={`chip ${live.status.state === 'attention' ? 'warn' : running ? 'ok' : ''}`}>{statusLabel(live)}</span>
             <span className="chip">{shortModel(live.model)}</span>
-            {live.desktop_controlled && <span className="chip">desktop control</span>}
           </>
         )}
         {bookmarked && (

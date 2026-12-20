@@ -109,13 +109,24 @@ impl App {
             return items;
         };
         let open: Vec<&std::path::Path> = self.tabs.iter().filter_map(Tab::session_path).collect();
-        let mut sessions: Vec<(&deck_core::sessions::SessionEntry, &str)> = groups
+        let mut sessions: Vec<_> = groups
             .iter()
-            .flat_map(|g| g.sessions.iter().map(move |e| (e, g.display.as_str())))
-            .filter(|(e, _)| !open.contains(&e.path.as_path()))
+            .enumerate()
+            .flat_map(|(gi, g)| {
+                g.sessions.iter().enumerate().map(move |(si, e)| {
+                    let rank = self
+                        .dock
+                        .ranks
+                        .get(&(gi, si))
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    (e, g.display.as_str(), rank)
+                })
+            })
+            .filter(|(e, _, _)| !open.contains(&e.path.as_path()))
             .collect();
-        sessions.sort_by_key(|(e, _)| std::cmp::Reverse(e.modified));
-        for (e, project) in sessions {
+        sessions.sort_by_key(|(e, _, rank)| (*rank, std::cmp::Reverse(e.modified)));
+        for (e, project, _) in sessions {
             items.push(Item {
                 target: Target::Session(e.path.clone()),
                 label: e.label().to_owned(),

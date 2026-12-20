@@ -339,7 +339,9 @@ impl App {
         let mut live: HashMap<PathBuf, Live> = HashMap::new();
         for r in self.sessions.model.rows() {
             if snap.is_running(&r.entry.id, &r.entry.path) {
-                live.entry(r.entry.path.clone()).or_default().running = true;
+                let state = live.entry(r.entry.path.clone()).or_default();
+                state.running = true;
+                state.running_rank = self.dock.session_rank(&snap, &r.entry.id, &r.entry.path);
             }
         }
         for t in self.tabs.iter() {

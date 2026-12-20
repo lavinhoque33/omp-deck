@@ -106,18 +106,21 @@ export function useSessionPager<T extends { key: string }>(
   return { row, content, gestures, pager, select };
 }
 
-export function FocusStatus({ live, activity }: FocusState) {
+export function sessionSignal({ live, activity }: FocusState) {
   const attention = needsAttention({ live, activity });
   const exited = live?.status.state === 'exited';
   const working = !attention && !exited && (live?.busy || live?.status.state === 'busy' || activity === 'busy');
   const label = attention ? 'Needs input' : working ? 'Working' : live ? statusLabel(live) : 'Running';
-  return <span className="focus-status">
-    <span className="focus-light" aria-hidden="true">
-      {attention ? <span className="focus-alert">!</span> :
-        working ? <span className="busy" /> : <span className={exited ? 'dot off' : 'dot'} />}
-    </span>
-    {label}
+  const light = <span className="focus-light" aria-hidden="true">
+    {attention ? <span className="focus-alert">!</span> :
+      working ? <span className="busy" /> : <span className={exited ? 'dot off' : 'dot'} />}
   </span>;
+  return { label, light };
+}
+
+export function FocusStatus(state: FocusState) {
+  const { label, light } = sessionSignal(state);
+  return <span className="focus-status">{light}{label}</span>;
 }
 
 export function RunningCard({ rows, position, onOpen, onActions, ranked }: {
@@ -147,7 +150,7 @@ export function RunningCard({ rows, position, onOpen, onActions, ranked }: {
                 <span style={{ width: `${100 * progress.completed / progress.total}%` }} />
               </span>
               {progress.completed} of {progress.total} tasks
-            </> : <span>{live?.desktop_controlled ? 'Desktop has control' : 'Open session'}</span>}
+            </> : <span>Open session</span>}
             <svg width="19" height="19" viewBox="0 0 24 24" stroke="currentColor" fill="none" strokeWidth="1.8" aria-hidden="true"><path d="M3 12h17m-7-7 7 7-7 7" /></svg>
           </span>
           </span>

@@ -33,6 +33,7 @@ pub struct Live {
     pub in_tab: bool,
     /// omp is mid-turn (a tab's title says so).
     pub busy: bool,
+    pub(crate) running_rank: Option<usize>,
 }
 
 /// Statistics of one session as far as the worker got.
@@ -402,7 +403,13 @@ fn cmp_rows(a: &Row, b: &Row, sort: Sort) -> Ordering {
             |x, y| x.cmp(y),
         ),
         Column::Created => by_key(a.entry.created, b.entry.created, d, |x, y| x.cmp(y)),
-        Column::Activity => by_key(Some(a.activity()), Some(b.activity()), d, |x, y| x.cmp(y)),
+        Column::Activity if d => a
+            .live
+            .running_rank
+            .unwrap_or(usize::MAX)
+            .cmp(&b.live.running_rank.unwrap_or(usize::MAX))
+            .then_with(|| b.activity().cmp(&a.activity())),
+        Column::Activity => a.activity().cmp(&b.activity()),
         Column::Status => by_key(Some(status_rank(a)), Some(status_rank(b)), d, u8::cmp),
     };
     // Bookmarked sessions come first whatever the column (omp's resume list does the same with
@@ -1266,6 +1273,34 @@ mod tests {
         m.sort.desc = false;
         apply(&mut m);
         assert_eq!(names(&m), ["b", "c", "a", "big"]);
+    }
+
+    #[test]
+    fn activity_and_resume_keep_dock_order_despite_fresher_writes() {
+        let mut m = model(vec![
+            entry("first", "/p", 3, 1),
+            entry("second", "/p", 2, 1),
+            entry("saved", "/p", 1, 1),
+        ]);
+        m.set_live(
+            ["first", "second"]
+                .into_iter()
+                .enumerate()
+                .map(|(rank, id)| {
+                    (
+                        PathBuf::from(format!("/s/{id}.jsonl")),
+                        Live {
+                            running: true,
+                            running_rank: Some(rank),
+                            ..Live::default()
+                        },
+                    )
+                })
+                .collect(),
+        );
+        apply(&mut m);
+        assert_eq!(names(&m), ["first", "second", "saved"]);
+        assert_eq!(m.resume_order(None, ""), m.visible());
     }
 
     #[test]
