@@ -4,9 +4,10 @@
 // until "Show all"; everything wraps inside the card.
 
 import { type ReactNode, useState } from 'react';
-import { type Segment, isLiteralNoticeTag, noticePresentation, segments } from '../../transcript/markup.ts';
+import { type Segment, type Tagged, isLiteralNoticeTag, noticePresentation, segments } from '../../transcript/markup.ts';
 import { fanOutReplies, forwardedReply, isLiteralResult } from '../../transcript/prose.ts';
 import { InlineProse, Prose } from '../../ui/Prose.tsx';
+import { AgentFacts } from '../../transcript/AgentFacts.tsx';
 
 /** Short notices start open (the desktop's rule). */
 const OPEN_BELOW = 400;
@@ -17,14 +18,21 @@ const CLAMP_CHARS = 1200;
 /** Leading and trailing blank lines. */
 const EDGE_NEWLINES = /^\n+|\n+$/g;
 
+function TaskFacts({ task }: { task: Tagged }): ReactNode {
+  const attr = (name: string) => task.attrs.find(([key]) => key === name)?.[1];
+  return <AgentFacts id={attr('id') ?? null} model={attr('model')} thinking={attr('thinking') ?? attr('thinkingLevel')} />;
+}
+
 export function NoticeCard({ kind, text }: { kind: string; text: string }): ReactNode {
   const [open, setOpen] = useState(text.length < OPEN_BELOW);
-  const { head, body, literal } = noticePresentation(kind, text);
+  const { head, body, literal, task } = noticePresentation(kind, text);
+  const agent = task?.attrs.find(([key]) => key === 'id')?.[1] ?? /^Background job (\S+)$/.exec(head.title)?.[1];
   const forwarded = !literal && (kind === 'ompdeck-wait' || kind === 'ompdeck-watch');
   const raw = literal || (!forwarded && isLiteralResult(body));
   const title = (
     <span className="notice-title">
       <span className="notice-name">{head.title}</span>
+      {task ? <><span>{agent}</span><TaskFacts task={task} /></> : agent && <AgentFacts id={agent} />}
       {head.exit !== null && <span className={`notice-exit${head.exit === 0 ? ' ok' : ''}`}>exit {head.exit}</span>}
     </span>
   );
@@ -86,6 +94,7 @@ export function IrcCard({
       <button type="button" className="notice-head" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
         <span className="notice-title">
           <span className="chip warn irc-route">{sender === null ? 'IRC' : `IRC ← ${sender}`}</span>
+          <AgentFacts id={sender} />
         </span>
         {!open && preview !== '' && <span className="notice-detail"><InlineProse text={preview} /></span>}
         <span className="notice-chevron" aria-hidden="true">
@@ -108,13 +117,17 @@ function Blocks({ text, depth }: { text: string; depth: number }): ReactNode {
 
 function Block({ segment, depth }: { segment: Segment; depth: number }): ReactNode {
   if (segment.type === 'text') return <Clamped text={segment.text.replace(EDGE_NEWLINES, '')} />;
-  const attrs = segment.attrs.map(([key, value]) => (value === '' ? key : `${key} ${value}`)).join(' · ');
+  const task = segment.name === 'task-result' || segment.name === 'task-progress';
+  const attrs = segment.attrs
+    .filter(([key]) => !task || (key !== 'model' && key !== 'thinking' && key !== 'thinkingLevel'))
+    .map(([key, value]) => (value === '' ? key : `${key} ${value}`)).join(' · ');
   const body = segment.body.replace(EDGE_NEWLINES, '');
   return (
     <section className="notice-tag">
       <header>
         <span>{segment.name.replace(/[-_]/g, ' ')}</span>
         {attrs !== '' && <span className="notice-attrs">{attrs}</span>}
+        {task && <TaskFacts task={segment} />}
       </header>
       {body.trim() !== '' && (
         <div className="notice-tag-body">

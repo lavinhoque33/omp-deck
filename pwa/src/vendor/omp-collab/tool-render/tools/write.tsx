@@ -4,6 +4,7 @@
 /** `write` — file create/overwrite: content preview plus write confirmation. */
 import type { ReactNode } from "react";
 import { InlineProse } from "../../../../app/ui/Prose";
+import { AgentFacts } from "../../../../app/transcript/AgentFacts";
 import { Badge, Badges, InvalidArg, Note, Output, PathText, ResultText } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { detailsRecord, isProseLang, isRecord, languageFromPath, normalizeWs, str, truncate } from "../util";
@@ -80,6 +81,7 @@ function Summary({ args }: ToolRenderProps): ReactNode {
 					<Badge>{flag}</Badge>
 				</span>
 			))}
+			{target.scheme === "agent" && <AgentFacts id={target.recipient} />}
 			{target.recipient !== null
 				? content && (
 						<>

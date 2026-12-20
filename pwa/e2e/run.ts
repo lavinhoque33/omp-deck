@@ -6,7 +6,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { BrowserContext, Page } from 'playwright-core';
+import type { BrowserContext, Locator, Page } from 'playwright-core';
 import { launch, persistentPhone, phone } from '../test/smoke/browser.ts';
 import { startSmoke } from '../test/smoke/server.ts';
 import type { api } from '../src/remote/index.ts';
@@ -641,6 +641,65 @@ try {
   // for a standalone <img> line of an assistant text and of a `write out://` reply --
   const imagesSession = 's-convo';
   const imagesConversation = `route=conversation&session=${imagesSession}&title=Ship%20mobile%20relay`;
+  if (!group || group === 'agents') {
+    const previous = gw.extraItems.get(imagesSession);
+    const call = (name: string, args: api.JsonValue): api.Item => ({
+      type: 'tool_call', call_id: name, name, args: JSON.stringify(args), args_value: args, summary: name, intent: null,
+    });
+    gw.extraItems.set(imagesSession, [
+      call('task', { tasks: [{ name: 'PwaCore', agent: 'implement-heavy', task: 'Check the protocol' }, { id: 'PwaHarness.Scout', agent: 'scout' }] }),
+      { type: 'tool_result', name: 'task', call_id: 'task', text: '', is_error: false, truncated: false,
+        details: { results: [{ id: 'Historical', resolvedModel: 'provider/previous-model', thinkingLevel: 'max', exitCode: 0 }] } },
+      { type: 'tool_call', call_id: 'async', name: 'task', args: '{}', intent: null, summary: 'Check the relay' },
+      { type: 'tool_result', call_id: 'async', name: 'task', text: '', is_error: false, truncated: false,
+        details: { progress: [{ id: 'PwaHarness', agent: 'implement-heavy', status: 'running' }] } },
+      call('wait', {}),
+      { type: 'tool_result', call_id: 'wait', name: 'wait', text: '', is_error: false, truncated: false,
+        details: { jobs: [{ id: 'PwaCore', label: 'PwaCore', type: 'task', status: 'completed' }] } },
+      call('read', { path: 'agent://PwaCore' }),
+      call('write', { path: 'agent://PwaHarness.Scout?progress', content: 'Check the build' }),
+      { type: 'irc', from: 'child', agent: 'PwaCore', text: 'Ready to review', note: null },
+      { type: 'notice', kind: 'async-result', text: '<task-result id=\"PwaCore\">\\nComplete\\n</task-result>' },
+    ]);
+    try {
+      await scenario('agents: task, message and transcript headers identify the right model and effort', imagesConversation, async page => {
+        await page.setViewportSize({ width: 320, height: 780 });
+        const task = page.locator('.tv-head:has(.task-summary)').filter({ hasText: 'Historical' });
+        const check = async (scope: Locator, model: string, effort: string) => {
+          await scope.getByText(model, { exact: true }).waitFor();
+          if (await scope.locator('.agent-effort').first().textContent() !== effort) throw new Error(`wrong effort for ${model}`);
+        };
+        await check(task.locator('.task-identity').filter({ hasText: 'PwaCore' }), 'claude-sonnet-4-5', 'medium');
+        await check(task.locator('.task-identity').filter({ hasText: 'Scout' }), 'claude-haiku-4-5', 'medium');
+        await check(task.locator('.task-identity').filter({ hasText: 'Historical' }), 'previous-model', 'max');
+        await check(page.locator('.tv-head').filter({ hasText: 'agent://PwaCore' }), 'claude-sonnet-4-5', 'medium');
+        await check(page.locator('.tv-head').filter({ hasText: '→ PwaHarness.Scout' }), 'claude-haiku-4-5', 'medium');
+        await check(page.locator('.irc').filter({ hasText: 'PwaCore' }), 'claude-sonnet-4-5', 'medium');
+        await check(page.locator('.notice-card:not(.irc)').filter({ hasText: 'PwaCore' }), 'claude-sonnet-4-5', 'medium');
+        if (await page.locator('.irc').filter({ hasText: 'PwaFleet' }).locator('.agent-facts').count()) throw new Error('unknown agent inherited another model');
+        const progress = page.locator('.tv-card:has(.task-summary)').filter({ hasText: 'PwaHarness' }).filter({ hasNotText: 'Historical' });
+        await check(progress.locator('.tv-head'), 'claude-sonnet-4-5', 'medium');
+        await progress.locator('.tv-head').tap();
+        await check(progress.locator('.tv-body'), 'claude-sonnet-4-5', 'medium');
+        const waitCard = page.locator('.tv-card').filter({ has: page.locator('.tv-name', { hasText: 'wait' }) });
+        await waitCard.locator('.tv-head').tap();
+        await check(waitCard.locator('.tv-body'), 'claude-sonnet-4-5', 'medium');
+        await task.evaluate(el => el.scrollIntoView({ block: 'center' }));
+        await page.screenshot({ path: join(OUT, 'agent-identities.png') });
+        await task.tap();
+        const expanded = page.locator('.tv-card:has(.task-summary)').filter({ hasText: 'Historical' }).locator('.tv-body');
+        await check(expanded.locator('.tv-row').filter({ hasText: 'Historical' }), 'previous-model', 'max');
+        const clipped = await page.locator('.task-identity, .agent-facts, .tv-sum:has(.agent-facts), .tv-row:has(.agent-facts)').evaluateAll(
+          els => els.some(el => el.scrollWidth > el.clientWidth + 1));
+        if (clipped) throw new Error('agent metadata overflows a narrow screen');
+        await expanded.getByRole('button', { name: /PwaHarness>Scout/ }).tap();
+        await check(page.locator('.top').filter({ hasText: 'PwaHarness.Scout' }), 'claude-haiku-4-5', 'medium');
+      });
+    } finally {
+      if (previous) gw.extraItems.set(imagesSession, previous);
+      else gw.extraItems.delete(imagesSession);
+    }
+  }
   const imagesAlt = 'English and Korean bilingual captions wrapping at sentence boundaries, shown as a long description that must wrap on a phone';
   const imagesOutAlt = 'Out reply image';
   const imagesCodeSample = '<img src="sample/in-code.png" alt="code sample">';

@@ -882,6 +882,9 @@ Both phone apps render omp’s Markdown cards, callouts, tabs, columns, steps, s
 and details. Tap a tab to switch panels or a card or details heading to fold it.
 Columns stack when space is tight.
 
+Task cards show each subagent’s model and thinking level beside its name when available, even
+while the card is folded. The same labels appear on agent messages and in subagent transcripts.
+
 HTML and SVG drawings open as static previews, with or without `html`, `htm` or `svg` fences.
 Tap **Source** or **Copy** for the markup.
 Tap a drawing to enlarge it, pinch to zoom and drag to pan. **Fit** resets the view. Previews support a

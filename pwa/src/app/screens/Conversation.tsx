@@ -9,6 +9,7 @@ import { ClientError, type ConfirmView } from '../client.ts';
 import { useNav, useScreenNavigationGuard } from '../nav.ts';
 import { downloadAndSave, isAbort } from '../transfer.ts';
 import { adaptTranscript } from '../transcript/adapter.ts';
+import { AgentDirectory } from '../transcript/AgentFacts.tsx';
 import { perform, shortModel, statusLabel, succeeded } from '../ui/format.ts';
 import { useCan, useClient, useClientState, useFeed, useNow, useTranscript } from '../ui/hooks.ts';
 import { ConfirmSheet, Empty, Sheet, StaleBanner, useS4 } from '../ui/kit.tsx';
@@ -97,6 +98,13 @@ export function ConversationScreen({
     () => (transcript === undefined ? [] : adaptTranscript(transcript.items, transcript.start)),
     [transcript],
   );
+  const hasAgentRefs = useMemo(() => transcript?.items.some(item => {
+    if (item.type === 'irc') return true;
+    if (item.type === 'notice') return item.text.includes('<task-') || item.text.includes('Background job ');
+    if (item.type !== 'tool_call' && item.type !== 'tool_result') return false;
+    return item.name === 'task' || item.name === 'irc' || item.name === 'wait' ||
+      (item.type === 'tool_call' && item.args.includes('agent://'));
+  }), [transcript]);
   const host = useMemo<ToolRenderHost>(
     () => ({
       openAgent: (agent: string) => {
@@ -212,7 +220,9 @@ export function ConversationScreen({
         ) : entries.length === 0 ? (
           <Empty title="No messages yet">Send the first prompt below.</Empty>
         ) : (
-          <TranscriptList key={transcript.resets} entries={entries} busy={busy} host={host} now={now} source={source} />
+          <AgentDirectory session={hasAgentRefs ? session : null} parent={null}>
+            <TranscriptList key={transcript.resets} entries={entries} busy={busy} host={host} now={now} source={source} />
+          </AgentDirectory>
         )}
         {confirms.map((confirm) => (
           <ApprovalCard key={`${confirm.live.key}:${confirm.request}`} confirm={confirm} />

@@ -2,6 +2,7 @@
 /** `task` — spawn subagents: batch shape, streamed progress, per-agent results. */
 import type { ReactNode } from "react";
 import { InlineProse } from "../../../../app/ui/Prose";
+import { AgentFacts, useAgent } from "../../../../app/transcript/AgentFacts";
 import { AgentLink, Badge, Note, Output, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderHost, ToolRenderProps } from "../types";
 import { detailsRecord, isRecord, normalizeWs, num, str, truncate } from "../util";
@@ -11,6 +12,7 @@ const MISSING_YIELD_PREFIX = "SYSTEM WARNING: Subagent exited without calling yi
 /** One spawned unit of work, normalized across the batch and flat/legacy arg shapes. */
 interface TaskItemView {
 	id: string | null;
+	agent: string | null;
 	description: string | null;
 	assignment: string | null;
 	isolated: boolean;
@@ -23,18 +25,20 @@ function taskItems(args: Record<string, unknown>): TaskItemView[] {
 		for (const entry of raw) {
 			if (!isRecord(entry)) continue;
 			items.push({
-				id: str(entry.id),
-				description: str(entry.description),
-				assignment: str(entry.assignment),
+				id: str(entry.id) ?? str(entry.name),
+				agent: str(entry.agent) ?? str(args.agent),
+				description: str(entry.description) ?? str(entry.solutionSpace),
+				assignment: str(entry.assignment) ?? str(entry.task),
 				isolated: entry.isolated === true,
 			});
 		}
 		return items;
 	}
 	const flat: TaskItemView = {
-		id: str(args.id),
-		description: str(args.description),
-		assignment: str(args.assignment),
+		id: str(args.id) ?? str(args.name) ?? str(args.resume),
+		agent: str(args.agent),
+		description: str(args.description) ?? str(args.solutionSpace),
+		assignment: str(args.assignment) ?? str(args.task),
 		isolated: args.isolated === true,
 	};
 	return flat.id || flat.description || flat.assignment ? [flat] : [];
@@ -65,28 +69,61 @@ function resultStatus(res: Record<string, unknown>): { label: string; tone: "ok"
 	return { label: "failed", tone: "err" };
 }
 
-function Summary({ args }: ToolRenderProps): ReactNode {
-	const agent = str(args.agent);
-	const resume = str(args.resume);
+function Facts({ id, row }: { id: string | null; row?: Record<string, unknown> }): ReactNode {
+	return <AgentFacts id={id} model={str(row?.resolvedModel) ?? str(row?.model)}
+		thinking={str(row?.thinkingLevel) ?? str(row?.thinking) ?? str(row?.resolvedThinkingLevel)} />;
+}
+
+function TaskLink({ id, host }: { id: string; host?: ToolRenderHost }): ReactNode {
+	const agent = useAgent(id);
+	return <AgentLink id={agent?.id ?? id} host={host}>{taskIdLabel(id)}</AgentLink>;
+}
+
+function snapshots(result: ToolRenderProps["result"]) {
+	const details = detailsRecord(result);
+	const results = Array.isArray(details?.results) ? details.results.filter(isRecord) : [];
+	const progress = Array.isArray(details?.progress) ? details.progress.filter(isRecord) : [];
+	const byId = new Map<string, Record<string, unknown>>();
+	for (const rows of [progress, results]) {
+		for (const row of rows) {
+			const id = str(row.id) ?? str(row.name);
+			if (id) byId.set(id, row);
+		}
+	}
+	return { details, results, progress, byId };
+}
+
+function Summary({ args, result }: ToolRenderProps): ReactNode {
 	const tasks = taskItems(args);
-	const first = tasks.length > 0 ? tasks[0] : null;
-	const label = first ? (first.description ?? first.id) : null;
+	const { byId } = snapshots(result);
+	const names = new Set(tasks.map(t => t.id));
+	for (const [id, row] of byId) {
+		if (!names.has(id)) tasks.push({ id, agent: str(row.agent), description: null, assignment: null, isolated: false });
+	}
+	if (!tasks.length) return str(args.agent) && <Badge tone="accent">{str(args.agent)}</Badge>;
 	return (
-		<>
-			{agent && <Badge tone="accent">{agent}</Badge>}
-			{!agent && resume && <Badge>resume {resume}</Badge>}
-			{label && <span className="tv-muted">{first?.description
-				? <InlineProse text={truncate(normalizeWs(label), 72)} />
-				: truncate(label, 72)}</span>}
-			{tasks.length > 1 && <Badge>{tasks.length} tasks</Badge>}
-		</>
+		<span className="task-summary">
+			{tasks.map((t, i) => {
+				const row = t.id ? byId.get(t.id) : undefined;
+				const kind = str(row?.agent) ?? t.agent;
+				return (
+					<span className="task-identity" key={i}>
+						<Badge tone="accent">{t.id ? taskIdLabel(t.id) : `#${i + 1}`}</Badge>
+						{kind && kind !== t.id && <span>{kind}</span>}
+						<Facts id={t.id} row={row} />
+					</span>
+				);
+			})}
+			{tasks.length > 1 && <span>{tasks.length} tasks</span>}
+			{tasks.length === 1 && tasks[0]?.description && <InlineProse text={truncate(normalizeWs(tasks[0].description), 72)} />}
+		</span>
 	);
 }
 
 /** Final snapshot for one agent: status row, output preview, error/abort notes. */
 function AgentResult({ res, host }: { res: Record<string, unknown>; host?: ToolRenderHost }): ReactNode {
 	const { label, tone } = resultStatus(res);
-	const id = str(res.id) ?? "agent";
+	const id = str(res.id) ?? str(res.name) ?? "agent";
 	const description = str(res.description);
 	const stats: string[] = [];
 	const tokens = num(res.tokens);
@@ -95,8 +132,6 @@ function AgentResult({ res, host }: { res: Record<string, unknown>; host?: ToolR
 	if (requests) stats.push(`${requests} req`);
 	const durationMs = num(res.durationMs);
 	if (durationMs != null) stats.push(fmtDuration(durationMs));
-	const model = str(res.resolvedModel);
-	if (model) stats.push(model);
 
 	// The runtime prepends a one-line warning when a subagent never called
 	// yield; lift it out of the output preview like the TUI does.
@@ -117,11 +152,10 @@ function AgentResult({ res, host }: { res: Record<string, unknown>; host?: ToolR
 		<>
 			<Row
 				k={
-					<AgentLink id={id} host={host}>
-						{taskIdLabel(id)}
-					</AgentLink>
+					<TaskLink id={id} host={host} />
 				}
 			>
+				<Facts id={id} row={res} />{" "}
 				<Badge tone={tone}>{label}</Badge> {res.truncated === true && <Badge tone="warn">truncated</Badge>}{" "}
 				{description && <InlineProse text={truncate(normalizeWs(description), 96)} />}{" "}
 				{stats.length > 0 && <span className="tv-faint">{stats.join(" · ")}</span>}
@@ -148,7 +182,7 @@ function AgentProgressRow({ p, host }: { p: Record<string, unknown>; host?: Tool
 				: status === "running"
 					? ("accent" as const)
 					: undefined;
-	const id = str(p.id) ?? "agent";
+	const id = str(p.id) ?? str(p.name) ?? "agent";
 	const description = str(p.description);
 	const intent = str(p.lastIntent) ?? str(p.currentTool);
 	const bits: string[] = [];
@@ -161,11 +195,10 @@ function AgentProgressRow({ p, host }: { p: Record<string, unknown>; host?: Tool
 	return (
 		<Row
 			k={
-				<AgentLink id={id} host={host}>
-					{taskIdLabel(id)}
-				</AgentLink>
+				<TaskLink id={id} host={host} />
 			}
 		>
+			<Facts id={id} row={p} />{" "}
 			<Badge tone={tone}>{status}</Badge> {description && <InlineProse text={truncate(normalizeWs(description), 96)} />}{" "}
 			{intent && <span className="tv-muted">{truncate(normalizeWs(intent), 64)}</span>}{" "}
 			{bits.length > 0 && <span className="tv-faint">{bits.join(" · ")}</span>}
@@ -177,9 +210,7 @@ function Body({ args, argsComplete, result, host }: ToolRenderProps): ReactNode 
 	const resume = str(args.resume);
 	const context = str(args.context);
 	const tasks = taskItems(args);
-	const details = detailsRecord(result);
-	const results = details && Array.isArray(details.results) ? details.results.filter(isRecord) : [];
-	const progress = details && Array.isArray(details.progress) ? details.progress.filter(isRecord) : [];
+	const { details, results, progress, byId } = snapshots(result);
 	const showProgress = results.length === 0 && progress.length > 0;
 
 	// Run footer: outcome counts + total wall time (mirrors the TUI's bracket line).
@@ -224,14 +255,13 @@ function Body({ args, argsComplete, result, host }: ToolRenderProps): ReactNode 
 							<Row
 								k={
 									t.id ? (
-										<AgentLink id={t.id} host={host}>
-											{taskIdLabel(t.id)}
-										</AgentLink>
+										<TaskLink id={t.id} host={host} />
 									) : (
 										<Badge tone="accent">{`#${i + 1}`}</Badge>
 									)
 								}
 							>
+								<Facts id={t.id} row={t.id ? byId.get(t.id) : undefined} />{" "}
 								{t.isolated && <Badge>isolated</Badge>}{" "}
 								{t.description && <InlineProse text={t.description} />}
 							</Row>

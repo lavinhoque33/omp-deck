@@ -1241,6 +1241,61 @@ textarea.input {
   padding: 8px 10px;
 }
 
+/* Agent identity stays legible without expanding the tool or scrolling sideways. */
+.agent-facts {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+  font: 10.5px/1.5 var(--mono);
+  vertical-align: middle;
+  color: var(--muted);
+}
+.agent-model, .agent-effort {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.agent-effort {
+  padding: 0 5px;
+  border-radius: 4px;
+  color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 11%, transparent);
+}
+.tv-sum > .task-summary, .tv-sum > .agent-facts {
+  display: flex;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  margin-block: 2px;
+}
+.task-summary {
+  flex-direction: column;
+  gap: 5px;
+}
+.task-identity, .notice-title:has(.agent-facts), .notice-tag > header:has(.agent-facts) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+}
+.task-identity > .tv-badge, .tv-row-key:has(.tv-agent-link) {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.tv-row:has(.agent-facts) {
+  flex-wrap: wrap;
+  align-items: baseline;
+  row-gap: 3px;
+}
+.tv-row:has(.agent-facts) > .tv-row-val {
+  flex: 1 1 135px;
+}
+.tv-row-val > .agent-facts {
+  margin-inline-end: 5px;
+}
+
 .approval {
   border: 1px solid var(--warn-border);
   background: var(--surface);

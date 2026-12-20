@@ -2,6 +2,7 @@
 /** `irc` — inter-agent messaging: send/wait/inbox/list ops with delivery receipts. */
 import type { ReactNode } from "react";
 import { InlineProse } from "../../../../app/ui/Prose";
+import { AgentFacts } from "../../../../app/transcript/AgentFacts";
 import type { Tone } from "../parts";
 import { Badge, Badges, Note, Output, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
@@ -117,6 +118,7 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 		return (
 			<>
 				{opBadge} {to && <span className="tv-pattern">→ {to}</span>}{" "}
+				<AgentFacts id={to} />
 				{message && <span className="tv-muted"><InlineProse text={truncate(normalizeWs(message), 80)} /></span>}
 			</>
 		);
@@ -127,6 +129,7 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 			return (
 				<>
 					{opBadge} <span className="tv-pattern">← {waited.from}</span>{" "}
+					<AgentFacts id={waited.from} />
 					<span className="tv-muted"><InlineProse text={truncate(normalizeWs(waited.body), 80)} /></span>
 				</>
 			);
@@ -135,6 +138,7 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 		return (
 			<>
 				{opBadge} <span className="tv-pattern">← {from ?? "anyone"}</span>
+				<AgentFacts id={from} />
 				{d?.waited === null && (
 					<>
 						{" "}
@@ -206,6 +210,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 				<div className="tv-list">
 					{receipts.map((receipt, i) => (
 						<Row key={i} k={receipt.to}>
+							<AgentFacts id={receipt.to} />
 							<Badge tone={outcomeTone(receipt.outcome)}>{receipt.outcome}</Badge>
 							{receipt.error && <span className="tv-err-text"> — {receipt.error}</span>}
 						</Row>
@@ -215,6 +220,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 			{waited && (
 				<div className="tv-list">
 					<Row k={`← ${waited.from}`}>
+						<AgentFacts id={waited.from} />
 						<Output text={waited.body} format="prose" />
 						{waited.replyTo && (
 							<>
@@ -230,6 +236,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 				<div className="tv-list">
 					{inbox.map((msg, i) => (
 						<Row key={i} k={msg.from}>
+							<AgentFacts id={msg.from} />
 							<Output text={msg.body} format="prose" />
 							{msg.replyTo && (
 								<>
@@ -245,6 +252,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 				<div className="tv-list">
 					{peers.map(peer => (
 						<Row key={peer.id} k={peer.id}>
+							<AgentFacts id={peer.id} />
 							<Badge tone={statusTone(peer.status)}>{peer.status}</Badge>{" "}
 							<span className="tv-faint">
 								{peer.parentId ? `${peer.kind} · of ${peer.parentId}` : peer.kind}

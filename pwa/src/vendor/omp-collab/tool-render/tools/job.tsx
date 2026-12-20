@@ -12,6 +12,7 @@ import type { Tone } from "../parts";
 import { Badge, Badges, Note, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { detailsRecord, isRecord, normalizeWs, num, str, truncate } from "../util";
+import { AgentFacts } from "../../../../app/transcript/AgentFacts";
 
 interface JobSnapshotLike {
 	id: string;
@@ -149,6 +150,7 @@ function JobRow({ job }: { job: JobSnapshotLike }): ReactNode {
 			{job.type && <Badge tone={tone}>{job.type}</Badge>}
 			{showId && <span className="tv-path"> {job.id}</span>}
 			<span> {truncate(label, 80)}</span>
+			{job.type === "task" && <AgentFacts id={job.id} />}
 			{job.durationMs > 0 && <span className="tv-faint"> {formatDuration(job.durationMs)}</span>}
 			{preview && <span className={job.errorText ? "tv-err-text" : "tv-faint"}> — {preview}</span>}
 		</Row>

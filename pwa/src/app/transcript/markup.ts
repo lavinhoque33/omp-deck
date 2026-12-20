@@ -184,14 +184,15 @@ export function noticeBody(text: string): string {
   return noticeWrapper(text)?.body ?? text;
 }
 
-export function noticePresentation(kind: string, text: string): { head: NoticeHead; body: string; literal: boolean } {
+export function noticePresentation(kind: string, text: string) {
   const wrapper = noticeWrapper(text);
   const body = wrapper?.body ?? text;
   const head = headline(kind, body);
   const literal = (wrapper !== null && isLiteralNoticeTag(wrapper.name)) || isLiteralNoticeTag(kind)
     || /^(?:async-result|background-job(?:-result)?)$/.test(kind)
     || body.trimStart().startsWith('Background job ');
-  return { head, body, literal };
+  const task = wrapper?.name === 'task-result' || wrapper?.name === 'task-progress' ? wrapper : null;
+  return { head, body, literal, task };
 }
 
 export interface NoticeHead {

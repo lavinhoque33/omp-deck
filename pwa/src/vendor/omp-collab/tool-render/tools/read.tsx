@@ -3,6 +3,7 @@
 /** `read` — file/URL/archive reads: path + selector summary, highlighted content, image thumbnails. */
 import type { ReactNode } from "react";
 import { splitReadPath } from "../../../../app/transcript/prose";
+import { AgentFacts } from "../../../../app/transcript/AgentFacts";
 import { Badge, Badges, Kv, KvGrid, PathText, ResultImages, ResultText } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { detailsRecord, isRecord, languageFromPath, num, shortenPath, str } from "../util";
@@ -50,7 +51,8 @@ function readArgs(args: Record<string, unknown>): ReadArgs {
 
 function Summary(props: ToolRenderProps): ReactNode {
 	const { path, sel, from, to } = readArgs(props.args);
-	return <PathText path={path || "…"} from={from} to={to} sel={sel} />;
+	const agent = /^agent:\/\/([^/?#]+)/i.exec(path)?.[1];
+	return <><PathText path={path || "…"} from={from} to={to} sel={sel} />{agent && <AgentFacts id={agent} />}</>;
 }
 
 function Body({ args, argsComplete, result }: ToolRenderProps): ReactNode {
