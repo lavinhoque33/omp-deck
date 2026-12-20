@@ -99,7 +99,7 @@ html[data-theme^='vector'] {
     box-shadow: none;
   }
   & .transcript-list > :last-child { margin-bottom: 0; }
-  & .transcript-list > :is(.turn, .user)::after {
+  & .transcript-list > :is(.turn, .from-agent)::after {
     content: '';
     position: absolute;
     left: calc(-4px - var(--indent));
@@ -110,12 +110,28 @@ html[data-theme^='vector'] {
     background: var(--accent);
     box-shadow: 0 0 0 5px var(--bg);
   }
+  /* Outgoing messages sit opposite the agent rail. Keep prose left-aligned inside. */
+  & .transcript-list > .user:not(.from-agent) {
+    width: fit-content;
+    max-width: 94%;
+    margin-left: auto;
+    padding: 9px 13px 11px;
+    background: color-mix(in srgb, var(--accent) 13%, var(--surface));
+    border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+    border-radius: 15px 4px 15px 15px;
+  }
   & .user:not(.from-agent)::before { content: 'YOU'; display: block; }
   & .user:not(.from-agent)::before, & .speaker {
     font: 12px/18px var(--mono);
     color: var(--accent);
     margin: 0 0 7px;
     letter-spacing: .45px;
+  }
+  & .user:not(.from-agent)::before {
+    margin-bottom: 3px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 1px;
   }
   & .speaker { display: flex; align-items: baseline; }
   & .speaker-model, & .speaker-age {

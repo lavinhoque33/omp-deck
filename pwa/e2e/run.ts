@@ -14,7 +14,7 @@ import * as fixtures from '../test/smoke/fixtures.ts';
 
 const OUT = process.env['E2E_OUT'] ?? '/tmp/pwa-smoke/e2e';
 const TIMEOUT = 15_000;
-const group = ['tree', 'draft', 'images', 'agents', 'team', 'recovery', 'inbox', 'quick', 'rich', 'attachments', 'pairing', 'audio', 'focus', 'settings', 'admin', 'push', 'backup', 'sync', 'terminal'].find((name) => process.argv.includes(`--${name}`));
+const group = ['tree', 'draft', 'images', 'agents', 'team', 'recovery', 'inbox', 'quick', 'rich', 'speakers', 'attachments', 'pairing', 'audio', 'focus', 'settings', 'admin', 'push', 'backup', 'sync', 'terminal'].find((name) => process.argv.includes(`--${name}`));
 const only = group ? `${group}:` : null;
 mkdirSync(OUT, { recursive: true });
 
@@ -1246,6 +1246,46 @@ try {
   const treeTitle = 'Refactor tmux launcher';
   const treeConversation = `route=conversation&session=${treeSession}&title=${encodeURIComponent(treeTitle)}`;
   const gw = smoke.gateway;
+  const beforeSpeakers = gw.extraItems.get(treeSession);
+  gw.extraItems.set(treeSession, [
+    { type: 'user', text: 'Check the installer.', from_agent: true, at_unix_ms: null },
+    { type: 'user', text: `Verify the artifact at \`dist/${'long-path-'.repeat(8)}app.apk\`.`, from_agent: false, at_unix_ms: null },
+    { type: 'assistant', text: 'All checks passed. What would you like to do next?', model: 'deepseek-v4-flash', at_unix_ms: gw.t0 },
+    { type: 'user', text: 'Where is the **release** link?', from_agent: false, at_unix_ms: null },
+    { type: 'assistant', text: 'Open **Releases** and select the latest version. The APK is under Assets.', model: 'deepseek-v4-flash', at_unix_ms: gw.t0 },
+  ]);
+  for (const theme of ['vector-amoled', 'vector', 'vector-light']) {
+    await scenario(`speakers: outgoing messages stay distinct in ${theme}`, `${treeConversation}&theme=${theme}`, async page => {
+      await page.setViewportSize({ width: 360, height: 780 });
+      const list = page.locator('.transcript-list');
+      const mine = list.locator(':scope > .user:not(.from-agent)').last();
+      await mine.locator('strong', { hasText: 'release' }).waitFor();
+      await list.locator('.from-agent .speaker', { hasText: 'From agent' }).waitFor();
+      await page.locator(`html[data-theme="${theme}"]`).waitFor();
+      const check = async () => {
+        const distinct = await list.evaluate(root => {
+          const own = root.querySelectorAll(':scope > .user:not(.from-agent)');
+          const agent = root.querySelector(':scope > .from-agent')!;
+          const reply = root.querySelector(':scope > .turn')!;
+          const bounds = root.getBoundingClientRect();
+          return getComputedStyle(agent).backgroundColor === getComputedStyle(reply).backgroundColor &&
+            [...own].every(node => {
+              const rect = node.getBoundingClientRect();
+              return rect.left > reply.getBoundingClientRect().left + 8 && Math.abs(rect.right - bounds.right) < 2 &&
+                getComputedStyle(node).backgroundColor !== getComputedStyle(reply).backgroundColor &&
+                node.scrollWidth <= node.clientWidth + 1;
+            });
+        });
+        if (!distinct) throw new Error('User message lost its outgoing alignment, background or wrapping');
+      };
+      await check();
+      await page.screenshot({ path: join(OUT, `speakers-${theme}.png`) });
+      await page.setViewportSize({ width: 320, height: 680 });
+      await check();
+    });
+  }
+  if (beforeSpeakers) gw.extraItems.set(treeSession, beforeSpeakers);
+  else gw.extraItems.delete(treeSession);
   {
     const old = gw.extraItems.get(treeSession);
     const markdown = '# Release plan\n\n- **Build** `desktop`\n- Test';
