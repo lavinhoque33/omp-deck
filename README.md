@@ -944,6 +944,9 @@ Your text draft stays with its session. Send or remove attached files before swi
 Both phone apps render omp’s Markdown cards, callouts, tabs, columns, steps, stats, trees
 and details. Tap a tab to switch panels or a card or details heading to fold it.
 Columns stack when space is tight.
+In **Orchestration** and **Task agents**, use **Preview** / **Raw** to switch between
+formatted reports, results or system prompts and their source. **Copy** keeps the Markdown.
+Agent activity formats the agent’s description, not the underlying command or file path.
 
 In **Agents**, swipe between sessions or choose **All sessions** to see grouped subagents.
 Filter by status or search by task, name or role. Tap a subagent to inspect its activity and cost,

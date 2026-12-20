@@ -684,6 +684,7 @@ pub(super) fn agent(a: &AgentSummary, live: Option<&LiveAgent>, canon: &Canon) -
             .as_deref()
             .map(|e| cut(&canon.scrub(e), api::MAX_UI_TEXT)),
         current: a.current.as_deref().map(|c| cut(c, api::MAX_UI_TEXT)),
+        current_intent: a.current_intent,
         created_unix_ms: a.created.map(unix_ms),
         last_activity_unix_ms: a.last_activity.map(unix_ms),
         duration_ms: a
@@ -1562,6 +1563,7 @@ mod tests {
             status: deck_core::agents::AgentStatus::Done,
             error: None,
             current: None,
+            current_intent: false,
             created: at(created),
             last_activity: None,
             duration: None,

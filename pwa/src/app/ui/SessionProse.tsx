@@ -1,7 +1,8 @@
 import { type ReactNode, useEffect, useState } from 'react';
 import type { api } from '../../remote/index.ts';
 import { useCan, useClient } from './hooks.ts';
-import { ProsePreview } from './Prose.tsx';
+import { isLiteralResult } from '../transcript/prose.ts';
+import { InlineProse, ProsePreview } from './Prose.tsx';
 
 type Source = Extract<api.Op, { op: 'last_reply' | 'prose' }>;
 type Text = Extract<api.Resp, { type: 'text' }>;
@@ -26,13 +27,15 @@ export function SessionProse({ source, fallback }: { source: Source; fallback: s
   }, [allowed, client, session, entry]);
   if (!allowed || result == null) {
     if (!fallback && (!allowed || result === null)) return null;
-    return <div className="node-text" aria-busy={allowed && result === undefined}>{fallback || 'Loading prompt…'}</div>;
+    return <div className="node-text" aria-busy={allowed && result === undefined}>
+      {!fallback ? 'Loading prompt…' : isLiteralResult(fallback) ? fallback : <InlineProse text={fallback} />}
+    </div>;
   }
   return (
     <div className="node-text session-prose">
       {result.truncated ? (
         <><small className="muted">Truncated source</small><pre>{result.text}</pre></>
-      ) : <ProsePreview text={result.text} />}
+      ) : isLiteralResult(result.text) ? <pre className="prose-source">{result.text}</pre> : <ProsePreview text={result.text} />}
     </div>
   );
 }

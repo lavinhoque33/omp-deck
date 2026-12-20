@@ -7,6 +7,8 @@ import { ConfirmSheet, Sheet } from '../../ui/kit.tsx';
 import { ProgressLine } from '../../ui/progress.tsx';
 import { progressSummary } from '../../ui/progress-model.ts';
 import { SessionProse } from '../../ui/SessionProse.tsx';
+import { InlineProse } from '../../ui/Prose.tsx';
+import { isLiteralResult } from '../../transcript/prose.ts';
 import { findModel } from '../Conversation.tsx';
 import { projectLabel } from './SessionFocus.tsx';
 
@@ -105,7 +107,9 @@ export function ParentDetails({ parent, onClose }: { parent: ParentSession; onCl
           <button type="button" className="reply-toggle" aria-expanded={expanded} disabled={!can(reply)}
             onClick={() => setExpanded(!expanded)}>Latest reply {expanded ? '⌄' : '›'}</button>
           {expanded ? <SessionProse key={card.last_reply} source={reply} fallback={card.last_reply} /> :
-            <p className={card.last_turn_failed ? 'warn' : ''}>{card.last_reply}</p>}
+            <p className={card.last_turn_failed ? 'warn' : ''}>
+              {isLiteralResult(card.last_reply) ? card.last_reply : <InlineProse text={card.last_reply} />}
+            </p>}
         </>}
         {working && <button type="button" className="button danger" disabled={!can(interrupt) || busy}
           onClick={() => setConfirm(true)}>Interrupt</button>}

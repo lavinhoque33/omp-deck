@@ -262,7 +262,7 @@ export function card(session: string): api.Card {
     last_reply:
       session === 's-convo'
         ? 'Uploads now stream in 512 KiB chunks; the gateway writes them owner-only and quotas are enforced per device. Next: wiring compose attachments.'
-        : 'Done. All 14 tests pass and clippy is clean.',
+        : 'Done. All **14 tests** pass and `clippy` is clean.',
     last_turn_failed: session === 's-ui-input',
     git: { branch: session === 's-exited' ? 'feat-push' : 'mobile-relay', ahead: 3, behind: 1, staged: 2, unstaged: 4, untracked: 1 },
     agents: session === 's-convo' ? { running: 2, done: 3, failed: 1, total: 6 } : { running: 0, done: seed % 3, failed: 0, total: seed % 3 },
@@ -433,9 +433,9 @@ export function agents(now: number, session: string): api.AgentView[] {
   if (session !== 's-convo') return [agent('PwaWorker', null, 0, 'Worker', 'done')];
   return [
     agent('PwaCore', null, 0, 'PWA foundation', 'done', { agent: 'implement-heavy', cost: 6.12, tokens: 2_400_000 }),
-    agent('PwaHarness', null, 0, 'Smoke harness + plumbing', 'running', { agent: 'implement-heavy' }),
+    agent('PwaHarness', null, 0, 'Smoke harness + plumbing', 'running', { agent: 'implement-heavy', current: 'read · Checking `client.ts`', current_intent: true }),
     agent('PwaHarness.Scout', 'PwaHarness', 1, 'Read /tmp/screenshots/phone-dashboard-expanded-01.png and /tmp/screenshots/phone-dashboard-expanded-02.png', 'done', { agent: 'scout', model: 'anthropic/claude-haiku-4-5', cost: 0.07 }),
-    agent('PwaConvo', null, 0, 'Conversation screens', 'running', { agent: 'implement-heavy' }),
+    agent('PwaConvo', null, 0, 'Conversation screens', 'running', { agent: 'implement-heavy', current: 'bash · echo `date`' }),
     agent('GwPush', null, 0, 'Gateway push', 'failed', { error: 'cargo test: 2 failures in push::tests', cost: 2.31 }),
     agent('GwDevice', null, 0, 'Device ops', 'parked', { current: null }),
   ];
@@ -955,18 +955,18 @@ export function syncPlan(now: number): api.RestorePlanView {
 
 export function teamRows(): api.TeamRow[] {
   const parent = { type: 'session', depth: 0, handle: null, title: 'Ship mobile relay', session: 's-convo', status: { state: 'busy' },
-    live: true, model: 'anthropic/claude-opus-4-5', thinking: 'high', progress: null, report: 'Progress · Reviewing the relay changes',
+    live: true, model: 'anthropic/claude-opus-4-5', thinking: 'high', progress: null, report: 'Progress · ## Reviewing the relay changes\n\n- **Connected**',
     result: null, decisions: 0, cost: 1.42, project: 'p-ompdeck', branch: 'main', finish: null, blocked: false,
     overlap: [], conflicts: [], warning: null } satisfies api.TeamRow;
   return [
     { type: 'plan', id: 'relay', opener: 's-convo', steps: [
-      { title: 'Refactor tmux launcher', state: 'Succeeded', handle: 's-setup', after: [], result: 'Launcher tests passed.' },
+      { title: 'Refactor tmux launcher', state: 'Succeeded', handle: 's-setup', after: [], result: '**Launcher tests passed.**' },
       { title: 'Verify mobile relay', state: 'Running', handle: 's-check', after: [1], result: null },
       { title: 'Publish release', state: 'Waiting', handle: null, after: [1, 2], result: null },
     ] },
     parent,
     { ...parent, depth: 1, handle: 's-setup', title: 'Refactor tmux launcher', session: 's-idle', status: { state: 'idle' }, report: null,
-      result: 'Removed duplicate startup checks. All launcher tests passed.', finish: 'Blocked: resolve merge conflicts', blocked: true,
+      result: 'Removed duplicate startup checks. All `launcher` tests passed.', finish: 'Blocked: resolve merge conflicts', blocked: true,
       conflicts: ['src/launcher.rs'], overlap: ['Cargo.toml'], warning: 'One checkout was unavailable', branch: 'fix/launcher' },
     { ...parent, depth: 1, handle: 's-check', title: 'Verify mobile relay', session: null, branch: 'test/relay', report: 'Progress · Connected to the test gateway' },
     { type: 'watch', id: 'w1', watcher: 'Release notes', watched: parent.title, session: 's-convo', next: true, background: true },
@@ -975,10 +975,10 @@ export function teamRows(): api.TeamRow[] {
 
 export function definitions(): api.AgentDirectory[] {
   const base = { id: 'scout', name: 'scout', description: 'Explore a codebase and report findings.', model: '@smol', thinking: null,
-    prompt: 'Inspect the requested files.', issue: null, disabled: false, model_override: null };
+    prompt: '# Inspect\n\n- Read **requested files**.\n', issue: null, disabled: false, model_override: null };
   return [
     { id: 'user', scope: 'User', display: 'Personal', error: null, agents: [
-      { ...base, id: 'release', name: 'release-check', description: 'Verify builds and release notes.', model: 'openai/gpt-5:high, @smol' },
+      { ...base, id: 'release', name: 'release-check', description: 'Verify **builds** and release notes.', model: 'openai/gpt-5:high, @smol' },
     ] },
     { id: 'bundled', scope: 'Bundled', display: 'Built-in', error: null, agents: [base,
       { ...base, id: 'reviewer', name: 'reviewer', description: 'Review code for correctness and safety.', model: null },

@@ -1379,6 +1379,7 @@ export interface AgentView {
   thinking: string | null;
   error: string | null;
   current: string | null;
+  current_intent?: boolean;
   created_unix_ms: number | null;
   last_activity_unix_ms: number | null;
   duration_ms: number | null;
@@ -2223,6 +2224,7 @@ const agentView = struct<AgentView>({
   thinking: nullable(str),
   error: nullable(str),
   current: nullable(str),
+  current_intent: optional(bool),
   created_unix_ms: nullable(u64),
   last_activity_unix_ms: nullable(u64),
   duration_ms: nullable(u64),

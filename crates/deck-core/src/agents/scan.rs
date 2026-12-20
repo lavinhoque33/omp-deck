@@ -76,8 +76,8 @@ struct Facts {
     context_tokens: Option<u64>,
     last: Last,
     last_error: Option<String>,
-    /// `(toolCallId, description)` of `tool_execution_start`s without a toolResult yet.
-    pending: Vec<(String, String)>,
+    /// `(toolCallId, description, explicit intent)` for calls without a tool result.
+    pending: Vec<(String, String, bool)>,
     exit: Option<Exit>,
 }
 
@@ -320,7 +320,11 @@ impl Facts {
             && self.model_role() == row.model_role.as_deref()
             && self.thinking == row.thinking
             && inferred.error == row.error.as_deref()
-            && inferred.current == row.current.as_deref()
+            && inferred.current
+                == row
+                    .current
+                    .as_deref()
+                    .map(|text| (text, row.current_intent))
     }
 
     fn heap_weight(&self) -> usize {
@@ -340,11 +344,11 @@ impl Facts {
                 .flatten()
                 .map(|s| allocation_weight(s.capacity()))
                 .sum::<usize>()
-            + allocation_weight(self.pending.capacity() * size_of::<(String, String)>())
+            + allocation_weight(self.pending.capacity() * size_of::<(String, String, bool)>())
             + self
                 .pending
                 .iter()
-                .map(|(id, desc)| {
+                .map(|(id, desc, _)| {
                     allocation_weight(id.capacity()) + allocation_weight(desc.capacity())
                 })
                 .sum::<usize>()
@@ -482,7 +486,7 @@ impl Facts {
 
     fn apply_tool_result(&mut self, line: &[u8]) {
         if let Some(id) = simple_str(line, "toolCallId", ROLE_PEEK + 200) {
-            self.pending.retain(|(p, _)| p != id);
+            self.pending.retain(|(p, ..)| p != id);
         }
         self.last = Last::Open;
         if simple_str(line, "toolName", ROLE_PEEK + 400) == Some("yield")
@@ -505,10 +509,9 @@ impl Facts {
                 let (Some(id), Some(name)) = (data.tool_call_id, data.tool_name) else {
                     return;
                 };
-                let hint = data
-                    .intent
-                    .filter(|i| !i.trim().is_empty())
-                    .or_else(|| data.args.and_then(args_hint));
+                let intent = data.intent.filter(|i| !i.trim().is_empty());
+                let explicit = intent.is_some();
+                let hint = intent.or_else(|| data.args.and_then(args_hint));
                 let desc = match hint {
                     Some(h) => format!("{name} · {}", one_line(&h, 120)),
                     None => name,
@@ -516,7 +519,7 @@ impl Facts {
                 if self.pending.len() >= MAX_PENDING {
                     self.pending.remove(0);
                 }
-                self.pending.push((id, desc));
+                self.pending.push((id, desc, explicit));
             }
             Some("session_exit") => {
                 let kind = parse::<CustomLine>(line, "session_exit")
@@ -633,7 +636,7 @@ pub(crate) fn task_gist(task: &str) -> String {
 struct Inferred<'a> {
     status: AgentStatus,
     error: Option<&'a str>,
-    current: Option<&'a str>,
+    current: Option<(&'a str, bool)>,
 }
 
 /// A finished-looking agent whose last entry is younger than this may still be writing its `.md`.
@@ -684,7 +687,7 @@ fn infer(
                 Inferred {
                     status: AgentStatus::Running,
                     error: None,
-                    current: f.pending.last().map(|(_, d)| d.as_str()),
+                    current: f.pending.last().map(|(_, d, intent)| (d.as_str(), *intent)),
                 }
             }
         }
@@ -968,7 +971,8 @@ fn summarize(
         task: Arc::clone(&facts.task),
         status: inferred.status,
         error: inferred.error.map(str::to_owned),
-        current: inferred.current.map(str::to_owned),
+        current: inferred.current.map(|(text, _)| text.to_owned()),
+        current_intent: matches!(inferred.current, Some((_, true))),
         created: facts.created,
         last_activity: facts.last_ts,
         duration,

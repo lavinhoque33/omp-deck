@@ -162,9 +162,11 @@ try {
     const filters = page.getByRole('group', { name: 'Agent status' });
     await filters.getByText(/Running/).tap();
     await task('Smoke harness');
+    await dialog.locator('code', { hasText: 'client.ts' }).waitFor();
     await dialog.getByRole('textbox').fill('Only for Harness');
     await close();
     await task('Conversation screens');
+    await dialog.getByText('bash · echo `date`', { exact: true }).waitFor();
     if (await dialog.getByRole('textbox').inputValue()) throw new Error('draft leaked to a sibling');
     await dialog.getByRole('textbox').fill('Only for Convo');
     await dialog.getByLabel('Send', { exact: true }).tap();
@@ -324,8 +326,10 @@ try {
     await button('Orchestration').tap();
     await page.getByText('After #1 Refactor tmux launcher · #2 Verify mobile relay').waitFor();
     await button('Results').tap();
-    await page.getByText('Launcher tests passed.', { exact: true }).waitFor();
-    await page.getByText(/Removed duplicate startup checks/).waitFor();
+    await page.locator('.team-step strong', { hasText: 'Launcher tests passed.' }).waitFor();
+    await page.locator('.team-report li strong', { hasText: 'Connected' }).waitFor();
+    await page.locator('.team-node.child details code', { hasText: 'launcher' }).waitFor();
+    await page.screenshot({ path: join(OUT, 'team-preview.png') });
     await button('Risks').tap();
     await page.getByText('src/launcher.rs').waitFor();
     await page.getByText('Cargo.toml').waitFor();
@@ -406,7 +410,18 @@ try {
     });
     teamGateway.permissions = { control: true, manage: false };
     await scenario('team: view-only catalog and offline controls', 'route=settings&section=task-agents', async (page, context) => {
+      await page.locator('.definitions strong', { hasText: 'builds' }).waitFor();
       await page.getByText('release-check').tap();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByText('System prompt', { exact: true }).tap();
+      await dialog.locator('li strong', { hasText: 'requested files' }).waitFor();
+      await page.screenshot({ path: join(OUT, 'prompt-preview.png') });
+      const raw = '# Inspect\n\n- Read **requested files**.\n';
+      await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+      await dialog.getByRole('button', { name: 'Copy', exact: true }).tap();
+      if (await page.evaluate(() => navigator.clipboard.readText()) !== raw) throw new Error('prompt copy lost markup');
+      await dialog.getByRole('switch', { name: 'Raw source' }).tap();
+      if (await dialog.locator('.prose-source').textContent() !== raw) throw new Error('prompt source changed');
       if (await page.getByRole('button', { name: 'Edit prompt' }).isEnabled()) throw new Error('write without Manage');
       await page.getByLabel('Close', { exact: true }).tap();
       await context.setOffline(true);
@@ -1289,7 +1304,8 @@ try {
       await card.locator('.session-prose .prose').waitFor();
       await button.tap();
       await card.locator('.session-prose').waitFor({ state: 'detached' });
-      await card.getByText('Done. All 14 tests pass and clippy is clean.').waitFor();
+      await card.locator('.prose-inline strong', { hasText: '14 tests' }).waitFor();
+      await card.locator('.prose-inline code', { hasText: 'clippy' }).waitFor();
     });
   }
   const sample = fixtures.tree(gw.t0, treeSession, 'default', null, 1).nodes[0];

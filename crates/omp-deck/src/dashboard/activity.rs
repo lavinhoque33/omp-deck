@@ -390,6 +390,7 @@ mod tests {
             status: deck_core::agents::AgentStatus::Done,
             error: None,
             current: None,
+            current_intent: false,
             created: None,
             last_activity: None,
             duration: None,

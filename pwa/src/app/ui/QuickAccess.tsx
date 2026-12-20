@@ -12,6 +12,7 @@ import { useWorkspaceSupport } from '../screens/settings/Workspace.tsx';
 import { statusLabel } from './format.ts';
 import { useCan, useClient, useClientState, useDesktopsState, useFeed, useNativeUpdate, useOnline } from './hooks.ts';
 import { useS4 } from './kit.tsx';
+import { InlineProse } from './Prose.tsx';
 import '../../styles/quick.css';
 
 const icons = { Sessions: 'conversation', Projects: 'folder', Agents: 'layers', Actions: 'navigation', Settings: 'omp' } as const;
@@ -258,7 +259,9 @@ function Finder({ initial, drawer, conversation, close }: {
         {sections.map(([label, entries]) => entries.length > 0 && <section key={label}>
           <div className="line spread"><h3>{label}</h3>{label === 'Recent' && <button type="button" onClick={() => { writeIds(desktop, 'recent', null); setRecent([]); }}>Clear recent</button>}</div>
           {entries.map(item => <button type="button" key={item.id} className="quick-row" data-active={item.id === active} disabled={conversation?.hasUploads && !item.inPlace} onClick={() => choose(item)}>
-            <i><SettingIcon name={icons[item.scope]} size={18} /></i><span className="grow"><b>{item.title}</b><small>{item.detail}</small></span><SettingIcon name="next" size={15} />
+            <i><SettingIcon name={icons[item.scope]} size={18} /></i><span className="grow">
+              <b>{item.scope === 'Agents' ? <InlineProse text={item.title} /> : item.title}</b><small>{item.detail}</small>
+            </span><SettingIcon name="next" size={15} />
           </button>)}
         </section>)}
         {!rows.length && <p role="status">{pending.length ? 'Searching agents…' : online && (project ? !folder : !live) ? 'Loading sessions…' : 'No matching results'}</p>}

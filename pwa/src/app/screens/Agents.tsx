@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useMemo, useState } from 'react';
 import { api } from '../../remote/index.ts';
 import { feedKey } from '../client.ts';
 import { usePreferences } from '../preferences.ts';
+import { InlineProse } from '../ui/Prose.tsx';
 import { useNav } from '../nav.ts';
 import { subagentIds } from '../transcript/adapter.ts';
 import { dollars, shortModel, tokens } from '../ui/format.ts';
@@ -283,7 +284,7 @@ function AgentTree({ agents, terms, filter, onInspect }: {
         <span aria-hidden="true" className={`agent-symbol s-${agent.status}`}>{agent.status === 'running' ? <span className="busy" /> :
           agent.status === 'done' ? '✓' : agent.status === 'parked' ? 'Ⅱ' : '!'}</span>
         <span className="grow">
-          <b>{agent.label || agent.id}</b>
+          <b>{agent.label ? <InlineProse text={agent.label} /> : agent.id}</b>
           <span className="agent-meta">{agent.id} · {shortModel(agent.model)}{agent.thinking && ` · ${agent.thinking}`}</span>
           <span className="agent-price">{tokens(agent.tokens)} tok · {agent.cost === null ? '—' : dollars(agent.cost)}</span>
         </span>

@@ -4,6 +4,7 @@ import { useNav } from '../../nav.ts';
 import { age, dollars, perform, shortModel, succeeded, tokens } from '../../ui/format.ts';
 import { useCan, useClient, useNow } from '../../ui/hooks.ts';
 import { ConfirmSheet, Sheet } from '../../ui/kit.tsx';
+import { InlineProse } from '../../ui/Prose.tsx';
 
 export type AgentDrafts = Map<string, { text: string }>;
 
@@ -52,7 +53,7 @@ export function AgentInspector({ agent, live, identity, drafts, onClose }: {
   return (
     <Sheet title={`${live.title ?? live.label} › ${agent.id}`} onClose={onClose}>
       <div className="agent-panel">
-        <h4>{name}</h4>
+        <h4>{agent.label ? <InlineProse text={agent.label} /> : agent.id}</h4>
         <div className="agent-spec">
           {agent.agent && <span>{agent.agent} · </span>}{shortModel(agent.model)}
           {agent.thinking && <span className="agent-effort">{agent.thinking} thinking</span>}
@@ -67,7 +68,7 @@ export function AgentInspector({ agent, live, identity, drafts, onClose }: {
           <span className={`agent-status s-${agent.status}`}>{agent.status}</span>
           {last && <span className="agent-time">Active {last === 'now' ? 'now' : `${last} ago`}</span>}
         </div>
-        {agent.current && <p>{agent.current}</p>}
+        {agent.current && <p>{agent.current_intent ? <InlineProse text={agent.current} /> : agent.current}</p>}
         {agent.error && <p className="agent-error">{agent.error}</p>}
         <div className="line spread inspector-actions">
           <button type="button" onClick={() => {

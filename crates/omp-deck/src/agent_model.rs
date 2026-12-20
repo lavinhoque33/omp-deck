@@ -504,6 +504,7 @@ pub fn overlay(base: &Arc<AgentsSnapshot>, live: &LiveSnapshot) -> Arc<AgentsSna
     for (i, status, current) in edits {
         let row = Arc::make_mut(&mut agents[i]);
         row.status = status;
+        row.current_intent &= row.current == current;
         row.current = current;
     }
     Arc::new(AgentsSnapshot {
@@ -725,6 +726,7 @@ mod tests {
             status,
             error: None,
             current: None,
+            current_intent: false,
             created: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
             last_activity: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
             duration: None,

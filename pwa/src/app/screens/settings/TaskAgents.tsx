@@ -3,6 +3,7 @@ import { api } from '../../../remote/index.ts';
 import { perform, succeeded } from '../../ui/format.ts';
 import { useClient, useClientState, useFeed, useOnline } from '../../ui/hooks.ts';
 import { Empty, Sheet, useS4 } from '../../ui/kit.tsx';
+import { InlineProse, Prose, ProsePreview } from '../../ui/Prose.tsx';
 import { ask, ReadOnlyNote, SectionScreen, SettingIcon, useManage } from './common.tsx';
 
 type Catalog = Extract<api.Resp, { type: 'agent_catalog' }>;
@@ -66,7 +67,7 @@ function Definitions() {
         <h3 className="settings-label">{dir.display}</h3>{dir.error && <p className="warn">{dir.error}</p>}
         <div className="card">{agents.map(a => <button type="button" className="hub-row" key={a.id} onClick={() => select({ dir, agent: a })}>
           <SettingIcon name="task-agents" /><span className="grow"><b>{a.name}</b>
-          <small>{a.issue ? `Skipped: ${a.issue}` : a.description}</small>
+          <small>{a.issue ? `Skipped: ${a.issue}` : <InlineProse text={a.description} />}</small>
           <small className="mono">{a.model_override ? `Override · ${a.model_override}` : a.model ?? 'Session model'}{a.thinking && ` · ${a.thinking}`}</small></span>
           {a.disabled ? <span className="chip warn">Off</span> : dir.scope === 'Bundled' && names.has(a.name) ? <span className="chip">Replaced</span> : null}
           <SettingIcon name="next" size={15} />
@@ -131,6 +132,14 @@ function Editor({ selection, catalog, close, saved }: { selection: Selection | '
   const prompt = <label>System prompt<textarea rows={7} className="input mono" value={body} onChange={e => write(e.target.value)} /></label>;
   const order = <ModelOrder patterns={patterns} set={set} roles={catalog.roles} />;
   return <Sheet title={a?.name ?? 'New agent'} destructive={mode === 'delete'} onClose={() => { if (!busy) close(); }}>
+    {a && mode === 'main' && <div className="agent-editor">
+      <Prose text={a.description} />{a.issue && <p className="warn">Skipped: {a.issue}</p>}
+      <small>{bundled ? 'Built-in · read-only file' : selection !== 'new' && selection.dir.display}</small>
+      <code>{a.model ?? 'Session model'}{a.thinking && ` · ${a.thinking}`}</code>
+      {a.model_override && <p>Global override: {a.model_override}</p>}
+      {a.prompt === null ? <p>Prompt too large to edit on this phone.</p> :
+        <details><summary>System prompt</summary><ProsePreview text={a.prompt} maxLines={24} /></details>}
+    </div>}
     <fieldset className="agent-editor" disabled={!manage || busy}>
       {!a ? <>{location}<label>Name<input className="input" autoCapitalize="none" maxLength={64} placeholder="api-reviewer" value={name} onChange={e => rename(e.target.value)} /></label>
         <label>Description<input className="input" value={description} onChange={e => describe(e.target.value)} /></label>
@@ -141,11 +150,7 @@ function Editor({ selection, catalog, close, saved }: { selection: Selection | '
       : mode === 'models' ? <>{order}<button className="button primary" disabled={invalid} onClick={() => save({ type: bundled ? 'override' : 'model', model })}>Save models</button></>
       : mode === 'prompt' ? <>{prompt}<button className="button primary" disabled={body === a.prompt} onClick={() => save({ type: 'prompt', body })}>Save prompt</button></>
       : <>
-        <p>{a.description}</p>{a.issue && <p className="warn">Skipped: {a.issue}</p>}
-        <small>{bundled ? 'Built-in · read-only file' : selection !== 'new' && selection.dir.display}</small>
-        <code>{a.model ?? 'Session model'}{a.thinking && ` · ${a.thinking}`}</code>
-        {a.model_override && <><p>Global override: {a.model_override}</p><button className="button" onClick={() => save({ type: 'override', model: null })}>Remove override</button></>}
-        {a.prompt === null ? <p>Prompt too large to edit on this phone.</p> : <details><summary>System prompt</summary><p>{a.prompt}</p></details>}
+        {a.model_override && <button className="button" onClick={() => save({ type: 'override', model: null })}>Remove override</button>}
         <button className="button primary" disabled={bundled && !!catalog.settings_error} onClick={() => edit('models')}>{bundled ? 'Override models' : 'Edit models'}</button>
         {bundled ? <button className="button" onClick={() => edit('customize')}>Customize</button> : <button className="button" disabled={a.prompt === null} onClick={() => edit('prompt')}>Edit prompt</button>}
         <button className="button" disabled={!!catalog.settings_error || !!a.issue} onClick={() => save({ type: 'enabled', on: a.disabled })}>{a.disabled ? 'Enable' : 'Disable'} across projects</button>

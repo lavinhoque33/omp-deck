@@ -242,6 +242,38 @@ fn summary_facts_for_a_finished_yield_agent() {
 }
 
 #[test]
+fn pending_tool_distinguishes_prose_from_identical_command_text() {
+    let (d, session) = store();
+    let mut scanner = AgentsScanner::new(session);
+    let path = d.path().join("sess/RunningAgent.jsonl");
+    assert!(!find(&scanner.scan(true), "RunningAgent").current_intent);
+    append(
+        &path,
+        br#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"next","toolName":"bash","intent":"cargo test --workspace"}}
+"#,
+    );
+    let snap = scanner.scan(true);
+    let row = find(&snap, "RunningAgent");
+    assert_eq!(
+        row.current.as_deref(),
+        Some("bash · cargo test --workspace")
+    );
+    assert!(row.current_intent);
+    append(
+        &path,
+        br#"{"type":"message","message":{"role":"toolResult","toolCallId":"next","toolName":"bash","content":[]}}
+"#,
+    );
+    let snap = scanner.scan(true);
+    let row = find(&snap, "RunningAgent");
+    assert_eq!(
+        row.current.as_deref(),
+        Some("bash · cargo test --workspace")
+    );
+    assert!(!row.current_intent);
+}
+
+#[test]
 fn incremental_tail_waits_for_partial_lines_and_survives_inode_replace() {
     let (d, session) = store();
     let mut scanner = AgentsScanner::new(session);

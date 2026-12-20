@@ -3749,6 +3749,9 @@ pub struct AgentView {
     pub error: Option<String>,
     /// While running: the pending tool.
     pub current: Option<String>,
+    /// Only explicit intent text is safe to format. Older gateways omit this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current_intent: bool,
     pub created_unix_ms: Option<u64>,
     pub last_activity_unix_ms: Option<u64>,
     pub duration_ms: Option<u64>,

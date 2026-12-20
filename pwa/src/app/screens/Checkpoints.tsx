@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api } from '../../remote/index.ts';
 import { DetailHeader } from '../ui/DetailHeader.tsx';
+import { InlineProse } from '../ui/Prose.tsx';
 import { age, perform } from '../ui/format.ts';
 import { useClient, useClientState, useFeed, useLiveFor, useNow, useOnline } from '../ui/hooks.ts';
 import { ConfirmSheet, Empty, Sheet, StaleBanner, useS4 } from '../ui/kit.tsx';
@@ -55,7 +56,7 @@ export function Checkpoints({ session, title }: { session: string; title: string
         {!feed.items.length && <Empty title="No checkpoints for this session" />}
         {feed.items.map(item => <button className="card recovery-card point" key={item.seq} onClick={() => void preview(item.seq)} disabled={busy || !online}>
           <span className="recovery-line"><b>{item.safety ? 'Safety copy' : 'Checkpoint'} #{item.seq}</b><small>{age(item.at_unix_ms, now)}</small></span>
-          <strong>{item.prompt || 'Before agent edits'}</strong><span className="accent">Preview changes →</span>
+          <strong>{item.prompt ? <InlineProse text={item.prompt} /> : 'Before agent edits'}</strong><span className="accent">Preview changes →</span>
         </button>)}
         {feed.truncated && <small>Showing recent checkpoints only.</small>}
       </>}

@@ -12,6 +12,7 @@ import { useCan, useClient, useClientState, useDesktopsState, useFeed, useNow } 
 import { preferTerminal, readIds, usePreferences, writeIds } from '../preferences.ts';
 import { BookmarkMark, ConfirmSheet, ConnectionPill, Empty, InstallHint, NativeUpdateBanner, Sheet, StaleBanner, UpdateBanner, useBookmarks, useS4 } from '../ui/kit.tsx';
 import { ProgressCount } from '../ui/progress.tsx';
+import { InlineProse } from '../ui/Prose.tsx';
 import { doneResult } from './fleet/common.ts';
 import { type RunningRow, type WorktreeLink, entryActivity, entryTitle, nestWorktrees, plural, runningRows } from './fleet/logic.ts';
 import { RunningCard, type SessionPosition, needsAttention, projectLabel } from './fleet/SessionFocus.tsx';
@@ -523,7 +524,8 @@ function SessionRow({ session, project, display, running, ageLabel, showProject,
         <span className="copy">
           <b>{session.bookmarked && <BookmarkMark />}{title}</b>
           <small>{showProject ? `${projectLabel(display)} · ${running ? statusLabel(running) : 'Saved'}`
-            : running ? `${statusLabel(running)} · ${shortModel(running.model)}` : session.first_prompt ?? 'Not running'}</small>
+            : running ? `${statusLabel(running)} · ${shortModel(running.model)}` :
+              session.first_prompt ? <InlineProse text={session.first_prompt} /> : 'Not running'}</small>
         </span>
         <ProgressCount progress={running?.progress} />
         <span className="age">{ageLabel}</span>

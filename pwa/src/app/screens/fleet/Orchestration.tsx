@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { api } from '../../../remote/index.ts';
 import { useNav } from '../../nav.ts';
 import { DetailHeader } from '../../ui/DetailHeader.tsx';
+import { isLiteralResult } from '../../transcript/prose.ts';
+import { InlineProse, ProsePreview } from '../../ui/Prose.tsx';
 import { dollars, shortModel } from '../../ui/format.ts';
 import { useClientState, useFeed, useOnline } from '../../ui/hooks.ts';
 import { Empty, StaleBanner, useS4 } from '../../ui/kit.tsx';
@@ -19,6 +21,21 @@ function Open({ session, title }: { session: string | null; title: string }) {
   return session && <button type="button" className="button" onClick={() => nav.push({ kind: 'conversation', session, title, liveKey: null })}>Open chat</button>;
 }
 
+function Report({ text }: { text: string }) {
+  // Keep the gateway's kind prefix outside the first Markdown line.
+  const separator = text.indexOf(' · ');
+  return <div className="team-report">
+    {separator >= 0 && <small>{text.slice(0, separator)}</small>}
+    <Reply text={separator < 0 ? text : text.slice(separator + 3)} />
+  </div>;
+}
+
+function Reply({ text, literal = false }: { text: string; literal?: boolean }) {
+  return literal || isLiteralResult(text)
+    ? <pre className="prose-source">{text}</pre>
+    : <ProsePreview text={text} maxLines={24} />;
+}
+
 function Child({ node, parent, results }: { node: Node; parent?: string; results: boolean }) {
   const nav = useNav();
   const progress = node.progress && progressSummary(node.progress);
@@ -28,15 +45,15 @@ function Child({ node, parent, results }: { node: Node; parent?: string; results
     <b>{node.title}</b>
     <small>{[node.model && shortModel(node.model), node.thinking, node.cost !== null ? dollars(node.cost) : null, node.branch].filter(Boolean).join(' · ')}</small>
     {progress && progress.total > 0 && <div className="team-line"><progress value={progress.completed} max={progress.total} /><small>{progress.completed}/{progress.total}</small></div>}
-    {progress?.current && <p>{progress.current.content}</p>}
-    {node.progress?.goal && <p>{node.progress.goal.objective}</p>}
+    {progress?.current && <p><InlineProse text={progress.current.content} /></p>}
+    {node.progress?.goal && <p><InlineProse text={node.progress.goal.objective} /></p>}
     {!!node.decisions && <p className="warn">{node.decisions} pending {node.decisions === 1 ? 'decision' : 'decisions'}</p>}
-    {node.report && <p className="team-report">{node.report}</p>}
+    {node.report && <Report text={node.report} />}
     {node.finish && <p className={node.blocked ? 'danger-text' : 'accent'}>{node.finish}</p>}
     {!!node.conflicts.length && <div className="danger-text">Likely merge conflicts{node.conflicts.map(file => <code key={file}>{file}</code>)}</div>}
     {!!node.overlap.length && <div className="warn">Shared files · not necessarily conflicts{node.overlap.map(file => <code key={file}>{file}</code>)}</div>}
     {node.warning && <p className="warn">Incomplete comparison: {node.warning}</p>}
-    {node.result && <details open={results}><summary>Latest reply</summary><p>{node.result}</p></details>}
+    {node.result && <details open={results}><summary>Latest reply</summary><Reply text={node.result} /></details>}
     <div className="team-links"><Open session={node.session} title={node.title} />
       {node.project && <button type="button" className="button" onClick={() => nav.push({ kind: 'changes', project: node.project!, display: '' })}>Changes</button>}
     </div>
@@ -86,7 +103,8 @@ export function Orchestration() {
                   <div className="team-line"><b>{t.title}</b><span className="chip" data-state={t.state}>{t.state}</span></div>
                   {!!t.after.length && <small>After {t.after.map(n => `#${n} ${row.steps[n - 1]?.title ?? ''}`).join(' · ')}</small>}
                   {(t.result || child) && <details open={results}><summary>{t.result ? 'Step result' : 'Child session'}</summary>
-                    {t.result ? <p>{t.result}</p> : child && <p>{child.report ?? child.result ?? child.title}</p>}
+                    {t.result ? <Reply text={t.result} literal={t.state !== 'Succeeded'} /> :
+                      child && (child.report ? <Report text={child.report} /> : child.result ? <Reply text={child.result} /> : <p>{child.title}</p>)}
                     {child && <Open session={child.session} title={child.title} />}
                   </details>}
                 </div></div>;

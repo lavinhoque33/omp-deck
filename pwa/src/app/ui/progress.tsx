@@ -36,9 +36,9 @@ export function ProgressLine({ progress }: { progress: api.ProgressView | null |
           <i style={{ width: `${summary.total === 0 ? 0 : summary.completed / summary.total * 100}%` }} />
         </span>
         <ProgressCount progress={progress} />
-        {summary.current !== null && <span className="progress-current" title={summary.current.content}>{summary.current.content}</span>}
+        {summary.current !== null && <span className="progress-current" title={summary.current.content}><InlineProse text={summary.current.content} /></span>}
       </div>}
-      {progress.goal !== null && <p className="progress-goal"><span className={`chip${progress.goal.status === 'budget_limited' ? ' warn' : ' accent'}`}>{goalStatus(progress.goal.status)}</span> {progress.goal.objective}</p>}
+      {progress.goal !== null && <p className="progress-goal"><span className={`chip${progress.goal.status === 'budget_limited' ? ' warn' : ' accent'}`}>{goalStatus(progress.goal.status)}</span> <InlineProse text={progress.goal.objective} /></p>}
       {progress.truncated && <small className="muted">More progress omitted</small>}
     </div>
   );
@@ -63,7 +63,7 @@ export function ProgressSheet({ progress, onClose }: { progress: api.ProgressVie
         </section>}
         <div className="line spread progress-tasks-heading"><h4>Tasks</h4><ProgressCount progress={progress} /></div>
         {progress.phases.map((phase, index) => <section className="progress-phase" key={index}>
-          <h5>{phase.name || 'Tasks'}</h5>
+          <h5>{phase.name ? <InlineProse text={phase.name} /> : 'Tasks'}</h5>
           <ul>{phase.tasks.map((task, taskIndex) => <li className={`progress-task ${task.status}`} key={taskIndex}>
             <span className="progress-task-icon" aria-label={TASK_LABELS[task.status]} title={TASK_LABELS[task.status]}>{TASK_ICONS[task.status]}</span>
             <span><InlineProse text={task.content} /></span>

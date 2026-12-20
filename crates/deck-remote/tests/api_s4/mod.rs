@@ -1310,6 +1310,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
         thinking: None,
         error: None,
         current: None,
+        current_intent: false,
         created_unix_ms: Some(AT),
         last_activity_unix_ms: None,
         duration_ms: None,

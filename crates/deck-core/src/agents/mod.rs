@@ -65,6 +65,8 @@ pub struct AgentRow {
     pub error: Option<String>,
     /// Running: pending tool ("bash · cargo test", intent preferred).
     pub current: Option<String>,
+    /// True only for an explicit tool intent, never a command or argument fallback.
+    pub current_intent: bool,
     pub created: Option<SystemTime>,
     pub last_activity: Option<SystemTime>,
     /// Last entry − header timestamp.

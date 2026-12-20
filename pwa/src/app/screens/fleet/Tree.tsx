@@ -9,6 +9,7 @@ import { api } from '../../../remote/index.ts';
 import { ClientError, type DraftImage, composerDraftKey } from '../../client.ts';
 import { download, rasterBlob, upload } from '../../transfer.ts';
 import { SessionProse } from '../../ui/SessionProse.tsx';
+import { InlineProse } from '../../ui/Prose.tsx';
 import { useNav, useScreenNavigationGuard } from '../../nav.ts';
 import { DetailHeader } from '../../ui/DetailHeader.tsx';
 import { SettingIcon } from '../settings/common.tsx';
@@ -21,6 +22,7 @@ import { type TreeRow, forkRefusal, layoutTree, mergeTreePage, navigateRefusal, 
 import '../../../styles/fleet.css';
 
 const PAGE = 500;
+const proseKinds = new Set(['user', 'assistant', 'compaction', 'branch_summary']);
 
 const FILTERS: readonly (readonly [api.TreeFilter, string])[] = [
   ['default', 'Default'],
@@ -255,7 +257,8 @@ function TreeEntry({ row, onPick }: { row: TreeRow; onPick: () => void }): React
             {row.here && <span className="chip here-chip">◉ you are here</span>}
             {row.node.at_unix_ms !== null && <span className="when">{age(row.node.at_unix_ms, now)}</span>}
           </span>
-          <span className="text">{row.node.text.length > 0 ? row.node.text : row.node.subtype ?? '—'}</span>
+          <span className="text">{!row.node.text ? row.node.subtype ?? '—' :
+            proseKinds.has(row.node.kind) ? <InlineProse text={row.node.text} /> : row.node.text}</span>
         </span>
       </button>
     </li>
@@ -371,7 +374,7 @@ function NodeSheet({
 
   return (
     <Sheet title={kind} icon={glyph} onClose={onClose}>
-      {['user', 'assistant', 'compaction', 'branch_summary'].includes(node.kind) ? (
+      {proseKinds.has(node.kind) ? (
         <SessionProse key={`${session}:${node.id}`} source={{ op: 'prose', session, entry: node.id }} fallback={node.text || '(no text)'} />
       ) : <div className="node-text">{node.text || '(no text)'}</div>}
       <dl className="facts wide">

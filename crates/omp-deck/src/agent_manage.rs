@@ -501,6 +501,7 @@ mod tests {
             status,
             error: None,
             current: None,
+            current_intent: false,
             created: None,
             last_activity: None,
             duration: None,
