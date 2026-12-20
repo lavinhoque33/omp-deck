@@ -11,6 +11,7 @@ import { ConnectionPill, Empty, Sheet, StaleBanner, useS4 } from '../ui/kit.tsx'
 import { AgentInspector, type AgentDrafts } from './fleet/AgentInspector.tsx';
 import { AgentParent, ParentDetails, ParentModel, type ParentSession } from './fleet/AgentParent.tsx';
 import { type SessionPosition, useSessionPager } from './fleet/SessionFocus.tsx';
+import { runningRows } from './fleet/logic.ts';
 import '../../styles/focus.css';
 import '../../styles/agents.css';
 
@@ -93,6 +94,7 @@ export function AgentsScreen({ position, drafts }: {
   const nav = useNav();
   const s4 = useS4();
   const live = useFeed({ feed: 'live' }, 'live');
+  const running = useFeed(s4 ? { feed: 'running' } : null, 'running');
   const team = useClientState(state => state.welcome?.features.includes(api.FEATURE_TEAM));
   const online = useClientState(state => state.conn.phase === 'online');
   const epoch = useClientState(state => state.welcome?.epoch);
@@ -111,8 +113,9 @@ export function AgentsScreen({ position, drafts }: {
   useEffect(() => {
     if (online) client.loadModels().catch(() => undefined);
   }, [client, online]);
-  const sessions = useMemo(() => (live?.sessions ?? []).filter((entry): entry is api.LiveSession & { session: string } =>
-    entry.kind === 'session' && entry.status.state !== 'exited' && entry.session !== null), [live]);
+  const sessions = useMemo(() => runningRows(live?.sessions ?? [], running?.sessions ?? [])
+    .map(row => row.live).filter((entry): entry is api.LiveSession & { session: string } =>
+      entry?.kind === 'session' && entry.session !== null), [live, running]);
   const ids = useMemo(() => [...new Set(sessions.map(entry => entry.session))].sort(), [sessions]);
   const cards = useFeed(ids.length ? { feed: 'cards', sessions: ids.slice(0, api.MAX_CARDS) } : null, 'cards');
   const parents = useMemo(() => {
@@ -123,7 +126,7 @@ export function AgentsScreen({ position, drafts }: {
     }));
   }, [sessions, cards, epoch]);
   const openChat = ({ session, live }: ParentSession) => nav.push({ kind: 'conversation', session, liveKey: live.live.key, title: live.title ?? live.label });
-  const { row, gestures, content, pager, select } = useSessionPager(parents, position, openChat);
+  const { row, gestures, content, pager, select } = useSessionPager(parents, position, openChat, !!live && (!s4 || !!running));
   const open = opened ?? parents.slice(0, 2).map(parent => parent.key);
   const extraCard = useFeed(!fleet && row && ids.length > api.MAX_CARDS && !row.card
     ? { feed: 'cards', sessions: [row.session] } : null, 'cards');

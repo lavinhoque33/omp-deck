@@ -3,6 +3,7 @@
 // pushes feed updates the way the real gateway does. Transport-free: `serve.ts` feeds it decoded
 // records and sends what it emits; the unit test drives it directly.
 
+import { createHash } from 'node:crypto';
 import { type AppRecord, api } from '../../src/remote/index.ts';
 import { feedKey, isS4Op } from '../../src/app/client.ts';
 import * as fx from './fixtures.ts';
@@ -68,6 +69,19 @@ export class SmokeGateway {
   modelProvider: string | null = null;
   /** Bookmarked (omp-pinned) session ids. */
   readonly bookmarks = new Set<string>();
+  /** Whether the gateway lists `session_index` (a desktop without it rejects the feed). */
+  sessionIndexSupported = true;
+  /** The whole session index served in pages; null derives it from the fixtures (bookmarks and deletions applied). */
+  sessionIndex: api.SessionIndexEntry[] | null = null;
+  /** Bumped by tests to change the index revision without changing any entry (call `changed('session_index')` after). */
+  sessionIndexRevision = 0;
+  /** Entries of one `session_index` page at most. */
+  sessionIndexPage: number = api.MAX_SESSION_INDEX_PAGE;
+  /** When defined, replaces `usage.usage.tightest_remaining` on the usage feed (0 included). */
+  tightestRemaining: number | undefined = undefined;
+  /** `recent_unix_ms` of the running feed's rows, by the session id a row holds. */
+  readonly runningRecency = new Map<string, number>();
+  holdRunning = false;
   /** Whether the gateway lists `editor_draft` (a desktop without it never gets the op). */
   editorDraft = true;
   /** The unsent text and image count in each session's desktop editor, by session id. */
@@ -180,6 +194,7 @@ export class SmokeGateway {
             ...(this.teamSupported ? [api.FEATURE_TEAM] : []),
             ...(this.recoverySupported ? [api.FEATURE_RECOVERY] : []),
             ...(this.adminSupported ? [api.FEATURE_ADMIN] : []),
+            ...(this.sessionIndexSupported ? [api.FEATURE_SESSION_INDEX] : []),
             ...(this.editorDraft ? [api.FEATURE_EDITOR_DRAFT] : []),
             ...(this.audio ? [api.FEATURE_LIVE_AUDIO] : []),
             ...(this.treeNav ? [api.FEATURE_TREE_NAV] : []),
@@ -230,6 +245,31 @@ export class SmokeGateway {
     return [...fx.transcript(this.t0, session, agent), ...(agent === null ? (this.extraItems.get(session) ?? []) : [])];
   }
 
+  /** The index entries of the fixtures: every non-stub session, by project id then session id. */
+  #derivedSessionIndex(now: number): api.SessionIndexEntry[] {
+    const models = new Map(
+      fx.inventory(now, null, Number.MAX_SAFE_INTEGER).entries.map((entry) => [`${entry.project}\n${entry.id}`, entry.stats?.model ?? null]),
+    );
+    return fx.projects(now)
+      .flatMap((project) => fx.sessions(now, project.id, Number.MAX_SAFE_INTEGER).sessions
+        .filter((session) => session.stub !== true && !this.deleted.has(session.id))
+        .map((session): api.SessionIndexEntry => ({
+          project: project.id,
+          display: project.display,
+          worktree: project.worktree,
+          session: this.bookmarks.has(session.id) ? { ...session, bookmarked: true } : session,
+          model: models.get(`${project.id}\n${session.id}`) ?? null,
+        })))
+      .sort((a, b) => (a.project === b.project ? (a.session.id < b.session.id ? -1 : a.session.id > b.session.id ? 1 : 0) : a.project < b.project ? -1 : 1));
+  }
+
+  #sessionIndexPage(offset: number): Extract<api.FeedValue, { feed: 'session_index' }> {
+    const all = this.sessionIndex ?? this.#derivedSessionIndex(this.t0);
+    // One revision per snapshot: any entry changing (added, removed, updated, pinned) or a test bump changes it.
+    const revision = `${this.sessionIndexRevision}-${createHash('sha256').update(JSON.stringify(all)).digest('hex').slice(0, 16)}`;
+    return { feed: 'session_index', offset, total: all.length, revision, entries: all.slice(offset, offset + this.sessionIndexPage) };
+  }
+
   feedValue(feed: api.Feed): api.FeedValue | null {
     const now = this.t0;
     switch (feed.feed) {
@@ -264,10 +304,18 @@ export class SmokeGateway {
         return value;
       }
       case 'running': {
+        if (this.holdRunning) return null;
         const value = fx.running(now);
-        value.sessions = value.sessions.filter((r) => !this.killed.has(r.id));
+        value.sessions = value.sessions
+          .filter((r) => !this.killed.has(r.id))
+          .map((r) => {
+            const recent = r.sessions.map((id) => this.runningRecency.get(id)).find((at) => at !== undefined);
+            return recent === undefined ? r : { ...r, recent_unix_ms: recent };
+          });
         return value;
       }
+      case 'session_index':
+        return this.#sessionIndexPage(feed.offset);
       case 'inventory': {
         const value = fx.inventory(now, feed.project ?? null, feed.limit);
         value.entries = value.entries.filter((e) => !this.deleted.has(e.id)).map((e) => (this.bookmarks.has(e.id) ? { ...e, bookmarked: true } : e));
@@ -277,8 +325,11 @@ export class SmokeGateway {
         const spec = this.specByLive(feed.live);
         return { feed: 'context', live: feed.live, context: spec === undefined ? null : fx.context(spec, this.now()) };
       }
-      case 'usage':
-        return { ...fx.usage(now), fetching: this.usageFetching };
+      case 'usage': {
+        const value = { ...fx.usage(now), fetching: this.usageFetching };
+        if (this.tightestRemaining !== undefined && value.usage !== null) value.usage = { ...value.usage, tightest_remaining: this.tightestRemaining };
+        return value;
+      }
       case 'agents':
         return { feed: 'agents', session: feed.session, agents: fx.agents(now, feed.session), truncated: false };
       case 'worktrees': {
@@ -431,6 +482,10 @@ export class SmokeConnection {
     const gw = this.#gw;
     if (!gw.adminSupported && (op.op === 'push_test' || op.op === 'attachment_quota' || op.op === 'backup_destination'
       || op.op === 'backup_cancel' || (op.op === 'subscribe' && op.feed.feed === 'admin'))) {
+      this.#reply(request.id, { err: { code: 'unsupported' } });
+      return;
+    }
+    if (!gw.sessionIndexSupported && (op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'session_index') {
       this.#reply(request.id, { err: { code: 'unsupported' } });
       return;
     }
@@ -752,7 +807,7 @@ export class SmokeConnection {
       }
       case 'delete_sessions':
         for (const session of op.sessions) gw.deleted.add(session);
-        gw.changed('sessions', 'inventory', 'live', 'projects');
+        gw.changed('sessions', 'inventory', 'live', 'projects', 'session_index');
         return ok({ type: 'deleted', results: op.sessions.map((session) => ({ session, error: null })) });
       case 'move_session':
         return ok({ type: 'file', session: op.session });
@@ -913,7 +968,7 @@ export class SmokeConnection {
       case 'set_bookmark':
         if (op.bookmarked) gw.bookmarks.add(op.session);
         else gw.bookmarks.delete(op.session);
-        gw.changed('sessions', 'live', 'inventory');
+        gw.changed('sessions', 'live', 'inventory', 'session_index');
         return unit;
       default:
         return unit;

@@ -46,6 +46,7 @@ mod dirs;
 mod previews;
 mod recovery;
 mod s4;
+mod session_index;
 mod team;
 mod transfer;
 mod tree;
@@ -79,6 +80,7 @@ pub(super) struct Devices {
     canon: Canon,
     /// Slice-4 sources: caches the s4 feeds and ops read.
     s4: s4::Sources,
+    session_index: session_index::Index,
     /// Attachment stores in flight and revocations of their owners: a store racing a
     /// revocation cleans up after itself.
     pub(super) revoked: Arc<crate::attachments::Revocations>,
@@ -141,7 +143,7 @@ pub(super) struct DeviceConn {
 struct FeedState {
     /// The value may have changed.
     dirty: bool,
-    /// Hash of the last value queued.
+    /// Hash of the last value queued, or the published generation for a session index page.
     last: Option<u64>,
     /// The file (transcript) or folder (changes) it follows.
     path: Option<PathBuf>,
@@ -254,7 +256,10 @@ impl DeviceConn {
         let mut follow = false;
         for (feed, st) in &mut self.feeds {
             let hit = match (feed, topic) {
-                (Feed::Projects {} | Feed::Sessions { .. }, Topic::Sessions) => true,
+                (
+                    Feed::Projects {} | Feed::Sessions { .. } | Feed::SessionIndex { .. },
+                    Topic::Sessions,
+                ) => true,
                 (Feed::Live {}, Topic::Sessions | Topic::Live(_)) => true,
                 // Control links include busy, model, live control and progress changes.
                 (Feed::Live {}, Topic::Controllers) => {
@@ -442,19 +447,23 @@ fn summaries(
     let list = newest
         .into_iter()
         .take(limit as usize)
-        .map(|s| api::SessionSummary {
-            id: s.id.clone(),
-            title: s.title.clone(),
-            first_prompt: s
-                .first_prompt
-                .as_deref()
-                .map(|p| cut_chars(p, api::FIRST_PROMPT_CHARS)),
-            modified_unix_ms: unix_ms(s.modified),
-            stub: s.title.is_none() && s.first_prompt.is_none(),
-            bookmarked: pinned(s),
-        })
+        .map(|s| session_summary(s, pinned(s)))
         .collect();
     (count(g.sessions.len()), list)
+}
+
+fn session_summary(s: &SessionEntry, bookmarked: bool) -> api::SessionSummary {
+    api::SessionSummary {
+        id: s.id.clone(),
+        title: s.title.clone(),
+        first_prompt: s
+            .first_prompt
+            .as_deref()
+            .map(|p| cut_chars(p, api::FIRST_PROMPT_CHARS)),
+        modified_unix_ms: unix_ms(s.modified),
+        stub: s.title.is_none() && s.first_prompt.is_none(),
+        bookmarked,
+    }
 }
 
 /// The folder of project `id`.
@@ -1228,6 +1237,7 @@ impl Engine {
             api::FEATURE_FORM_CARDS.to_owned(),
             api::FEATURE_UPDATES_V2.to_owned(),
             api::FEATURE_BOOKMARKS.to_owned(),
+            api::FEATURE_SESSION_INDEX.to_owned(),
             api::FEATURE_EDITOR_DRAFT.to_owned(),
             api::FEATURE_LIVE_AUDIO.to_owned(),
             api::FEATURE_PROSE.to_owned(),
@@ -1382,9 +1392,10 @@ impl Engine {
 
     /// A connected device shows bookmarks: omp's pins are worth reading.
     pub(super) fn any_device_bookmarks(&self) -> bool {
-        self.conns
-            .values()
-            .any(|c| matches!(&c.sink, Sink::Device(d) if d.bookmarks()))
+        self.conns.values().any(|c| {
+            matches!(&c.sink, Sink::Device(d) if d.bookmarks()
+                || d.feeds.keys().any(|f| matches!(f, Feed::SessionIndex { .. })))
+        })
     }
 
     fn owns(&self, conn: u64, view: u64) -> bool {
@@ -1549,7 +1560,10 @@ impl Engine {
                             .map(|m| Topic::Live(m.ctl.target().key.clone())),
                     );
                 }
-                Feed::Projects {} | Feed::Sessions { .. } | Feed::Inbox {} => {}
+                Feed::Projects {}
+                | Feed::Sessions { .. }
+                | Feed::Inbox {}
+                | Feed::SessionIndex { .. } => {}
                 other => self.s4_interest(other, st, &mut subs, &mut fleet),
             }
         }
@@ -1592,7 +1606,7 @@ impl Engine {
 
     /// Recomputes one feed and queues it when changed, with the negotiated features.
     fn refresh_feed(
-        &self,
+        &mut self,
         device: &str,
         gates: Gates,
         feed: &Feed,
@@ -1621,6 +1635,10 @@ impl Engine {
                     sessions,
                     truncated,
                 })
+            }
+            Feed::SessionIndex { offset } => {
+                self.refresh_session_index(feed, *offset, st, out);
+                return;
             }
             Feed::Live {} => {
                 let list = self.live_sessions(device, gates);
@@ -1892,6 +1910,14 @@ impl Engine {
             _ => false,
         };
         if gated && !s4
+            || matches!(
+                req.op,
+                Op::Subscribe {
+                    feed: Feed::SessionIndex { .. }
+                } | Op::Unsubscribe {
+                    feed: Feed::SessionIndex { .. }
+                }
+            ) && !link.features.contains(api::FEATURE_SESSION_INDEX)
             || recovery::requires_feature(&req.op) && !link.features.contains(api::FEATURE_RECOVERY)
             || matches!(
                 req.op,
@@ -2171,7 +2197,7 @@ impl Engine {
         }
         let groups = self.groups();
         let path = match &feed {
-            Feed::Projects {} | Feed::Live {} | Feed::Inbox {} => None,
+            Feed::Projects {} | Feed::Live {} | Feed::Inbox {} | Feed::SessionIndex { .. } => None,
             Feed::Sessions { project, .. } => {
                 resolve_project(&groups, project)?;
                 None

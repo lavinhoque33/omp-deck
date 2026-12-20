@@ -452,15 +452,11 @@ html .settings button.desktop-chip { box-shadow: none; }
 .hero-number small { font-size: 17px; }
 .hero-number {
   font: 600 30px/1.1 var(--font-ui);
-  color: var(--ok-text);
   letter-spacing: -0.5px;
 }
-.hero-number.warn {
-  color: var(--warn);
-}
-.hero-number.danger {
-  color: var(--danger-text);
-}
+:is(.hero-number, .quota-value, .quota-left).ok { color: var(--ok-text); }
+:is(.hero-number, .quota-value, .quota-left).warn { color: var(--warn); }
+:is(.hero-number, .quota-value, .quota-left).danger { color: var(--danger-text); }
 .quota-list {
   display: grid;
   gap: 12px;
@@ -468,10 +464,6 @@ html .settings button.desktop-chip { box-shadow: none; }
 .quota b { font-weight: 500; color: var(--strong); }
 .quota-left {
   font: 13px var(--mono);
-  color: var(--ok-text);
-}
-.quota-left.danger {
-  color: var(--danger-text);
 }
 .quota-meta {
   display: flex;

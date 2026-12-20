@@ -1,5 +1,6 @@
 use super::{
     DOC_SLOTS, Entry, Item,
+    cards::Cards,
     document::{Document, Draw, RichRows, Target},
     explorer as index, images,
     selection::{CopyText, Mark, SelectionState},
@@ -63,6 +64,76 @@ struct Message {
     sent: Option<String>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Layout {
+    #[default]
+    Reading,
+    Expanded,
+    Compact,
+}
+
+#[derive(Default)]
+struct Folds {
+    layout: Layout,
+    // Exceptions, not a list of all open rows: appended items inherit the preset.
+    flipped: HashSet<usize>,
+}
+
+impl Folds {
+    fn expanded(&self, row: usize, entry: &Entry<'_>) -> bool {
+        let default = match self.layout {
+            Layout::Expanded => true,
+            Layout::Compact => false,
+            Layout::Reading => {
+                !matches!(entry.item, Item::Thinking { .. })
+                    && entry.body.len() <= 1200
+                    && entry.body.lines().nth(8).is_none()
+                    && entry
+                        .result_text()
+                        .is_none_or(|text| text.len() <= 1200 && text.lines().nth(8).is_none())
+            }
+        };
+        default ^ self.flipped.contains(&row)
+    }
+
+    fn toggle(&mut self, row: usize) {
+        if !self.flipped.remove(&row) {
+            self.flipped.insert(row);
+        }
+    }
+
+    fn reveal(&mut self, row: usize, entry: &Entry<'_>) -> bool {
+        if !entry.foldable() || self.expanded(row, entry) {
+            return false;
+        }
+        self.toggle(row);
+        true
+    }
+
+    fn excerpt<'a>(&self, row: usize, entry: &Entry<'a>) -> Option<&'a str> {
+        if self.layout != Layout::Reading
+            || self.flipped.contains(&row)
+            || matches!(entry.item, Item::Thinking { .. })
+        {
+            return None;
+        }
+        // Bound shaping even when the output is a single minified line.
+        let text = entry
+            .result_text()
+            .filter(|s| !s.is_empty())
+            .or_else(|| entry.command())
+            .unwrap_or(entry.body)
+            .trim_start();
+        let prefix = &text[..text.floor_char_boundary(360)];
+        let end = prefix
+            .match_indices('\n')
+            .nth(2)
+            .map_or(prefix.len(), |(at, _)| at);
+        let excerpt = prefix[..end].trim_end();
+        (!excerpt.is_empty()).then_some(excerpt)
+    }
+}
+
 pub(crate) struct Detail {
     path: Rc<Path>,
     session: PathBuf,
@@ -71,8 +142,8 @@ pub(crate) struct Detail {
     nav_pos: Option<usize>,
     message: Option<Message>,
     list: ListState,
-    items: Arc<Vec<Item>>,
-    expanded: HashSet<usize>,
+    items: Arc<Cards>,
+    folds: Folds,
     rows: RefCell<[Option<CachedRow>; DOC_SLOTS]>,
     rich: RichRows,
     pub(super) images: images::Cache,
@@ -112,7 +183,7 @@ impl Detail {
             message: None,
             list,
             items: Arc::default(),
-            expanded: HashSet::new(),
+            folds: Folds::default(),
             rows: RefCell::new(std::array::from_fn(|_| None)),
             rich: RichRows::default(),
             images: Default::default(),
@@ -212,12 +283,11 @@ impl Detail {
     fn explorer_jump(&mut self, at: Place) {
         let list = self.list().clone();
         if self.tab == PopupTab::Transcript {
-            let Some(item) = self.items.get(at.row) else {
+            let Some(entry) = self.items.entry(at.row) else {
                 return;
             };
             self.tool_runs.open(at.row, &list);
-            let entry = Entry::new(item);
-            let expanded = entry.foldable() && self.expanded.insert(at.row);
+            let expanded = self.folds.reveal(at.row, &entry);
             let preview = at.block != 0 && self.rich.is_raw(at.row as u64);
             if preview {
                 self.rich.set_raw(at.row as u64, false);
@@ -292,16 +362,11 @@ impl Detail {
     }
 
     fn sync_items(&mut self, items: &Arc<Vec<Item>>, anchor: Option<Anchor>) {
-        let changed = !Arc::ptr_eq(&self.items, items);
+        let changed = !Arc::ptr_eq(&self.items.source, items);
         if changed {
-            // A gateway revision can append, replace a branch, or prepend indexed history.
-            // Retain the shared source and invalidate only content whose ordinals changed.
-            let common = self
-                .items
-                .iter()
-                .zip(items.iter())
-                .take_while(|(old, new)| old == new)
-                .count();
+            let items = Cards::new(Arc::clone(items));
+            // A late result can change a card without changing the list length.
+            let common = self.items.common(&items);
             let overlap = self.items.len().min(items.len());
             if common < overlap {
                 self.list.remeasure_items(common..overlap);
@@ -312,7 +377,7 @@ impl Detail {
             }
             if common < self.items.len() {
                 self.generation = self.generation.wrapping_add(1);
-                self.expanded.retain(|row| *row < common);
+                self.folds.flipped.retain(|row| *row < common);
                 self.rich.retain(|row| row < common as u64);
                 for slot in self.rows.get_mut() {
                     if slot.as_ref().is_some_and(|r| r.index >= common) {
@@ -332,17 +397,17 @@ impl Detail {
                 }
             }
             self.transcript_find.get_mut().reshaped(common, items.len());
-            let changed_group = self
-                .tool_runs
-                .rebuild(items.len(), common, |i| match &items[i] {
-                    Item::ToolCall { .. } => (true, true),
-                    Item::ToolResult { .. } => (true, false),
-                    _ => (false, false),
-                });
+            let changed_group =
+                self.tool_runs
+                    .rebuild(items.len(), common, |i| match items.get(i) {
+                        Some(Item::ToolCall { .. }) => (true, true),
+                        Some(Item::ToolResult { .. }) => (true, false),
+                        _ => (false, false),
+                    });
             if let Some(from) = changed_group.filter(|&from| from < common) {
                 self.list.remeasure_items(from..common);
             }
-            self.items = Arc::clone(items);
+            self.items = Arc::new(items);
         }
         let requested = anchor.is_some();
         if requested {
@@ -360,7 +425,9 @@ impl Detail {
         {
             self.anchor_row = Some(row);
             self.tool_runs.open(row, &self.list);
-            if Entry::new(&self.items[row]).foldable() && self.expanded.insert(row) {
+            if let Some(entry) = self.items.entry(row)
+                && self.folds.reveal(row, &entry)
+            {
                 self.list.remeasure_items(row..row + 1);
             }
             self.list.scroll_to(ListOffset {
@@ -382,11 +449,7 @@ impl Detail {
             return document;
         }
         let raw = self.rich.is_raw(index as u64);
-        let document = Rc::new(if raw {
-            Document::literal(entry.body, "")
-        } else {
-            parsed(entry)
-        });
+        let document = Rc::new(entry.card_document(raw));
         self.rows.borrow_mut()[index % DOC_SLOTS] = Some(CachedRow {
             index,
             document: document.clone(),
@@ -403,11 +466,12 @@ impl Detail {
         let mut copy = CopyText::new(selection);
         if self.tab == PopupTab::Transcript {
             for row in first.row..=last.row.min(self.items.len().saturating_sub(1)) {
-                let Some(item) = self.items.get(row) else {
+                let Some(entry) = self.items.entry(row) else {
                     break;
                 };
-                let entry = Entry::new(item);
-                if entry.foldable() && !self.expanded.contains(&row) {
+                if self.tool_runs.group(row).is_some_and(|(_, closed)| closed)
+                    || entry.foldable() && !self.folds.expanded(row, &entry)
+                {
                     continue;
                 }
                 let start = if row == first.row { first.block } else { 0 };
@@ -999,6 +1063,7 @@ impl Deck {
             let mut next = Detail::new(&a.path, view.session, state.focus.clone(), cx);
             if state.session.as_path() == view.session {
                 next.running_only = state.running_only;
+                next.folds.layout = state.folds.layout;
             }
             *state = next;
         }
@@ -1104,7 +1169,45 @@ impl Deck {
             .child(div().flex_1())
             .when(state.tab == PopupTab::Transcript, |r| {
                 let following = state.list.is_following_tail();
-                r.child(
+                let mut presets = row().gap_1().flex_none();
+                for (layout, name, hint) in [
+                    (
+                        Layout::Reading,
+                        "Reading",
+                        "Open short blocks and preview long output. Keep thinking folded.",
+                    ),
+                    (
+                        Layout::Expanded,
+                        "Expand all",
+                        "Open every block, including thinking",
+                    ),
+                    (
+                        Layout::Compact,
+                        "Collapse all",
+                        "Show only headings for tools, thinking and summaries",
+                    ),
+                ] {
+                    let selected = state.folds.layout == layout && state.folds.flipped.is_empty();
+                    presets = presets.child(
+                        choice(("agent-layout", layout as usize), selected)
+                            .px_2()
+                            .py_1()
+                            .text_size(rems(0.78))
+                            .child(name)
+                            .tooltip(tip(hint))
+                            .on_click(cx.listener(move |d, _, _, cx| {
+                                if let Some(detail) = &mut d.fleet.detail {
+                                    detail.folds.layout = layout;
+                                    detail.folds.flipped.clear();
+                                    detail.tool_runs.open_all();
+                                    detail.selection.clear();
+                                    detail.list.remeasure_items(0..detail.items.len());
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                r.child(presets).child(
                     reader_button(
                         "follow-detail",
                         "\u{e042}",
@@ -1358,8 +1461,10 @@ impl Deck {
                 },
                 desktop: &deck.desktop,
                 project_root: if tab == PopupTab::Transcript
-                    && !matches!(state.items.get(index), Some(Item::ToolResult { .. }))
-                {
+                    && !matches!(
+                        state.items.get(index),
+                        Some(Item::ToolResult { .. } | Item::ToolCall { .. })
+                    ) {
                     deck.preview_root(&state.path)
                 } else {
                     None
@@ -1382,7 +1487,7 @@ impl Deck {
                 };
                 return paper(block.render(at, &draw)).py_2().into_any();
             }
-            let Some(item) = state.items.get(index) else {
+            let Some(entry) = state.items.entry(index) else {
                 return div().into_any();
             };
             let group = state.tool_runs.group(index);
@@ -1392,8 +1497,7 @@ impl Deck {
             {
                 return div().h(px(0.)).into_any();
             }
-            let entry = Entry::new(item);
-            let expanded = state.expanded.contains(&index);
+            let expanded = entry.foldable() && state.folds.expanded(index, &entry);
             let mut pending = Vec::new();
             let row = if group.as_ref().is_some_and(|(_, closed)| *closed) {
                 None
@@ -1461,7 +1565,7 @@ fn render_entry(
 ) -> Div {
     let alert = entry.color == GOLD;
     let foldable = entry.foldable();
-    let images = entry_images(entry.item);
+    let images = entry_images(entry.result.unwrap_or(entry.item));
     let head = if let Some(finder) = draw.finder.filter(|finder| finder.painting()) {
         let at = Place::at(at.row, 0, 0);
         let styled = StyledText::new(entry.title.clone()).with_highlights(finder.highlights(
@@ -1490,6 +1594,22 @@ fn render_entry(
             ))
     } else {
         entry_heading(entry)
+    };
+    let head = if let Some(Item::ToolResult {
+        is_error,
+        truncated,
+        ..
+    }) = entry.result
+    {
+        let (label, tone) = if *is_error {
+            ("Error", 0xff8e9e)
+        } else {
+            ("Done", TEAL)
+        };
+        head.child(badge(label, tone))
+            .when(*truncated, |h| h.child(badge("Truncated", GOLD)))
+    } else {
+        head
     };
     let mut card = column()
         .gap_2()
@@ -1530,27 +1650,58 @@ fn render_entry(
     if foldable {
         let deck = draw.view.clone();
         let row = at.row;
-        card = card.child(
-            fold_header(("detail-expand", row), head, expanded).on_click(move |_, _, cx| {
-                let _ = deck.update(cx, |d, cx| {
-                    let Some(detail) = &mut d.fleet.detail else {
-                        return;
-                    };
-                    if !detail.expanded.remove(&row) {
-                        detail.expanded.insert(row);
-                    }
-                    if detail
-                        .selection
-                        .range
-                        .is_some_and(|s| s.0.row == row || s.1.row == row)
-                    {
-                        detail.selection.clear();
-                    }
-                    detail.list.remeasure_items(row..row + 1);
-                    cx.notify();
-                });
-            }),
-        );
+        let generation = state.generation;
+        let head = if !expanded && let Some(text) = state.folds.excerpt(row, entry) {
+            column()
+                .min_w_0()
+                .gap_1()
+                .child(head)
+                .when_some(
+                    entry
+                        .command()
+                        .filter(|_| entry.result_text().is_some_and(|s| !s.is_empty())),
+                    |c, command| {
+                        c.child(
+                            div()
+                                .font_family(output_family())
+                                .truncate()
+                                .text_size(rems(0.86))
+                                .child(command[..command.floor_char_boundary(360)].to_owned()),
+                        )
+                    },
+                )
+                .child(
+                    div()
+                        .font_family(output_family())
+                        .text_size(rems(0.82))
+                        .text_color(rgb(MUTED))
+                        .line_clamp(3)
+                        .child(format!("{text}…")),
+                )
+        } else {
+            head
+        };
+        let header = fold_header(("detail-expand", row), head, expanded);
+        card = card.child(header.on_click(move |_, _, cx| {
+            let _ = deck.update(cx, |d, cx| {
+                let Some(detail) = &mut d.fleet.detail else {
+                    return;
+                };
+                if detail.generation != generation {
+                    return;
+                }
+                detail.folds.toggle(row);
+                if detail
+                    .selection
+                    .range
+                    .is_some_and(|s| s.0.row == row || s.1.row == row)
+                {
+                    detail.selection.clear();
+                }
+                detail.list.remeasure_items(row..row + 1);
+                cx.notify();
+            });
+        }));
     } else {
         card = card.child(head);
     }
@@ -1560,7 +1711,12 @@ fn render_entry(
             .gap_2()
             .text_size(rems(1.0))
             .when(foldable, |b| b.px_3().pb_3());
-        if entry.switchable() {
+        if entry.switchable()
+            || entry.arguments().is_some()
+            || entry
+                .result
+                .is_some_and(|result| Entry::new(result).switchable())
+        {
             let deck = draw.view.clone();
             let generation = state.generation;
             let row = at.row;
@@ -1641,7 +1797,62 @@ pub(super) fn fold_header(id: impl Into<ElementId>, title: Div, expanded: bool) 
 
 #[cfg(test)]
 mod tests {
-    use super::neighbor_slots;
+    use super::{Entry, Folds, Item, Layout, neighbor_slots};
+
+    #[test]
+    fn reading_opens_short_results_and_search_reveals_closed_rows() {
+        let result = |text: String| Item::ToolResult {
+            name: "bash".into(),
+            call_id: "run".into(),
+            text,
+            is_error: false,
+            truncated: false,
+            details: None,
+            images: vec![],
+        };
+        let short = result("ok\n".repeat(8));
+        let long = result("a\nb\nc\nd\ne\nf\ng\nh\ni".into());
+        let short = Entry::new(&short);
+        let long = Entry::new(&long);
+        let mut folds = Folds::default();
+        assert!(folds.expanded(0, &short));
+        assert!(!folds.expanded(1, &long));
+        assert_eq!(folds.excerpt(1, &long), Some("a\nb\nc"));
+        folds.toggle(0);
+        assert!(!folds.expanded(0, &short));
+        assert_eq!(folds.excerpt(0, &short), None);
+        assert!(folds.reveal(0, &short));
+        assert!(folds.reveal(1, &long));
+        assert!(!folds.reveal(1, &long));
+        assert!(folds.expanded(1, &long));
+    }
+
+    #[test]
+    fn new_rows_follow_the_preset_and_previews_end_on_character_boundaries() {
+        let thinking = Item::Thinking {
+            text: "consider".into(),
+        };
+        let note = Entry::new(&thinking);
+        let mut folds = Folds::default();
+        assert!(!folds.expanded(1, &note));
+        assert_eq!(folds.excerpt(1, &note), None);
+        let output = Item::ToolCall {
+            name: "eval".into(),
+            call_id: "test".into(),
+            intent: None,
+            summary: "inspect".into(),
+            args: format!("x{}", "界".repeat(500)),
+            args_value: None,
+        };
+        let entry = Entry::new(&output);
+        assert_eq!(folds.excerpt(0, &entry).unwrap().len(), 358);
+        folds.layout = Layout::Expanded;
+        assert!(folds.expanded(2, &note));
+        assert!(folds.expanded(3, &entry));
+        folds.layout = Layout::Compact;
+        assert!(!folds.expanded(3, &entry));
+        assert_eq!(folds.excerpt(3, &entry), None);
+    }
 
     #[test]
     fn removed_agent_keeps_its_place_in_the_filtered_roster() {

@@ -901,6 +901,10 @@ In **Notifications**, control agent messages and their lock-screen titles separa
 from desktop** uses this phone's push subscription, not a local preview. On Android press Home
 within ten seconds so the foreground app doesn't suppress the test.
 In **Sessions**, swipe the running card left or right to change sessions, then tap to open one.
+**Sessions** and **Agents** show working and waiting sessions first by turn start, then idle
+sessions by last activity. Swiping keeps your chosen card in view as that order changes.
+With an updated desktop, **Recents** and **Projects** search the full saved session list,
+including older projects. Bookmarks lead each project in the default order.
 **Projects**, **Recents** and **Bookmarks** remember your last view. **Attention** appears only while
 a session needs your input. Use the header’s search button to filter, or **⋯** for bulk selection,
 the session manager and running processes.
@@ -1097,6 +1101,11 @@ The Agents heading in Details folds the list. **Agents** on the session bar open
 the dashboard with the current session expanded first. Choose **Orchestration** to follow child
 sessions, dependencies and worktree risks. The agent reader opens in the tab area. Move between
 agents or follow a parent or child without losing your choice of Transcript, Output or Task.
+The agent transcript opens in **Reading** mode: short tool blocks open, long ones show a
+three-line preview, and thinking stays folded. Click a heading to toggle one block, or
+choose **Expand all** or **Collapse all** for the whole transcript and incoming entries.
+Each tool card pairs the call with its output, even when parallel tools finish out of order.
+Copy a command separately from its options, or switch to **Raw** for the recorded arguments.
 Use **Open in chat** to return to the live conversation. If chat is unavailable, use the
 interactive terminal or choose **History** to read the saved conversation.
 

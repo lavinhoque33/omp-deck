@@ -2478,6 +2478,7 @@ variants!(Feed, Some("feed"), {
     Feed::Orchestration {} => Feed::Orchestration {},
     Feed::Workspace {} => Feed::Workspace {},
     Feed::Admin {} => Feed::Admin {},
+    Feed::SessionIndex { .. } => Feed::SessionIndex { offset: 0 },
 });
 
 variants!(FeedValue, Some("feed"), {
@@ -2582,6 +2583,9 @@ variants!(FeedValue, Some("feed"), {
     FeedValue::Workspace { .. } => FeedValue::Workspace {
         enabled: vec![], profile: MemoryProfile::Balanced,
         custom: workspace_limits(), effective: workspace_limits(), under_pressure: false,
+    },
+    FeedValue::SessionIndex { .. } => FeedValue::SessionIndex {
+        offset: 0, total: 0, revision: e(), entries: vec![],
     },
 });
 
@@ -3141,6 +3145,50 @@ impl Seen {
     }
 }
 
+fn session_index_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-session-index.json")).unwrap()
+}
+
+#[test]
+fn session_index_vectors_round_trip_and_require_page_fields() {
+    let vectors = session_index_vectors();
+    for message in vectors["messages"].as_array().unwrap() {
+        let raw = message["json"].as_str().unwrap();
+        if message["type"] == "request" {
+            let request = Request::parse(raw.as_bytes()).unwrap();
+            assert_eq!(request.op.class(), Class::View);
+            assert!(!request.op.journaled());
+            assert_eq!(json_text(&request), raw);
+            let mut missing: Value = serde_json::from_str(raw).unwrap();
+            missing["op"]["feed"]
+                .as_object_mut()
+                .unwrap()
+                .remove("offset");
+            assert!(matches!(
+                Request::parse(&serde_json::to_vec(&missing).unwrap()),
+                Err(RequestError::Bad { .. })
+            ));
+        } else {
+            let event: Event = serde_json::from_str(raw).unwrap();
+            assert_eq!(json_text(&event), raw);
+            let fixture: Value = serde_json::from_str(raw).unwrap();
+            for field in ["offset", "total", "revision", "entries"] {
+                let mut missing = fixture.clone();
+                missing["value"].as_object_mut().unwrap().remove(field);
+                assert!(serde_json::from_value::<Event>(missing).is_err(), "{field}");
+            }
+            for field in ["project", "display", "worktree", "session", "model"] {
+                let mut missing = fixture.clone();
+                missing["value"]["entries"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(field);
+                assert!(serde_json::from_value::<Event>(missing).is_err(), "{field}");
+            }
+        }
+    }
+}
+
 fn prose_vectors() -> Value {
     serde_json::from_str(include_str!("vectors/api-prose.json")).unwrap()
 }
@@ -3280,6 +3328,7 @@ fn the_vectors_cover_every_variant() {
             .chain(bookmarks_file["messages"].as_array().unwrap())
             .chain(api_editor_draft::vectors()["messages"].as_array().unwrap())
             .chain(prose_vectors()["messages"].as_array().unwrap())
+            .chain(session_index_vectors()["messages"].as_array().unwrap())
             .chain(workspace_vectors()["messages"].as_array().unwrap())
             .chain(recovery_vectors()["messages"].as_array().unwrap())
             .chain(team_vectors()["messages"].as_array().unwrap())

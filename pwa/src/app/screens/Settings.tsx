@@ -37,6 +37,8 @@ export function SettingsScreen({ theme, standalone }: { theme: ThemeId; standalo
   const selected = themeInfo(theme);
   const tightest = usage?.usage?.tightest_remaining ?? null;
   const remaining = tightest === null ? '—' : `${percent(tightest)} left`;
+  const quotaTone = remainingTone(tightest);
+  const quotaClass = tightest === null ? '' : `quota-value ${quotaTone}`;
   const available = [
     updates?.omp.latest != null && updates.omp.current != null && updates.omp.latest !== updates.omp.current && 'omp',
     updates?.app.latest != null && updates.app.latest !== updates.app.current && updates.app.latest !== updates.app.installed && 'OmpDeck',
@@ -81,7 +83,7 @@ export function SettingsScreen({ theme, standalone }: { theme: ThemeId; standalo
     row('backup', backupStatus, backup && !backup.connected ? 'warn' : '', backup ? `${backupDestinationLabel(backup.destination)} backup` : settingTitles.backup),
     row('sync', sync ? `${sync.rows.length} project${sync.rows.length === 1 ? '' : 's'}` : '—'),
   ];
-  const results = terms.length ? [...phone, ...workspace, row('usage', remaining), row('updates', updateStatus),
+  const results = terms.length ? [...phone, ...workspace, row('usage', remaining, quotaClass), row('updates', updateStatus),
     row('desktops', active?.gateway ?? '—'), row('connection', phase)].filter(Boolean) : null;
 
   return (
@@ -117,7 +119,7 @@ export function SettingsScreen({ theme, standalone }: { theme: ThemeId; standalo
           <div className="settings-tiles">
             <button type="button" className="card" disabled={!s4} onClick={() => open('usage')}>
               <span className="line"><SettingIcon name="usage" size={17} /><span className="grow">Usage</span><SettingIcon name="next" size={15} /></span>
-              <strong>{remaining}</strong>{tightest !== null && <Bar fraction={tightest} tone={remainingTone(tightest)} />}
+              <strong className={quotaClass}>{remaining}</strong>{tightest !== null && <Bar fraction={tightest} tone={quotaTone} />}
             </button>
             <button type="button" className="card" disabled={!s4 && !native} onClick={() => open('updates')}>
               <span className="line"><SettingIcon name="updates" size={17} /><span className="grow">Updates</span><SettingIcon name="next" size={15} /></span>

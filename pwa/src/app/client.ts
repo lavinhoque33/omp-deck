@@ -42,6 +42,7 @@ export const DEVICE_FEATURES: readonly string[] = [
   api.FEATURE_TEAM,
   api.FEATURE_RECOVERY,
   api.FEATURE_ADMIN,
+  api.FEATURE_SESSION_INDEX,
 ];
 
 /** Feeds of protocol v1; every other feed needs a gateway announcing `s4`. */
@@ -118,6 +119,11 @@ export function hasBookmarks(welcome: api.Welcome | null): boolean {
   return welcome?.features.includes(api.FEATURE_BOOKMARKS) === true;
 }
 
+/** Whether the gateway serves the paged `session_index` feed (every project's sessions); needs `s4` too. */
+export function hasSessionIndex(welcome: api.Welcome | null): boolean {
+  return hasS4(welcome) && welcome?.features.includes(api.FEATURE_SESSION_INDEX) === true;
+}
+
 /** Whether the gateway answers `editor_draft` (the on-demand copy of omp's unsent desktop editor text). */
 export function hasEditorDraft(welcome: api.Welcome | null): boolean {
   return welcome?.features.includes(api.FEATURE_EDITOR_DRAFT) === true;
@@ -140,6 +146,7 @@ function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
   if ((op.op === 'agent_catalog' || op.op === 'agent_change' ||
     ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'orchestration'))
     && !welcome?.features.includes(api.FEATURE_TEAM)) return false;
+  if (((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'session_index') && !hasSessionIndex(welcome)) return false;
   if (op.op === 'set_bookmark' && !hasBookmarks(welcome)) return false;
   if (op.op === 'editor_draft' && !hasEditorDraft(welcome)) return false;
   if (op.op === 'live_audio' && !welcome?.features.includes(api.FEATURE_LIVE_AUDIO)) return false;
@@ -348,6 +355,8 @@ export function feedKey(feed: api.Feed): string {
     case 'workspace':
     case 'admin':
       return feed.feed;
+    case 'session_index':
+      return `session_index:${feed.offset}`;
     case 'checkpoints':
       return `checkpoints:${feed.session}`;
     case 'sessions':
@@ -1009,6 +1018,15 @@ export class Client {
     this.#builder = new api.RequestBuilder(welcome);
     const epochChanged = previous !== null && previous.epoch !== welcome.epoch;
     let feeds = this.#state.feeds;
+    if (!hasSessionIndex(welcome)) {
+      // A gateway that no longer lists `session_index` (a downgrade) must not leave its pages standing.
+      const stale = [...feeds.keys()].filter((key) => key.startsWith('session_index:'));
+      if (stale.length > 0) {
+        const withoutIndex = new Map(feeds);
+        for (const key of stale) withoutIndex.delete(key);
+        feeds = withoutIndex;
+      }
+    }
     if (epochChanged) {
       this.#maxGeneration.clear();
       // Do not mistake the previous epoch's controller rows for the new epoch's.
@@ -1412,6 +1430,9 @@ export class Client {
   #sendSubscribe(feed: api.Feed): void {
     // An older desktop does not know slice-4 feeds: the subscription stays, unsent (and valueless).
     if (!this.s4 && isS4Feed(feed)) return;
+    // Likewise a gateway that does not list `session_index`: subscribe only when it is negotiated,
+    // re-checked against every new Welcome (a reconnect may land on an older gateway).
+    if (feed.feed === 'session_index' && !hasSessionIndex(this.#state.welcome)) return;
     this.request({ op: 'subscribe', feed }).catch((error: unknown) => {
       if (error instanceof ClientError && error.kind === 'api') this.notify(error.message, 'warn');
     });

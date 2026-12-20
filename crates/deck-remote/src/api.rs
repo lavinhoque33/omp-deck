@@ -111,6 +111,8 @@ pub const EVENT_BYTES: usize = 4 << 20;
 pub const MAX_TAIL: u32 = 500;
 /// [`Feed::Sessions`] `limit` range.
 pub const MAX_SESSIONS_LIMIT: u32 = 500;
+/// Entries per [`Feed::SessionIndex`] value at most.
+pub const MAX_SESSION_INDEX_PAGE: usize = 500;
 /// [`Feed::Cards`] sessions at most.
 pub const MAX_CARDS: usize = 64;
 /// [`SessionSummary::first_prompt`] and [`SessionSummary::title`] characters at most.
@@ -123,6 +125,7 @@ pub const FIRST_PROMPT_CHARS: usize = 200;
 /// - `projects`, `live`, `inbox`, `cards`, `changes` values and `models` replies: whole
 ///   entries dropped from the end, `truncated: true`.
 /// - `sessions`: at most `limit` entries (`total` tells how many exist), then the same rule.
+/// - `session_index`: advance `offset` by the number of entries received, up to `total`.
 /// - `transcript`: a value carries at most [`MAX_TRANSCRIPT_BYTES`] of items; the rest follows
 ///   as further appends (`start` continues). An item's text fields are cut to
 ///   [`MAX_ITEM_TEXT`] bytes (at a character boundary) and end with [`CUT_MARK`].
@@ -204,6 +207,8 @@ pub const FEATURE_UPDATES_V2: &str = "updates_v2";
 /// Bookmarks (omp session pins): `bookmarked` on [`SessionSummary`], [`InventoryView`] and
 /// [`LiveSession`], bookmarked sessions first in a `sessions` page, and [`Op::SetBookmark`].
 pub const FEATURE_BOOKMARKS: &str = "bookmarks";
+/// Paged cross-project session index, in addition to [`FEATURE_S4`].
+pub const FEATURE_SESSION_INDEX: &str = "session_index";
 /// On-demand, read-only copy of the desktop draft, including a withdrawn turn.
 pub const FEATURE_EDITOR_DRAFT: &str = "editor_draft";
 /// A foreground Control phone may volunteer as a live audio endpoint.
@@ -2383,6 +2388,10 @@ pub enum Feed {
     Orchestration {},
     Workspace {},
     Admin {},
+    /// A page of the desktop session list, from `offset` in the cross-project order.
+    SessionIndex {
+        offset: u32,
+    },
 }
 
 impl Feed {
@@ -2410,6 +2419,7 @@ impl Feed {
         "orchestration",
         "workspace",
         "admin",
+        "session_index",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -2436,6 +2446,7 @@ impl Feed {
             Feed::Orchestration {} => "orchestration",
             Feed::Workspace {} => "workspace",
             Feed::Admin {} => "admin",
+            Feed::SessionIndex { .. } => "session_index",
         }
     }
 
@@ -2618,6 +2629,25 @@ pub enum FeedValue {
         gateway_version: String,
         mode: GatewayMode,
     },
+    /// Sorted by project id, then by session id and path. Only join pages of the same `revision`.
+    SessionIndex {
+        offset: u32,
+        total: u32,
+        revision: String,
+        entries: Vec<SessionIndexEntry>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIndexEntry {
+    pub project: String,
+    /// The project's `~`-abbreviated folder.
+    pub display: String,
+    pub worktree: bool,
+    pub session: SessionSummary,
+    /// Last known model from cached statistics, or `null` if unknown.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
-import { Client, ClientError, DEVICE_FEATURES, type PairingStore, type ViewSink, composerDraftKey } from '../src/app/client.ts';
+import { Client, ClientError, DEVICE_FEATURES, type PairingStore, type ViewSink, composerDraftKey, feedKey, hasSessionIndex } from '../src/app/client.ts';
 import type { StoredPairing } from '../src/app/keystore.ts';
 import type { Dialer, DialTarget, LinkEvents } from '../src/app/link.ts';
 import { devicePlatform } from '../src/app/native-app.ts';
@@ -800,6 +800,68 @@ describe('slice 4', () => {
       { op: 'subscribe', feed: { feed: 'usage' } },
       { op: 'presence', visible: false },
     ]);
+  });
+
+  describe('session index', () => {
+    const page = (offset: number, revision = 'r1'): api.FeedValue => ({
+      feed: 'session_index',
+      offset,
+      total: 1,
+      revision,
+      entries: [{
+        project: 'p-a', display: '~/a', worktree: false, model: null,
+        session: { id: `s-${offset}`, title: null, first_prompt: null, modified_unix_ms: 1 },
+      }],
+    });
+
+    test('is announced, keyed per offset, and needs s4 as well', () => {
+      expect(DEVICE_FEATURES).toContain('session_index');
+      expect(feedKey({ feed: 'session_index', offset: 0 })).toBe('session_index:0');
+      expect(feedKey({ feed: 'session_index', offset: 500 })).not.toBe(feedKey({ feed: 'session_index', offset: 0 }));
+      expect(hasSessionIndex({ ...WELCOME, features: ['s4', 'session_index'] })).toBe(true);
+      expect(hasSessionIndex({ ...WELCOME, features: ['session_index'] })).toBe(false);
+      expect(hasSessionIndex({ ...WELCOME, features: ['s4'] })).toBe(false);
+      expect(hasSessionIndex(null)).toBe(false);
+    });
+
+    test('a gateway that does not list it never gets the subscription, even on later reconnects', async () => {
+      const first = await connected();
+      welcome(first, { features: ['s4'] });
+      const release = client.follow({ feed: 'session_index', offset: 0 });
+      expect(release).not.toBeNull();
+      expect(client.canSend({ op: 'subscribe', feed: { feed: 'session_index', offset: 0 } })).toBe(false);
+      await expect(client.request({ op: 'subscribe', feed: { feed: 'session_index', offset: 0 } })).rejects.toMatchObject({ kind: 'unsupported' });
+      expect(requests(first).map((request) => request.op.op)).not.toContain('subscribe');
+      first.events.closed({ code: CLOSE.GATEWAY_OFFLINE, reason: '', stage: 'session', error: null });
+      await clock.advance(1000);
+      welcome(last(), { features: ['session_index'] });
+      expect(requests(last()).map((request) => request.op.op)).not.toContain('subscribe');
+    });
+
+    test('is subscribed once negotiated; a reconnect to an older gateway drops the pages and sends nothing', async () => {
+      const first = await connected();
+      welcome(first, { features: ['s4', 'session_index'] });
+      const feed = { feed: 'session_index', offset: 0 } as const;
+      client.follow(feed);
+      client.follow({ feed: 'session_index', offset: 500 });
+      const subscribes = (entry: Dial) => requests(entry).map((request) => request.op).filter((op) => op.op === 'subscribe');
+      expect(subscribes(first)).toEqual([
+        { op: 'subscribe', feed },
+        { op: 'subscribe', feed: { feed: 'session_index', offset: 500 } },
+      ]);
+      event(first, { type: 'feed', feed, value: page(0) });
+      expect(client.getState().feeds.get('session_index:0')).toEqual(page(0));
+      first.events.closed({ code: CLOSE.GATEWAY_OFFLINE, reason: '', stage: 'session', error: null });
+      await clock.advance(1000);
+      welcome(last(), { features: ['s4'] });
+      expect(subscribes(last())).toEqual([]);
+      expect(client.getState().feeds.has('session_index:0')).toBe(false);
+      // The subscription itself is kept: a later negotiated Welcome brings it back.
+      last().events.closed({ code: CLOSE.GATEWAY_OFFLINE, reason: '', stage: 'session', error: null });
+      await clock.advance(2000);
+      welcome(last(), { features: ['s4', 'session_index'] });
+      expect(subscribes(last())).toContainEqual({ op: 'subscribe', feed });
+    });
   });
 
   test('whenOnline resolves on the next Welcome and rejects on abort', async () => {

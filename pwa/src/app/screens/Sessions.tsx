@@ -14,7 +14,8 @@ import { BookmarkMark, ConfirmSheet, ConnectionPill, Empty, InstallHint, NativeU
 import { ProgressCount } from '../ui/progress.tsx';
 import { InlineProse } from '../ui/Prose.tsx';
 import { doneResult } from './fleet/common.ts';
-import { type RunningRow, type WorktreeLink, entryActivity, entryTitle, nestWorktrees, plural, runningRows } from './fleet/logic.ts';
+import { type RunningRow, type WorktreeLink, entryTitle, nestWorktrees, plural, runningRows } from './fleet/logic.ts';
+import { type Entry, matches, runningIndex, sessionOrder, useSessionIndex } from './fleet/sessionIndex.ts';
 import { RunningCard, type SessionPosition, needsAttention, projectLabel } from './fleet/SessionFocus.tsx';
 import { ProjectPicker, SessionActionsSheet } from './fleet/SessionActions.tsx';
 import '../../styles/fleet.css';
@@ -139,18 +140,26 @@ export function SessionsScreen({ standalone, position }: { standalone: boolean; 
   const [sheet, setSheet] = useState<'delete' | 'copy' | 'move' | 'stop' | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const projects = useMemo(
-    () => [...(projectsFeed?.projects ?? [])].sort((a, b) => b.modified_unix_ms - a.modified_unix_ms),
-    [projectsFeed],
-  );
+  const { enabled: indexed, index } = useSessionIndex();
+  const projects = useMemo(() => {
+    const all = new Map(projectsFeed?.projects.map(project => [project.id, project]));
+    // A wire-sized projects feed may be only a prefix. Include every indexed folder.
+    if (index) for (const [id, entries] of index.byProject) {
+      const first = entries[0];
+      if (!all.has(id)) all.set(id, { id, display: first.display, worktree: first.worktree,
+        session_count: entries.length, modified_unix_ms: entries.reduce((max, e) => Math.max(max, e.session.modified_unix_ms), 0) });
+    }
+    return [...all.values()].sort((a, b) => b.modified_unix_ms - a.modified_unix_ms);
+  }, [projectsFeed, index]);
   const links = useWorktreeLinks(projects);
-  const groups = useMemo(() => nestWorktrees(projects, links), [projects, links]);
+  const groups = useMemo(() => {
+    const nested = nestWorktrees(projects, links);
+    const newest = (group: typeof nested[number]) =>
+      Math.max(group.project.modified_unix_ms, group.children[0]?.project.modified_unix_ms ?? 0);
+    return nested.sort((a, b) => newest(b) - newest(a));
+  }, [projects, links]);
   const open = expanded ?? groups.slice(0, FIRST_EXPANDED).map((group) => group.project.id);
-  const liveBySession = useMemo(() => {
-    const map = new Map<string, api.LiveSession>();
-    for (const live of liveFeed?.sessions ?? []) if (live.session !== null) map.set(live.session, live);
-    return map;
-  }, [liveFeed]);
+  const { rank, live: liveBySession, detached } = useMemo(() => runningIndex(rows), [rows]);
 
   const toggle = (id: string) => {
     const next = open.includes(id) ? open.filter(other => other !== id) : [...open, id].slice(-MAX_EXPANDED);
@@ -229,9 +238,9 @@ export function SessionsScreen({ standalone, position }: { standalone: boolean; 
     });
 
   const needle = query.trim().toLowerCase();
-  // Searching also loads the newest projects' sessions, within the same feed budget.
+  // Older gateways have only a bounded feed per open project.
   const searchOpen = new Set(
-    needle.length === 0
+    needle.length === 0 || indexed
       ? []
       : projects
           .filter((project) => !open.includes(project.id))
@@ -253,6 +262,10 @@ export function SessionsScreen({ standalone, position }: { standalone: boolean; 
 
   const groupProps = {
     needle,
+    rank,
+    detached,
+    indexed,
+    index,
     live: liveBySession,
     selecting,
     selected,
@@ -293,7 +306,7 @@ export function SessionsScreen({ standalone, position }: { standalone: boolean; 
         <StaleBanner />
         <InstallHint standalone={standalone} />
         {!selecting && !searching && liveFeed && (
-          <RunningCard rows={rows} position={position} onOpen={openRunning} onActions={runningActions} />
+          <RunningCard rows={rows} ranked={!s4 || !!running} position={position} onOpen={openRunning} onActions={runningActions} />
         )}
         {!selecting && (running?.truncated || liveFeed?.truncated) && <p className="muted small">Only part of the running list was sent.</p>}
         <div className="explorer-tabs" role="group" aria-label="Session views">
@@ -309,7 +322,7 @@ export function SessionsScreen({ standalone, position }: { standalone: boolean; 
           <HistoryList key={view} {...groupProps} bookmarked={view === 'Bookmarks'} />
         ) : <>
         {needle && !selecting && <RunningMatches rows={rows} needle={needle} onOpen={openRunning} onActions={runningActions} />}
-        {projectsFeed === undefined ? (
+        {projectsFeed === undefined || (indexed && !index) ? (
           <Empty title="Loading projects…">The desktop sends its session list once connected.</Empty>
         ) : projects.length === 0 ? (
           <Empty title="No sessions yet">Start one with New session.</Empty>
@@ -320,7 +333,7 @@ export function SessionsScreen({ standalone, position }: { standalone: boolean; 
                 {...groupProps}
                 project={project}
                 branch={null}
-                expanded={open.includes(project.id) || searchOpen.has(project.id)}
+                expanded={(indexed && !!needle) || open.includes(project.id) || searchOpen.has(project.id)}
                 limit={limits.get(project.id) ?? PAGE}
                 onToggle={() => toggle(project.id)}
                 onMore={() => setLimits(new Map(limits).set(project.id, (limits.get(project.id) ?? PAGE) + 40))}
@@ -332,7 +345,7 @@ export function SessionsScreen({ standalone, position }: { standalone: boolean; 
                     {...groupProps}
                     project={child.project}
                     branch={child.branch}
-                    expanded={open.includes(child.project.id) || searchOpen.has(child.project.id)}
+                    expanded={(indexed && !!needle) || open.includes(child.project.id) || searchOpen.has(child.project.id)}
                     limit={limits.get(child.project.id) ?? PAGE}
                     onToggle={() => toggle(child.project.id)}
                     onMore={() => setLimits(new Map(limits).set(child.project.id, (limits.get(child.project.id) ?? PAGE) + 40))}
@@ -343,7 +356,7 @@ export function SessionsScreen({ standalone, position }: { standalone: boolean; 
             </section>
           ))
         )}
-        {projectsFeed?.truncated === true && <p className="muted small">Only the newest projects are listed.</p>}
+        {!indexed && (projectsFeed?.truncated || needle) && <p className="muted small">Update the desktop to search all projects and sessions.</p>}
         </>}
       </div>
       {menu && (
@@ -473,40 +486,49 @@ interface RowProps {
   onActions: (row: RowActions) => void;
 }
 
-function HistoryList({ bookmarked, needle, live, ...props }: RowProps & {
-  bookmarked: boolean;
+interface ExplorerProps extends RowProps {
   needle: string;
   live: ReadonlyMap<string, api.LiveSession>;
+  rank: ReadonlyMap<string, number>;
+  detached: ReadonlyMap<string, api.Activity>;
+  indexed: boolean;
+  index: ReturnType<typeof useSessionIndex>['index'];
+}
+
+function HistoryList({ bookmarked, needle, live, rank, detached, indexed, index, ...props }: ExplorerProps & {
+  bookmarked: boolean;
 }): ReactNode {
-  const inventory = useFeed({ feed: 'inventory', limit: api.MAX_INVENTORY_LIMIT }, 'inventory');
+  const inventory = useFeed(indexed ? null : { feed: 'inventory', limit: api.MAX_INVENTORY_LIMIT }, 'inventory');
   const { order } = usePreferences();
   const now = useNow();
   const [limit, setLimit] = useState(PAGE);
-  const rows = useMemo(() => inventory?.entries.filter(entry =>
-    !entry.stub && (!bookmarked || entry.bookmarked) && (!needle ||
-      [entry.title, entry.first_prompt, entry.display, entry.stats?.model, live.get(entry.id)?.model]
-        .some(value => value?.toLowerCase().includes(needle)))
-  ).sort((a, b) => order === 'Title' ? entryTitle(a).localeCompare(entryTitle(b))
-    : order === 'Oldest first' ? entryActivity(a) - entryActivity(b) : entryActivity(b) - entryActivity(a)),
-    [inventory, bookmarked, needle, live, order]);
-  if (!inventory || !rows) return <Empty title="Loading sessions…" />;
+  const rows = useMemo(() => {
+    const all: readonly Entry[] | undefined = index?.entries ?? inventory?.entries.map(session => ({
+      session, project: session.project, display: session.display, model: session.stats?.model ?? null,
+    }));
+    const compare = sessionOrder(order, rank, false);
+    return all?.filter(entry => !entry.session.stub && (!bookmarked || entry.session.bookmarked) && matches(entry, needle, live))
+      .sort((a, b) => compare(a.session, b.session));
+  }, [index, inventory, bookmarked, needle, live, order, rank]);
+  if (!rows) return <Empty title="Loading sessions…" />;
   return (
     <div className="focus-list">
-      {rows.slice(0, limit).map(entry => (
-        <SessionRow key={entry.id} {...props} session={entry} project={entry.project} display={entry.display}
-          running={live.get(entry.id) ?? null} ageLabel={age(entryActivity(entry), now)} showProject />
+      {rows.slice(0, limit).map(({ session, project, display }) => (
+        <SessionRow key={session.id} {...props} session={session} project={project} display={display}
+          running={live.get(session.id) ?? null} activity={detached.get(session.id)} ageLabel={age(session.modified_unix_ms, now)} showProject />
       ))}
       {rows.length === 0 && <Empty title={needle ? 'No matches' : bookmarked ? 'No bookmarks yet' : 'No recent sessions'}>
         {bookmarked && !needle ? 'Open a session’s actions and choose Bookmark.' : 'Try another search or project.'}
       </Empty>}
       {rows.length > limit && <button type="button" className="more-row" onClick={() => setLimit(limit + PAGE)}>Show more ({rows.length - limit} older)</button>}
-      {(inventory.truncated || inventory.entries.length < inventory.total) &&
+      {inventory && (inventory.truncated || inventory.entries.length < inventory.total) &&
         <p className="muted small">Showing matches in {inventory.entries.length} of {inventory.total} sessions. Browse Projects for older sessions.</p>}
     </div>
   );
 }
 
-function SessionRow({ session, project, display, running, ageLabel, showProject, selecting, selected, onSelect, onOpen, onActions }: RowProps & {
+function SessionRow({ session, project, display, running, activity, ageLabel, showProject, selecting, selected, onSelect, onOpen, onActions }: RowProps & {
+  activity: api.Activity | undefined;
   session: api.SessionSummary;
   project: string;
   display: string;
@@ -516,15 +538,16 @@ function SessionRow({ session, project, display, running, ageLabel, showProject,
 }): ReactNode {
   const title = entryTitle(session);
   const isSelected = selected.has(session.id);
+  const status = running ? statusLabel(running) : activity === 'busy' ? 'Working' : activity === 'attention' ? 'Needs input' : activity ? 'Running' : 'Saved';
   return (
     <div className={`session row-with-actions${running?.status.state === 'attention' ? ' attention' : ''}${running?.busy ? ' active' : ''}${isSelected ? ' selected' : ''}`}>
       <button type="button" className="row-main" aria-pressed={selecting ? isSelected : undefined}
         onClick={() => selecting ? onSelect({ id: session.id, title, project }) : onOpen(session.id, title)}>
-        {selecting ? <span className="check">{isSelected ? '✓' : ''}</span> : <Indicator live={running} />}
+        {selecting ? <span className="check">{isSelected ? '✓' : ''}</span> : <Indicator live={running} processActivity={activity} />}
         <span className="copy">
           <b>{session.bookmarked && <BookmarkMark />}{title}</b>
-          <small>{showProject ? `${projectLabel(display)} · ${running ? statusLabel(running) : 'Saved'}`
-            : running ? `${statusLabel(running)} · ${shortModel(running.model)}` :
+          <small>{showProject ? `${projectLabel(display)} · ${status}`
+            : running ? `${status} · ${shortModel(running.model)}` : activity ? status :
               session.first_prompt ? <InlineProse text={session.first_prompt} /> : 'Not running'}</small>
         </span>
         <ProgressCount progress={running?.progress} />
@@ -543,6 +566,10 @@ function ProjectGroup({
   limit,
   needle,
   live,
+  rank,
+  detached,
+  indexed,
+  index,
   selecting,
   selected,
   canNew,
@@ -553,14 +580,12 @@ function ProjectGroup({
   onSelect,
   onOpen,
   onActions,
-}: RowProps & {
+}: ExplorerProps & {
   project: api.Project;
   /** Set for a linked worktree nested under its repository. */
   branch: string | null;
   expanded: boolean;
   limit: number;
-  needle: string;
-  live: ReadonlyMap<string, api.LiveSession>;
   canNew: boolean;
   s4: boolean;
   onToggle: () => void;
@@ -569,20 +594,19 @@ function ProjectGroup({
 }): ReactNode {
   const nav = useNav();
   const now = useNow();
-  const feed = useFeed(expanded ? { feed: 'sessions', project: project.id, limit } : null, 'sessions');
+  const feed = useFeed(!indexed && expanded ? { feed: 'sessions', project: project.id, limit: Math.min(limit, api.MAX_SESSIONS_LIMIT) } : null, 'sessions');
   const { order } = usePreferences();
-  const projectMatches = needle.length === 0 || project.display.toLowerCase().includes(needle) || (branch ?? '').toLowerCase().includes(needle);
-  const all = feed?.sessions ?? [];
-  const stubs = all.filter((session) => session.stub === true).length;
-  const sessions = all.filter(
-    (session) =>
-      session.stub !== true &&
-      (projectMatches ||
-        (session.title ?? '').toLowerCase().includes(needle) ||
-        (session.first_prompt ?? '').toLowerCase().includes(needle)),
-  );
-  if (order === 'Title') sessions.sort((a, b) => entryTitle(a).localeCompare(entryTitle(b)));
-  else if (order === 'Oldest first') sessions.sort((a, b) => a.modified_unix_ms - b.modified_unix_ms);
+  const projectMatches = !needle || project.display.toLowerCase().includes(needle) || (branch ?? '').toLowerCase().includes(needle);
+  const entries = index?.byProject.get(project.id);
+  const sessions = useMemo(() => {
+    if (!expanded) return [];
+    const visible = entries?.filter(entry => projectMatches || matches(entry, needle, live)).map(entry => entry.session)
+      ?? feed?.sessions.filter(session => !session.stub && (projectMatches ||
+        [session.title, session.first_prompt, session.id].some(value => value?.toLowerCase().includes(needle)))) ?? [];
+    return visible.sort(sessionOrder(order, rank, true));
+  }, [expanded, entries, feed, projectMatches, needle, live, order, rank]);
+  const stubs = indexed ? project.session_count - (entries?.length ?? 0) : feed?.sessions.filter(s => s.stub).length ?? 0;
+  const more = indexed ? sessions.length - limit : feed && !needle ? feed.total - feed.sessions.length : 0;
   if (needle.length > 0 && !projectMatches && sessions.length === 0) return null;
   const nested = branch !== null || project.worktree;
   return (
@@ -612,23 +636,24 @@ function ProjectGroup({
         <span className="count">{project.session_count}</span>
       </div>
       {expanded &&
-        (feed === undefined ? (
+        (!indexed && feed === undefined ? (
           <p className="muted small">Loading…</p>
         ) : (
           <>
             {sessions.length > 0 && <div className="project-rows">
-              {sessions.map(session => (
+              {sessions.slice(0, limit).map(session => (
                 <SessionRow key={session.id} session={session} project={project.id} display={project.display}
-                  running={live.get(session.id) ?? null} ageLabel={age(session.modified_unix_ms, now)}
+                  running={live.get(session.id) ?? null} activity={detached.get(session.id)} ageLabel={age(session.modified_unix_ms, now)}
                   selecting={selecting} selected={selected} onSelect={onSelect} onOpen={onOpen} onActions={onActions} />
               ))}
             </div>}
             {sessions.length === 0 && needle.length === 0 && (
               <p className="muted small">{stubs > 0 ? `Only ${plural(stubs, 'empty stub')} (hidden).` : 'No sessions.'}</p>
             )}
-            {feed.total > all.length && needle.length === 0 && (
+            {more > 0 && (!indexed && (feed?.truncated || limit >= api.MAX_SESSIONS_LIMIT) ?
+              <p className="muted small">Update the desktop to browse all sessions.</p> :
               <button type="button" className="more-row" onClick={onMore}>
-                Show more ({feed.total - all.length} older)
+                Show more ({more} remaining)
               </button>
             )}
           </>
@@ -637,7 +662,7 @@ function ProjectGroup({
   );
 }
 
-function Indicator({ live, processActivity }: { live: api.LiveSession | null; processActivity?: api.Activity }): ReactNode {
+function Indicator({ live, processActivity }: { live: api.LiveSession | null; processActivity?: api.Activity | undefined }): ReactNode {
   const state = live?.status.state ?? processActivity;
   let status: ReactNode;
   if (state === undefined) status = <span className="dot idle" aria-label="Not running" />;

@@ -1058,6 +1058,11 @@ impl ToolRuns {
         true
     }
 
+    /// The reader remeasures the entire list when switching its fold preset.
+    pub(crate) fn open_all(&mut self) {
+        self.closed.clear();
+    }
+
     pub fn open(&mut self, row: usize, list: &ListState) {
         if let Some((range, true)) = self.group(row) {
             self.closed.remove(&range.start);

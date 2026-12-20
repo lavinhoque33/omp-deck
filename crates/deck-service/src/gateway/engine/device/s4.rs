@@ -1276,6 +1276,7 @@ impl Engine {
             DeviceFin::Stats => {
                 self.devices.s4.stats_busy = false;
                 self.s4_dirty(|f| matches!(f, Feed::Inventory { .. }));
+                self.session_index_models_changed();
             }
             DeviceFin::SyncState(dest, state) => {
                 let current = self.backup_place();
@@ -1398,7 +1399,7 @@ impl Engine {
     }
 
     /// Marks the matching feeds of every device for recomputation.
-    fn s4_dirty(&mut self, hit: impl Fn(&Feed) -> bool) {
+    pub(super) fn s4_dirty(&mut self, hit: impl Fn(&Feed) -> bool) {
         for c in self.conns.values_mut() {
             if let Sink::Device(d) = &mut c.sink {
                 for (feed, st) in &mut d.feeds {

@@ -850,7 +850,12 @@ impl Engine {
             Fin::Mutation { key, result } => self.job_finished(key, result),
             Fin::Worktree(fin) => self.on_worktree_fin(*fin),
             Fin::Progress { key, progress } => self.job_progress(key, progress),
-            Fin::Query { conn, id, reply } => self.reply(conn, id, reply),
+            Fin::Query { conn, id, reply } => {
+                if matches!(&reply, Ok(Answer::Stats(_))) {
+                    self.session_index_models_changed();
+                }
+                self.reply(conn, id, reply);
+            }
             Fin::Settings {
                 conn,
                 id,

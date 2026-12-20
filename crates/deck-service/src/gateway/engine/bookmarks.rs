@@ -36,6 +36,8 @@ pub(super) struct Bookmarks {
     pub(super) revision: u64,
     /// omp's pinned session ids as last read, for devices that show bookmarks.
     pub(super) pins: HashSet<String>,
+    /// Changes when the device-visible pins are replaced, not when a write is requested.
+    pub(super) pins_generation: u64,
     /// The `(sessions generation, revision)` [`Bookmarks::pins`] was read at.
     pins_read: Option<(u64, u64)>,
     pins_busy: bool,
@@ -65,6 +67,7 @@ impl Engine {
         self.bookmarks.pins_read = Some(generation);
         if read != self.bookmarks.pins {
             self.bookmarks.pins = read;
+            self.bookmarks.pins_generation += 1;
             // The device feeds holding bookmark flags follow `Sessions`.
             self.changed(Topic::Sessions);
         }

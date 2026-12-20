@@ -22,6 +22,7 @@ import {
   uptime,
 } from '../src/app/screens/fleet/logic.ts';
 import type { api } from '../src/remote/index.ts';
+import { runningIndex, sessionOrder } from '../src/app/screens/fleet/sessionIndex.ts';
 
 const NOW = 1_800_000_000_000;
 const DAY = 86_400_000;
@@ -235,6 +236,26 @@ describe('running', () => {
       process('new', { started_unix_ms: 2 }),
     ]);
     expect(rows.map(({ key }) => key)).toEqual(['busy', 'attention', 'idle', 'desktop', 'new', 'old']);
+  });
+
+  test('explorer ranks live work before newer files and keeps manual sort choices', () => {
+    const { rank, detached } = runningIndex(runningRows([], [
+      process('one', { sessions: ['b'], activity: 'idle', recent_unix_ms: 25 }),
+      process('two', { sessions: ['a'], activity: 'attention', recent_unix_ms: 10 }),
+    ]));
+    const records = [
+      entry('a', { modified_unix_ms: 2, title: 'YZ' }),
+      entry('b', { modified_unix_ms: 1, title: 'XA' }),
+      entry('c', { modified_unix_ms: 3, title: 'BA', bookmarked: true }),
+      entry('d', { modified_unix_ms: 4, title: 'AB' }),
+    ];
+    const sorted = (order: Parameters<typeof sessionOrder>[0], project: boolean) =>
+      [...records].sort(sessionOrder(order, rank, project)).map(e => e.id);
+    expect(detached.get('a')).toBe('attention');
+    expect(sorted('Newest first', false)).toEqual(['a', 'b', 'd', 'c']);
+    expect(sorted('Newest first', true)).toEqual(['c', 'a', 'b', 'd']);
+    expect(sorted('Oldest first', true)).toEqual(['b', 'a', 'c', 'd']);
+    expect(sorted('Title', false)).toEqual(['d', 'c', 'b', 'a']);
   });
 
   test('fresh and direct sessions stay available without backend discovery', () => {

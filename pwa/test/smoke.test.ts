@@ -41,7 +41,13 @@ class Recorder {
   }
 }
 
-function setup(s4 = true) {
+interface Rig {
+  gateway: SmokeGateway;
+  recorder: Recorder;
+  send: (op: api.Op, seq?: number | null) => number;
+}
+
+function setup(s4 = true): Rig {
   const gateway = new SmokeGateway({ s4, png: Uint8Array.of(0x89, 0x50, 0x4e, 0x47), pushKey: s4 ? 'BAAA' : null, uploadDelayMs: 0, outcomeDelayMs: 0 });
   const recorder = new Recorder();
   const conn = gateway.connect(recorder.send, 'd-0123456789abcdef', 'Pixel 9');
@@ -79,6 +85,7 @@ const FEEDS: api.Feed[] = [
   { feed: 'device' },
   { feed: 'workspace' },
   { feed: 'admin' },
+  { feed: 'session_index', offset: 0 },
 ];
 
 const VIEW_OPS: [api.Op, api.Resp['type']][] = [
@@ -120,6 +127,7 @@ describe('smoke gateway', () => {
     await recorder.until(() => recorder.events.length >= FEEDS.length);
     const feeds = recorder.events.flatMap((event) => (event.type === 'feed' ? [event.value.feed] : []));
     expect(new Set(feeds)).toEqual(new Set(FEEDS.map((feed) => feed.feed)));
+    expect(setup().recorder.welcome?.features).toContain('session_index');
     const transcript = recorder.events.find((event) => event.type === 'feed' && event.value.feed === 'transcript');
     expect(transcript?.type === 'feed' && transcript.value.feed === 'transcript' && transcript.value.items.some((item) => item.type === 'tool_call' && item.args_value !== undefined)).toBe(true);
     const live = recorder.events.find((event) => event.type === 'feed' && event.value.feed === 'live');
@@ -241,5 +249,137 @@ describe('smoke gateway', () => {
     const id = send({ op: 'omp_settings' });
     await recorder.until(() => recorder.replies.length === 1);
     expect(recorder.reply(id)).toEqual({ id, err: { code: 'unsupported' } });
+  });
+});
+
+describe('smoke gateway session index', () => {
+  type IndexValue = Extract<api.FeedValue, { feed: 'session_index' }>;
+  /** The newest value of the page at `offset`, once it arrives. */
+  async function page(rig: Rig, offset: number, after = 0): Promise<IndexValue> {
+    await rig.recorder.until(() => pages(rig, offset).length > after);
+    return pages(rig, offset).at(-1) as IndexValue;
+  }
+  function pages(rig: Rig, offset: number): IndexValue[] {
+    return rig.recorder.events.flatMap((event) =>
+      event.type === 'feed' && event.value.feed === 'session_index' && event.value.offset === offset ? [event.value] : []);
+  }
+  const subscribe = (rig: Rig, offset: number): void => {
+    rig.send({ op: 'subscribe', feed: { feed: 'session_index', offset } });
+  };
+
+  test('derives every non-stub session of every project, ordered by project then session id, with models', async () => {
+    const rig = setup();
+    subscribe(rig, 0);
+    const value = await page(rig, 0);
+    const expected = fx.projects(0)
+      .flatMap((p) => fx.sessions(0, p.id, Number.MAX_SAFE_INTEGER).sessions.filter((s) => s.stub !== true).map((s) => [p.id, s.id]))
+      .toSorted((a, b) => (a[0] === b[0] ? Number((a[1] as string) > (b[1] as string)) * 2 - 1 : Number((a[0] as string) > (b[0] as string)) * 2 - 1));
+    expect(value.entries.map((e) => [e.project, e.session.id])).toEqual(expected);
+    expect(value.total).toBe(value.entries.length);
+    expect(value.entries.some((e) => e.session.stub === true)).toBe(false);
+    expect(value.entries.every((e) => e.model === 'anthropic/claude-opus-4-5')).toBe(true);
+    expect(new Set(value.entries.map((e) => e.project)).size).toBe(fx.projects(0).length);
+    expect(value.entries.find((e) => e.project === 'p-ompdeck-wt')?.worktree).toBe(true);
+  });
+
+  test('pages key off the whole index, share one revision, and the last page ends at total', async () => {
+    const rig = setup();
+    rig.gateway.sessionIndexPage = 3;
+    subscribe(rig, 0);
+    const first = await page(rig, 0);
+    expect(first.entries).toHaveLength(3);
+    subscribe(rig, 3);
+    const second = await page(rig, 3);
+    const tail = first.total - 3;
+    expect(second.offset).toBe(3);
+    expect(second.revision).toBe(first.revision);
+    expect(second.total).toBe(first.total);
+    expect(second.entries.map((e) => e.session.id)).not.toContain(first.entries[0]?.session.id);
+    subscribe(rig, first.total);
+    expect((await page(rig, first.total)).entries).toEqual([]);
+    expect(tail).toBeGreaterThan(3);
+  });
+
+  test('bookmarks and deletions change the revision and the entries, and push the feed again', async () => {
+    const rig = setup();
+    subscribe(rig, 0);
+    const base = await page(rig, 0);
+    const target = base.entries[1] as api.SessionIndexEntry;
+    rig.send({ op: 'set_bookmark', session: target.session.id, bookmarked: true }, 100);
+    const pinned = await page(rig, 0, 1);
+    expect(pinned.revision).not.toBe(base.revision);
+    expect(pinned.entries.find((e) => e.session.id === target.session.id)?.session.bookmarked).toBe(true);
+    expect(pinned.entries.map((e) => e.session.id)).toEqual(base.entries.map((e) => e.session.id));
+    rig.send({ op: 'delete_sessions', sessions: [target.session.id] }, 101);
+    const deleted = await page(rig, 0, 2);
+    expect(deleted.total).toBe(base.total - 1);
+    expect(deleted.revision).not.toBe(pinned.revision);
+    expect(deleted.entries.map((e) => e.session.id)).not.toContain(target.session.id);
+    rig.send({ op: 'set_bookmark', session: target.session.id, bookmarked: false }, 102);
+    await rig.recorder.until(() => pages(rig, 0).length >= 4);
+    expect(pages(rig, 0).at(-1)?.revision).toBe(deleted.revision);
+  });
+
+  test('a test bump changes only the revision; an override is served as given', async () => {
+    const rig = setup();
+    subscribe(rig, 0);
+    const base = await page(rig, 0);
+    rig.gateway.sessionIndexRevision = 1;
+    rig.gateway.changed('session_index');
+    const bumped = await page(rig, 0, 1);
+    expect(bumped.revision).not.toBe(base.revision);
+    expect(bumped.entries).toEqual(base.entries);
+    const only: api.SessionIndexEntry = {
+      project: 'p-x', display: '~/x', worktree: false, model: null,
+      session: { id: 's-x', title: 'X', first_prompt: null, modified_unix_ms: 5 },
+    };
+    rig.gateway.sessionIndex = [only];
+    rig.gateway.changed('session_index');
+    const custom = await page(rig, 0, 2);
+    expect(custom.entries).toEqual([only]);
+    expect(custom.total).toBe(1);
+    expect(custom.revision).not.toBe(bumped.revision);
+  });
+
+  test('a desktop without the feature refuses the subscription', async () => {
+    const rig = setup();
+    rig.gateway.sessionIndexSupported = false;
+    const id = rig.send({ op: 'subscribe', feed: { feed: 'session_index', offset: 0 } });
+    await rig.recorder.until(() => rig.recorder.replies.length === 1);
+    expect(rig.recorder.reply(id)).toEqual({ id, err: { code: 'unsupported' } });
+    const later = new SmokeGateway({ s4: true, uploadDelayMs: 0, outcomeDelayMs: 0 });
+    later.sessionIndexSupported = false;
+    const recorder = new Recorder();
+    later.connect(recorder.send, 'd-0123456789abcdef', 'Pixel 9');
+    expect(recorder.welcome?.features).not.toContain('session_index');
+  });
+});
+
+describe('smoke gateway test overrides', () => {
+  test('tightestRemaining overrides the usage feed, zero included', async () => {
+    const rig = setup();
+    const read = async (count: number): Promise<number | null | undefined> => {
+      await rig.recorder.until(() => rig.recorder.events.length >= count);
+      const value = rig.recorder.events.flatMap((e) => (e.type === 'feed' && e.value.feed === 'usage' ? [e.value] : [])).at(-1);
+      return value?.usage?.tightest_remaining;
+    };
+    rig.send({ op: 'subscribe', feed: { feed: 'usage' } });
+    expect(await read(1)).toBe(0.07);
+    rig.gateway.tightestRemaining = 0;
+    rig.gateway.changed('usage');
+    expect(await read(2)).toBe(0);
+    rig.gateway.tightestRemaining = undefined;
+    rig.gateway.changed('usage');
+    expect(await read(3)).toBe(0.07);
+  });
+
+  test('runningRecency sets recent_unix_ms on the rows holding that session', async () => {
+    const rig = setup();
+    rig.gateway.runningRecency.set('s-idle', 1234);
+    rig.send({ op: 'subscribe', feed: { feed: 'running' } });
+    await rig.recorder.until(() => rig.recorder.events.length >= 1);
+    const value = rig.recorder.events.flatMap((e) => (e.type === 'feed' && e.value.feed === 'running' ? [e.value] : []))[0];
+    const rows = value?.sessions ?? [];
+    expect(rows.filter((r) => r.recent_unix_ms !== undefined).map((r) => [r.sessions, r.recent_unix_ms])).toEqual([[['s-idle'], 1234]]);
   });
 });

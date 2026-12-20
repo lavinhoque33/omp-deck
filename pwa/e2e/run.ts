@@ -218,7 +218,7 @@ try {
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + box.width - 12, y }] });
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: box.x + 12, y }] });
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-    await card.getByText('Refactor tmux launcher').waitFor();
+    await card.getByText('Cut the 0.10 release').waitFor();
     await page.locator('.agent-row', { hasText: 'PwaWorker' }).waitFor();
     if (await page.locator('.agent-row', { hasText: 'PwaHarness' }).count()) throw new Error('previous session leaked into list');
   });
@@ -743,6 +743,29 @@ try {
     await page.getByRole('button', { name: 'Back', exact: true }).tap();
     await page.getByRole('button', { name: 'Pair another desktop' }).tap();
     await page.getByLabel('Pairing link').waitFor();
+  });
+
+  await scenario('settings: quota tile follows Usage colors through zero and both boundaries', 'route=settings&theme=vector-amoled', async page => {
+    const gw = smoke.gateway;
+    const colors = new Set<string>();
+    try {
+      for (const [remaining, tone] of [[0, 'danger'], [0.15, 'warn'], [0.4, 'ok']] as const) {
+        gw.tightestRemaining = remaining;
+        gw.changed('usage');
+        const tile = page.locator(`.settings-tiles .quota-value.${tone}`, { hasText: `${remaining * 100}% left` });
+        const color = await tile.evaluate(el => getComputedStyle(el).color);
+        colors.add(color);
+        if (!remaining) await page.screenshot({ path: join(OUT, 'usage-zero.png'), scale: 'css' });
+        await tile.tap();
+        const inner = await page.locator(`.usage-hero .hero-number.${tone}`).evaluate(el => getComputedStyle(el).color);
+        if (inner !== color) throw new Error(`Quota ${tone}: ${color} vs ${inner}`);
+        await page.getByRole('button', { name: 'Back', exact: true }).tap();
+      }
+      if (colors.size !== 3) throw new Error('Quota tones are not distinct');
+    } finally {
+      gw.tightestRemaining = undefined;
+      gw.changed('usage');
+    }
   });
 
   await scenario('settings: provider disclosure and daily activity', 'route=settings', async page => {
@@ -1335,7 +1358,9 @@ try {
     });
     gw.prose = null;
     await scenario('agents: latest reply can be expanded and closed', 'route=agents', async page => {
-      await page.getByRole('button', { name: 'Next running session' }).tap();
+      await page.getByRole('button', { name: 'Agent views' }).tap();
+      await page.getByRole('dialog').getByText('All sessions').tap();
+      await page.getByRole('button', { name: `Inspect ${treeTitle}` }).tap();
       await page.locator('.parent-card').getByText(treeTitle).waitFor();
       await page.getByLabel('Session details').tap();
       const card = page.getByRole('dialog');
@@ -2118,6 +2143,87 @@ try {
       if (previous) gw.liveOverrides.set('s-convo', previous);
       else gw.liveOverrides.delete('s-convo');
       gw.changed('live');
+    }
+  });
+
+  for (const route of ['sessions', 'agents']) {
+    gw.holdRunning = true;
+    try {
+      await scenario(`${route === 'agents' ? 'agents' : 'focus'}: late recency ranks the hero and list without losing a swipe`, `route=${route}`, async page => {
+        const card = page.locator('.focus-open');
+        await card.getByText('Ship mobile relay').waitFor();
+        gw.runningRecency.set('s-ui-input', gw.t0 - 10);
+        gw.runningRecency.set('s-convo', gw.t0 - 20);
+        gw.runningRecency.set('s-idle', gw.t0);
+        gw.holdRunning = false;
+        gw.changed('running');
+        await card.getByText('Tag the release').waitFor();
+        if (route === 'sessions') {
+          await page.getByRole('button', { name: 'Recents' }).tap();
+          await page.locator('.focus-list .session').first().getByText('Tag the release').waitFor();
+        }
+        await page.screenshot({ path: join(OUT, `${route}-ranked.png`), scale: 'css' });
+        await page.getByRole('button', { name: 'Next running session' }).tap();
+        await card.getByText('Ship mobile relay').waitFor();
+        gw.runningRecency.set('s-ui-select', gw.t0);
+        gw.changed('running');
+        await page.locator('.focus-pager').getByText(/^3 \//).waitFor();
+        await card.getByText('Ship mobile relay').waitFor();
+        if (route === 'agents') {
+          await page.getByRole('button', { name: 'Agent views' }).tap();
+          await page.getByRole('dialog').getByText('All sessions').tap();
+          const groups = page.locator('.agent-parent-row');
+          await groups.first().getByText('Cut the 0.10 release').waitFor();
+          await groups.last().getByText('Refactor tmux launcher').waitFor();
+        }
+      });
+    } finally {
+      gw.holdRunning = false;
+      gw.runningRecency.clear();
+    }
+  }
+
+  await scenario('focus: complete history, late projects and search across multiple wire pages', 'route=sessions&theme=vector-amoled', async page => {
+    const source = gw.feedValue({ feed: 'session_index', offset: 0 });
+    if (source?.feed !== 'session_index') throw Error('no session index');
+    const entry = (i: number, project: string, title: string): api.SessionIndexEntry => ({
+      project, display: `~/projects/${project}`, worktree: false, model: null,
+      session: { id: `saved-${i}`, title, first_prompt: null, modified_unix_ms: gw.t0 - i * 60000 },
+    });
+    try {
+      gw.sessionIndexPage = 157;
+      gw.sessionIndex = [...source.entries,
+        ...Array.from({ length: 501 }, (_, i) => entry(i, 'busy-repo', `Local work ${i}`)),
+        ...Array.from({ length: 10 }, (_, i) => entry(600 + i, `archive-${i}`, `Older project ${i}`))];
+      gw.changed('session_index');
+      const views = page.locator('.explorer-tabs');
+      await views.getByText('Recents').tap();
+      await page.locator('.focus-list .more-row').waitFor();
+      await page.getByRole('button', { name: 'Find sessions' }).tap();
+      const search = page.getByRole('searchbox');
+      await search.fill('Older project 9');
+      await page.locator('.focus-list .session').getByText('Older project 9').waitFor();
+      await views.getByText('Projects').tap();
+      await page.locator('.project .session').getByText('Older project 9').waitFor();
+      await search.fill('Local work 500');
+      await page.locator('.project .session').getByText('Local work 500').waitFor();
+      await page.screenshot({ path: join(OUT, 'deep-project.png'), scale: 'css' });
+      await search.fill('Local work');
+      const more = page.locator('.project .more-row');
+      for (let i = 20; i < 501; i += 40) await more.tap();
+      await page.locator('.project .session').getByText('Local work 500').waitFor();
+      if (await page.locator('.project .session').count() !== 501) throw Error('incomplete project');
+      await views.getByText('Recents').tap();
+      await search.fill('Older project 9');
+      gw.sessionIndex = [...gw.sessionIndex.slice(0, -1), entry(901, 'archive-9', 'Replacement title')];
+      gw.changed('session_index');
+      await page.locator('.focus-list .session').waitFor({ state: 'detached' });
+      await search.fill('Replacement title');
+      await page.locator('.focus-list .session').getByText('Replacement title').waitFor();
+    } finally {
+      gw.sessionIndex = null;
+      gw.sessionIndexPage = 500;
+      gw.changed('session_index');
     }
   });
 

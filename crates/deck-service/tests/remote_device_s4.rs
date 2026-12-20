@@ -1283,10 +1283,44 @@ fn phone_bookmarks_pin_through_omp() {
         &relay,
         &phone,
         "Bookmark phone",
-        &[api::FEATURE_S4, api::FEATURE_BOOKMARKS],
+        &[
+            api::FEATURE_S4,
+            api::FEATURE_BOOKMARKS,
+            api::FEATURE_SESSION_INDEX,
+        ],
     );
     subscribe(&mut d);
     first_session(&mut d, "newest first without bookmarks", ("bm-new", false));
+    assert_eq!(
+        d.call(
+            &mut [],
+            None,
+            Op::Subscribe {
+                feed: Feed::SessionIndex { offset: 0 }
+            }
+        ),
+        ReplyResult::Ok(Resp::Unit {}),
+    );
+    let index_revision = |d: &mut Device, pinned| {
+        d.take(&mut [], "session index bookmark", STEP, |r| {
+            match event(r)? {
+                Event::Feed {
+                    value:
+                        FeedValue::SessionIndex {
+                            revision, entries, ..
+                        },
+                    ..
+                } if entries
+                    .iter()
+                    .any(|e| e.session.id == "bm-old" && e.session.bookmarked == pinned) =>
+                {
+                    Some(revision)
+                }
+                _ => None,
+            }
+        })
+    };
+    let unpinned_revision = index_revision(&mut d, false);
 
     let mut seq = d.welcome.next_seq;
     let mut set = |d: &mut Device, bookmarked| {
@@ -1307,6 +1341,8 @@ fn phone_bookmarks_pin_through_omp() {
     let pins = std::fs::read_to_string(sb.agent().join("session-pins.json")).expect("omp's pins");
     assert!(pins.contains("\"bm-old\""), "pinned through omp: {pins}");
     first_session(&mut d, "the bookmarked session first", ("bm-old", true));
+    let pinned_revision = index_revision(&mut d, true);
+    assert_ne!(pinned_revision, unpinned_revision);
 
     // A device that did not announce `bookmarks`: newest first, no flag.
     let mut p = Device::connect_with(&relay, &plain, "Plain phone", &[api::FEATURE_S4]);
@@ -1316,6 +1352,191 @@ fn phone_bookmarks_pin_through_omp() {
 
     set(&mut d, false);
     first_session(&mut d, "newest first again", ("bm-new", false));
+    assert_ne!(index_revision(&mut d, false), pinned_revision);
+}
+
+#[test]
+fn session_index_pages_the_desktop_session_list() {
+    if !support::isolated_device_test("session_index_pages_the_desktop_session_list") {
+        return;
+    }
+    let sb = Sandbox::new("rdi", OMP_CONFIG);
+    sb.report_failures();
+    for i in 0..501 {
+        sb.seed_session(&format!("row-{i:03}"));
+    }
+    let old_cwd = sb.proj().with_file_name("old-project");
+    let old_file = sb.profile.sessions_root.join("--old--/old.jsonl");
+    std::fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+    let header = |id: &str| serde_json::json!({"type":"session","id":id,"cwd":old_cwd,"timestamp":"2025-01-01T00:00:00Z"});
+    let old_header = header("old");
+    std::fs::write(
+        &old_file,
+        format!("{old_header}\n{{\"type\":\"title\",\"title\":\"Old project session\"}}\n"),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&old_file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+    std::fs::write(
+        old_file.with_file_name("stub.jsonl"),
+        format!("{}\n", header("stub")),
+    )
+    .unwrap();
+    std::fs::write(sb.agent().join("session-pins.json"), br#"["row-500"]"#).unwrap();
+
+    let relay = Relay::start(sb.root.join("relay"));
+    let client = sb.client();
+    wait_for("the gateway link", STEP, || {
+        matches!(client.link(), Link::Up(_)).then_some(())
+    });
+    run(
+        &client,
+        Mutation::RelaySet {
+            url: relay.url(),
+            room_key: SecretText::new(relay.key.encode()),
+        },
+    )
+    .expect("relay set");
+    wait_mobile(&client, "the relay link", |m| m.link == RelayLink::Up);
+    let phone = pair(
+        &client,
+        &relay,
+        "Index phone",
+        Permissions {
+            control: false,
+            manage: false,
+        },
+    );
+    for features in [[api::FEATURE_S4], [api::FEATURE_SESSION_INDEX]] {
+        let mut d = Device::connect_with(&relay, &phone, "Index phone", &features);
+        for op in [
+            Op::Subscribe {
+                feed: Feed::SessionIndex { offset: 0 },
+            },
+            Op::Unsubscribe {
+                feed: Feed::SessionIndex { offset: 0 },
+            },
+        ] {
+            assert_eq!(
+                d.call(&mut [], None, op),
+                ReplyResult::Err(ApiError::Unsupported {})
+            );
+        }
+    }
+    // The index has bookmark bits even without the separate feature for changing bookmarks.
+    let mut d = Device::connect_with(
+        &relay,
+        &phone,
+        "Index phone",
+        &[api::FEATURE_S4, api::FEATURE_SESSION_INDEX],
+    );
+    assert!(
+        d.welcome
+            .features
+            .iter()
+            .any(|f| f == api::FEATURE_SESSION_INDEX)
+    );
+    let subscribe = |d: &mut Device, offset| {
+        assert_eq!(
+            d.call(
+                &mut [],
+                None,
+                Op::Subscribe {
+                    feed: Feed::SessionIndex { offset }
+                }
+            ),
+            ReplyResult::Ok(Resp::Unit {}),
+        );
+    };
+    fn page(
+        d: &mut Device,
+        offset: u32,
+        accept: impl Fn(u32, &str, &[api::SessionIndexEntry]) -> bool,
+    ) -> (u32, String, Vec<api::SessionIndexEntry>) {
+        d.take(&mut [], "session index page", STEP, |r| match event(r)? {
+            Event::Feed {
+                feed: Feed::SessionIndex { offset: key },
+                value:
+                    FeedValue::SessionIndex {
+                        offset: value,
+                        total,
+                        revision,
+                        entries,
+                    },
+            } if key == offset && accept(total, &revision, &entries) => {
+                assert_eq!(value, offset);
+                Some((total, revision, entries))
+            }
+            _ => None,
+        })
+    }
+    let has_pin = |entries: &[api::SessionIndexEntry]| {
+        entries
+            .iter()
+            .any(|e| e.session.id == "row-500" && e.session.bookmarked)
+    };
+    let main = api::project_id(sb.proj().to_string_lossy().as_bytes());
+    let old = api::project_id(old_cwd.to_string_lossy().as_bytes());
+    subscribe(&mut d, 0);
+    let (_, first_revision, mut entries) = page(&mut d, 0, |total, _, _| total == 502);
+    assert_eq!(entries.len(), 500);
+    subscribe(&mut d, 500);
+    // Pins are initially read on a worker. Once the second page shows the pin, both
+    // subscriptions must report the same current revision.
+    let (total, revision, tail) = page(&mut d, 500, |_, _, entries| has_pin(entries));
+    assert_eq!(total, 502);
+    if revision != first_revision {
+        entries = page(&mut d, 0, |_, r, _| r == revision).2;
+    }
+    entries.extend(tail);
+    let mut expected: Vec<_> = (0..501)
+        .map(|i| (main.clone(), format!("row-{i:03}")))
+        .collect();
+    let edited_page = if main < old { 500 } else { 0 };
+    expected.push((old, "old".into()));
+    expected.sort_unstable();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (&e.project, &e.session.id))
+            .collect::<Vec<_>>(),
+        expected.iter().map(|(p, id)| (p, id)).collect::<Vec<_>>(),
+    );
+    let old = entries.iter().find(|e| e.session.id == "old").unwrap();
+    assert_eq!(
+        old.display,
+        format!("~{}old-project", std::path::MAIN_SEPARATOR)
+    );
+    assert_eq!(old.session.title.as_deref(), Some("Old project session"));
+    assert!(!old.worktree);
+    assert!(entries.iter().all(|e| !e.session.stub && e.model.is_none()));
+    no_path_in(&entries, &sb.root.to_string_lossy());
+
+    // Follow an add and a remove on an already subscribed page.
+    sb.seed_session("row-999");
+    let (_, added_revision, _) = page(&mut d, 0, |total, _, _| total == 503);
+    assert_ne!(added_revision, revision);
+    std::fs::remove_file(sb.profile.sessions_root.join("--proj--/row-999.jsonl")).unwrap();
+    let (_, removed_revision, _) = page(&mut d, 0, |total, _, _| total == 502);
+    assert_ne!(removed_revision, added_revision);
+
+    // An edit does not change the total, but invalidates previously retained pages.
+    std::fs::write(
+        &old_file,
+        format!("{old_header}\n{{\"type\":\"title\",\"title\":\"Edited old session\"}}\n"),
+    )
+    .unwrap();
+    let (_, edited_revision, _) = page(&mut d, edited_page, |total, _, entries| {
+        total == 502
+            && entries
+                .iter()
+                .any(|e| e.session.title.as_deref() == Some("Edited old session"))
+    });
+    assert_ne!(edited_revision, removed_revision);
 }
 
 /// What a phone holds of a transcript after `value`: the PWA's merge (`client.ts` `#onFeed`).

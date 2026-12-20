@@ -85,6 +85,13 @@ export const FEATURE_WORKSPACE = 'workspace_settings';
 export const FEATURE_TEAM = 'agent_team';
 export const FEATURE_RECOVERY = 'workspace_recovery';
 export const FEATURE_ADMIN = 'mobile_admin';
+/**
+ * The whole session index (every project's sessions, ordered by project id then session id) in
+ * pages of up to {@link MAX_SESSION_INDEX_PAGE} entries (`session_index` feed). Requires `s4`.
+ */
+export const FEATURE_SESSION_INDEX = 'session_index';
+/** Entries of one `session_index` page at most; the gateway may send fewer. */
+export const MAX_SESSION_INDEX_PAGE = 500;
 /** `moved.editor_text` is cut by the gateway to at most this many bytes at a character boundary. */
 export const MAX_MOVED_TEXT = 64 * 1024;
 /**
@@ -313,7 +320,9 @@ export type Feed =
   | { feed: 'accounts' }
   | { feed: 'orchestration' }
   | { feed: 'workspace' }
-  | { feed: 'admin' };
+  | { feed: 'admin' }
+  /** Feature `session_index`: the page of the session index starting at `offset` (an index over the whole list). */
+  | { feed: 'session_index'; offset: number };
 
 export interface BackupJobView {
   id: string;
@@ -802,6 +811,19 @@ export interface SessionSummary {
   bookmarked?: boolean;
 }
 
+/** One session of the `session_index` feed with its project. */
+export interface SessionIndexEntry {
+  /** The project id. */
+  project: string;
+  /** `~`-abbreviated project folder. */
+  display: string;
+  /** The project folder is a linked git worktree. */
+  worktree: boolean;
+  session: SessionSummary;
+  /** The model of the session's cached stats, or null. */
+  model: string | null;
+}
+
 /** A project without its sessions (see the `sessions` feed). */
 export interface Project {
   id: string;
@@ -1241,6 +1263,15 @@ export type FeedValue =
       server: string | null;
       alternative: string | null;
       job: BackupJobView | null;
+    }
+  | {
+      feed: 'session_index';
+      offset: number;
+      /** Entries across all pages. */
+      total: number;
+      /** Opaque; equal across the pages of one snapshot, different after any session added, removed, updated or pinned. */
+      revision: string;
+      entries: SessionIndexEntry[];
     }
   | {
       feed: 'device';
@@ -2008,6 +2039,7 @@ const feed = tagged<Feed, 'feed'>('feed', {
   orchestration: {},
   workspace: {},
   admin: {},
+  session_index: { offset: u32 },
 });
 
 // Slice-4 shapes of both directions, ahead of their users.
@@ -2426,6 +2458,13 @@ const sessionSummary = struct<SessionSummary>({
   stub: optional(bool),
   bookmarked: optional(bool),
 });
+const sessionIndexEntry = struct<SessionIndexEntry>({
+  project: str,
+  display: str,
+  worktree: bool,
+  session: sessionSummary,
+  model: nullable(str),
+});
 const project = struct<Project>({
   id: str,
   display: str,
@@ -2627,6 +2666,7 @@ const feedValue = tagged<FeedValue, 'feed'>('feed', {
   accounts: { accounts: list(accountView), loading: bool, error: nullable(str), truncated: bool },
   orchestration: { rows: list(teamRow), truncated: bool },
   workspace: { enabled: list(workspaceSwitch), profile: memoryProfile, custom: memoryLimits, effective: memoryLimits, under_pressure: bool },
+  session_index: { offset: u32, total: u32, revision: str, entries: list(sessionIndexEntry) },
   admin: {
     quota_gib: int(1, 100), omp_found: bool, live_control: bool, gui_clients: u32, jobs: u32, low_memory: bool,
     using_server: bool, drive_available: bool, drive_signed_in: bool, server: nullable(str), alternative: nullable(str),

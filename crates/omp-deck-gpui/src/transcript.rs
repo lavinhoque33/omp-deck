@@ -5,6 +5,7 @@ use gpui::{prelude::*, *};
 use std::{cell::RefCell, sync::Arc};
 
 mod agent;
+mod cards;
 mod document;
 mod explorer;
 mod history;
@@ -395,6 +396,7 @@ pub(crate) fn preview_actions(
 
 struct Entry<'a> {
     item: &'a Item,
+    result: Option<&'a Item>,
     title: String,
     body: &'a str,
     color: u32,
@@ -497,6 +499,7 @@ impl<'a> Entry<'a> {
         };
         Self {
             item,
+            result: None,
             title,
             body,
             color,
@@ -638,7 +641,8 @@ impl<'a> Entry<'a> {
 
     fn foldable(&self) -> bool {
         self.fold
-            && (!self.body.is_empty()
+            && (self.result.is_some()
+                || !self.body.is_empty()
                 || matches!(self.item, Item::ToolResult { images, .. } if !images.is_empty()))
     }
 }

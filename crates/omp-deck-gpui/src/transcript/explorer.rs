@@ -1,4 +1,4 @@
-use super::{Entry, Item, agent::parsed, document::Document};
+use super::{Entry, Item, cards::Cards, document::Document};
 use crate::live::explorer::{Indexed, Needle, Place, Topic, excerpt};
 use std::sync::Arc;
 
@@ -15,11 +15,11 @@ fn topic(item: &Item) -> Option<Topic> {
 }
 
 fn literal(entry: &Entry<'_>) -> bool {
-    entry.preview().is_none()
+    entry.result.is_none() && entry.arguments().is_none() && entry.preview().is_none()
 }
 
 pub(super) fn transcript(
-    items: Arc<Vec<Item>>,
+    items: Arc<Cards>,
     rows: &[usize],
     needle: Option<&Needle>,
 ) -> Vec<Indexed> {
@@ -34,12 +34,14 @@ pub(super) fn transcript(
                 index.topic(title, kind);
             }
             if needle.is_some() {
-                let entry = Entry::new(item);
+                let Some(entry) = items.entry(row) else {
+                    return index;
+                };
                 index.search(title, &entry.title, needle);
                 if literal(&entry) {
                     index.search(Place::at(row, 1, 0), entry.body, needle);
-                } else if !entry.body.is_empty() {
-                    for (block, content) in parsed(&entry).0.iter().enumerate() {
+                } else {
+                    for (block, content) in entry.card_document(false).0.iter().enumerate() {
                         content.visit_text(|piece, text| {
                             index.search(Place::at(row, block + 1, piece), text, needle)
                         });
@@ -74,11 +76,10 @@ pub(super) fn output(
         .collect()
 }
 
-pub(super) fn transcript_excerpt(items: &[Item], at: Place, topic: Option<Topic>) -> String {
-    let Some(item) = items.get(at.row) else {
+pub(super) fn transcript_excerpt(items: &Cards, at: Place, topic: Option<Topic>) -> String {
+    let Some(entry) = items.entry(at.row) else {
         return String::new();
     };
-    let entry = Entry::new(item);
     if matches!(topic, Some(Topic::Prompt | Topic::Response)) {
         return excerpt(entry.body, at);
     }
@@ -88,7 +89,8 @@ pub(super) fn transcript_excerpt(items: &[Item], at: Place, topic: Option<Topic>
     if literal(&entry) {
         return excerpt(entry.body, at);
     }
-    parsed(&entry)
+    entry
+        .card_document(false)
         .0
         .get(at.block - 1)
         .and_then(|block| block.text_at(at.piece))

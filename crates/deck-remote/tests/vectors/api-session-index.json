@@ -1,0 +1,22 @@
+{
+  "description": "View-only paged cross-project session index.",
+  "features": ["s4", "session_index"],
+  "messages": [
+    {
+      "case": "follow another page",
+      "json": "{\"id\":901,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"session_index\",\"offset\":500}}}",
+      "type": "request"
+    },
+    {
+      "case": "stop following a page",
+      "json": "{\"id\":902,\"seq\":null,\"op\":{\"op\":\"unsubscribe\",\"feed\":{\"feed\":\"session_index\",\"offset\":500}}}",
+      "type": "request"
+    },
+    {
+      "case": "another page with and without a cached model",
+      "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"session_index\",\"offset\":500},\"value\":{\"feed\":\"session_index\",\"offset\":500,\"total\":502,\"revision\":\"opaque\",\"entries\":[{\"project\":\"p-0123456789abcdef\",\"display\":\"~/repo\",\"worktree\":false,\"session\":{\"id\":\"s1\",\"title\":\"Review\",\"first_prompt\":null,\"modified_unix_ms\":12,\"bookmarked\":true},\"model\":null},{\"project\":\"p-fedcba9876543210\",\"display\":\"~/worktree\",\"worktree\":true,\"session\":{\"id\":\"s2\",\"title\":null,\"first_prompt\":\"Check it\",\"modified_unix_ms\":9},\"model\":\"gpt-5\"}]}}",
+      "type": "event"
+    }
+  ],
+  "protocol": 1
+}

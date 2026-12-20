@@ -23,6 +23,7 @@ export function useSessionPager<T extends { key: string }>(
   rows: readonly T[],
   position: { current: SessionPosition | null },
   onOpen: (row: T) => void,
+  ranked: boolean,
 ) {
   const [cursor, setCursor] = useState(() => position.current);
   const found = cursor === null ? -1 : rows.findIndex(row => row.key === cursor.key);
@@ -35,6 +36,9 @@ export function useSessionPager<T extends { key: string }>(
 
   // Feed order follows activity, not the user's position. Only fall back to an index on exit.
   useLayoutEffect(() => {
+    // Live often arrives before backend recency. Don't pin a provisional first card
+    // or forget a detached selection while the roster is still incomplete.
+    if (!ranked && found < 0) return;
     if (row === undefined) {
       position.current = null;
       if (cursor !== null) setCursor(null);
@@ -51,7 +55,7 @@ export function useSessionPager<T extends { key: string }>(
         { duration: 210, easing: 'cubic-bezier(.2,.7,.3,1)' });
     }
     direction.current = 0;
-  }, [cursor, row?.key, index, position]);
+  }, [cursor, row?.key, index, position, ranked, found]);
 
   const select = (target: number, step = 0) => {
     const next = rows[target];
@@ -116,14 +120,15 @@ export function FocusStatus({ live, activity }: FocusState) {
   </span>;
 }
 
-export function RunningCard({ rows, position, onOpen, onActions }: {
+export function RunningCard({ rows, position, onOpen, onActions, ranked }: {
+  ranked: boolean;
   rows: readonly RunningRow[];
   position: { current: SessionPosition | null };
   onOpen: (row: RunningRow) => void;
   onActions: (row: RunningRow) => void;
 }): ReactNode {
   const nav = useNav();
-  const { row, content, gestures, pager } = useSessionPager(rows, position, onOpen);
+  const { row, content, gestures, pager } = useSessionPager(rows, position, onOpen, ranked);
   if (!row) return null;
   const live = row.live;
   const attention = needsAttention(row);

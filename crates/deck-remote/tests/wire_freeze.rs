@@ -63,6 +63,10 @@ const PINNED: &[(&str, &str)] = &[
         "c2f61bf6eb1c7113b250fd891f81ff86f992e54df551c097d8ebeae47ebe1047",
     ),
     (
+        "api-session-index.json",
+        "90bede0c4ce52654034ae95a4f7b3402e04a8e4a85db111f9f8c15f052171826",
+    ),
+    (
         "api-team.json",
         "bb1758c78ddde95d70f349c0d43cfa8c0801e2bf2e057a40ceecf129c489d52a",
     ),
