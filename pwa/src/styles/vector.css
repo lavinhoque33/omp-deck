@@ -150,12 +150,12 @@ html[data-theme^='vector'] {
   & .tv-name, & .tv-sum, & .notice-title, & .notice-detail { font-size: 12px; }
   & .tv-head:has(.task-summary) { align-items: baseline; }
   & .task-summary { gap: 9px; }
-  & .task-identity { font: 13px/1.4 var(--font), sans-serif; color: var(--muted); }
+  & .task-identity { font: 13px/1.4 var(--font-ui); color: var(--muted); }
   & .task-identity + .task-identity { padding-top: 9px; border-top: 1px solid var(--border); }
   & .task-identity > .tv-badge {
     background: none;
     color: var(--text);
-    font: 600 15px/1.4 var(--font), sans-serif;
+    font: 600 15px/1.4 var(--font-ui);
     padding: 0;
     border: 0;
   }

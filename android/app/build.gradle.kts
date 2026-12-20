@@ -113,6 +113,8 @@ val buildPwa = tasks.register<Exec>("buildPwaAndroid") {
     workingDir = pwaDir.asFile
     commandLine(providers.gradleProperty("ompdeck.bun").getOrElse("bun"), "run", "build.ts", "--android")
     inputs.files(
+        pwaDir.file("../crates/omp-deck/assets/fonts/OmpDeckSymbols-Regular.ttf"),
+        pwaDir.file("../crates/omp-deck/assets/fonts/NerdFonts-LICENSE.txt"),
         fileTree(pwaDir) {
             include("src/**", "public/**", "index.html", "build.ts", "package.json", "bun.lock", "tsconfig*.json")
             exclude("node_modules/**")

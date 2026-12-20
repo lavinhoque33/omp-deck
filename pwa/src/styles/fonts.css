@@ -1,4 +1,11 @@
 /* The mockups' typefaces (SIL OFL 1.1, see THIRD_PARTY_LICENSES), served from the app origin. */
+/* Restrict the desktop face to private-use icons: it also contains a measurement "m". */
+@font-face {
+  font-family: 'OmpDeck Symbols';
+  src: url('../../../crates/omp-deck/assets/fonts/OmpDeckSymbols-Regular.ttf') format('truetype');
+  unicode-range: U+E000-F8FF, U+F0000-F1AFF;
+  font-display: swap;
+}
 @font-face {
   font-family: 'JetBrains';
   src: url('../assets/fonts/JetBrainsMono-VariableFont.ttf') format('truetype');

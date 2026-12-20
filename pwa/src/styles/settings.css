@@ -451,7 +451,7 @@ html .settings button.desktop-chip { box-shadow: none; }
 .quota-meta:empty { display: none; }
 .hero-number small { font-size: 17px; }
 .hero-number {
-  font: 600 30px/1.1 var(--font), sans-serif;
+  font: 600 30px/1.1 var(--font-ui);
   color: var(--ok-text);
   letter-spacing: -0.5px;
 }

@@ -206,7 +206,7 @@
   --strong: #f5f1e8;
 }
 [data-theme='margin'] h2 {
-  font-family: Georgia, serif;
+  font-family: var(--symbols), Georgia, serif;
   font-weight: 400;
   font-size: 29px;
   letter-spacing: -0.8px;
@@ -256,7 +256,7 @@
   border-radius: 3px 3px 0 0;
 }
 [data-theme='margin'] .sheet h3 {
-  font: 25px Georgia, serif;
+  font: 25px var(--symbols), Georgia, serif;
 }
 [data-theme='margin'] .pill {
   border-radius: 3px;

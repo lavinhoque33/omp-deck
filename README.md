@@ -941,6 +941,9 @@ never reached the desktop. The bell opens notification settings.
 When several sessions are open, swipe the tab strip above the conversation and tap a title to switch.
 Your text draft stays with its session. Send or remove attached files before switching.
 
+The Android app and offline web app include the desktop’s Nerd Font symbols for session
+titles and tabs. No system font installation is needed.
+
 Both phone apps render omp’s Markdown cards, callouts, tabs, columns, steps, stats, trees
 and details. Tap a tab to switch panels or a card or details heading to fold it.
 Columns stack when space is tight.

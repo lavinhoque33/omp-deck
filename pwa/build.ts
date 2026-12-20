@@ -94,6 +94,7 @@ export async function build({
     plugins: [fontPlugin(outdir, android)],
   });
   check(app, 'app');
+  cpSync(join(ROOT, '../crates/omp-deck/assets/fonts/NerdFonts-LICENSE.txt'), join(outdir, 'NerdFonts-LICENSE.txt'));
 
   if (android) {
     // The APK bundles these files as its own assets: no service worker, manifest, icons or compressed

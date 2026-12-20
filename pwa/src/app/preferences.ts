@@ -79,7 +79,7 @@ export function applyPreferences(root: HTMLElement, prefs: Preferences) {
   const style = root.style;
   style.setProperty('--phone-scale', String(parseInt(prefs.scale, 10) / 100));
   style.setProperty('--font', prefs.font === 'Theme default' ? '' : prefs.font === 'Geist' ? 'Geist' : 'system-ui');
-  style.setProperty('--mono', prefs.mono === 'System monospace' ? 'ui-monospace, monospace' : '');
+  style.setProperty('--mono', prefs.mono === 'System monospace' ? 'var(--symbols), ui-monospace, monospace' : '');
   style.setProperty('--message-size', prefs.message === 'Theme default' ? '' : `${prefs.message}px`);
   style.setProperty('--code-size', prefs.code === 'Theme default' ? '' : `${prefs.code}px`);
   style.setProperty('--message-leading', prefs.spacing === 'Theme default' ? '' : prefs.spacing);

@@ -32,7 +32,8 @@
   --on-accent: var(--bg);
   --nav-height: 76px;
   --nav-gap: 0px;
-  --mono: 'JetBrains', ui-monospace, monospace;
+  --symbols: 'OmpDeck Symbols';
+  --mono: var(--symbols), 'JetBrains', ui-monospace, monospace;
   /* Bridge for the vendored collab-web renderers (tool-render.css, transcript.css). */
   --fg: var(--text);
   --fg-muted: var(--muted);
@@ -42,7 +43,7 @@
   --border-strong: var(--border);
   --err: var(--danger-text);
   --font-mono: var(--mono);
-  --font-ui: var(--font), sans-serif;
+  --font-ui: var(--symbols), var(--font), sans-serif;
   --radius: var(--r);
   --radius-sm: calc(var(--r) * 0.6);
   --radius-lg: calc(var(--r) * 1.4);
@@ -64,7 +65,7 @@ body {
 }
 body {
   color: var(--text);
-  font: 13px/1.4 var(--font), sans-serif;
+  font: 13px/1.4 var(--font-ui);
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
 }

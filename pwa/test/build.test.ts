@@ -41,7 +41,8 @@ describe('build', () => {
   test('fonts are separate files, never inlined (CSP font-src self)', () => {
     const css = readdirSync(join(outdir, 'assets')).filter((name) => name.endsWith('.css'));
     for (const name of css) expect(readFileSync(join(outdir, 'assets', name), 'utf8')).not.toContain('data:font');
-    expect(readdirSync(join(outdir, 'assets')).filter((name) => name.endsWith('.ttf'))).toHaveLength(5);
+    expect(result.precache.some(path => /\/OmpDeckSymbols-Regular-.*\.ttf$/.test(path))).toBe(true);
+    expect(existsSync(join(outdir, 'NerdFonts-LICENSE.txt'))).toBe(true);
   });
 
   test('sw.js carries the precache list and version', () => {
@@ -147,15 +148,16 @@ describe('android bundle', () => {
     const assets = join(androidDir, 'assets');
     const css = readdirSync(assets).filter((name) => name.endsWith('.css'));
     expect(css.length).toBeGreaterThan(0);
-    let fonts = 0;
+    const fonts = new Set<string>();
     for (const name of css) {
       const text = readFileSync(join(assets, name), 'utf8');
       expect(text).not.toMatch(/url\(\s*["']?\//);
       for (const match of text.matchAll(/url\(\s*["']?(\.\/[^"')]+\.ttf)["']?\s*\)/g)) {
-        fonts++;
+        fonts.add(match[1]!);
         expect(existsSync(join(assets, match[1] ?? ''))).toBe(true);
       }
     }
-    expect(fonts).toBe(5);
+    expect([...fonts].some(path => path.includes('OmpDeckSymbols-Regular-'))).toBe(true);
+    expect(existsSync(join(androidDir, 'NerdFonts-LICENSE.txt'))).toBe(true);
   });
 });

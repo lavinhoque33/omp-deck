@@ -17,6 +17,7 @@ FROM docker.io/oven/bun:1.4.2 AS web
 WORKDIR /src/pwa
 # A host node_modules/ or dist/ in the build context is discarded: dependencies come from the lockfile.
 COPY pwa ./
+COPY crates/omp-deck/assets/fonts/OmpDeckSymbols-Regular.ttf crates/omp-deck/assets/fonts/NerdFonts-LICENSE.txt /src/crates/omp-deck/assets/fonts/
 RUN rm -rf dist node_modules \
     && bun install --frozen-lockfile \
     && bun run build \

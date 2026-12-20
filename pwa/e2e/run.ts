@@ -2091,6 +2091,36 @@ try {
     });
   }
 
+  await scenario('focus: bundled title icons render in the hero and monospace tabs', 'route=sessions&theme=vector-amoled', async (page, context) => {
+    const original = gw.liveSessions().find(s => s.session === 's-convo')!;
+    const previous = gw.liveOverrides.get('s-convo');
+    const title = '\u{f05b6} \uf120 WRAP: mobile release';
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('DOM.enable');
+    await cdp.send('CSS.enable');
+    const checkIcons = async (selector: string) => {
+      await page.locator(selector).filter({ hasText: title }).waitFor();
+      await page.evaluate(async () => { await document.fonts.ready; });
+      const { root } = await cdp.send('DOM.getDocument');
+      const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+      const { fonts } = await cdp.send('CSS.getPlatformFontsForNode', { nodeId });
+      const symbols = fonts.find(font => font.familyName === 'OmpDeck Symbols' && font.isCustomFont);
+      if (symbols?.glyphCount !== 2) throw new Error(`Expected exactly two bundled icons in ${selector}: ${JSON.stringify(fonts)}`);
+    };
+    try {
+      gw.liveOverrides.set('s-convo', { ...original, title });
+      gw.changed('live');
+      await checkIcons('.focus-open strong');
+      await page.screenshot({ path: join(OUT, 'title-icons.png') });
+      await page.locator('.focus-open').tap();
+      await checkIcons('.session-tabs [aria-current]');
+    } finally {
+      if (previous) gw.liveOverrides.set('s-convo', previous);
+      else gw.liveOverrides.delete('s-convo');
+      gw.changed('live');
+    }
+  });
+
   await scenario('focus: running card follows work, attention and idle without a swipe', 'route=sessions&theme=vector-amoled', async page => {
     const original = gw.liveSessions().find(s => s.session === 's-convo')!;
     const previous = gw.liveOverrides.get('s-convo');

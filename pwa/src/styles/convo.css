@@ -975,7 +975,7 @@
   background: var(--surface);
   box-shadow: var(--shadow);
   text-align: left;
-  font: 11px/1.4 var(--font), sans-serif;
+  font: 11px/1.4 var(--font-ui);
   color: var(--text);
   white-space: normal;
 }
@@ -995,7 +995,7 @@
   background: var(--surface);
   box-shadow: var(--shadow);
   white-space: normal;
-  font-family: var(--font), sans-serif;
+  font-family: var(--font-ui);
 }
 .comment-editor header {
   display: flex;
