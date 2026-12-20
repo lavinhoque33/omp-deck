@@ -2091,6 +2091,33 @@ try {
     });
   }
 
+  await scenario('focus: running card follows work, attention and idle without a swipe', 'route=sessions&theme=vector-amoled', async page => {
+    const original = gw.liveSessions().find(s => s.session === 's-convo')!;
+    const previous = gw.liveOverrides.get('s-convo');
+    const status = page.locator('.focus-card .focus-status');
+    const ring = status.locator('.busy');
+    try {
+      await ring.waitFor();
+      if (!await ring.evaluate(el => el.getAnimations().some(a => a.playState === 'running'))) throw new Error('working ring is static');
+      await page.screenshot({ path: join(OUT, 'hero-working.png') });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      if (await ring.evaluate(el => el.getAnimations().length)) throw new Error('working ring ignores reduced motion');
+      gw.liveOverrides.set('s-convo', { ...original, status: { state: 'attention' }, activity: 'attention' });
+      gw.changed('live');
+      await status.locator('.focus-alert').waitFor();
+      await page.screenshot({ path: join(OUT, 'hero-attention.png') });
+      gw.liveOverrides.set('s-convo', { ...original, busy: false, status: { state: 'idle' }, activity: 'idle' });
+      gw.changed('live');
+      await status.filter({ hasText: 'Idle' }).locator('.dot').waitFor();
+      await page.locator('.focus-card').getByText('Ship mobile relay').waitFor();
+      await page.screenshot({ path: join(OUT, 'hero-idle.png') });
+    } finally {
+      if (previous) gw.liveOverrides.set('s-convo', previous);
+      else gw.liveOverrides.delete('s-convo');
+      gw.changed('live');
+    }
+  });
+
   await scenario('focus: swipe one card, keep it through navigation, filter and restore the explorer', 'route=sessions', async (page, context) => {
     await page.setViewportSize({ width: 320, height: 720 });
     const card = page.locator('.focus-open');

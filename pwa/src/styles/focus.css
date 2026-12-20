@@ -68,6 +68,11 @@
   font: 12px/1.5 var(--mono);
 }
 .focus-status { text-transform: uppercase; letter-spacing: .75px; padding-right: 36px; }
+.focus-light { display: grid; place-items: center; flex: none; width: 18px; height: 18px; }
+.focus-light .busy { width: 16px; height: 16px; }
+.focus-light .dot { width: 9px; height: 9px; box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 15%, transparent); }
+.focus-light .dot.off { box-shadow: none; }
+.focus-alert { border: 1.5px solid currentColor; border-radius: 50%; width: 16px; text-align: center; font: 700 12px/13px var(--mono); letter-spacing: 0; }
 .focus-content { display: block; }
 .focus-open strong, .focus-meta {
   display: block;

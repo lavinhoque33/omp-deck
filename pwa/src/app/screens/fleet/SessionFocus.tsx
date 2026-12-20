@@ -9,7 +9,8 @@ export interface SessionPosition {
   index: number;
 }
 
-export function needsAttention(row: RunningRow): boolean {
+type FocusState = Pick<RunningRow, 'live'> & Partial<Pick<RunningRow, 'activity'>>;
+export function needsAttention(row: FocusState): boolean {
   return row.live?.status.state === 'attention' || row.activity === 'attention' ||
     !!row.live?.pending_ui?.length || !!row.live?.requests.some(request => request.delivery.state === 'awaiting_confirm');
 }
@@ -101,6 +102,20 @@ export function useSessionPager<T extends { key: string }>(
   return { row, content, gestures, pager, select };
 }
 
+export function FocusStatus({ live, activity }: FocusState) {
+  const attention = needsAttention({ live, activity });
+  const exited = live?.status.state === 'exited';
+  const working = !attention && !exited && (live?.busy || live?.status.state === 'busy' || activity === 'busy');
+  const label = attention ? 'Needs input' : working ? 'Working' : live ? statusLabel(live) : 'Running';
+  return <span className="focus-status">
+    <span className="focus-light" aria-hidden="true">
+      {attention ? <span className="focus-alert">!</span> :
+        working ? <span className="busy" /> : <span className={exited ? 'dot off' : 'dot'} />}
+    </span>
+    {label}
+  </span>;
+}
+
 export function RunningCard({ rows, position, onOpen, onActions }: {
   rows: readonly RunningRow[];
   position: { current: SessionPosition | null };
@@ -112,17 +127,13 @@ export function RunningCard({ rows, position, onOpen, onActions }: {
   if (!row) return null;
   const live = row.live;
   const attention = needsAttention(row);
-  const status = attention ? 'Needs input' : live ? statusLabel(live) : row.active ? 'Working' : 'Running';
   const progress = live?.progress ? progressSummary(live.progress) : null;
   return (
     <section className="focus-deck" aria-label="Running sessions" aria-roledescription="carousel">
       <div className={`focus-card${attention ? ' needs-input' : ''}`}>
         <button type="button" className="focus-open" {...gestures}>
           <span className="focus-content" ref={content}>
-          <span className="focus-status">
-            <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" fill="none" strokeWidth="2" aria-hidden="true"><path d="M1 12h5l4-9 5 18 3-9h5" /></svg>
-            {status}
-          </span>
+          <FocusStatus live={live} activity={row.activity} />
           <strong>{row.title}</strong>
           <span className="focus-meta" title={row.display}>{projectLabel(row.display)}{live?.model && ` · ${shortModel(live.model)}`}</span>
           <span className="focus-bottom">

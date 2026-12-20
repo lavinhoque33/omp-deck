@@ -1,7 +1,7 @@
 import { type ButtonHTMLAttributes, type ReactNode, type Ref, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
 import { useNav } from '../../nav.ts';
-import { dollars, perform, shortModel, statusLabel, tokens } from '../../ui/format.ts';
+import { dollars, perform, shortModel, tokens } from '../../ui/format.ts';
 import { useCan, useClient, useClientState } from '../../ui/hooks.ts';
 import { ConfirmSheet, Sheet } from '../../ui/kit.tsx';
 import { ProgressLine } from '../../ui/progress.tsx';
@@ -10,7 +10,7 @@ import { SessionProse } from '../../ui/SessionProse.tsx';
 import { InlineProse } from '../../ui/Prose.tsx';
 import { isLiteralResult } from '../../transcript/prose.ts';
 import { findModel } from '../Conversation.tsx';
-import { projectLabel } from './SessionFocus.tsx';
+import { FocusStatus, needsAttention, projectLabel } from './SessionFocus.tsx';
 
 export interface ParentSession {
   key: string;
@@ -41,13 +41,10 @@ export function AgentParent({ parent, gestures, content, onDetails }: {
   const progress = live.progress && progressSummary(live.progress);
   const title = live.title ?? live.label;
   return (
-    <div className={`focus-card parent-card${live.status.state === 'attention' ? ' needs-input' : ''}`}>
+    <div className={`focus-card parent-card${needsAttention(parent) ? ' needs-input' : ''}`}>
       <button type="button" className="focus-open" {...gestures}>
         <span className="focus-content" ref={content}>
-          <span className="focus-status">
-            <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" fill="none" strokeWidth="2" aria-hidden="true"><path d="M1 12h5l4-9 5 18 3-9h5" /></svg>
-            {statusLabel(live)}
-          </span>
+          <FocusStatus live={live} />
           <strong>{title}</strong>
           <span className="focus-meta"><ParentModel parent={parent} /></span>
           <span className="agent-usage">
