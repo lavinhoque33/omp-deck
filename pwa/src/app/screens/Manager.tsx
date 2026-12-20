@@ -7,6 +7,8 @@
 import { type ReactNode, useMemo, useState } from 'react';
 import type { api } from '../../remote/index.ts';
 import { useNav } from '../nav.ts';
+import { DetailHeader } from '../ui/DetailHeader.tsx';
+import { SettingIcon } from './settings/common.tsx';
 import { SessionProse } from '../ui/SessionProse.tsx';
 import { age, dollars, perform, shortModel, succeeded, tokens } from '../ui/format.ts';
 import { useCan, useClient, useFeed, useNow } from '../ui/hooks.ts';
@@ -126,23 +128,16 @@ export function ManagerScreen(): ReactNode {
 
   return (
     <div className="screen pushed manager">
-      <header className="top">
-        <div className="eyebrow">Session manager</div>
-        <div className="line">
-          <button type="button" className="back" onClick={nav.pop} aria-label="Back">
-            ‹
-          </button>
-          <h2 className="grow">All sessions</h2>
-          <button type="button" className="chip accent" onClick={() => nav.push({ kind: 'running' })}>
-            ◉ Running
-          </button>
-        </div>
-      </header>
+      <DetailHeader section="Session manager" title={<h2>All sessions</h2>} actions={
+        <button type="button" className="button" onClick={() => nav.push({ kind: 'running' })}>
+          <SettingIcon name="usage" size={16} /> Running
+        </button>
+      } />
       <div className="body">
         <StaleBanner />
         <NeedsS4 what="The session manager">
           <label className="search">
-            <span aria-hidden="true">⌕</span>
+            <SettingIcon name="search" />
             <input
               type="search"
               placeholder="Search title, prompt, folder, model"
@@ -174,7 +169,7 @@ export function ManagerScreen(): ReactNode {
             </button>
             {activeFilters(filter) > 0 && (
               <button type="button" className="chip danger" onClick={() => setFilter(NO_FILTER)}>
-                ✕ Clear {activeFilters(filter)}
+                <SettingIcon name="close" size={15} /> Clear {activeFilters(filter)}
               </button>
             )}
           </div>
@@ -437,7 +432,7 @@ function DetailSheet({
     ['Modified', when(entry.modified_unix_ms)],
   ];
   return (
-    <Sheet title={entryTitle(entry)} icon="▤" onClose={onClose}>
+    <Sheet title={entryTitle(entry)} icon={<SettingIcon name="layers" />} onClose={onClose}>
       <Badges entry={entry} />
       {(entry.first_prompt !== null || (stats?.user_messages ?? 0) > 0) &&
         <SessionProse key={entry.id} source={{ op: 'prose', session: entry.id, entry: null }} fallback={entry.first_prompt ?? ''} />}

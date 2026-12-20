@@ -4,6 +4,7 @@
 // navigation, feeds and inbox state.
 
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Checkpoints } from './screens/Checkpoints.tsx';
 import {
   type Link,
   type Nav,
@@ -18,6 +19,7 @@ import {
   startRoute,
   syncedEntry,
 } from './nav.ts';
+import { readIds, rememberView, usePreferences } from './preferences.ts';
 import { AgentsScreen } from './screens/Agents.tsx';
 import { ChangesScreen } from './screens/Changes.tsx';
 import { ConversationScreen } from './screens/Conversation.tsx';
@@ -25,11 +27,13 @@ import { InboxScreen } from './screens/Inbox.tsx';
 import { ManagerScreen } from './screens/Manager.tsx';
 import { PairingScreen } from './screens/Pairing.tsx';
 import { SessionsScreen } from './screens/Sessions.tsx';
+import type { SessionPosition } from './screens/fleet/SessionFocus.tsx';
 import { SettingsScreen } from './screens/Settings.tsx';
 import { SubagentScreen } from './screens/Subagent.tsx';
 import { TerminalScreen } from './screens/Terminal.tsx';
 import { BrowseScreen } from './screens/fleet/FolderBrowser.tsx';
 import { RunningScreen } from './screens/fleet/Running.tsx';
+import { Orchestration } from './screens/fleet/Orchestration.tsx';
 import { TreeScreen } from './screens/fleet/Tree.tsx';
 import { WorktreesScreen } from './screens/fleet/Worktrees.tsx';
 import { SettingsSectionScreen } from './screens/settings/index.tsx';
@@ -37,6 +41,8 @@ import type { ThemeId } from './theme.ts';
 import { ClientContext, useClientState, useDesktops, useDesktopsState, useFeed } from './ui/hooks.ts';
 import { BottomNav, DesktopSheet, NativeUpdateHost, SwitcherContext, Toasts } from './ui/kit.tsx';
 import { usePushSync } from './push-client.ts';
+import { QuickButton } from './ui/QuickAccess.tsx';
+import { rememberDestination } from './quick.ts';
 
 export interface AppProps {
   /** The pairing invite the page was opened with (already removed from the URL). */
@@ -76,7 +82,11 @@ export function App(props: AppProps): ReactNode {
   const onShellLink = useCallback((open: ((route: Route) => void) | null) => {
     shellLink.current = open;
   }, []);
-  const onStarted = useCallback(() => setPending(null), []);
+  const started = useRef(false);
+  const onStarted = useCallback(() => {
+    started.current = true;
+    setPending(null);
+  }, []);
   const { onInviteLink, onDeepLink, onBack } = props;
   useEffect(() => {
     onInviteLink(setInvite);
@@ -141,7 +151,7 @@ export function App(props: AppProps): ReactNode {
   const route = pending !== null && (pending.desktop === null || pending.desktop === state.activeId) ? pending.route : null;
   return (
     <ClientContext.Provider value={state.client} key={state.activeId}>
-      <DesktopHost {...props} initialRoute={route} onShellLink={onShellLink} onShellBack={onShellBack} onStarted={onStarted} />
+      <DesktopHost {...props} initialRoute={route} launching={!started.current} onShellLink={onShellLink} onShellBack={onShellBack} onStarted={onStarted} />
     </ClientContext.Provider>
   );
 }
@@ -163,16 +173,26 @@ function DesktopHost(props: ShellProps): ReactNode {
 
 type ShellProps = Pick<AppProps, 'theme' | 'onTheme' | 'standalone'> & {
   initialRoute: Route | null;
+  launching: boolean;
   onShellLink: (open: ((route: Route) => void) | null) => void;
   onShellBack: (back: (() => boolean) | null) => void;
   onStarted: () => void;
 };
 
-function Shell({ initialRoute, theme, onTheme, standalone, onShellLink, onShellBack, onStarted }: ShellProps): ReactNode {
+function Shell({ initialRoute, launching, theme, onTheme, standalone, onShellLink, onShellBack, onStarted }: ShellProps): ReactNode {
   // A link wins; a reload (hash already stripped) resumes from the route the history entry holds.
   const desktop = useDesktopsState((state) => state.activeId);
-  const [start] = useState(() => startRoute(initialRoute, history.state, desktop));
+  const prefs = usePreferences();
+  const [start] = useState(() => startRoute(initialRoute, history.state, desktop, () => {
+    if (!launching) return { tab: 'sessions', stack: [] };
+    const session = prefs.resume && readIds(desktop, 'last')?.[0];
+    if (session) return { tab: 'sessions', stack: [{ kind: 'conversation', session, liveKey: null, title: 'Session' }] };
+    return { tab: prefs.startup.toLowerCase() as Tab, stack: [] };
+  }));
   const [tab, setTabState] = useState<Tab>(start.tab);
+  const sessionPosition = useRef<SessionPosition | null>(null);
+  const agentPosition = useRef<SessionPosition | null>(null);
+  const [agentDrafts] = useState(() => new Map<string, { text: string }>());
   const [stack, setStack] = useState<readonly Screen[]>(() => start.stack);
   const current = useRef<{ tab: Tab; stack: readonly Screen[] }>(start);
   const backPending = useRef(false);
@@ -200,6 +220,7 @@ function Shell({ initialRoute, theme, onTheme, standalone, onShellLink, onShellB
   }, [syncEntry, start]);
   useEffect(() => {
     const onPop = (event: PopStateEvent) => {
+      if (document.querySelector('dialog.quick[open]')) return; // The launcher consumes Back without remounting the current screen.
       const route = routeFromHistory(event.state, desktop);
       if (route === null) applyRoute(current.current.tab, []);
       else applyRoute(route.tab, route.stack);
@@ -210,7 +231,10 @@ function Shell({ initialRoute, theme, onTheme, standalone, onShellLink, onShellB
 
   const push = useCallback((screen: Screen) => {
     const next = [...current.current.stack, screen];
-    history.pushState(historyEntry(current.current.tab, next, false, desktop), '');
+    const entry = historyEntry(current.current.tab, next, false, desktop);
+    // Choosing a destination consumes the transient palette entry, not another Back step.
+    if (history.state?.quick) history.replaceState(entry, '');
+    else history.pushState(entry, '');
     applyRoute(current.current.tab, next);
   }, [applyRoute, desktop]);
   const replace = useCallback(
@@ -258,6 +282,16 @@ function Shell({ initialRoute, theme, onTheme, standalone, onShellLink, onShellB
         setSwitcher(false);
         return true;
       }
+      if (document.querySelector('dialog.quick[open]')) {
+        history.back();
+        return true;
+      }
+      const sheet = document.querySelectorAll<HTMLButtonElement>('.sheet > header button[aria-label="Close"]');
+      const close = sheet[sheet.length - 1];
+      if (close) {
+        close.click();
+        return true;
+      }
       if (current.current.stack.length === 0) return false;
       pop();
       return true;
@@ -278,20 +312,26 @@ function Shell({ initialRoute, theme, onTheme, standalone, onShellLink, onShellB
   useEffect(() => onStarted(), [onStarted]);
 
   const top = stack.at(-1);
+  useEffect(() => {
+    if (prefs.rememberRecent && top) rememberDestination(desktop, top);
+  }, [desktop, top, prefs.rememberRecent]);
+  useEffect(() => {
+    if (top?.kind === 'conversation' || top?.kind === 'terminal') rememberView(top.kind === 'terminal' ? 'Terminal' : 'Chat');
+  }, [top?.kind]);
   return (
     <NavContext.Provider value={nav}>
       <SwitcherContext.Provider value={openSwitcher}>
         {top === undefined ? (
           <>
-            {tab === 'sessions' && <SessionsScreen standalone={standalone} />}
-            {tab === 'agents' && <AgentsScreen />}
+            {tab === 'sessions' && <SessionsScreen standalone={standalone} position={sessionPosition} />}
+            {tab === 'agents' && <AgentsScreen position={agentPosition} drafts={agentDrafts} />}
             {tab === 'inbox' && <InboxScreen />}
-            {tab === 'settings' && <SettingsScreen theme={theme} onTheme={onTheme} standalone={standalone} />}
-            <BottomNav tab={tab} badge={inbox?.inbox.badge ?? null} onSelect={setTab} />
+            {tab === 'settings' && <SettingsScreen theme={theme} standalone={standalone} />}
+            <BottomNav tab={tab} badge={inbox?.inbox.badge ?? null} onSelect={setTab} find={<QuickButton key={tab} main />} />
           </>
         ) : (
           <NativeUpdateHost>
-            <PushedScreen key={`${stack.length}:${JSON.stringify(top)}`} screen={top} />
+            <PushedScreen key={`${stack.length}:${JSON.stringify(top)}`} screen={top} theme={theme} onTheme={onTheme} />
           </NativeUpdateHost>
         )}
         {switcher && <DesktopSheet onClose={() => setSwitcher(false)} />}
@@ -301,7 +341,7 @@ function Shell({ initialRoute, theme, onTheme, standalone, onShellLink, onShellB
   );
 }
 
-function PushedScreen({ screen }: { screen: Screen }): ReactNode {
+function PushedScreen({ screen, theme, onTheme }: { screen: Screen } & Pick<AppProps, 'theme' | 'onTheme'>): ReactNode {
   switch (screen.kind) {
     case 'conversation':
       return <ConversationScreen session={screen.session} liveKey={screen.liveKey} title={screen.title} />;
@@ -311,8 +351,12 @@ function PushedScreen({ screen }: { screen: Screen }): ReactNode {
       return <TerminalScreen liveKey={screen.liveKey} title={screen.title} />;
     case 'changes':
       return <ChangesScreen project={screen.project} display={screen.display} />;
+    case 'orchestration':
+      return <Orchestration />;
     case 'manager':
       return <ManagerScreen />;
+    case 'checkpoints':
+      return <Checkpoints key={screen.session} session={screen.session} title={screen.title} />;
     case 'tree':
       return <TreeScreen session={screen.session} title={screen.title} />;
     case 'browse':
@@ -322,6 +366,6 @@ function PushedScreen({ screen }: { screen: Screen }): ReactNode {
     case 'running':
       return <RunningScreen />;
     case 'settings':
-      return <SettingsSectionScreen section={screen.section} />;
+      return <SettingsSectionScreen section={screen.section} theme={theme} onTheme={onTheme} />;
   }
 }

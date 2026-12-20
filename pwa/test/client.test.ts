@@ -209,7 +209,8 @@ describe('connection', () => {
     expect(client.getState().conn.phase).toBe('connecting');
     expect(last().target.hello.ts).toBe(11);
     expect(store.value?.last).toBe(11);
-    expect(last().target.hello.features).toEqual(['s4', 'form', 'progress', 'tree_nav', 'form_cards', 'bookmarks', 'editor_draft', 'prose']);
+    expect(last().target.hello.features).toEqual(DEVICE_FEATURES);
+    expect(last().target.hello.features).toContain('workspace_settings');
     welcome(last());
     expect(client.getState().conn.phase).toBe('online');
     expect(client.getState().welcome?.next_seq).toBe(28);

@@ -878,9 +878,77 @@ and talk to your desktop through a **relay you host yourself**; see the [phone s
 The relay only forwards end-to-end encrypted frames (Noise); it never sees your sessions, keys or content,
 and there is no public relay.
 
+New installs use **Vector**. In **Settings → Appearance**, pick a theme such as **Vector AMOLED**,
+or choose **System** to switch between Vector Light and your preferred dark theme. Scale, fonts,
+density and motion preferences stay on this phone.
+**Conversation** controls reading, tool cards and the composer. **Terminal** controls sizing, colors,
+keys and input; Control mode still needs an explicit selection. **Navigation** sets the start screen,
+session and agent views, and optional last-chat and project-group memory per desktop. Links and
+reloads take precedence over startup preferences.
+Use the search button in **Settings** to find a section. Tap the desktop count to switch or pair
+desktops, or the connection status to inspect the gateway. **Usage** shows remaining limits and
+activity. **Updates** includes the Android app's own update controls when using the APK.
+On a compatible desktop, **Agent capabilities** controls agent tools and automatic repository
+checkpoints for new or restarted sessions. **Memory management** shows the desktop's current
+limits and lets you choose a profile or customize idle timers. **Updates** has independent
+automatic checks for omp and OmpDeck. Change the two backup schedules in **Settings backup**
+and **Project sync**. These edits affect the connected desktop and require **Manage** permission.
+**Attachment storage** sets the desktop's per-phone upload quota (1–100 GiB). **Settings backup**
+can switch future backups between Google Drive and the server saved on the desktop. Existing
+backups stay put. Both backup screens show running jobs and let you stop cancellable ones.
+These changes also require **Manage**. Tap the connection status to inspect the gateway and ping it.
+In **Notifications**, control agent messages and their lock-screen titles separately. **Send test
+from desktop** uses this phone's push subscription, not a local preview. On Android press Home
+within ten seconds so the foreground app doesn't suppress the test.
+In **Sessions**, swipe the running card left or right to change sessions, then tap to open one.
+**Projects**, **Recents** and **Bookmarks** remember your last view. **Attention** appears only while
+a session needs your input. Use the header’s search button to filter, or **⋯** for bulk selection,
+the session manager and running processes.
+
+Tap **Find** in the bottom bar, the title of a conversation or the search icon on a detail page.
+Search sessions, projects, subagents, settings and actions on the active desktop. Choose a project
+to browse its sessions, changes and worktrees. In a conversation, commands like **Compact context**
+open their usual controls. With a keyboard, use **Ctrl+Shift+K** for commands or **Ctrl+Shift+E**
+for sessions (⌘ instead of Ctrl on Mac). **Settings → Navigation** can open Find as a left drawer
+or turn off recent destinations. Only destination IDs are remembered, separately for each desktop.
+
+Open **Session actions → Checkpoints** to preview changed files and line counts. Restoring
+requires Manage and an idle live session. It preserves the Git index, ignored files and chat;
+review the safety checkpoint to undo a rollback. If files changed since preview, review again.
+**Worktrees → Switch branch** selects a local branch in a clean desktop checkout.
+**Usage → Accounts** shows saved credentials and OAuth routing. With Manage, prefer an account
+globally or per project, adjust global order and quota thresholds, or sign out. Project preferences
+write account identifiers to `.omp/config.yml`. Sign in on the desktop.
+
+In **Agents → Orchestration**, follow parent and child sessions, fan-out dependencies, watches,
+progress and results. **Risks** separates likely merge conflicts from files that several sessions touched.
+Open a child's chat or review its changes without starting a merge.
+
+**Agents → Task agents** (also in **Settings**) shows personal and built-in definitions. Select
+a project to include its agents. With **Manage**, choose a primary model and ordered fallbacks,
+set effort, enable or disable an agent across projects, or customize a built-in as an editable
+copy. Custom files support prompt edits and confirmed deletion. If a file changes on the desktop,
+reload the definitions before editing again. Both screens require a desktop that supports them.
+
+In **Inbox**, **Priority** puts questions and approvals first. Open **Inbox options** for
+**Newest first**, **By project**, a project filter or refresh. The view is remembered on this
+phone. Search titles, messages and projects, or tap **Agents** to see agent messages.
+Tap an entry to open the conversation, hold it for actions, or pull down to refresh.
+Swiping left dismisses the notification on the desktop too. **Clear all** includes filtered-out
+notifications but keeps **Requests**, where you can review outcomes and resend requests that
+never reached the desktop. The bell opens notification settings.
+
+When several sessions are open, swipe the tab strip above the conversation and tap a title to switch.
+Your text draft stays with its session. Send or remove attached files before switching.
+
 Both phone apps render omp’s Markdown cards, callouts, tabs, columns, steps, stats, trees
 and details. Tap a tab to switch panels or a card or details heading to fold it.
 Columns stack when space is tight.
+
+In **Agents**, swipe between sessions or choose **All sessions** to see grouped subagents.
+Filter by status or search by task, name or role. Tap a subagent to inspect its activity and cost,
+open its transcript, send a message, stop it with confirmation or revive a parked agent.
+The session card’s **⋯** menu shows the latest reply, token usage and session controls.
 
 Task cards show each subagent’s model and thinking level beside its name when available, even
 while the card is folded. The same labels appear on agent messages and in subagent transcripts.

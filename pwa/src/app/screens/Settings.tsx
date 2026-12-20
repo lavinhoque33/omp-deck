@@ -1,266 +1,135 @@
-// The Settings hub: appearance (six live theme previews), links to every settings section with a
-// one-glance status, and the connection to the desktop gateway.
-
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
+import { api } from '../../remote/index.ts';
 import { type SettingsSection, useNav } from '../nav.ts';
-import { DEFAULT_THEME, THEMES, type ThemeId } from '../theme.ts';
+import { settingKeywords, settingTitles } from '../quick.ts';
+import { updateOffer } from '../native-update.ts';
+import { type ThemeId, themeInfo } from '../theme.ts';
 import { age } from '../ui/format.ts';
-import { useClient, useClientState, useDesktops, useDesktopsState, useFeed, useNow } from '../ui/hooks.ts';
-import { Card, ConnectionPill, InstallHint, KeyValues, NativeUpdateBanner, UpdateBanner, useS4 } from '../ui/kit.tsx';
+import { useClientState, useDesktops, useDesktopsState, useFeed, useNativeUpdate, useNow } from '../ui/hooks.ts';
+import { DesktopChip, Empty, InstallHint, NativeUpdateBanner, StaleBanner, UpdateBanner, useS4 } from '../ui/kit.tsx';
+import { Bar, SettingIcon } from './settings/common.tsx';
+import { useWorkspaceSupport } from './settings/Workspace.tsx';
+import { useAdminSupport } from './settings/Admin.tsx';
+import { backupDestinationLabel, percent, remainingTone } from './settings/logic.ts';
 import '../../styles/settings.css';
-import { AndroidUpdateCard } from './settings/AndroidUpdate.tsx';
-import { MODE_LABEL, percent, remainingTone, backupDestinationLabel } from './settings/logic.ts';
 
-export function SettingsScreen({
-  theme,
-  onTheme,
-  standalone,
-}: {
-  theme: ThemeId;
-  onTheme: (theme: ThemeId) => void;
-  standalone: boolean;
-}): ReactNode {
-  const client = useClient();
+
+export function SettingsScreen({ theme, standalone }: { theme: ThemeId; standalone: boolean }): ReactNode {
   const desktops = useDesktops();
-  const paired = useDesktopsState((state) => state.desktops);
-  const activeId = useDesktopsState((state) => state.activeId);
+  const paired = useDesktopsState(state => state.desktops);
+  const activeId = useDesktopsState(state => state.activeId);
+  const active = paired.find(item => item.id === activeId);
   const nav = useNav();
   const now = useNow();
   const s4 = useS4();
-  const pairing = useClientState((state) => state.pairing);
-  const welcome = useClientState((state) => state.welcome);
-  const conn = useClientState((state) => state.conn);
+  const workspaceSupported = useWorkspaceSupport();
+  const admin = useAdminSupport();
+  const welcome = useClientState(state => state.welcome);
+  const phase = useClientState(state => state.conn.phase);
   const device = useFeed({ feed: 'device' }, 'device');
   const updates = useFeed({ feed: 'updates' }, 'updates');
   const backup = useFeed({ feed: 'backup' }, 'backup');
   const sync = useFeed({ feed: 'sync' }, 'sync');
   const usage = useFeed({ feed: 'usage' }, 'usage');
-  const manage = (device?.permissions ?? welcome?.permissions)?.manage ?? false;
-
+  const native = useNativeUpdate();
+  const [search, setSearch] = useState<string | null>(null);
+  const terms = search?.toLowerCase().trim().split(/\s+/).filter(Boolean) ?? [];
+  const selected = themeInfo(theme);
   const tightest = usage?.usage?.tightest_remaining ?? null;
-  const ompNewer = updates?.omp.latest != null && updates.omp.current != null && updates.omp.latest !== updates.omp.current;
-  const appNewer = updates?.app.latest != null && updates.app.latest !== updates.app.current;
-  const row = (section: SettingsSection, icon: ReactNode, title: string, value: ReactNode) => (
-    <HubRow key={section} icon={icon} title={title} value={value} disabled={!s4} onClick={() => nav.push({ kind: 'settings', section })} />
-  );
+  const remaining = tightest === null ? '—' : `${percent(tightest)} left`;
+  const available = [
+    updates?.omp.latest != null && updates.omp.current != null && updates.omp.latest !== updates.omp.current && 'omp',
+    updates?.app.latest != null && updates.app.latest !== updates.app.current && updates.app.latest !== updates.app.installed && 'OmpDeck',
+    updates?.relay?.latest != null && updates.relay.latest !== updates.relay.installed && 'Relay',
+    native && updateOffer(native.view.state) && 'Android',
+  ].filter(Boolean);
+  const checked = updates?.app.latest != null && updates.omp.latest != null;
+  const updateStatus = available.length ? `${available.length} available` : checked ? 'Up to date' : 'Check now';
+  const lastBackup = backup?.last_backup_unix_ms != null ? age(backup.last_backup_unix_ms, now) : null;
+  const backupStatus = !backup ? '—' : !backup.available ? 'Unavailable' : !backup.connected ? 'Not configured'
+    : !lastBackup ? 'Connected' : lastBackup === 'now' ? 'Just now' : `${lastBackup} ago`;
+  const open = (section: SettingsSection) => nav.push({ kind: 'settings', section });
+  const row = (section: SettingsSection, value: string, tone = '', title = settingTitles[section]) => {
+    const text = `${title} ${value} ${settingKeywords[section]}`.toLowerCase();
+    if (!terms.every(term => text.includes(term))) return null;
+    const local = ['appearance', 'conversation', 'terminal', 'navigation', 'connection', 'desktops'].includes(section) || (section === 'updates' && native !== null);
+    return <button type="button" className="hub-row" key={section} disabled={!local && !s4} onClick={() => open(section)}>
+      <SettingIcon name={section} /><span className="grow">{title}</span>
+      <span className={`hub-value ${tone}`}>
+        {section === 'appearance' && <span className="palette" aria-hidden="true">
+          {selected.swatch.slice(1).map(color => <i key={color} style={{ backgroundColor: color }} />)}
+        </span>}{value}
+      </span>
+      <SettingIcon name="next" size={15} />
+    </button>;
+  };
+  const phone = [
+    row('appearance', selected.name),
+    row('conversation', 'Reading & input'),
+    row('terminal', 'Display & keys'),
+    row('navigation', 'Startup & lists'),
+    row('notifications', !device ? '—' : device.push.subscribed ? 'Push on' : 'Push off', device?.push.subscribed ? 'accent' : ''),
+    row('device', device?.name ?? active?.name ?? '—'),
+  ];
+  const workspace = [
+    row('omp', !welcome ? '—' : (device?.permissions ?? welcome.permissions).manage ? 'Editable' : 'Read-only'),
+    s4 && welcome?.features.includes(api.FEATURE_TEAM) && row('task-agents', 'Models & prompts'),
+    s4 && welcome?.features.includes(api.FEATURE_RECOVERY) && row('accounts', 'Provider routing'),
+    workspaceSupported && row('capabilities', 'Tools & recovery'),
+    workspaceSupported && row('memory', 'Desktop'),
+    admin && row('storage', 'Per phone'),
+    row('backup', backupStatus, backup && !backup.connected ? 'warn' : '', backup ? `${backupDestinationLabel(backup.destination)} backup` : settingTitles.backup),
+    row('sync', sync ? `${sync.rows.length} project${sync.rows.length === 1 ? '' : 's'}` : '—'),
+  ];
+  const results = terms.length ? [...phone, ...workspace, row('usage', remaining), row('updates', updateStatus),
+    row('desktops', active?.gateway ?? '—'), row('connection', phase)].filter(Boolean) : null;
 
   return (
-    <div className="screen settings">
+    <div className="screen settings settings-hub">
       <header className="top">
-        <div className="line">
-          <h2 className="grow">Settings</h2>
-          <ConnectionPill />
+        <div className="line spread settings-tools">
+          {search === null ? <span>OmpDeck</span> : <input autoFocus type="search" className="input grow" aria-label="Search settings"
+            placeholder="Search settings…" value={search} onChange={event => setSearch(event.target.value)}
+            onKeyDown={event => { if (event.key === 'Escape') setSearch(null); }} />}
+          <button type="button" aria-label={search === null ? 'Search settings' : 'Close search'} onClick={() => setSearch(search === null ? '' : null)}>
+            {search === null ? <SettingIcon name="search" size={21} /> : '×'}
+          </button>
         </div>
+        <div className="line settings-title"><h2>Settings</h2></div>
       </header>
       <div className="body">
-        <UpdateBanner />
-        <NativeUpdateBanner />
-        <InstallHint standalone={standalone} />
-
-        <Card title="Appearance" aside={<span className="count">6 themes</span>}>
-          <div className="theme-tiles" role="radiogroup" aria-label="Theme">
-            {THEMES.map((entry) => (
-              <button
-                key={entry.id}
-                type="button"
-                role="radio"
-                aria-checked={theme === entry.id}
-                className="theme-tile"
-                onClick={() => onTheme(entry.id)}
-              >
-                <ThemePreview id={entry.id} />
-                <span className="tile-name">
-                  {entry.name}
-                  {entry.id === DEFAULT_THEME && <span className="chip">default</span>}
-                </span>
+        <UpdateBanner /><NativeUpdateBanner /><StaleBanner />
+        {!s4 && welcome && <div className="banner warn" role="note">Update OmpDeck {welcome.gateway_version} on the desktop to enable the disabled settings.</div>}
+        {results ? (results.length ? results : <Empty title="No matching settings">Try a section name or a different keyword.</Empty>) : <>
+          <section className="card workstation" aria-label="Active desktop">
+            <div className="line workstation-main">
+              <span className="machine-icon"><SettingIcon name="desktops" size={23} /></span>
+              <div className="grow"><DesktopChip /><small>{device?.name ?? active?.name}{welcome && ` · Gateway ${welcome.gateway_version}`}</small></div>
+              <button type="button" className="status-link" aria-label="Connection details" onClick={() => open('connection')}>
+                <span className={phase === 'online' ? 'accent' : 'warn'}>● {phase === 'online' ? 'Online' : phase}</span><SettingIcon name="next" size={15} />
               </button>
-            ))}
-          </div>
-        </Card>
-
-        <AndroidUpdateCard />
-
-        {!s4 && welcome !== null && (
-          <div className="banner warn" role="note">
-            <span className="grow">
-              The desktop runs OmpDeck {welcome.gateway_version}; update it there for notifications, usage, backups and the omp
-              settings.
-            </span>
-          </div>
-        )}
-
-        <Card title="Desktops" aside={<span className="count">{paired.length} paired</span>}>
-          <div className="hub-list">
-            {paired.map((desktop) => (
-              <DesktopRow
-                key={desktop.id}
-                name={desktop.gateway}
-                phone={desktop.name}
-                active={desktop.id === activeId}
-                onClick={() => void desktops.switchTo(desktop.id)}
-              />
-            ))}
-          </div>
-          <button type="button" className="button block add-desktop" onClick={() => desktops.beginAdd()}>
-            Pair another desktop
-          </button>
-        </Card>
-
-        <Card title="This phone">
-          <div className="hub-list">
-            {row(
-              'notifications',
-              '✉',
-              'Notifications',
-              <span className={`chip ${device?.push.subscribed === true ? 'ok' : ''}`}>{device === undefined ? '—' : device.push.subscribed ? 'push on' : 'push off'}</span>,
-            )}
-            {row('device', <PhoneIcon />, 'This device', <span className="hub-value">{device?.name ?? pairing?.device ?? '—'}</span>)}
-          </div>
-        </Card>
-
-        <Card title="omp">
-          <div className="hub-list">
-            {row(
-              'usage',
-              '▤',
-              'Usage',
-              <span className={`chip ${remainingTone(tightest)}`}>{tightest === null ? '—' : `${percent(tightest)} left`}</span>,
-            )}
-            {row('omp', '⚙', 'omp settings', <span className="chip">{manage ? 'editable' : 'read-only'}</span>)}
-            {row(
-              'updates',
-              '⤒',
-              'Updates',
-              updates === undefined ? (
-                <span className="chip">—</span>
-              ) : ompNewer || appNewer ? (
-                <span className="chip warn">{ompNewer && appNewer ? '2 updates' : ompNewer ? 'omp update' : 'OmpDeck update'}</span>
-              ) : (
-                <span className="chip ok">up to date</span>
-              ),
-            )}
-          </div>
-        </Card>
-
-        <Card title="Backup">
-          <div className="hub-list">
-            {row(
-              'backup',
-              '☁',
-              backupDestinationLabel(backup?.destination),
-              backup === undefined ? (
-                <span className="chip">—</span>
-              ) : !backup.available ? (
-                <span className="chip">unavailable</span>
-              ) : backup.connected ? (
-                <span className="chip ok">{backup.last_backup_unix_ms === null ? 'connected' : `${age(backup.last_backup_unix_ms, now)} ago`}</span>
-              ) : (
-                <span className="chip warn">not configured</span>
-              ),
-            )}
-            {row(
-              'sync',
-              '⇅',
-              'Project sync',
-              <span className="chip">{sync === undefined ? '—' : `${sync.rows.length} project${sync.rows.length === 1 ? '' : 's'}`}</span>,
-            )}
-          </div>
-        </Card>
-
-        <Card
-          title="Connection"
-          aside={
-            <button type="button" className="icon-btn" disabled={conn.phase === 'online' || conn.phase === 'connecting'} onClick={() => client.reconnectNow()}>
-              Reconnect
+            </div>
+            <div className="workstation-actions">
+              <button type="button" onClick={() => open('desktops')}><SettingIcon name="layers" size={17} />{paired.length} desktop{paired.length === 1 ? '' : 's'}</button>
+              <button type="button" onClick={() => desktops.beginAdd()}><SettingIcon name="plus" size={17} />Pair desktop</button>
+            </div>
+          </section>
+          <div className="settings-tiles">
+            <button type="button" className="card" disabled={!s4} onClick={() => open('usage')}>
+              <span className="line"><SettingIcon name="usage" size={17} /><span className="grow">Usage</span><SettingIcon name="next" size={15} /></span>
+              <strong>{remaining}</strong>{tightest !== null && <Bar fraction={tightest} tone={remainingTone(tightest)} />}
             </button>
-          }
-        >
-          <KeyValues
-            rows={[
-              ['Desktop', pairing?.gateway ?? '—'],
-              ['Status', <span className={`chip ${conn.phase === 'online' ? 'ok' : conn.phase === 'stopped' ? 'danger' : 'warn'}`}>{conn.phase}</span>],
-              welcome !== null ? ['Gateway', <span className="chip accent">{welcome.gateway_version}</span>] : null,
-              device !== undefined ? ['Mode', <span className="chip">{MODE_LABEL[device.mode]}</span>] : null,
-              welcome !== null ? ['Protocol', <span className="chip">v{welcome.protocol}{welcome.features.length > 0 ? ` · ${welcome.features.join(' ')}` : ''}</span>] : null,
-              ['Relay', <span className="mono">{pairing?.url ?? '—'}</span>],
-              ['Fingerprint', <span className="mono">{pairing?.gatewayFingerprint ?? '—'}</span>],
-              conn.lastClose !== null ? ['Last close', <span className="mono">{`${conn.lastClose.code} ${conn.lastClose.reason}`.trim()}</span>] : null,
-            ]}
-          />
-        </Card>
+            <button type="button" className="card" disabled={!s4 && !native} onClick={() => open('updates')}>
+              <span className="line"><SettingIcon name="updates" size={17} /><span className="grow">Updates</span><SettingIcon name="next" size={15} /></span>
+              <strong className={available.length ? 'warn' : ''}>{updateStatus}</strong>
+              {available.length > 0 && <small>{available.join(' · ')}</small>}
+            </button>
+          </div>
+          <h3 className="settings-label">This phone</h3>{phone}
+          <h3 className="settings-label">Workspace</h3>{workspace}
+          <InstallHint standalone={standalone} />
+        </>}
       </div>
     </div>
-  );
-}
-
-/** A phone outline (the bundled fonts have no glyph for one). */
-function PhoneIcon(): ReactNode {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" focusable="false">
-      <rect x="4" y="1.5" width="8" height="13" rx="1.8" />
-      <path d="M7 12h2" />
-    </svg>
-  );
-}
-
-/** One paired desktop: its name, the name this phone has there, and which one is live. */
-function DesktopRow({ name, phone, active, onClick }: { name: string; phone: string; active: boolean; onClick: () => void }): ReactNode {
-  return (
-    <button type="button" className="hub-row desktop-row" aria-pressed={active} onClick={onClick}>
-      <span className="hub-icon" aria-hidden="true">
-        ◆
-      </span>
-      <span className="grow desk-info">
-        <b>{name}</b>
-        <small className="muted">This phone: {phone}</small>
-      </span>
-      {active ? <span className="chip ok">active</span> : <span className="chip">switch</span>}
-    </button>
-  );
-}
-
-function HubRow({ icon, title, value, disabled, onClick }: { icon: ReactNode; title: string; value: ReactNode; disabled: boolean; onClick: () => void }): ReactNode {
-  return (
-    <button type="button" className="hub-row" disabled={disabled} onClick={onClick}>
-      <span className="hub-icon" aria-hidden="true">
-        {icon}
-      </span>
-      <b className="grow">{title}</b>
-      {value}
-      <span className="chev" aria-hidden="true">
-        ›
-      </span>
-    </button>
-  );
-}
-
-/** A miniature screen painted with the theme's own tokens (`data-theme` scopes them). */
-function ThemePreview({ id }: { id: ThemeId }): ReactNode {
-  return (
-    <span className="theme-preview" data-theme={id} aria-hidden="true">
-      <span className="tp-top">
-        <i className="tp-title" />
-        <i className="tp-pill" />
-      </span>
-      <span className="tp-card">
-        <i className="tp-dot" />
-        <span className="tp-lines">
-          <i />
-          <i className="short" />
-        </span>
-      </span>
-      <span className="tp-card">
-        <i className="tp-dot warn" />
-        <span className="tp-lines">
-          <i className="short" />
-          <i />
-        </span>
-      </span>
-      <span className="tp-nav">
-        <i className="tp-btn" />
-        <i className="tp-tab" />
-        <i className="tp-tab" />
-      </span>
-    </span>
   );
 }

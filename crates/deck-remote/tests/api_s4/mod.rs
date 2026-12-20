@@ -143,6 +143,7 @@ pub fn requests() -> Vec<(&'static str, Request)> {
                         attention: true,
                         ended: false,
                         show_titles: true,
+                        ..PushPrefs::default()
                     },
                 },
             ),

@@ -14,7 +14,7 @@ import * as fixtures from '../test/smoke/fixtures.ts';
 
 const OUT = process.env['E2E_OUT'] ?? '/tmp/pwa-smoke/e2e';
 const TIMEOUT = 15_000;
-const group = ['tree', 'draft', 'images', 'agents', 'rich', 'attachments', 'pairing', 'audio'].find((name) => process.argv.includes(`--${name}`));
+const group = ['tree', 'draft', 'images', 'agents', 'team', 'recovery', 'inbox', 'quick', 'rich', 'attachments', 'pairing', 'audio', 'focus', 'settings', 'admin', 'push', 'backup', 'sync', 'terminal'].find((name) => process.argv.includes(`--${name}`));
 const only = group ? `${group}:` : null;
 mkdirSync(OUT, { recursive: true });
 
@@ -75,35 +75,858 @@ try {
     await page.getByText(/Connected/).first().waitFor();
   });
 
-  await scenario('agents: long nested tasks stay inside the accordion', 'route=agents', async (page) => {
+  await scenario('draft: landscape keyboard keeps message and send visible at maximum scale', 'route=settings&section=appearance', async page => {
+    await page.getByLabel('Application scale').selectOption({ label: '130%' });
+    await page.goto('about:blank');
+    await page.goto(smoke.url('route=conversation&session=s-idle'));
+    const message = page.getByLabel('Message', { exact: true });
+    await message.fill('Landscape draft');
+    for (const height of [408, 161, 408]) {
+      await page.setViewportSize({ width: 867, height });
+      for (const control of [message, page.locator('.compose-tools .send')]) {
+        const visible = await control.evaluate(el => {
+          const r = el.getBoundingClientRect();
+          return r.top >= 0 && r.bottom <= innerHeight && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        });
+        if (!visible) throw Error(`Composer clipped at ${height}px`);
+      }
+    }
+    await page.setViewportSize({ width: 432, height: 900 });
+    await page.getByRole('button', { name: 'Session actions' }).waitFor();
+    if (await message.inputValue() !== 'Landscape draft') throw Error('Lost draft on rotation');
+  });
+
+  await scenario('draft: session tabs isolate drafts and protect pending attachments', 'route=sessions&theme=vector-light', async page => {
     await page.setViewportSize({ width: 320, height: 720 });
-    await page.getByRole('button', { name: /6 subagents/ }).click();
+    await openSession(page, 'Refactor tmux launcher');
+    const message = page.getByLabel('Message', { exact: true });
+    const tabs = page.getByRole('navigation', { name: 'Open sessions' });
+    const switchTo = async (title: string) => {
+      await tabs.getByRole('button', { name: title }).tap();
+      await tabs.getByRole('heading', { name: title }).waitFor();
+    };
+    await message.fill('Keep this draft');
+    await switchTo('Ship mobile relay');
+    if (await message.inputValue() !== '') throw new Error('other session received the draft');
+    await switchTo('Refactor tmux launcher');
+    if (await message.inputValue() !== 'Keep this draft') throw new Error('draft lost after a round trip');
+    await page.locator('.composer input[type=file]:not([capture])').setInputFiles({
+      name: 'review.txt', mimeType: 'text/plain', buffer: Buffer.from('review'),
+    });
+    await tabs.getByRole('button', { name: 'Ship mobile relay' }).tap();
+    await page.getByText('Send or remove attached files before switching sessions.').waitFor();
+    await page.getByLabel('Remove review.txt').tap();
+    await switchTo('Ship mobile relay');
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    await page.locator('.session').first().waitFor();
+  });
+
+  await scenario('agents: long nested tasks fit the hierarchy and inspector', 'route=agents', async (page) => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.locator('.agent-find').tap();
     const row = page.locator('.agent-row', { hasText: 'phone-dashboard-expanded-02.png' });
     const filter = page.getByRole('searchbox', { name: 'Filter subagents by task' }).first();
     await filter.fill('phone-dashboard-expanded-02.png');
     await row.waitFor();
     if (await page.locator('.agent-row').count() !== 1) throw new Error('task search did not narrow the agent list');
     await filter.clear();
-    const button = row.locator('.subagent');
-    await button.waitFor();
+    await row.waitFor();
     await page.evaluate(() => document.fonts.ready);
     const checkBounds = async () => {
-      const overflow = await page.locator('.accordion.open, .agent-row, .subagent, .agent-meta, .agent-panel').evaluateAll((items) =>
+      const overflow = await page.locator('.agent-tree, .agent-row, .agent-meta, .agent-panel, .agent-metrics, .agents-home .body, .explorer-tabs').evaluateAll((items) =>
         items.filter((item) => item.scrollWidth > item.clientWidth + 1).map((item) => item.className),
       );
       if (overflow.length) throw new Error(`Overflowing subagent content: ${overflow.join(', ')}`);
     };
     await checkBounds();
-    await button.click();
-    await row.getByRole('button', { name: 'Transcript' }).waitFor();
+    await row.click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'Transcript' }).waitFor();
     await checkBounds();
-    const title = row.locator('.agent-name b');
+    const title = dialog.locator('h4');
     if (await title.evaluate((el) => el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight)) {
       throw new Error('Expanded task title is clipped');
     }
-    await button.click();
+    const body = page.locator('.agents-home .body');
+    const scroll = await body.evaluate(node => node.scrollTop);
+    await dialog.getByLabel('Close', { exact: true }).tap();
+    if (await body.evaluate(node => node.scrollTop) !== scroll) throw new Error('inspector lost the list position');
     await checkBounds();
   });
+
+  await scenario('agents: filters, isolated steering, stop confirmation and revive', 'route=agents&theme=vector-light', async page => {
+    const commands = smoke.gateway.agentCommands;
+    const dialog = page.getByRole('dialog');
+    const close = () => dialog.getByLabel('Close', { exact: true }).tap();
+    const task = (name: string) => page.locator('.agent-row', { hasText: name }).tap();
+    const filters = page.getByRole('group', { name: 'Agent status' });
+    await filters.getByText(/Running/).tap();
+    await task('Smoke harness');
+    await dialog.getByRole('textbox').fill('Only for Harness');
+    await close();
+    await task('Conversation screens');
+    if (await dialog.getByRole('textbox').inputValue()) throw new Error('draft leaked to a sibling');
+    await dialog.getByRole('textbox').fill('Only for Convo');
+    await dialog.getByLabel('Send', { exact: true }).tap();
+    await page.getByText('Sent to Conversation screens.').waitFor();
+    const sent = commands.at(-1);
+    if (sent?.op !== 'agent_chat' || sent.agent !== 'PwaConvo' || sent.text !== 'Only for Convo') throw new Error('wrong agent message');
+    await close();
+    await task('Smoke harness');
+    if (await dialog.getByRole('textbox').inputValue() !== 'Only for Harness') throw new Error('draft not restored');
+    await dialog.getByText('Stop agent').tap();
+    await dialog.getByText('Cancel').tap();
+    if (commands.at(-1) !== sent) throw new Error('cancel stopped a subagent');
+    await dialog.getByText('Stop agent').tap();
+    await dialog.getByRole('button', { name: 'Stop agent' }).tap();
+    await page.getByText('Smoke harness + plumbing stopped.').waitFor();
+    const stopped = commands.at(-1);
+    if (stopped?.op !== 'agent_kill' || stopped.agent !== 'PwaHarness') throw new Error('wrong stop target');
+    await close();
+    await filters.getByText(/Failed/).tap();
+    await task('Gateway push');
+    await dialog.getByText(/2 failures/).waitFor();
+    await close();
+    await filters.getByText(/Completed/).tap();
+    await task('Device ops');
+    await dialog.getByRole('button', { name: 'Revive' }).tap();
+    await page.getByText('Device ops revived.').waitFor();
+    const revived = commands.at(-1);
+    if (revived?.op !== 'agent_revive' || revived.agent !== 'GwDevice') throw new Error('wrong revive target');
+  });
+
+  await scenario('agents: legacy desktop falls back to recent conversation', 'route=agents&gw=v1', async page => {
+    await page.getByText('No matching subagents in the recent conversation.').waitFor();
+    if (await page.locator('.agent-panel, .explorer-tabs').count()) throw new Error('advertised unsupported agent operations');
+    await page.getByRole('button', { name: 'Chat', exact: true }).tap();
+    await page.locator('.composer').waitFor();
+  });
+
+  await scenario('agents: completed agent transcript and swipe stay on the right parent', 'route=agents', async (page, context) => {
+    await page.locator('.agent-row', { hasText: 'PWA foundation' }).tap();
+    await page.getByRole('dialog').getByRole('button', { name: 'Transcript' }).tap();
+    await page.getByText('Investigate why PwaCore reports flaky reconnects.').waitFor();
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    const card = page.locator('.parent-card .focus-open');
+    await card.getByText('Ship mobile relay').waitFor();
+    const box = await card.boundingBox();
+    if (!box) throw new Error('missing parent card');
+    const cdp = await context.newCDPSession(page);
+    const y = box.y + box.height / 2;
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + box.width - 12, y }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: box.x + 12, y }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await card.getByText('Refactor tmux launcher').waitFor();
+    await page.locator('.agent-row', { hasText: 'PwaWorker' }).waitFor();
+    if (await page.locator('.agent-row', { hasText: 'PwaHarness' }).count()) throw new Error('previous session leaked into list');
+  });
+
+  await scenario('agents: grouped search, session selection and back', 'route=agents', async page => {
+    await page.getByRole('button', { name: 'Agent views' }).tap();
+    await page.getByRole('dialog').getByText('All sessions').tap();
+    const parent = page.locator('.agent-parent-row').first().locator('button').first();
+    await parent.tap();
+    await page.locator('.agent-row', { hasText: 'PwaHarness' }).first().waitFor({ state: 'detached' });
+    await page.locator('.agent-find').tap();
+    const search = page.getByRole('searchbox');
+    await search.fill('Worker');
+    await page.waitForFunction(() => document.querySelectorAll('.agent-row').length === 8);
+    await search.fill('Scout phone-dashboard');
+    await page.locator('.agent-row', { hasText: 'PwaHarness.Scout' }).waitFor();
+    await page.locator('.agent-parent-row', { hasText: 'Refactor tmux launcher' }).waitFor({ state: 'detached' });
+    await search.clear();
+    await page.reload();
+    await page.locator('.agent-view', { hasText: 'All sessions' }).waitFor();
+    await page.getByRole('button', { name: 'Inspect Refactor tmux launcher' }).tap();
+    await page.locator('.parent-card').getByText('Refactor tmux launcher').waitFor();
+    await page.getByRole('button', { name: 'Chat', exact: true }).tap();
+    await page.locator('.composer').waitFor();
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    await page.locator('.parent-card').getByText('Refactor tmux launcher').waitFor();
+  });
+
+  const recoveryGateway = smoke.gateway;
+  const { permissions, checkpoints, currentBranch, accounts, preference } = recoveryGateway;
+  try {
+    await scenario('recovery: review, cancel, restore and inspect safety copy', 'route=conversation&session=s-idle', async page => {
+      const tap = (name: string) => page.getByRole('button', { name, exact: true }).tap();
+      await tap('Session actions');
+      await page.getByRole('button', { name: /^Checkpoints/ }).tap();
+      await page.getByText('Checkpoint #12', { exact: true }).tap();
+      await page.getByText('+12 −48').waitFor();
+      await tap('Review rollback');
+      await tap('Cancel');
+      if (recoveryGateway.checkpoints !== checkpoints) throw Error('Restored on cancel');
+      await tap('Review rollback');
+      await tap('Restore files');
+      await page.getByText('Restored 3 files').waitFor();
+      await tap('Review safety checkpoint #13');
+      await page.getByRole('dialog').getByText('Checkpoint #13').waitFor();
+    });
+    await scenario('recovery: busy session cannot restore', 'route=checkpoints&session=s-convo', async page => {
+      await page.getByText('Checkpoint #12', { exact: true }).tap();
+      await page.getByText(/Wait for this session/).waitFor();
+      if (await page.getByText('Review rollback').isEnabled()) throw Error('Busy restore');
+    });
+    await scenario('recovery: local branch confirmation', 'route=worktrees&project=p-ompdeck', async page => {
+      await page.getByRole('button', { name: /Switch branch/ }).tap();
+      await page.getByLabel('Local branch').selectOption('release/0.10');
+      await page.getByText('Review switch').tap();
+      if (recoveryGateway.currentBranch !== currentBranch) throw Error('Switched before confirmation');
+      await page.getByRole('dialog').getByRole('button', { name: 'Switch branch' }).tap();
+      await page.getByText('Switched to release/0.10.').waitFor();
+      if (recoveryGateway.currentBranch !== 'release/0.10') throw Error('Wrong branch');
+    });
+    await scenario('recovery: project preference, global order, quota and sign-out', 'route=settings&section=usage', async page => {
+      await page.getByRole('button', { name: 'Accounts', exact: true }).tap();
+      const scope = page.getByLabel('Preference scope');
+      await scope.selectOption('p-ompdeck');
+      await page.getByText('Prefer here').last().tap();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByText('.omp/config.yml').waitFor();
+      await dialog.getByText('Save preference').tap();
+      await dialog.waitFor({ state: 'hidden' });
+      const c = recoveryGateway.preference;
+      if (c?.type !== 'prefer' || c.project !== 'p-ompdeck' || c.id !== 'routing-1') throw Error('Wrong scope');
+      await scope.selectOption('');
+      await page.getByText('Edit global order').tap();
+      await dialog.getByText('Move up').last().tap();
+      await dialog.getByLabel('Reserve %').first().fill('101');
+      if (await dialog.getByText('Save global order').isEnabled()) throw Error('Invalid reserve');
+      await dialog.getByLabel('Reserve %').first().fill('20');
+      await dialog.getByLabel('Reclaim %').first().fill('55');
+      await dialog.getByText('Save global order').tap();
+      await page.getByText('Reserve 20% · Reclaim 55%').waitFor();
+      await page.getByText('Sign out', { exact: true }).first().tap();
+      await dialog.getByText('Sign out', { exact: true }).tap();
+      await dialog.waitFor({ state: 'hidden' });
+      if (recoveryGateway.accounts.some(a => a.id === 'stored-0')) throw Error('Credential still listed');
+    });
+    recoveryGateway.permissions = { manage: false, control: true };
+    await scenario('recovery: read-only preview and offline guard', 'route=checkpoints&session=s-idle', async (page, context) => {
+      await page.getByText('Checkpoint #12', { exact: true }).tap();
+      await page.getByText(/Manage permission is required/).waitFor();
+      await context.setOffline(true);
+      smoke.disconnectDevices();
+      await page.getByText('Reconnect to restore files.').waitFor();
+      if (await page.getByText('Review rollback').isEnabled()) throw Error('Offline restore');
+    });
+    recoveryGateway.recoverySupported = false;
+    await scenario('recovery: unsupported gateway', 'route=settings&section=accounts', async page => {
+      await page.getByText('Update OmpDeck on the desktop', { exact: true }).waitFor();
+    });
+  } finally {
+    Object.assign(recoveryGateway, { permissions, checkpoints, currentBranch, accounts, preference, recoverySupported: true });
+  }
+
+  await scenario('team: dependencies, results, conflicts and linked conversation', 'route=agents', async page => {
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    await button('Orchestration').tap();
+    await page.getByText('After #1 Refactor tmux launcher · #2 Verify mobile relay').waitFor();
+    await button('Results').tap();
+    await page.getByText('Launcher tests passed.', { exact: true }).waitFor();
+    await page.getByText(/Removed duplicate startup checks/).waitFor();
+    await button('Risks').tap();
+    await page.getByText('src/launcher.rs').waitFor();
+    await page.getByText('Cargo.toml').waitFor();
+    await page.getByText(/Incomplete comparison/).waitFor();
+    await button('Open chat').tap();
+    await page.getByLabel('Message', { exact: true }).fill('draft for child');
+    await page.locator('.session-tabs [aria-current]', { hasText: 'Refactor tmux launcher' }).waitFor();
+    await button('Back').tap();
+    await page.getByText('Fan-out plan').waitFor();
+    const gw = smoke.gateway;
+    const old = gw.team;
+    try {
+      gw.team = [];
+      gw.changed('orchestration');
+      await page.getByText('No linked sessions or plans yet').waitFor();
+    } finally { gw.team = old; gw.changed('orchestration'); }
+  });
+
+  const teamGateway = smoke.gateway;
+  const originalDefinitions = teamGateway.definitions;
+  const teamPermissions = teamGateway.permissions;
+  try {
+    teamGateway.definitions = fixtures.definitions();
+    await scenario('team: ordered fallbacks, effort, built-in override and enable state', 'route=settings&section=task-agents', async page => {
+      const tap = (name: string) => page.getByRole('button', { name, exact: true }).tap();
+      const scout = page.locator('.definitions .hub-row', { hasText: 'scout' });
+      await scout.tap();
+      await tap('Override models');
+      await tap('Choose primary');
+      await page.getByLabel('Primary', { exact: true }).fill('@smol');
+      await tap('Add fallback');
+      await page.getByLabel('Fallback 1', { exact: true }).fill('openai/gpt-5');
+      await page.getByLabel('Fallback 1 effort').selectOption('high');
+      await tap('Move Fallback 1 up');
+      await tap('Save models');
+      await scout.getByText('Override · openai/gpt-5:high, @smol').waitFor();
+      await scout.tap();
+      await tap('Disable across projects');
+      await scout.getByText('Off').waitFor();
+      await scout.tap();
+      await tap('Enable across projects');
+      await scout.getByText('Off').waitFor({ state: 'detached' });
+      await scout.tap();
+      await tap('Remove override');
+      await scout.getByText('@smol', { exact: true }).waitFor();
+    });
+
+    await scenario('team: project copy, create, prompt, cancel and delete', 'route=agents', async page => {
+      const tap = (name: string) => page.getByRole('button', { name, exact: true }).tap();
+      await tap('Task agents');
+      await page.getByLabel('Project scope').selectOption('p-ompdeck');
+      await page.locator('.definitions .hub-row', { hasText: 'reviewer' }).tap();
+      await tap('Customize');
+      await page.getByLabel('Save in').selectOption('p-ompdeck');
+      await tap('Create copy');
+      await page.getByText('Replaced', { exact: true }).waitFor();
+      await tap('New agent');
+      await page.getByLabel('Name', { exact: true }).fill('test-agent');
+      await page.getByLabel('Description', { exact: true }).fill('Check the release');
+      await page.getByLabel('System prompt').fill('Check builds');
+      await tap('Create agent');
+      const custom = page.locator('.definitions .hub-row', { hasText: 'test-agent' });
+      await custom.tap();
+      await tap('Edit prompt');
+      await page.getByLabel('System prompt').fill('Check builds and tests');
+      await tap('Save prompt');
+      await page.getByRole('dialog').waitFor({ state: 'detached' });
+      await custom.tap();
+      await page.getByText('System prompt', { exact: true }).tap();
+      await page.getByText('Check builds and tests').waitFor();
+      await tap('Delete agent');
+      await tap('Cancel');
+      await tap('Delete agent');
+      await tap('Confirm deletion');
+      await page.getByRole('dialog').waitFor({ state: 'detached' });
+      await page.getByText('release-check').waitFor();
+      if (await custom.count()) throw new Error('Agent was not deleted');
+    });
+    teamGateway.permissions = { control: true, manage: false };
+    await scenario('team: view-only catalog and offline controls', 'route=settings&section=task-agents', async (page, context) => {
+      await page.getByText('release-check').tap();
+      if (await page.getByRole('button', { name: 'Edit prompt' }).isEnabled()) throw new Error('write without Manage');
+      await page.getByLabel('Close', { exact: true }).tap();
+      await context.setOffline(true);
+      smoke.disconnectDevices();
+      await page.locator('button[aria-label="Reload agents"]:disabled').waitFor();
+      await page.getByText('release-check').waitFor();
+    });
+    teamGateway.teamSupported = false;
+    await scenario('team: an older gateway does not offer orchestration', 'route=agents', async page => {
+      await page.locator('.agent-view').waitFor();
+      await page.getByText('Ship mobile relay').first().waitFor();
+      if (await page.locator('.team-links').count()) throw new Error('Unsupported team features');
+      await page.getByRole('button', { name: 'Find', exact: true }).tap();
+      await page.getByLabel('Search everywhere').fill('orchestration');
+      if (await page.locator('.quick-row b', { hasText: 'Orchestration' }).count()) throw new Error('Unsupported command');
+    });
+  } finally {
+    teamGateway.teamSupported = true;
+    teamGateway.permissions = teamPermissions;
+    teamGateway.definitions = originalDefinitions;
+  }
+
+  await scenario('quick: search projects, open changes and return to Inbox', 'route=inbox', async page => {
+    await page.getByRole('button', { name: 'Find', exact: true }).tap();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'Projects', exact: true }).tap();
+    await dialog.getByRole('searchbox').fill('ompdeck persproject');
+    await dialog.getByText('OmpDeck', { exact: true }).tap();
+    await dialog.getByText('Refactor tmux launcher').waitFor();
+    await dialog.getByText('Changes', { exact: true }).tap();
+    await page.locator('.changes .session').first().waitFor();
+    await page.goBack();
+    await page.locator('.ib-tabs').waitFor();
+    await page.getByRole('button', { name: 'Find', exact: true }).tap();
+    await dialog.locator('section', { hasText: 'Recent' }).getByText('Changes').waitFor();
+    await dialog.getByText('Clear recent').tap();
+    await dialog.getByText('Clear recent').waitFor({ state: 'detached' });
+    await page.goBack();
+    await page.locator('.ib-tabs').waitFor();
+    await dialog.waitFor({ state: 'detached' });
+  });
+
+  await scenario('quick: keyboard, draft continuity and contextual actions', 'route=conversation&session=s-idle', async page => {
+    const message = page.getByLabel('Message', { exact: true });
+    await message.fill('keep this draft');
+    await page.keyboard.press('Control+Shift+k');
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('searchbox').fill('compact context');
+    await page.keyboard.press('Enter');
+    await dialog.getByRole('heading', { name: 'Compact context' }).waitFor();
+    await dialog.getByRole('button', { name: 'Close' }).tap();
+    await page.keyboard.press('Control+Shift+e');
+    await dialog.getByRole('searchbox').fill('relay ship');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await page.locator('.session-tabs [aria-current]', { hasText: 'Ship mobile relay' }).waitFor();
+    await page.getByRole('button', { name: 'Find', exact: true }).tap();
+    await dialog.getByRole('searchbox').fill('refactor tmux');
+    await dialog.getByText('Refactor tmux launcher', { exact: true }).tap();
+    await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>('[aria-label="Message"]')?.value === 'keep this draft');
+  });
+
+  await scenario('quick: unified search reaches a subagent and excludes unmatched results', 'route=settings', async page => {
+    await page.getByRole('button', { name: 'Find', exact: true }).tap();
+    const search = page.getByRole('searchbox');
+    await search.fill('does-not-exist-501');
+    await page.getByText('No matching results').waitFor();
+    await search.fill('PwaHarness');
+    await page.locator('.quick-row', { hasText: 'PwaHarness' }).first().tap();
+    await page.locator('.subagent-content').waitFor();
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    await page.locator('.settings-hub').waitFor();
+  });
+
+  await scenario('quick: optional drawer, legacy settings and Escape', 'route=settings&section=navigation&gw=v1', async page => {
+    await page.getByLabel('Open Find as').selectOption({ label: 'Left drawer' });
+    await page.goto('about:blank');
+    await page.goto(smoke.url('route=settings&section=navigation&gw=v1'));
+    await page.getByRole('button', { name: 'Find', exact: true }).tap();
+    const drawer = page.locator('dialog.drawer');
+    await drawer.getByText('Sessions', { exact: true }).first().waitFor();
+    await drawer.getByRole('searchbox').fill('worktrees');
+    if (await drawer.getByText('Worktrees', { exact: true }).count()) throw new Error('unsupported worktrees');
+    await drawer.getByRole('searchbox').fill('appearance');
+    await drawer.getByText('Appearance').tap();
+    await page.getByLabel('Application scale').waitFor();
+    await page.getByRole('button', { name: 'Find', exact: true }).tap();
+    await page.keyboard.press('Escape');
+    await drawer.waitFor({ state: 'detached' });
+    await page.getByLabel('Application scale').waitFor();
+  });
+
+  await scenario('quick: recent destinations are isolated across desktops', 'route=sessions&desktops=2', async page => {
+    await openSession(page, 'Refactor tmux launcher');
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    const find = page.getByRole('button', { name: 'Find', exact: true });
+    await find.tap();
+    await page.locator('.quick-list section', { hasText: 'Recent' }).getByText('Refactor tmux launcher').waitFor();
+    await page.locator('.quick').getByLabel('Close').tap();
+    await page.getByRole('button', { name: 'Desktop Workstation. Switch desktop' }).tap();
+    await page.locator('button.desktop-option', { hasText: 'Laptop' }).tap();
+    await page.getByRole('button', { name: 'Desktop Laptop. Switch desktop' }).waitFor();
+    await find.tap();
+    await page.locator('.quick-row', { hasText: 'Refactor tmux launcher' }).waitFor();
+    if (await page.getByText('Clear recent').count()) throw new Error('previous desktop leaked recent destinations');
+  });
+
+  await scenario('quick: pending attachments block switching but not inspection', 'route=conversation&session=s-idle', async page => {
+    await page.locator('.composer input[type=file]:not([capture])').setInputFiles({
+      name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('local notes'),
+    });
+    await page.locator('.composer').getByText('notes.txt').first().waitFor();
+    await page.getByRole('button', { name: 'Find', exact: true }).tap();
+    const quick = page.locator('dialog.quick');
+    await quick.getByText('Send or remove attached files before switching sessions.').waitFor();
+    if (await quick.getByRole('button', { name: /Ship mobile relay/ }).isEnabled()) throw new Error('could abandon uploads');
+    await quick.getByText('Context usage', { exact: true }).tap();
+    await page.locator('.ctx-head').waitFor();
+  });
+
+  const quickPermissions = smoke.gateway.permissions;
+  try {
+    smoke.gateway.permissions = { manage: false, control: false };
+    await scenario('quick: read-only commands, offline navigation and recent opt-out', 'route=conversation&session=s-idle', async page => {
+      await page.locator('.composer').waitFor();
+      await page.keyboard.press('Control+Shift+k');
+      const dialog = page.locator('dialog.quick');
+      await dialog.getByText('Context usage', { exact: true }).waitFor();
+      if (await dialog.getByText('Compact context', { exact: true }).count()) throw new Error('Control action available');
+      smoke.disconnectDevices();
+      await dialog.getByText('Offline', { exact: true }).waitFor();
+      await dialog.getByRole('button', { name: 'Settings', exact: true }).first().tap();
+      await dialog.getByText('Navigation', { exact: true }).tap();
+      await page.getByRole('switch', { name: 'Remember recent destinations' }).tap();
+      await page.getByRole('button', { name: 'Find', exact: true }).tap();
+      await dialog.getByText('Shortcuts').waitFor();
+      if (await dialog.getByText('Clear recent').count()) throw new Error('recent destinations persisted after opt-out');
+    });
+  } finally {
+    smoke.gateway.permissions = quickPermissions;
+  }
+
+  await scenario('inbox: agent messages are not approvals and filters combine', 'route=inbox', async page => {
+    await page.locator('.ib-priority').getByText('Free disk space').waitFor();
+    await page.locator('.ib-agent code').getByText('320px').waitFor();
+    if (await page.locator('.ib-priority').count() !== 1) throw new Error('agent message counted as a question');
+    await page.locator('.ib-tabs').getByText('Agents', { exact: false }).tap();
+    await page.getByRole('button', { name: 'Search inbox' }).tap();
+    const search = page.getByRole('searchbox');
+    await search.fill('header relay');
+    await page.locator('.ib-agent').waitFor();
+    await search.fill('provider');
+    await page.getByText('No matching notifications').waitFor();
+    await page.getByRole('button', { name: 'Reset filters' }).tap();
+    await page.getByRole('button', { name: 'Inbox options' }).tap();
+    await page.getByRole('combobox').selectOption({ label: '~/PersProject/OmpDeck' });
+    if (await page.locator('.ib-entry').count() !== 2) throw new Error('unexpected project results');
+    await page.getByRole('button', { name: 'Remove project filter' }).tap();
+    await page.getByRole('button', { name: 'Notification settings' }).tap();
+    await page.getByRole('switch', { name: 'Push notifications' }).waitFor();
+  });
+
+  await scenario('inbox: chronological and collapsible project views persist', 'route=inbox&theme=vector-light', async page => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.getByRole('button', { name: 'Inbox options' }).tap();
+    await page.getByRole('dialog').getByText('Newest first').tap();
+    await page.locator('.ib-entry').first().getByText('Ship mobile relay').waitFor();
+    await page.getByRole('button', { name: 'Newest first' }).tap();
+    await page.getByRole('dialog').getByText('By project').tap();
+    const project = page.locator('.ib-project').first();
+    await project.locator('summary').tap();
+    await project.getByText('Ship mobile relay').waitFor({ state: 'hidden' });
+    await page.reload();
+    await page.getByRole('button', { name: 'By project' }).waitFor();
+    await project.getByText('Ship mobile relay').waitFor();
+  });
+
+  const originalInbox = smoke.gateway.inbox;
+  const inboxPermissions = smoke.gateway.permissions;
+  try {
+    await scenario('inbox: local calendar groups and offline controls', 'route=inbox', async page => {
+      await page.locator('.ib-priority').waitFor();
+      const midnight = await page.evaluate(() => new Date().setHours(0, 0, 0, 0));
+      smoke.gateway.inbox = { ...originalInbox, entries: originalInbox.entries.map((entry, i) =>
+        i === 2 || i === 3 ? { ...entry, at_unix_ms: midnight - (i === 2 ? 1 : 172800000) } : entry) };
+      smoke.gateway.changed('inbox');
+      await page.locator('.ib-day', { hasText: 'Yesterday' }).getByText('Refactor tmux launcher').waitFor();
+      await page.locator('.ib-day', { hasText: 'Earlier' }).getByText('Flaky test hunt').waitFor();
+      smoke.disconnectDevices();
+      await page.getByText(/Offline: showing the last known state/).waitFor();
+      if (await page.locator('.ib-priority').getByRole('button', { name: 'Dismiss', exact: true }).isEnabled()) throw new Error('offline dismissal enabled');
+    });
+    smoke.gateway.inbox = originalInbox;
+    await scenario('inbox: hold, swipe, request history, filtered clear and pull to refresh', 'route=inbox', async (page, context) => {
+      const cdp = await context.newCDPSession(page);
+      const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', x = 0, y = 0) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] });
+      const agent = page.locator('.ib-agent .ib-open');
+      await agent.waitFor();
+      const box = await agent.boundingBox();
+      if (!box) throw new Error('missing notification');
+      const y = box.y + box.height / 2;
+      const dialog = page.getByRole('dialog');
+      await touch('touchStart', 170, y);
+      await dialog.getByText('Show only this project').waitFor();
+      await touch('touchEnd');
+      await dialog.getByRole('button', { name: 'Close', exact: true }).tap();
+      await touch('touchStart', 260, y);
+      await touch('touchMove', 80, y);
+      await touch('touchEnd');
+      await agent.waitFor({ state: 'detached' });
+      await page.locator('.toast', { hasText: 'Dismissed on desktop.' }).getByRole('button', { name: 'Dismiss' }).tap();
+      await page.locator('.ib-requests').tap();
+      await dialog.getByText('Dismiss “Ship mobile relay”').waitFor();
+      await dialog.getByRole('button', { name: 'Close', exact: true }).tap();
+      await page.locator('.ib-tabs').getByText(/Issues/).tap();
+      await page.getByRole('button', { name: 'Inbox options' }).tap();
+      await dialog.getByText('Clear all').tap();
+      await dialog.getByText('4', { exact: true }).waitFor();
+      await dialog.getByText('Cancel', { exact: true }).tap();
+      await page.getByRole('button', { name: 'Inbox options' }).tap();
+      await dialog.getByText('Clear all').tap();
+      await dialog.getByRole('button', { name: 'Clear all' }).tap();
+      await page.getByText('All caught up').waitFor();
+      smoke.gateway.inbox = originalInbox;
+      await touch('touchStart', 160, 300);
+      await touch('touchMove', 160, 460);
+      await touch('touchEnd');
+      await agent.waitFor();
+      await agent.tap();
+      await page.locator('.chat-content').waitFor();
+    });
+    smoke.gateway.inbox = originalInbox;
+    smoke.gateway.permissions = { control: false, manage: false };
+    await scenario('inbox: read-only phone can inspect but not dismiss', 'route=inbox', async page => {
+      const dismiss = page.getByRole('button', { name: 'Dismiss', exact: true });
+      if (await dismiss.isEnabled()) throw new Error('enabled dismiss without Control');
+      await page.getByRole('button', { name: 'Inbox options' }).tap();
+      if (await page.getByRole('button', { name: 'Clear all' }).isEnabled()) throw new Error('enabled clear without Control');
+      await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).tap();
+      await page.locator('.ib-agent .ib-open').tap();
+      await page.locator('.chat-content').waitFor();
+      if (smoke.gateway.inbox !== originalInbox) throw new Error('read-only open wrote to desktop');
+    });
+  } finally {
+    smoke.gateway.inbox = originalInbox;
+    smoke.gateway.permissions = inboxPermissions;
+  }
+
+  await scenario('settings: search and apply a persistent phone theme on a legacy gateway', 'route=settings&gw=v1', async page => {
+    await page.getByRole('button', { name: 'Search settings' }).tap();
+    const search = page.getByRole('searchbox');
+    await search.fill('light theme');
+    await page.getByRole('button', { name: /Appearance/ }).tap();
+    await page.getByRole('radio', { name: 'Vector Light' }).check();
+    await page.locator('html[data-theme="vector-light"] .theme-example').waitFor();
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    // Smoke boot reads gw=v1 from the initial hash. Reloading the stripped URL selects the modern gateway.
+    await page.getByText(/on the desktop to enable the disabled settings/).waitFor();
+    if (await page.getByRole('button', { name: /Notifications/ }).isEnabled()) throw new Error('unsupported gateway enabled notifications');
+    await page.reload();
+    await page.locator('html[data-theme="vector-light"] .hub-row', { hasText: 'Vector Light' }).waitFor();
+  });
+
+  await scenario('settings: system appearance switches live and preserves a dark preference', 'route=settings&section=appearance', async page => {
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.getByLabel('Color mode', { exact: true }).selectOption('System');
+    await page.getByLabel('Dark theme', { exact: true }).selectOption('vector-amoled');
+    await page.locator('html[data-theme="vector-amoled"]').waitFor();
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.locator('html[data-theme="vector-light"]').waitFor();
+    await page.reload();
+    await page.locator('html[data-theme="vector-light"] .theme-example').waitFor();
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.locator('html[data-theme="vector-amoled"]').waitFor();
+    await page.getByRole('radio', { name: 'Vector AMOLED' }).check();
+    await page.emulateMedia({ colorScheme: 'light' });
+    if (await page.getByLabel('Color mode', { exact: true }).inputValue() !== 'Manual') throw new Error('manual theme did not override system');
+  });
+
+  await scenario('settings: conversation defaults apply when opening a live chat', 'route=settings&section=conversation', async page => {
+    await page.getByRole('switch', { name: 'Show session tabs' }).tap();
+    await page.getByRole('switch', { name: 'Render Markdown' }).tap();
+    await page.getByRole('switch', { name: 'Show model and effort picker' }).tap();
+    await page.getByLabel('Message size', { exact: true }).selectOption('20');
+    await page.getByLabel('Tool calls', { exact: true }).selectOption('Expanded');
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    await page.getByRole('navigation', { name: 'Main' }).getByRole('button', { name: /Sessions/ }).tap();
+    await openSession(page, 'Ship mobile relay');
+    const source = page.locator('.answer .message-source').first();
+    await source.waitFor();
+    if (await source.evaluate(node => getComputedStyle(node).fontSize) !== '20px') throw new Error('message size ignored');
+    if (await page.locator('.session-tabs, .compose-model').count()) throw new Error('hidden controls still present');
+    await page.locator('.tv-head[aria-expanded="true"]').first().waitFor();
+  });
+
+  await scenario('settings: startup defaults yield to explicit links and reloads', 'route=settings&section=navigation', async (page, context) => {
+    await page.getByLabel('Start screen', { exact: true }).selectOption('Agents');
+    await page.getByLabel('Default view', { exact: true }).selectOption('All sessions');
+    await page.reload();
+    await page.getByRole('heading', { name: 'Navigation', exact: true }).waitFor();
+    const launch = await context.newPage();
+    await launch.goto(smoke.url(''));
+    await launch.locator('.agent-view', { hasText: 'All sessions' }).waitFor();
+    await launch.close();
+    const link = await context.newPage();
+    await link.goto(smoke.url('route=conversation&session=s-convo'));
+    await link.locator('.chat-content').waitFor();
+    await link.close();
+  });
+
+  await scenario('settings: inspect the active desktop and copy its fingerprint', 'route=settings&desktops=2', async (page, context) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await page.getByRole('button', { name: '2 desktops' }).tap();
+    const expected = await page.locator('.desktop-fingerprint .mono').innerText();
+    await page.getByRole('button', { name: 'Connection details' }).tap();
+    await page.getByRole('button', { name: 'Copy desktop fingerprint' }).tap();
+    await page.getByText('Desktop fingerprint copied.').waitFor();
+    if (await page.evaluate(() => navigator.clipboard.readText()) !== expected) throw new Error('wrong desktop fingerprint');
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    await page.getByRole('button', { name: 'Pair another desktop' }).tap();
+    await page.getByLabel('Pairing link').waitFor();
+  });
+
+  await scenario('settings: provider disclosure and daily activity', 'route=settings', async page => {
+    await page.getByRole('button', { name: /Usage/ }).tap();
+    const provider = page.locator('.provider-card').first();
+    await provider.locator('.quota').first().waitFor();
+    await provider.locator('summary').tap();
+    await provider.locator('.quota').first().waitFor({ state: 'hidden' });
+    await page.locator('.heat-cell').last().tap();
+    await page.locator('.heat-pick').waitFor();
+    await page.getByRole('button', { name: 'Refresh' }).tap();
+    await page.getByText('Refreshing…', { exact: false }).waitFor();
+  });
+
+  await scenario('settings: review restore plans and cancel without applying', 'route=settings&section=backup', async page => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.getByRole('button', { name: 'Restore…' }).first().tap();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'Apply…' }).tap();
+    await dialog.getByText('Restore and overwrite?').waitFor();
+    await dialog.getByRole('button', { name: 'Cancel' }).tap();
+    await dialog.getByRole('button', { name: 'Discard' }).tap();
+    await dialog.waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    await page.locator('.hub-row', { hasText: 'Project sync' }).tap();
+    await page.getByRole('button', { name: 'Restore…' }).first().tap();
+    await dialog.getByRole('button', { name: 'A folder' }).waitFor();
+    await dialog.getByRole('button', { name: 'Close', exact: true }).tap();
+  });
+
+  await scenario('settings: review an update without starting a job', 'route=settings', async page => {
+    await page.locator('.settings-tiles button', { hasText: 'Updates' }).tap();
+    await page.locator('.run-list button', { hasText: 'Update plugins' }).tap();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByText('Run', { exact: true }).waitFor();
+    await dialog.getByRole('button', { name: 'Cancel' }).tap();
+    await dialog.waitFor({ state: 'detached' });
+    await page.getByRole('heading', { name: 'Updates' }).waitFor();
+  });
+
+  await scenario('settings: agent capabilities, checkpoint cancellation and automatic checks', 'route=settings', async page => {
+    const gw = smoke.gateway;
+    await page.getByRole('button', { name: /Agent capabilities/ }).tap();
+    await page.getByRole('switch', { name: 'Automatic checkpoints' }).tap();
+    await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).tap();
+    await page.getByRole('switch', { name: 'Fan out tasks' }).tap();
+    await page.getByRole('switch', { name: 'Fan out tasks', checked: false }).waitFor();
+    if (gw.workspaceFlags.has('fan_out') || !gw.workspaceFlags.has('checkpoints')) throw new Error('wrong agent change');
+    await page.getByRole('switch', { name: 'Fan out tasks' }).tap();
+    await page.getByRole('switch', { name: 'Fan out tasks', checked: true }).waitFor();
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    await page.locator('.settings-tiles button', { hasText: 'Updates' }).tap();
+    for (const name of ['Check for omp updates', 'Check for OmpDeck updates']) {
+      await page.getByRole('switch', { name, exact: true }).tap();
+      await page.getByRole('switch', { name, checked: false, exact: true }).waitFor();
+      await page.getByRole('switch', { name, exact: true }).tap();
+      await page.getByRole('switch', { name, checked: true, exact: true }).waitFor();
+    }
+  });
+
+  await scenario('settings: memory limits and independent schedules', 'route=settings&section=memory', async page => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    const profile = page.getByLabel('Memory profile');
+    await profile.selectOption('custom');
+    const timer = page.getByLabel('Park detached sessions', { exact: true });
+    await timer.fill('29');
+    const save = page.getByRole('button', { name: 'Save', exact: true });
+    if (await save.isEnabled()) throw new Error('invalid parking interval accepted');
+    await timer.fill('600');
+    await save.tap();
+    await page.getByText('10 min', { exact: true }).waitFor();
+    await profile.selectOption('inherit');
+    await page.getByRole('switch', { name: 'Park idle detached sessions' }).waitFor();
+    await profile.selectOption('custom');
+    if (await timer.inputValue() !== '600') throw new Error('custom value lost');
+    await timer.fill('300');
+    await save.tap();
+    await save.waitFor({ state: 'detached' });
+    await profile.selectOption('balanced');
+    await timer.waitFor({ state: 'detached' });
+    for (const [section, label, next, original] of [
+      ['Google Drive backup', 'Backup schedule', 'ten_minutes', 'daily'],
+      ['Project sync', 'Project sync schedule', 'off', 'hourly'],
+    ] as const) {
+      await page.getByRole('button', { name: 'Back', exact: true }).tap();
+      await page.locator('.hub-row', { hasText: section }).tap();
+      const schedule = page.getByLabel(label, { exact: true });
+      await schedule.selectOption(next);
+      await schedule.locator(`option[value="${next}"]:checked`).waitFor({ state: 'attached' });
+      if (label === 'Backup schedule' ? smoke.gateway.syncInterval !== 'hourly' : smoke.gateway.backupInterval !== 'daily') throw new Error('other schedule changed');
+      await schedule.selectOption(original);
+      await schedule.locator(`option[value="${original}"]:checked`).waitFor({ state: 'attached' });
+    }
+  });
+
+  try {
+    smoke.gateway.workspaceSupported = false;
+    await scenario('settings: older s4 desktops retain read-only schedules', 'route=settings&section=backup', async page => {
+      await page.getByText('Daily', { exact: true }).waitFor();
+      if (await page.getByLabel('Backup schedule').count()) throw new Error('old gateway received schedule controls');
+      await page.getByRole('button', { name: 'Back', exact: true }).tap();
+      if (await page.locator('.hub-row', { hasText: 'Agent capabilities' }).count()) throw new Error('unsupported workspace controls');
+    });
+  } finally {
+    smoke.gateway.workspaceSupported = true;
+  }
+
+  await scenario('admin: quota limits, saved values and gateway ping', 'route=settings', async page => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.getByRole('button', { name: /Attachment storage/ }).tap();
+    const quota = page.getByLabel('Quota per phone');
+    const save = page.getByRole('button', { name: 'Save', exact: true });
+    for (const value of ['0', '101', '1.5']) {
+      await quota.fill(value);
+      if (await save.isEnabled()) throw new Error('invalid quota enabled');
+    }
+    await quota.fill('12');
+    await save.tap();
+    await page.getByText('12 GiB', { exact: true }).waitFor();
+    await quota.fill('5');
+    await save.tap();
+    await page.getByText('5 GiB', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Back', exact: true }).tap();
+    await page.getByRole('button', { name: 'Connection details' }).tap();
+    await page.getByRole('button', { name: 'Ping gateway' }).tap();
+    await page.getByText('Last round trip').waitFor();
+  });
+
+  await scenario('admin: destination confirmation and stale cancellation', 'route=settings&section=backup', async page => {
+    const gw = smoke.gateway;
+    const original = gw.backupDestination;
+    try {
+      const button = page.getByRole('button', { name: 'Use saved server' });
+      const dialog = page.getByRole('dialog');
+      await button.tap();
+      await dialog.getByRole('button', { name: 'Cancel' }).tap();
+      if (gw.backupDestination.kind !== 'drive') throw new Error('cancel changed destination');
+      await button.tap();
+      await dialog.getByRole('button', { name: 'Switch', exact: true }).tap();
+      await page.getByRole('button', { name: 'Use Google Drive' }).waitFor();
+      if (gw.backupDestination.label !== 'sftp://vault.example') throw new Error('wrong server');
+      gw.job = { id: 'one', label: 'Project backup', started_unix_ms: Date.now(), cancellable: true, cancelling: false };
+      gw.changed('admin');
+      const cancel = page.getByRole('button', { name: 'Cancel job' });
+      await cancel.tap();
+      await dialog.waitFor();
+      gw.job = { ...gw.job, id: 'two', label: 'New job' };
+      gw.changed('admin');
+      await dialog.waitFor({ state: 'detached' });
+      await cancel.tap();
+      await dialog.getByRole('button', { name: 'Stop job' }).tap();
+      await cancel.waitFor({ state: 'detached' });
+      if (gw.job !== null) throw new Error('job not cancelled');
+    } finally {
+      gw.job = null;
+      gw.backupDestination = original;
+    }
+  });
+
+  try {
+    smoke.gateway.adminSupported = false;
+    await scenario('admin: workspace-only gateway keeps the old controls', 'route=settings&section=notifications', async page => {
+      await page.getByRole('switch', { name: 'A session ends' }).waitFor();
+      if (await page.getByText('Send test from desktop').count()) throw new Error('unsupported push test offered');
+      await page.getByRole('button', { name: 'Back', exact: true }).tap();
+      await page.getByText('Agent capabilities').waitFor();
+      if (await page.getByText('Attachment storage').count()) throw new Error('unsupported quota offered');
+    });
+  } finally {
+    smoke.gateway.adminSupported = true;
+  }
+
+  const savedPermissions = smoke.gateway.permissions;
+  try {
+    smoke.gateway.permissions = { control: false, manage: false };
+    await scenario('admin: diagnostics without write access', 'route=settings&section=storage', async page => {
+      if (await page.getByLabel('Quota per phone').isEnabled()) throw new Error('quota editable without Manage');
+      await page.getByRole('button', { name: 'Back', exact: true }).tap();
+      await page.locator('.hub-row', { hasText: 'Google Drive backup' }).tap();
+      if (await page.getByRole('button', { name: 'Use saved server' }).isEnabled()) throw new Error('destination editable without Manage');
+    });
+    await scenario('settings: workspace policy is read-only without Manage', 'route=settings&section=capabilities', async page => {
+      await page.getByRole('switch', { name: 'Open sessions' }).waitFor();
+      if (await page.locator('[role=switch]:enabled').count()) throw new Error('view-only phone can change tools');
+      await page.getByRole('button', { name: 'Back', exact: true }).tap();
+      await page.getByRole('button', { name: /Memory management/ }).tap();
+      if (await page.getByLabel('Memory profile').isEnabled()) throw new Error('view-only phone can change memory policy');
+    });
+    await scenario('settings: filter modified omp keys without granting write access', 'route=settings&section=omp', async page => {
+      await page.locator('.omp-key', { hasText: 'maxTokens' }).waitFor();
+      await page.getByRole('button', { name: /Modified / }).tap();
+      await page.getByRole('searchbox').fill('Model');
+      await page.locator('.omp-key', { hasText: 'defaultModel' }).waitFor();
+      if (await page.locator('.omp-row:not(.modified)').count()) throw new Error('unchanged keys survived modified filter');
+      if (await page.locator('.omp-row :is(select, input, button):enabled').count()) throw new Error('view-only phone can edit settings');
+    });
+  } finally {
+    smoke.gateway.permissions = savedPermissions;
+  }
 
   // -- several desktops: one pairing each, one live connection (the active desktop's) --
   const chip = (page: Page, name: string) => page.locator('.desktop-chip', { hasText: name }).first();
@@ -121,7 +944,7 @@ try {
     await page.getByRole('dialog').getByText('Pair another desktop').waitFor();
   };
 
-  await scenario('pair a second desktop, switch between both', 'route=sessions', async (page) => {
+  await scenario('settings: pair a second desktop, switch between both', 'route=sessions', async (page) => {
     await chip(page, 'Workstation').waitFor();
     await gatewayConnections(page, { first: 1, second: 0 });
     await openSwitcher(page);
@@ -148,18 +971,20 @@ try {
 
     // Settings lists the desktops too.
     await page.getByRole('navigation', { name: 'Main' }).getByRole('button', { name: /Settings/ }).click();
+    await page.getByRole('button', { name: '2 desktops' }).click();
     await page.locator('button.desktop-row', { hasText: 'Laptop' }).click();
     await chip(page, 'Laptop').waitFor();
     await gatewayConnections(page, { first: 0, second: 1 });
   });
 
-  await scenario('a screen is not carried over to the other desktop', 'route=sessions&desktops=2', async (page) => {
+  await scenario('settings: a screen is not carried over to the other desktop', 'route=sessions&desktops=2', async (page) => {
     await chip(page, 'Workstation').waitFor();
     await openSession(page, 'Refactor tmux launcher');
     await page.getByLabel('Message').fill('draft for the workstation');
     // A conversation is a pushed screen without the desktop chip: go back, then switch from Settings.
     await page.getByRole('button', { name: 'Back', exact: true }).click();
     await page.getByRole('navigation', { name: 'Main' }).getByRole('button', { name: /Settings/ }).click();
+    await page.getByRole('button', { name: '2 desktops' }).click();
     await page.locator('button.desktop-row', { hasText: 'Laptop' }).click();
     await chip(page, 'Laptop').waitFor();
     if ((await page.locator('.composer').count()) !== 0) throw new Error('the other desktop opened with the previous conversation');
@@ -356,12 +1181,22 @@ try {
       await notifications();
       await page.getByRole('switch', { name: 'Push notifications' }).click();
       await page.getByText('subscribed', { exact: true }).waitFor();
+      const flag = (name: string) => page.getByRole('switch', { name, exact: true });
+      await flag('A session needs attention').click();
+      await page.getByRole('switch', { name: 'A session needs attention', checked: false }).waitFor();
+      if (!await flag('An agent sends a message').isChecked()) throw new Error('approval preference disabled agent messages');
+      await flag('Show agent message titles').click();
+      await page.getByRole('switch', { name: 'Show agent message titles', checked: true }).waitFor();
+      if (await flag('Show session titles').isChecked()) throw new Error('agent title setting leaked to other alerts');
+      await page.getByRole('button', { name: 'Send test from desktop' }).click();
+      await page.getByText(/Test queued on desktop/).waitFor();
       let found = await scopes();
       const subscribed = found.filter((entry) => entry.subscribed).map((entry) => entry.scope);
       if (subscribed.length !== 1 || subscribed[0] !== `/d/${smoke.first.id}/`) throw new Error(`after enabling push for the Workstation: ${JSON.stringify(found)}`);
 
       // The Laptop is its own desktop: not subscribed until its own switch is turned on.
       await page.getByRole('button', { name: 'Back', exact: true }).click();
+      await page.getByRole('button', { name: '2 desktops' }).click();
       await page.locator('button.desktop-row', { hasText: 'Laptop' }).click();
       await chip(page, 'Laptop').waitFor();
       await notifications();
@@ -445,12 +1280,16 @@ try {
     });
     gw.prose = null;
     await scenario('agents: latest reply can be expanded and closed', 'route=agents', async page => {
-      const card = page.locator('.fleet-card', { hasText: treeTitle });
+      await page.getByRole('button', { name: 'Next running session' }).tap();
+      await page.locator('.parent-card').getByText(treeTitle).waitFor();
+      await page.getByLabel('Session details').tap();
+      const card = page.getByRole('dialog');
       const button = card.getByRole('button', { name: /Latest reply/ });
       await button.tap();
       await card.locator('.session-prose .prose').waitFor();
       await button.tap();
-      await card.locator('.snippet').waitFor();
+      await card.locator('.session-prose').waitFor({ state: 'detached' });
+      await card.getByText('Done. All 14 tests pass and clippy is clean.').waitFor();
     });
   }
   const sample = fixtures.tree(gw.t0, treeSession, 'default', null, 1).nodes[0];
@@ -620,6 +1459,9 @@ try {
           throw new Error(`late jump attached the moved session to the reused controller: ${JSON.stringify(route)}`);
         }
         await page.getByRole('button', { name: 'Back', exact: true }).click();
+        // This controller has no history row and isn't the selected running card.
+        await page.getByRole('button', { name: 'Find sessions' }).click();
+        await page.getByRole('searchbox', { name: 'Search sessions' }).fill('Replacement session');
         await openSession(page, 'Replacement session');
         if (await page.getByLabel('Message').inputValue() !== '') throw new Error('the moved prompt leaked into the replacement session');
       } finally {
@@ -1193,7 +2035,105 @@ try {
     });
   }
 
-  await scenario('bookmark a session: it leads its project, removing it restores the order', 'route=sessions', async (page) => {
+  await scenario('focus: swipe one card, keep it through navigation, filter and restore the explorer', 'route=sessions', async (page, context) => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    const card = page.locator('.focus-open');
+    const deck = page.getByRole('region', { name: 'Running sessions' });
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const shown = async (title: string) => card.getByText(title, { exact: true }).waitFor();
+    await shown('Ship mobile relay');
+    await deck.getByText('1 / 10').waitFor();
+    if (await deck.locator('.focus-dots i').count() !== 5) throw new Error('pagination dots not bounded');
+    const cdp = await context.newCDPSession(page);
+    const swipe = async (dx: number, dy: number) => {
+      const box = await deck.locator('.focus-card').boundingBox();
+      if (!box) throw new Error('running session not visible');
+      const x = box.x + box.width / 2 - dx / 2;
+      const y = box.y + box.height / 2;
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + dx, y: y + dy }] });
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    };
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await button('Next running session').tap();
+    await shown('Cut the 0.10 release');
+    if (await card.evaluate(element => element.getAnimations({ subtree: true }).length)) throw new Error('animated despite reduced motion');
+    await card.tap();
+    await page.locator('.composer').waitFor();
+    await button('Back').tap();
+    await shown('Cut the 0.10 release');
+    await button('Previous running session').tap();
+    await shown('Ship mobile relay');
+    await button('Recents').tap();
+    await page.locator('.focus-list .session').first().waitFor();
+    await button('Find sessions').tap();
+    await page.getByRole('searchbox').fill('tmux launcher');
+    await page.locator('.focus-list').getByText('Refactor tmux launcher', { exact: true }).waitFor();
+    if (await page.locator('.focus-list .session').count() !== 1) throw new Error('unrelated search results');
+    await button('Close search').tap();
+    await page.reload();
+    await page.locator('.explorer-tabs [aria-pressed=true]').filter({ hasText: 'Recents' }).waitFor();
+    await shown('Ship mobile relay');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await swipe(-210, 3);
+    await deck.getByText('2 / 10').waitFor();
+    await shown('Cut the 0.10 release');
+    await swipe(190, 2);
+    await shown('Ship mobile relay');
+    await swipe(2, -100);
+    await page.waitForFunction(() => (document.querySelector('.sessions-home .body')?.scrollTop ?? 0) > 0);
+    await shown('Ship mobile relay');
+  });
+
+  await scenario('focus: attention clears, creation and exits keep a valid card', 'route=sessions&theme=vector-light', async page => {
+    const card = page.locator('.focus-open');
+    const pager = page.locator('.focus-pager');
+    const views = page.getByRole('group', { name: 'Session views' });
+    const attention = views.getByRole('button', { name: /Attention/ });
+    const before = new Map(gw.liveOverrides);
+    const live = gw.liveSessions();
+    const unmapped = fixtures.running(gw.t0).sessions.find(row => !row.sessions.length)!;
+    try {
+      await pager.getByText('1 / 10').waitFor();
+      await views.getByText('Recents').tap();
+      await attention.tap();
+      await page.locator('.focus-list').getByText('Cut the 0.10 release').waitFor();
+      for (const entry of live) {
+        if (entry.status.state === 'attention') gw.liveOverrides.set(entry.session!, { ...entry, pending_ui: [], activity: 'idle', status: { state: 'idle' } });
+      }
+      gw.changed('live');
+      await attention.waitFor({ state: 'detached' });
+      await views.locator('[aria-pressed=true]').filter({ hasText: 'Recents' }).waitFor();
+      const exit = (entry: api.LiveSession) => gw.liveOverrides.set(entry.session!, { ...entry, status: { state: 'exited', clean: true } });
+      gw.killed.add(unmapped.id);
+      for (const entry of live) if (entry.session !== 's-idle') exit(entry);
+      gw.changed('live', 'running');
+      await card.getByText('Refactor tmux launcher').waitFor();
+      await pager.waitFor({ state: 'detached' });
+      gw.liveOverrides.delete('s-convo');
+      gw.changed('live');
+      await pager.getByText('2 / 2').waitFor();
+      await card.getByText('Refactor tmux launcher').waitFor();
+      exit(live.find(entry => entry.session === 's-idle')!);
+      gw.changed('live');
+      await card.getByText('Ship mobile relay').waitFor();
+      exit(live.find(entry => entry.session === 's-convo')!);
+      gw.changed('live');
+      await card.waitFor({ state: 'detached' });
+      await views.getByText('Projects').tap();
+      await page.getByRole('button', { name: 'Session tools' }).tap();
+      await page.getByRole('button', { name: 'Select sessions' }).tap();
+      await page.locator('.project .row-main').first().tap();
+      await page.getByText('1 selected').waitFor();
+    } finally {
+      gw.liveOverrides.clear();
+      for (const [id, entry] of before) gw.liveOverrides.set(id, entry);
+      gw.killed.delete(unmapped.id);
+      gw.changed('live', 'running');
+    }
+  });
+
+  await scenario('focus: bookmark a session: it leads its project, removing it restores the order', 'route=sessions', async (page) => {
     const project = page.locator('section.project').filter({ hasText: 'Theme mockups round 3' }).first();
     const titles = (): Promise<string[]> => project.locator('.session b').evaluateAll((rows) => rows.map((b) => b.textContent ?? ''));
     await project.getByText('Theme mockups round 3', { exact: true }).waitFor();
@@ -1204,6 +2144,9 @@ try {
     await project.locator('.session').first().locator('.bookmark-mark').waitFor();
     if ((await titles())[0] !== 'Theme mockups round 3') throw new Error(`not leading its project: ${(await titles()).join(' | ')}`);
     await page.screenshot({ path: join(OUT, 'bookmarks-sessions.png') });
+    await page.getByRole('button', { name: 'Bookmarks', exact: true }).click();
+    await page.locator('.focus-list').getByText('Theme mockups round 3', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Projects', exact: true }).click();
 
     await project.getByRole('button', { name: 'Actions for Theme mockups round 3' }).click();
     await page.getByRole('button', { name: /^Remove bookmark\b/ }).waitFor();
@@ -1613,7 +2556,23 @@ try {
     });
   }
 
-  await scenario('terminal input reaches the desktop and echoes', 'route=terminal&live=tmux%3A8%3Aomp-deck%3Aomp-3c4d&title=Refactor%20tmux%20launcher', async (page) => {
+  await scenario('terminal: preferred input falls back to observe without permission', 'route=settings&section=terminal', async page => {
+    await page.getByLabel('Open terminal in', { exact: true }).selectOption('Input');
+    await page.getByLabel('Extra keys', { exact: true }).selectOption('Hidden');
+    const original = smoke.gateway.permissions;
+    try {
+      smoke.gateway.permissions = { control: false, manage: false };
+      await page.goto('about:blank');
+      await page.goto(smoke.url('route=terminal&live=tmux%3A8%3Aomp-deck%3Aomp-3c4d'));
+      await page.locator('.term-status', { hasText: '80×24' }).waitFor();
+      await page.getByRole('button', { name: /Observe/ }).waitFor();
+      if (await page.locator('.term-input input').isEnabled() || await page.locator('.keys').count()) throw new Error('unexpected terminal controls');
+    } finally {
+      smoke.gateway.permissions = original;
+    }
+  });
+
+  await scenario('terminal: input reaches the desktop and echoes', 'route=terminal&live=tmux%3A8%3Aomp-deck%3Aomp-3c4d&title=Refactor%20tmux%20launcher', async (page) => {
     await page.getByRole('button', { name: /Observe/ }).click();
     await page.locator('button.option', { hasText: 'Type into the session' }).click();
     const input = page.locator('form.term-input input');
@@ -1628,7 +2587,7 @@ try {
   });
 
   await scenario(
-    'an older desktop without service workers shows the update hint',
+    'settings: an older desktop without service workers shows the update hint',
     'route=settings&section=usage&gw=v1',
     async (page) => {
       await page.locator('.needs-s4').first().waitFor();

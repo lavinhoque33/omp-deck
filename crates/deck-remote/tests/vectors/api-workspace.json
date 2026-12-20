@@ -1,0 +1,11 @@
+{
+  "messages": [
+    { "type": "request", "case": "subscribe", "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"workspace\"}}}" },
+    { "type": "request", "case": "checkpoints", "json": "{\"id\":2,\"seq\":1,\"op\":{\"op\":\"workspace_set\",\"change\":{\"type\":\"switch\",\"key\":\"checkpoints\",\"on\":true}}}" },
+    { "type": "request", "case": "custom profile", "json": "{\"id\":3,\"seq\":2,\"op\":{\"op\":\"workspace_set\",\"change\":{\"type\":\"profile\",\"profile\":\"custom\"}}}" },
+    { "type": "request", "case": "trim off", "json": "{\"id\":4,\"seq\":3,\"op\":{\"op\":\"workspace_set\",\"change\":{\"type\":\"limit\",\"key\":\"trim_secs\",\"value\":0}}}" },
+    { "type": "request", "case": "automatic backup", "json": "{\"id\":5,\"seq\":4,\"op\":{\"op\":\"workspace_set\",\"change\":{\"type\":\"backup\",\"interval\":\"six_hours\"}}}" },
+    { "type": "request", "case": "project schedule", "json": "{\"id\":6,\"seq\":5,\"op\":{\"op\":\"workspace_set\",\"change\":{\"type\":\"sync\",\"interval\":\"ten_minutes\"}}}" },
+    { "type": "event", "case": "workspace under pressure", "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"workspace\"},\"value\":{\"feed\":\"workspace\",\"enabled\":[\"open_session\",\"checkpoints\",\"check_app\",\"pressure\"],\"profile\":\"custom\",\"custom\":{\"agent_idle_secs\":60,\"max_idle_agents\":3,\"detached_secs\":300,\"cache_secs\":300,\"trim_secs\":0},\"effective\":{\"agent_idle_secs\":15,\"max_idle_agents\":1,\"detached_secs\":60,\"cache_secs\":15,\"trim_secs\":0},\"under_pressure\":true}}" }
+  ]
+}

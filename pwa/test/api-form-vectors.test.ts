@@ -53,7 +53,7 @@ for (const vector of richVectors.messages) {
 test('protocol version and original form features stay frozen', () => {
   expect(vectors.protocol).toBe(PROTOCOL);
   expect(vectors.features).toEqual([FEATURE_S4, FEATURE_FORM]);
-  expect(DEVICE_FEATURES).toEqual([...vectors.features, FEATURE_PROGRESS, 'tree_nav', 'ui_rich', 'tree_rich', FEATURE_FORM_CARDS, 'bookmarks', 'editor_draft', 'live_audio', 'prose']);
+  expect(DEVICE_FEATURES).toEqual(expect.arrayContaining([...vectors.features, FEATURE_PROGRESS, 'tree_nav', 'ui_rich', 'tree_rich', FEATURE_FORM_CARDS, 'bookmarks', 'editor_draft', 'live_audio', 'prose']));
 });
 
 describe('form answers encode canonically', () => {

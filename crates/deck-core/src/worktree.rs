@@ -366,6 +366,18 @@ pub struct RepoInfo {
     pub has_commits: bool,
 }
 
+/// Only existing local heads are switch targets. Remote tracking refs are valid worktree
+/// bases but cannot be switched to with `git switch --no-guess`.
+pub fn local_branches(dir: &Path) -> Result<(Option<String>, Vec<String>), WorktreeError> {
+    let refs = git_ok(
+        dir,
+        &["for-each-ref", "--format=%(refname:strip=2)", "refs/heads"],
+        true,
+        GIT_READ_TIMEOUT,
+    )?;
+    Ok((branch_of(dir), refs.lines().map(str::to_owned).collect()))
+}
+
 pub fn repo_info(dir: &Path) -> Result<RepoInfo, WorktreeError> {
     let top = git_raw(
         dir,

@@ -25,7 +25,7 @@ const option = (name: string): string | null => {
   return value;
 };
 const out = option('--out') ?? '/tmp/pwa-smoke';
-const themes = (option('--themes') ?? 'aurora,blueprint').split(',');
+const themes = (option('--themes') ?? 'vector,vector-light').split(',');
 const settle = Number(option('--wait') ?? '1500');
 const fullIndex = args.indexOf('--full');
 const full = fullIndex !== -1;

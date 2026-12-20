@@ -909,7 +909,8 @@ impl Engine {
                 seq,
             } => {
                 self.accepted(conn, id, &key);
-                self.begin_checkpoint_restore(key, target, session, seq);
+                let preview = self.device_conn(conn).map(|d| d.reviewed_tree.clone());
+                self.begin_checkpoint_restore(key, target, session, seq, preview);
             }
             Mutation::Launch(spec) => {
                 self.track(&key, "launch", Post::None);
@@ -1160,13 +1161,28 @@ impl Engine {
             }
             Mutation::SwitchBranch { dir, branch } => {
                 self.accepted(conn, id, &key);
+                let reviewed = self.device_conn(conn).map(|d| d.reviewed_branch.clone());
                 self.job(
                     key,
                     "git-switch",
                     None,
                     false,
                     Post::None,
-                    move |_, _, _| jobs::switch_branch(&dir, &branch),
+                    move |_, _, _| {
+                        if let Some(expected) = reviewed {
+                            let (current, branches) = deck_core::worktree::local_branches(&dir)
+                                .map_err(|e| GatewayError::Failed(e.to_string()))?;
+                            if expected != current
+                                || !branches.contains(&branch)
+                                || current.as_ref() == Some(&branch)
+                            {
+                                return Err(GatewayError::Refused(
+                                    "Branch list changed. Choose a branch again.".into(),
+                                ));
+                            }
+                        }
+                        jobs::switch_branch(&dir, &branch)
+                    },
                 );
             }
             Mutation::RelocateSessions { files, dest } => {

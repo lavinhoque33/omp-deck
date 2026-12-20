@@ -1,0 +1,48 @@
+.team-links, .team-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.team-links { margin: 4px 0 12px; }
+.team-links:empty { display: none; }
+.team-links .button { flex: 1 0 auto; min-height: 44px; font-size: 14px; }
+.team-line { justify-content: space-between; }
+@container (max-width: 260px) {
+  .screen.pushed.team .top.detail-header h2 { font-size: 15px; letter-spacing: -.4px; }
+  .team .team-tabs button { font-size: 12px; }
+}
+.team-tabs, .team-totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.team-tabs button { min-height: 44px; font-weight: 500; color: var(--muted); font-size: 14px; border-bottom: 2px solid transparent; }
+.team-tabs button[aria-pressed=true] { color: var(--accent); border-color: currentColor; }
+.team-totals { background: color-mix(in srgb, var(--accent) 7%, var(--surface)); border-radius: var(--r); border: 1px solid var(--border); padding: 14px 0; margin-bottom: 14px; text-align: center; }
+.team-totals b { font-size: 22px; font-variant-numeric: tabular-nums; }
+.team-totals > div + div { border-left: 1px solid var(--border); }
+.team small, .definitions small, .agent-editor small { display: block; font-size: 13px; color: var(--muted); line-height: 1.45; }
+.team-node.card, .agent-editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 15px; font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; }
+.team-node.card { margin-bottom: 12px; }
+.team-node.child { margin-left: 12px; border-left: 2px solid var(--accent); }
+.team-node .team-links { margin-bottom: 0; }
+.team-node progress { flex: 1; min-width: 0; height: 6px; accent-color: var(--accent); }
+.team-node .chip { text-transform: capitalize; }
+.team-node :is([data-state='Running'], [data-state='busy'], [data-state='Succeeded']) { color: var(--accent); }
+.team-node :is([data-state='Failed'], [data-state='Blocked'], [data-state='Interrupted']) { color: var(--danger-text); }
+.team-node .team-report { padding: 10px; background: var(--raised); border-radius: var(--r); }
+.team-step { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 10px; padding-top: 12px; border-top: 1px solid var(--border); }
+.team-step small { margin-top: 4px; }
+.team-number { height: 28px; display: grid; place-items: center; background: var(--raised); border: 1px solid var(--border); border-radius: 50%; color: var(--accent); font-size: 13px; }
+.team-node p, .agent-editor p { white-space: pre-wrap; margin: 0; }
+.team-node summary, .agent-editor summary { padding: 12px 0; color: var(--accent); font-size: 14px; cursor: pointer; }
+.team-node code, .agent-editor code { display: block; font-size: 13px; white-space: pre-wrap; }
+.definitions .team-line { margin-bottom: 10px; }
+.definitions .team-line .grow, .agent-editor .team-line .grow { flex-basis: 100px; width: 0; }
+.definitions .hub-row { text-align: left; padding-block: 14px; }
+.definitions .hub-row .grow, .definitions .settings-label { white-space: normal; overflow-wrap: anywhere; }
+.definitions small { margin-top: 4px; }
+.definitions small.mono { font-size: 12px; color: var(--accent); }
+.agent-editor { border: 0; min-width: 0; padding: 0; margin: 0; }
+.agent-editor label { display: grid; gap: 6px; min-width: 0; font-size: 14px; }
+.agent-editor textarea { height: auto; resize: vertical; }
+.agent-editor .input { min-width: 0; width: 100%; font-size: 16px; }
+.agent-pattern { padding: 12px; border-radius: var(--r); background: var(--bg); border: 1px solid var(--border); }
+.agent-pattern .team-line { margin-top: 8px; }
+.agent-pattern .icon-btn { min-width: 44px; }
+@media (max-width: 370px) {
+  .agent-pattern .team-line .grow { flex-basis: 100%; }
+  .agent-pattern .icon-btn { flex: 1; }
+}

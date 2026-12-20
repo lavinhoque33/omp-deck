@@ -626,6 +626,19 @@ room secret access to content or control.
 
 ## Protocol v1 freeze (R5, 2026-10-29)
 
+`workspace_recovery` (`api-recovery.json`) adds checkpoint lists and previews, local branches and
+account labels on negotiated `s4` connections. Restore, branch switching, account routing and
+sign-out are journaled Manage operations. Login challenges, credentials and secrets stay on the desktop.
+
+`agent_team` (`api-team.json`) adds View `orchestration` and `agent_catalog`, plus journaled
+Manage `agent_change` with connection-local catalog targets. Both ends must also advertise `s4`.
+
+`mobile_admin` (`api-admin.json`) adds the `admin` feed, device-local agent notification preferences
+and test push, plus Manage-only quota, destination and job controls. All require `s4` and negotiation.
+
+`workspace_settings` (`api-workspace.json`) adds the View `workspace` feed and journaled Manage
+`workspace_set` on `s4` links advertising it at both ends. Existing messages and pins are unchanged.
+
 `api-mobile-parity.json` adds `ui_rich` answers and `tree_rich` navigation recovery.
 `api-live-audio.json` adds `live_audio` for foreground, Control-only WebRTC signaling.
 All require negotiation; no existing vector changes. Audio signaling is never journaled.

@@ -444,9 +444,13 @@ async function runTree(live: LiveRun, page: Page): Promise<void> {
   await composer.waitFor();
   await back.click();
   const running = page.getByRole('region', { name: 'Running sessions', exact: true });
-  const expand = running.locator('button.name');
-  if (await expand.getAttribute('aria-expanded') !== 'true') await expand.click();
-  await running.getByText(originalTitle, { exact: true }).first().waitFor();
+  const originalCard = running.getByText(originalTitle, { exact: true });
+  const nextCard = running.getByRole('button', { name: 'Next running session' });
+  const previousCard = running.getByRole('button', { name: 'Previous running session' });
+  await running.locator('.focus-open').waitFor();
+  while (await previousCard.isVisible() && await previousCard.isEnabled()) await previousCard.click();
+  while (!await originalCard.isVisible() && await nextCard.isVisible() && await nextCard.isEnabled()) await nextCard.click();
+  await originalCard.waitFor();
   await live.shot('tree-08-original-listed');
   live.note('fork session', `new session ${wholeFork} accepted and answered a prompt without Resume; both forks and original remain live, and the original is in Running sessions`);
 }

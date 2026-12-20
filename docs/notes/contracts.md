@@ -4425,19 +4425,19 @@ phone's, or an automatic pass), because the gateway owns the lane; the window's 
 
 ## Mobile Running section (user, 2026-11-11)
 
-- Mobile Sessions puts **Running** after search, before project groups, never in a bottom dock.
-  Collapsible, count-bearing, height-bounded with its own scroll; existing theme/row styling applies.
+- Mobile Sessions presents a single running card above the explorer. A horizontal swipe advances
+  one card; vertical swipes scroll the screen. Arrows provide the same navigation. Returning from
+  a conversation restores the selected session. Feed updates do not rotate the card.
 - Merge `live` controllers and the existing s4 `running` backend feed without duplicating a controller's
-  backend. Exclude exited controllers even while backend discovery catches up. Desktop-controlled
-  sessions precede other controllers; detached backends follow newest-started first. No protocol changes.
+  backend. Exclude exited controllers even while backend discovery catches up. See “Running lists
+  ordered by recency” for ordering.
 - Fresh controllers navigate with `liveKey` even before a persisted session id exists; tools open their
   terminal, saved sessions open their conversation and retain the shared session-actions sheet.
   Unmapped/unattachable processes open the existing Running manager rather than an invalid conversation.
 - Search filters the section alongside history. Empty Running is hidden; bulk-selection mode keeps the
   existing history selection surface. The existing Running manager retains process RAM and confirmed kills.
-- Proof: mobile browser exercises placement, status/exited exclusion, search, collapse, opening chat,
-  session actions, process-manager navigation and history bulk selection. Fleet logic tests cover merged
-  discovery, exited/stale rows, desktop-first order and fresh/direct controllers without backend discovery.
+- Projects, Recents and Bookmarks remember the most recent choice. Attention appears only for sessions
+  that need input and returns to that choice once the last request is resolved.
 
 ## Provider login wizard (user, 2026-11-11)
 

@@ -68,7 +68,7 @@ interface ApiVectors {
 const vectors: ApiVectors = JSON.parse(
   readFileSync(new URL('../../crates/deck-remote/tests/vectors/api-v1.json', import.meta.url), 'utf8'),
 );
-const additiveRequests = ['api-s4', 'api-android', 'api-updates', 'api-bookmarks', 'api-editor-draft', 'api-prose', 'api-live-audio'].flatMap((name) => {
+const additiveRequests = ['api-s4', 'api-android', 'api-updates', 'api-bookmarks', 'api-editor-draft', 'api-prose', 'api-live-audio', 'api-workspace', 'api-admin', 'api-team', 'api-recovery'].flatMap((name) => {
   const { messages }: Pick<ApiVectors, 'messages'> = JSON.parse(
     readFileSync(new URL(`../../crates/deck-remote/tests/vectors/${name}.json`, import.meta.url), 'utf8'),
   );
@@ -167,6 +167,24 @@ describe('requests encode canonically', () => {
       expect(requestJson(request)).toBe(json);
       expect(opClass(request.op)).toBe('view');
       expect(checkRequest({ ...request, seq: 3 })).toBe('prose takes no seq');
+    }
+  });
+
+  test.each(['workspace', 'admin'])('%s: desktop changes require Manage and a sequence; push is device-local', name => {
+    const fixture: Pick<ApiVectors, 'messages'> = JSON.parse(
+      readFileSync(new URL(`../../crates/deck-remote/tests/vectors/api-${name}.json`, import.meta.url), 'utf8'),
+    );
+    for (const { type, json } of fixture.messages) {
+      if (type === 'event') {
+        expect(decodeEvent(utf8(json))).toEqual(JSON.parse(json));
+        continue;
+      }
+      const request: Request = JSON.parse(json);
+      expect(requestJson(request)).toBe(json);
+      const read = ['subscribe', 'push_test', 'push_prefs'].includes(request.op.op);
+      expect(opJournaled(request.op)).toBe(!read);
+      expect(opAllowed(request.op, { control: true, manage: false })).toBe(read);
+      expect(opAllowed(request.op, { control: true, manage: true })).toBe(true);
     }
   });
 

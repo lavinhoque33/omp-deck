@@ -16,9 +16,8 @@ Recon facts used here (2026-10-30):
 
 ## User decisions
 
-- **Visual direction:** mockups in `~/omp-deck-pwa-mockups/` (`index.html#d1…#d6`, PNGs). All six ship as selectable
-  phone themes, and the default is **2 Aurora glass** (user, 2026-10-30). The mockups' palettes and structure are
-  the source of truth for each theme:
+- **Visual direction:** Vector is the default. Vector Light and the six original phone themes remain
+  selectable in Settings. Existing phone preferences are preserved. Original directions:
   1. Blueprint mobile
   2. Aurora glass
   3. Signal / 01
@@ -110,6 +109,32 @@ Recon facts used here (2026-10-30):
 
 Types not defined here are v1 types. `Id`s are strings. The class determines the permission. "J" = journaled (needs
 `seq`, answers `accepted`, then `Event::Outcome`).
+
+### Workspace preferences (`workspace_settings`)
+
+When both sides announce `s4` and `workspace_settings`, the View feed `workspace` exposes enabled
+agent tools, worktree inference, checkpoints, update checks, memory profile, saved custom limits,
+effective desktop limits and low-memory status. Inherit leaves subagent policy to omp. The feed
+updates on desktop edits and pressure changes. Backup and sync intervals remain on their own feeds.
+`workspace_set` is a journaled Manage operation changing one switch, profile, limit or schedule.
+Tools and checkpoints apply to new or restarted sessions. Phone permissions, gateway lifetime,
+credentials and arbitrary config keys are not writable through this operation.
+
+### Mobile administration (`mobile_admin`)
+
+Both peers announce `s4` and `mobile_admin`. The View feed `admin` shows gateway health, job
+and desktop client counts, the per-device attachment limit, Drive availability, the saved server
+label and the shared backup job. `attachment_quota` (1–100 GiB), `backup_destination` (the
+alternative target from the feed) and `backup_cancel` (the active job ID) are journaled Manage
+operations. Confirmations expire on account or job changes. Server setup, secrets, gateway
+lifetime and device permissions remain desktop-only. A cancellation request is not completion;
+non-cancellable jobs, including automatic settings backups, remain visible without a stop action.
+
+`push_prefs` adds optional `agent_messages` and `agent_titles`. Absent values follow `attention`
+and `show_titles` until set independently. Older clients neither receive nor overwrite the
+overrides. `push_test` is a View request targeting only the requesting phone, once per 30 seconds.
+`unit` means queued, not delivered. Web Push sends immediately; Android waits ten seconds for
+the user to background the app. Neither payload contains session information.
 
 ### New ops
 
@@ -541,7 +566,8 @@ A browser allows one `PushSubscription` per service-worker registration, bound t
   - **Switcher:** the active desktop's name is a chip in the header row of Sessions, Agents, Inbox and Settings
     (next to the connection status); it opens a sheet listing every paired desktop (gateway name, this phone's name
     there, the active one marked) and "Pair another desktop". Pushed screens (a conversation, a diff) show no chip;
-    Back reaches it. Settings has a "Desktops" card with the same list.
+    Back reaches it. In Settings, tap the desktop count to manage pairings or the connection status
+    to see the relay, gateway fingerprint, features and reconnect action.
   - **Same labels:** two desktops whose gateways report the same label (two gateways on one host, e.g. WSL
     instances) get ` · <first 4 characters of the key fingerprint>` appended, only while the labels collide.
   - **Pairing a desktop** runs on its own client scoped to the invite's id, so the active desktop stays connected
@@ -570,7 +596,9 @@ A browser allows one `PushSubscription` per service-worker registration, bound t
     has no APC-state transition for non-ASCII, logged a parsing error per character and then printed the rest of
     the frame JSON as text. A chat-view (TSP) session's terminal is therefore mostly blank: omp draws its UI only
     as TSP frames there.
-  - **Agents:** dashboard cards with a distinct subagent accordion, subagent transcript, kill/revive/chat.
+  - **Agents:** swipe between parent sessions or view all sessions in collapsible groups. Filter the
+    hierarchy by task or status. The inspector shows activity, errors, usage, transcript and controls
+    for messaging, stopping or reviving a subagent.
   - **Session tree:** filters, search, fork-at, go here.
   - **Projects and git:**
     - desktop-folder browser; new session in a folder;
@@ -582,7 +610,14 @@ A browser allows one `PushSubscription` per service-worker registration, bound t
     delete); omp settings editor (searchable, typed editors, reset, secrets set/clear only); update checks and update
     jobs (omp, plugins, channel, OmpDeck).
   - **Workspace:** open on desktop (with split) and close on desktop, inbox, push preferences, device self-settings
-    (rename, unpair), theme picker (6 themes, Aurora glass default), connection/gateway status.
+    (rename, unpair), Appearance with a conversation preview (Vector default), connection/gateway status.
+    Phone-only settings work with older desktops. Appearance includes system color switching, scale,
+    density, font and motion choices. Conversation includes tool disclosure, message formatting and
+    keyboard behavior. Terminal can start in Observe or, with permission, Input; Control is manual.
+    Navigation sets startup and list defaults. Remembering a chat or expanded projects is opt-in and
+    scoped to the desktop. Draft text stays in memory, not in stored preferences.
+    The Settings search filters destinations by name, value or keyword; the omp editor separately
+    filters keys and modified settings. Updates includes Android app updates in the APK.
 - **Destructive confirmations:** a bottom sheet with a styled header and a body naming exactly what goes (counts,
   sizes, names), and a red primary button. It covers delete, discard, delete untracked, kill, worktree remove/park,
   restore apply (with the overwrite warning) and backup delete. The confirmation is a PWA step (the gateway does not
@@ -761,13 +796,11 @@ PWA (`pwa/`):
     and can be unstarred; independent star buttons never select a model. Both clients use
     `deck_core::model_order` for newest-first order. Opening refreshes shared preferences; controls
     wait for refreshed state before editing it.
-  - Sessions has a collapsible **Running** section directly below search and above project groups.
-    Managed sessions (desktop-attached first), fresh sessions without a saved id, and other live
-    backends appear once; exited controllers are excluded. Rows show status, model and folder, share
-    the search filter, and open the conversation/tool terminal. A bounded scrolling list keeps the
-    projects reachable. Saved rows retain their session actions; Manage opens the existing RAM/kill
-    screen (also used for unmapped processes). With older gateways, the live feed alone supplies rows.
-    The section hides when empty and during history bulk-selection mode.
+  - Sessions shows one running card at a time. Swipe or use the arrows to change cards; tapping opens
+    the conversation or tool terminal. Saved sessions keep their actions. The header menu opens bulk
+    selection, the session manager and the RAM/kill screen. Search in Projects includes running matches.
+    Projects, Recents and Bookmarks remember the chosen view. Attention appears while input is needed.
+    Older gateways still show live cards and project history without requiring the inventory feed.
   - The terminal's line input is enabled only once a view is attached in a typing mode, so lines typed during a
     re-attach are never dropped. It is labelled "Line to send to the terminal", distinct from xterm's own "Terminal
     input".

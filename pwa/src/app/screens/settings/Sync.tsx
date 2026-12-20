@@ -10,9 +10,10 @@ import { age, perform, succeeded } from '../../ui/format.ts';
 import { useClient, useFeed, useNow, useOnline } from '../../ui/hooks.ts';
 import { Card, ConfirmSheet, Empty, KeyValues, NeedsS4, Sheet } from '../../ui/kit.tsx';
 import { PlanList } from './Backup.tsx';
-import { ReadOnlyNote, SectionScreen, ToggleRow, ask, useControl, useManage } from './common.tsx';
+import { Schedule } from './Workspace.tsx';
+import { BackupJob } from './Admin.tsx';
+import { ReadOnlyNote, SectionScreen, SettingIcon, ToggleRow, ask, useControl, useManage } from './common.tsx';
 import {
-  INTERVAL_LABEL,
   type ProjectBackups,
   backupParts,
   bytes,
@@ -33,8 +34,9 @@ export function SyncSection(): ReactNode {
   const backup = useFeed({ feed: 'backup' }, 'backup');
   const destinationKey = JSON.stringify([backup?.destination.kind, backup?.destination.label]);
   return (
-    <SectionScreen eyebrow="Backup" title="Project sync">
+    <SectionScreen title="Project sync">
       <NeedsS4 what="Project sync">
+        <BackupJob />
         <SyncBody key={destinationKey} />
       </NeedsS4>
     </SectionScreen>
@@ -87,8 +89,8 @@ function SyncBody(): ReactNode {
     <>
       {online && !manage && <ReadOnlyNote need="manage" />}
       <div className="set-summary">
-        <span className="chip">{sync?.rows.length ?? 0} projects</span>
-        <span className="chip accent">⏱ {sync === undefined ? '—' : INTERVAL_LABEL[sync.interval]}</span>
+        <strong>{sync ? `${sync.rows.length} project${sync.rows.length === 1 ? '' : 's'}` : 'Loading projects…'}</strong>
+        <label className="line wrap"><span className="muted small">Schedule</span><Schedule type="sync" interval={sync?.interval} /></label>
         {sync?.busy != null && (
           <span className="chip warn">
             <span className="busy" /> {sync.busy}
@@ -101,7 +103,7 @@ function SyncBody(): ReactNode {
         <SyncRowCard key={row.project} row={row} latest={latestFor(backups ?? [], row.display)} busyText={sync.busy} />
       ))}
       <button type="button" className="button block add-project" disabled={!manage} onClick={() => setAdding(true)}>
-        ＋ Add a project
+        <SettingIcon name="plus" /> Add a project
       </button>
       <BackupsCard backups={backups} truncated={truncated} loading={loading} onReload={() => void load()} />
       {adding && <FolderPicker title="Sync a project" confirm="Sync this folder" busy={addBusy} onPick={(dir, display) => void add(dir, display)} onClose={() => setAdding(false)} />}
@@ -169,7 +171,7 @@ function SyncRowCard({ row, latest, busyText }: { row: api.SyncRowView; latest: 
               void perform(client, { op: 'sync_backup', project: row.project }, `Back up ${row.display}`, 'Backed up.').finally(() => setBusy(null));
             }}
           >
-            {busy === 'backup' ? 'Backing up…' : '⤒ Back up now'}
+            {busy === 'backup' ? 'Backing up…' : 'Back up now'}
           </button>
         </div>
       </div>
@@ -326,7 +328,7 @@ function BackupsCard({
           {project.hosts.map((host) => (
             <div key={host.host} className="host-group">
               <div className="host-head">
-                <span className="chip accent">🖥 {host.host}</span>
+                <span className="chip accent"><SettingIcon name="desktops" size={16} />{host.host}</span>
               </div>
               {host.versions.map((version) => (
                 <div key={version.id} className={`version${selected.has(version.id) ? ' selected' : ''}`}>
@@ -437,11 +439,11 @@ function RestoreWizard({ backup, onClose }: { backup: api.SyncBackupView; onClos
   }
   const anyPart = parts.omp || parts.sessions || parts.memory;
   return (
-    <Sheet title="Restore a project backup" icon="⤓" onClose={onClose}>
+    <Sheet title="Restore a project backup" icon={<SettingIcon name="backup" />} onClose={onClose}>
       <KeyValues
         rows={[
           ['Backup', <span className="mono">{backup.display}</span>],
-          ['From', <span className="chip accent">🖥 {backup.host}</span>],
+          ['From', <span className="chip accent"><SettingIcon name="desktops" size={16} />{backup.host}</span>],
           ['Taken', when(backup.created_unix_ms)],
         ]}
       />

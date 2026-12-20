@@ -356,13 +356,14 @@ function stopText(stop: string | null): string {
 
 /** Shown under the header while offline: what is on screen is the last known state. */
 export function StaleBanner(): ReactNode {
-  const phase = useClientState((state) => state.conn.phase);
-  const everOnline = useClientState((state) => state.conn.everOnline);
-  if (phase === 'online' || !everOnline) return null;
+  const client = useClient();
+  const conn = useClientState((state) => state.conn);
+  if (conn.phase === 'online' || !conn.everOnline) return null;
   return (
-    <div className="banner warn" role="status">
-      <span>⚠</span>
-      <span className="grow">Offline: showing the last known state. Actions are disabled until the desktop is back.</span>
+    <div className="banner warn recovery-banner" role="status">
+      <span className="grow"><b>Offline: showing the last known state.</b> Actions are disabled until the desktop is back.</span>
+      {(conn.phase === 'waiting' || conn.phase === 'stopped') &&
+        <button type="button" className="button" onClick={() => client.reconnectNow()}>Retry</button>}
     </div>
   );
 }
@@ -396,17 +397,18 @@ export function Toasts(): ReactNode {
 // ---- bottom nav -----------------------------------------------------------------------------------
 
 const TABS: readonly (readonly [Tab, string, string])[] = [
-  ['sessions', 'Sessions', '▣'],
-  ['agents', 'Agents', '♧'],
-  ['inbox', 'Inbox', '▱'],
-  ['settings', 'Settings', '⚙'],
+  ['sessions', 'Sessions', 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5'],
+  ['agents', 'Agents', 'M9 3h6v6H9zM3 16h6v5H3zM15 16h6v5h-6zM12 9v4M6 16v-3h12v3'],
+  ['inbox', 'Inbox', 'M3 14l3-9h12l3 9v5H3zM3 14h5l2 3h4l2-3h5'],
+  ['settings', 'Settings', 'M3 7h6m4 0h8M3 17h10m4 0h4M9 5h4v4H9zM13 15h4v4h-4z'],
 ];
 
-export function BottomNav({ tab, badge, onSelect }: { tab: Tab; badge: string | null; onSelect: (tab: Tab) => void }): ReactNode {
+export function BottomNav({ tab, badge, onSelect, find }: { tab: Tab; badge: string | null; onSelect: (tab: Tab) => void; find: ReactNode }): ReactNode {
   const update = useNativeUpdate();
   const updateOn = updateOffer(update?.view.state ?? null) !== null;
   return (
     <nav className="nav" aria-label="Main">
+      {find}
       {TABS.map(([id, label, glyph]) => (
         <button
           key={id}
@@ -415,7 +417,11 @@ export function BottomNav({ tab, badge, onSelect }: { tab: Tab; badge: string | 
           aria-current={tab === id ? 'page' : undefined}
           onClick={() => onSelect(id)}
         >
-          <i aria-hidden="true">{glyph}</i>
+          <i aria-hidden="true">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d={glyph} />
+            </svg>
+          </i>
           {label}
           {id === 'inbox' && badge !== null && <span className="badge">{badge}</span>}
           {id === 'settings' && updateOn && <span className="badge" role="img" aria-label="Android update available">1</span>}

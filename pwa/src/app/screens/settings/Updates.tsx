@@ -7,15 +7,18 @@ import type { api } from '../../../remote/index.ts';
 import { hasUpdatesV2 } from '../../client.ts';
 import { useNav } from '../../nav.ts';
 import { age, perform, succeeded } from '../../ui/format.ts';
+import { AutomaticChecks } from './Workspace.tsx';
 import { useClient, useClientState, useFeed, useNow, useOnline } from '../../ui/hooks.ts';
 import { Card, KeyValues, NeedsS4, Sheet } from '../../ui/kit.tsx';
-import { Bar, ReadOnlyNote, SectionScreen, ask, useControl, useManage } from './common.tsx';
+import { Bar, ReadOnlyNote, SectionScreen, SettingIcon, ask, useControl, useManage } from './common.tsx';
+import { AndroidUpdateCard } from './AndroidUpdate.tsx';
 import { bytes } from './logic.ts';
 import { installAppUpdate, appUpdateBusy } from './updates-logic.ts';
 
 export function UpdatesSection(): ReactNode {
   return (
-    <SectionScreen eyebrow="Settings" title="Updates">
+    <SectionScreen title="Updates">
+      <AndroidUpdateCard />
       <NeedsS4 what="Updates">
         <UpdatesBody />
       </NeedsS4>
@@ -107,11 +110,12 @@ function UpdatesBody(): ReactNode {
   return (
     <>
       {online && !manage && <ReadOnlyNote need="manage" />}
+      <AutomaticChecks />
       <Card
         title="omp"
         aside={
           <button type="button" className="button" disabled={!control || checking} onClick={check}>
-            {checking ? <span className="busy" /> : '↻'} Check
+            {checking ? <span className="busy" /> : <SettingIcon name="sync" size={16} />} Check
           </button>
         }
       >
@@ -191,7 +195,7 @@ function UpdatesBody(): ReactNode {
         )}
         <div className="buttons">
           <button type="button" className="button" disabled={!control || checking} onClick={check}>
-            ↻ Check
+            <SettingIcon name="sync" size={16} /> Check
           </button>
           <button
             type="button"
@@ -228,7 +232,7 @@ function UpdatesBody(): ReactNode {
           )}
           {relay.error !== null && <p className="field-error">{relay.error}</p>}
           <div className="buttons">
-            <button type="button" className="button" disabled={!control || checking} onClick={check}>↻ Check</button>
+            <button type="button" className="button" disabled={!control || checking} onClick={check}><SettingIcon name="sync" size={16} /> Check</button>
             {relay.remote_update && relay.latest !== null && (
               <button type="button" className="button primary" disabled={!manage || !updatesV2 || relayUpdating} onClick={() => setConfirmRelay(true)}>
                 Update relay &amp; restart
@@ -242,7 +246,7 @@ function UpdatesBody(): ReactNode {
       )}
 
       {confirmRelay && (
-        <Sheet title="Update relay & restart" icon="⤒" onClose={() => setConfirmRelay(false)}>
+        <Sheet title="Update relay & restart" icon={<SettingIcon name="updates" />} onClose={() => setConfirmRelay(false)}>
           <p>The relay restarts to install the update. Every connected phone and desktop disconnects briefly and reconnects by itself in a few seconds.</p>
           <div className="buttons pair spaced">
             <button type="button" className="button" onClick={() => setConfirmRelay(false)}>Cancel</button>
@@ -252,7 +256,7 @@ function UpdatesBody(): ReactNode {
       )}
 
       {confirm !== null && (
-        <Sheet title={confirm.label} icon="⤒" onClose={() => setConfirm(null)}>
+        <Sheet title={confirm.label} icon={<SettingIcon name="updates" />} onClose={() => setConfirm(null)}>
           <p>{confirm.detail}. The job runs on the desktop in a new terminal session, which opens on this phone.</p>
           <KeyValues rows={[
             ['Installed omp', omp?.current ?? '—'],

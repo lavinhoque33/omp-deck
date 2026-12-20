@@ -11,7 +11,8 @@ import { UNOBSERVED_TEXT, describeDelivery, perform, succeeded } from '../../ui/
 import { useCan, useClient, useClientState } from '../../ui/hooks.ts';
 import { DraftRecoveryBar, useEditorDraft } from '../../ui/draft.tsx';
 import { LiveAudio } from './LiveAudio.tsx';
-import { useS4 } from '../../ui/kit.tsx';
+import { ConfirmSheet, useS4 } from '../../ui/kit.tsx';
+import { usePreferences } from '../../preferences.ts';
 import {
   type Attachment,
   MODE_HINT,
@@ -29,7 +30,20 @@ import {
   uploadIds,
 } from './compose.ts';
 
-const MODE_GLYPH: Record<api.ComposeMode, string> = { send: '↑', steer: '↯', follow_up: '⏎', insert: '⇥' };
+const MODE_PATH: Record<api.ComposeMode, string> = {
+  send: 'M12 20V4m-7 7 7-7 7 7',
+  steer: 'M13 2 4 14h7l-1 8 10-13h-8z',
+  follow_up: 'M20 5v9H4m6-6-6 6 6 6',
+  insert: 'M3 12h13m-6-6 6 6-6 6M20 4v16',
+};
+
+function ComposerIcon({ path }: { path: string }): ReactNode {
+  return (
+    <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d={path} />
+    </svg>
+  );
+}
 
 function uploadError(error: unknown): string {
   if (error instanceof ClientError && error.api?.code === 'too_large') return 'Over the desktop’s attachment quota';
@@ -42,17 +56,28 @@ export function Composer({
   busy,
   share,
   onMeter,
+  model,
+  effort,
+  onModel,
+  onUploads,
 }: {
   live: api.LiveSession;
   busy: boolean;
   share: number | null;
   onMeter: () => void;
+  model: string;
+  effort: string | null;
+  onModel: () => void;
+  onUploads: (present: boolean) => void;
 }): ReactNode {
   const client = useClient();
   const can = useCan();
   const s4 = useS4();
   const phase: SessionPhase = phaseOf(live);
-  const [mode, setMode] = useState<api.ComposeMode>(phase === 'busy' ? 'steer' : 'send');
+  const prefs = usePreferences();
+  const busyDefault = prefs.busy === 'Steer' ? 'steer' : 'follow_up';
+  const [mode, setMode] = useState<api.ComposeMode>(phase === 'busy' ? busyDefault : 'send');
+  const [confirming, setConfirming] = useState(false);
   const lastPhase = useRef(phase);
   const draftKey = composerDraftKey(live.live);
   const epoch = useClientState((state) => state.welcome?.epoch ?? null);
@@ -65,6 +90,12 @@ export function Composer({
   const [sending, setSending] = useState(false);
   const [outcome, setOutcome] = useState<{ text: string; tone: 'ok' | 'warn' } | null>(null);
   const [localAttachments, dispatch] = useReducer(attachmentsReducer, []);
+  // Unlike text drafts, local files are owned by this mounted composer.
+  const hasUploads = localAttachments.length > 0;
+  useLayoutEffect(() => {
+    onUploads(hasUploads);
+    return () => onUploads(false);
+  }, [hasUploads, onUploads]);
   const recovered = draft?.images;
   const attachments: readonly Attachment[] = recovered?.length ? [
     ...recovered.map((image, i): Attachment => ({ ...image, id: -i - 1, sent: image.size, status: 'done', error: null })),
@@ -77,14 +108,24 @@ export function Composer({
   const files = useRef<HTMLInputElement>(null);
   const camera = useRef<HTMLInputElement>(null);
 
-  // Follow busy/idle: steer while busy, send while idle (insert stays).
   useEffect(() => {
-    setMode((current) => followMode(current, lastPhase.current, phase));
+    const previous = lastPhase.current;
+    setMode(current => followMode(current, previous, phase, busyDefault));
     lastPhase.current = phase;
-  }, [phase]);
+    if (phase !== 'busy') setConfirming(false);
+  }, [phase, busyDefault, liveIdentity]);
+
+  useEffect(() => {
+    if (prefs.drafts) return;
+    const ref = live.live;
+    return () => { client.setComposerDraft(ref, '', epoch, []); };
+  }, [client, liveIdentity, epoch, prefs.drafts]);
 
   // An interrupt offer belongs to the session it was made for.
-  useEffect(() => setInterrupted(false), [liveIdentity]);
+  useEffect(() => {
+    setInterrupted(false);
+    setConfirming(false);
+  }, [liveIdentity]);
 
   // The offer has done its job once a copy answered (the result note takes its place).
   const copyNote = recovery.note;
@@ -175,6 +216,7 @@ export function Composer({
 
   const send = async () => {
     if (!canSend) return;
+    if (prefs.keyboard) area.current?.focus({ preventScroll: true });
     const sentText = text.trim();
     const submittedUploads = uploadIds(attachments);
     const label = s4 ? `${MODE_LABEL[effective]}${sentText.length > 0 ? ` “${sentText.slice(0, 40)}${sentText.length > 40 ? '…' : ''}”` : ''}` : 'Prompt';
@@ -230,15 +272,20 @@ export function Composer({
 
   return (
     <div className={`composer mode-${effective}`}>
-      {s4 && modes.length > 1 && (
-        <div className="segmented compose-modes" role="radiogroup" aria-label="Send mode">
-          {modes.map((entry) => (
-            <button key={entry} type="button" role="radio" aria-checked={effective === entry} aria-pressed={effective === entry} onClick={() => setMode(entry)}>
-              {MODE_GLYPH[entry]} {MODE_LABEL[entry]}
-            </button>
-          ))}
-        </div>
-      )}
+      <div className="compose-options">
+        {s4 && modes.length > 1 && (
+          <div className="segmented compose-modes" role="radiogroup" aria-label="Send mode">
+            {modes.map((entry) => (
+              <button key={entry} type="button" role="radio" aria-checked={effective === entry} aria-pressed={effective === entry} onClick={() => setMode(entry)}>
+                {MODE_LABEL[entry]}
+              </button>
+            ))}
+          </div>
+        )}
+        {prefs.picker && <button type="button" className="compose-model" onClick={onModel} aria-label="Model and effort" title={model}>
+          <span>{model}</span>{effort && <strong>{effort}</strong>}<span aria-hidden="true">⌄</span>
+        </button>}
+      </div>
       {attachments.length > 0 && (
         <div className="attach-chips">
           {attachments.map((entry) => (
@@ -263,6 +310,12 @@ export function Composer({
       <textarea
         ref={area}
         className="compose-text"
+        enterKeyHint={prefs.enter ? 'send' : 'enter'}
+        onKeyDown={event => {
+          if (!prefs.enter || event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+          event.preventDefault();
+          if (!event.repeat) void send();
+        }}
         rows={1}
         placeholder={effective === 'steer' ? 'Steer omp…' : effective === 'follow_up' ? 'Follow up after this turn…' : 'Message omp…'}
         value={text}
@@ -277,10 +330,10 @@ export function Composer({
         {s4 && (
           <>
             <button type="button" className="attach-btn" disabled={exited} onClick={() => files.current?.click()} aria-label="Attach files">
-              ＋ <span>Attach</span>
+              <ComposerIcon path="M4 12h16M12 4v16" />
             </button>
             <button type="button" className="attach-btn" disabled={exited} onClick={() => camera.current?.click()} aria-label="Take a photo">
-              ◉
+              <ComposerIcon path="M3 7h4l2-3h6l2 3h4v13H3zM16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0" />
             </button>
             {!exited && <LiveAudio key={`${epoch}:${draftKey}`} live={live.live} />}
             {recovery.offered && (
@@ -292,7 +345,7 @@ export function Composer({
                 onClick={recovery.copy}
                 aria-label="Copy desktop draft"
               >
-                {recovery.copying ? <span className="busy" /> : '✎'}
+                {recovery.copying ? <span className="busy" /> : <ComposerIcon path="M9 9h11v12H9zM5 15H3V3h11v2" />}
               </button>
             )}
             <input
@@ -323,24 +376,28 @@ export function Composer({
             type="button"
             className="button danger small-btn"
             disabled={!can({ op: 'interrupt', live: live.live })}
-            onClick={() => void interrupt()}
+            onClick={() => prefs.confirmInterrupt ? setConfirming(true) : void interrupt()}
             aria-label="Interrupt"
           >
-            ■
+            <ComposerIcon path="M6 6h12v12H6z" />
           </button>
         )}
-        <button type="button" className="meterchip" onClick={onMeter} aria-label="Context usage">
+        {confirming && busy && <ConfirmSheet title="Interrupt this turn?" message="Stop the current response without closing the session."
+          facts={[['Session', live.title ?? live.label]]} confirm="Interrupt" disabled={!can({ op: 'interrupt', live: live.live })}
+          onCancel={() => setConfirming(false)} onConfirm={() => { setConfirming(false); void interrupt(); }} />}
+        {prefs.counters !== 'Hidden' && <button type="button" className="meterchip" onClick={onMeter} aria-label="Context usage">
           ◔ {share === null ? 'ctx' : `${Math.round(share * 100)}%`}
-        </button>
+        </button>}
         <button
           type="button"
           className="button primary send"
           disabled={!canSend}
           title={problem ?? undefined}
+          onMouseDown={event => { if (prefs.keyboard) event.preventDefault(); }}
           onClick={() => void send()}
           aria-label={MODE_LABEL[effective]}
         >
-          {sending ? <span className="busy" /> : MODE_GLYPH[effective]}
+          {sending ? <span className="busy" /> : <ComposerIcon path={MODE_PATH[effective]} />}
         </button>
       </div>
     </div>

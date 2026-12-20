@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use deck_core::checkpoints::{self as core, Checkpoint, CheckpointKind};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use super::mutate::Post;
 use super::{Engine, Fin};
@@ -76,6 +77,7 @@ pub(in crate::gateway) struct RestorePlan {
     target_cwd: PathBuf,
     identity: Identity,
     checkpoint: Checkpoint,
+    reviewed_tree: Option<String>,
 }
 
 fn failed(error: impl std::fmt::Display) -> GatewayError {
@@ -158,16 +160,46 @@ pub(in crate::gateway) fn diff(
     session: &Path,
     seq: u32,
 ) -> Result<(Vec<core::FileDelta>, u32), GatewayError> {
+    preview(session, seq).map(|(_, rows, total)| (rows, total))
+}
+
+pub(super) fn preview(
+    session: &Path,
+    seq: u32,
+) -> Result<(String, Vec<core::FileDelta>, u32), GatewayError> {
     let identity = identity(session)?;
     let checkpoint = selected(&identity, seq)?;
     let repo = identity
         .repo
         .as_deref()
         .ok_or_else(|| refused("this session is not in a git repository"))?;
-    let mut rows = core::diff_stat(repo, &checkpoint.commit).map_err(failed)?;
+    let (tree, mut rows) = core::preview(repo, &checkpoint.commit).map_err(failed)?;
     let total = u32::try_from(rows.len()).unwrap_or(u32::MAX);
     rows.truncate(DIFF_LIMIT);
-    Ok((rows, total))
+    Ok((
+        format!("{}:{tree}", preview_target(&identity, &checkpoint)),
+        rows,
+        total,
+    ))
+}
+
+fn preview_target(identity: &Identity, checkpoint: &Checkpoint) -> String {
+    let mut hash = Sha256::new();
+    for path in [
+        Some(&identity.file),
+        Some(&identity.cwd),
+        identity.repo.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+    }
+    hash.update(identity.session_id.as_bytes());
+    hash.update(checkpoint.seq.to_be_bytes());
+    hash.update(checkpoint.commit.as_bytes());
+    format!("{:x}", hash.finalize())
 }
 
 fn prepare(
@@ -198,6 +230,7 @@ fn prepare(
         target_cwd: target_cwd.to_path_buf(),
         identity,
         checkpoint,
+        reviewed_tree: None,
     })
 }
 
@@ -221,11 +254,12 @@ fn restore(plan: &RestorePlan) -> Result<Done, GatewayError> {
         .repo
         .as_deref()
         .ok_or_else(|| refused("this session is not in a git repository"))?;
-    let safety = core::create(
+    let safety = core::create_checked(
         repo,
         &plan.identity.session_id,
         CheckpointKind::Rollback,
         &format!("Before rollback to checkpoint {}", plan.checkpoint.seq),
+        plan.reviewed_tree.as_deref(),
     )
     .map_err(|error| {
         failed(format!(
@@ -233,13 +267,15 @@ fn restore(plan: &RestorePlan) -> Result<Done, GatewayError> {
         ))
     })?
     .map(|checkpoint| checkpoint.seq);
-    let report = core::restore(repo, &plan.checkpoint.commit).map_err(|error| {
-        let safety = safety.map_or_else(
-            || "The current tree already has a checkpoint".to_owned(),
-            |seq| format!("Safety checkpoint {seq} was saved"),
-        );
-        failed(format!("{safety}; rollback failed: {error}"))
-    })?;
+    let report =
+        core::restore_checked(repo, &plan.checkpoint.commit, plan.reviewed_tree.as_deref())
+            .map_err(|error| {
+                let safety = safety.map_or_else(
+                    || "The current tree already has a checkpoint".to_owned(),
+                    |seq| format!("Safety checkpoint {seq} was saved"),
+                );
+                failed(format!("{safety}; rollback failed: {error}"))
+            })?;
     Ok(Done::CheckpointRestored {
         safety,
         changed: report.changed,
@@ -367,6 +403,7 @@ impl Engine {
         target: SessionTarget,
         session: PathBuf,
         seq: u32,
+        preview: Option<String>,
     ) {
         let Some(index) = self.sess.find(&target.key) else {
             self.job_failed(key, refused("the checkpoint session is closed"));
@@ -388,7 +425,20 @@ impl Engine {
             Post::CheckpointRestore(session.clone()),
         );
         self.spawn_worker("checkpoint-prepare", move || {
-            let result = Box::new(prepare(&session, &target_file, &target_cwd, seq));
+            let result = Box::new(prepare(&session, &target_file, &target_cwd, seq).and_then(
+                |mut plan| {
+                    if let Some(preview) = preview {
+                        let (commit, tree) = preview
+                            .split_once(':')
+                            .ok_or_else(|| refused("Invalid checkpoint preview"))?;
+                        if commit != preview_target(&plan.identity, &plan.checkpoint) {
+                            return Err(refused("Checkpoint changed. Preview it again."));
+                        }
+                        plan.reviewed_tree = Some(tree.to_owned());
+                    }
+                    Ok(plan)
+                },
+            ));
             Fin::Checkpoints(Update::Prepared {
                 key,
                 target,
@@ -573,6 +623,31 @@ mod tests {
         core::create(repo, session_id, CheckpointKind::Turn, "fixture turn")
             .expect("capture")
             .expect("first checkpoint")
+    }
+
+    #[test]
+    fn changed_files_invalidate_a_mobile_preview_even_with_identical_line_counts() {
+        let (_temp, repo, session) = fixture();
+        let file = repo.join("draft.txt");
+        fs::write(&file, "before\n").unwrap();
+        let checkpoint = capture(&repo, "header-session");
+        fs::write(&file, "reviewed\n").unwrap();
+        let (token, _, _) = preview(&session, checkpoint.seq).unwrap();
+        let mut plan = prepare(&session, &session, &repo, checkpoint.seq).unwrap();
+        plan.reviewed_tree = Some(token.split_once(':').unwrap().1.to_owned());
+        fs::write(&file, "different\n").unwrap();
+        assert!(restore(&plan).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "different\n");
+        assert_eq!(core::list(&repo, "header-session").unwrap().len(), 1);
+        fs::write(&file, "reviewed\n").unwrap();
+        assert!(matches!(
+            restore(&plan),
+            Ok(Done::CheckpointRestored {
+                safety: Some(_),
+                ..
+            })
+        ));
+        assert_eq!(fs::read_to_string(file).unwrap(), "before\n");
     }
 
     #[test]

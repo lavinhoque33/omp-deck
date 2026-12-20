@@ -36,7 +36,7 @@ export function AgentFacts({ id, model, thinking }: { id: string | null; model?:
   return (
     <span className="agent-facts">
       {selector && <span className="agent-model" title={selector}>{shortModel(selector)}</span>}
-      {level && <span className="agent-effort">{level}</span>}
+      {level && <span className="agent-effort" aria-label={`Thinking: ${level}`}>{level}</span>}
     </span>
   );
 }

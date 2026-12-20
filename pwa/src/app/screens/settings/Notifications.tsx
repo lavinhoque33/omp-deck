@@ -1,21 +1,22 @@
 // Notifications: Web Push on/off for this phone (permission asked only from a tap), what the
 // desktop pushes (turn finished, attention, ended, titles), and the inbox link.
 
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
 import { usePush } from '../../push-client.ts';
 import { useNav } from '../../nav.ts';
-import { useFeed, useOnline } from '../../ui/hooks.ts';
+import { useClient, useFeed, useOnline } from '../../ui/hooks.ts';
 import { Card, KeyValues, NeedsS4 } from '../../ui/kit.tsx';
 import { DESKTOP_CONFIG_HELP, DESKTOP_SENDER_HELP } from '../../native-push.ts';
-import { SectionScreen, ToggleRow } from './common.tsx';
+import { SectionScreen, ToggleRow, ask } from './common.tsx';
+import { useAdminSupport } from './Admin.tsx';
 import { when } from './logic.ts';
 
 const DEFAULT_PREFS: api.PushPrefs = { turn_finished: true, attention: true, ended: true, show_titles: false };
 
 export function NotificationsSection(): ReactNode {
   return (
-    <SectionScreen eyebrow="Settings" title="Notifications">
+    <SectionScreen title="Notifications">
       <NeedsS4 what="Push notifications">
         <NotificationsBody />
       </NeedsS4>
@@ -27,6 +28,29 @@ function NotificationsBody(): ReactNode {
   const nav = useNav();
   const online = useOnline();
   const push = usePush();
+  const client = useClient();
+  const admin = useAdminSupport();
+  const [testing, setTesting] = useState(false);
+  const testDelivery = async () => {
+    setTesting(true);
+    const reply = await ask(client, { op: 'push_test' }, 'Test push');
+    setTesting(false);
+    if (reply?.type === 'unit') client.notify(push.native
+      ? 'Test queued. Press Home now. The desktop sends it in 10 seconds.'
+      : 'Test queued on desktop. Look for a notification on this phone.');
+  };
+  const testNotification = async () => {
+    try {
+      const registration = await navigator.serviceWorker.getRegistration();
+      if (!registration?.active) {
+        client.notify('Open the installed app to test local notifications.', 'warn');
+        return;
+      }
+      await registration.showNotification('OmpDeck', { body: 'Local notification test. This did not use the desktop.' });
+    } catch {
+      client.notify('Could not show a local notification. Check browser and system permissions.', 'warn');
+    }
+  };
   const device = useFeed({ feed: 'device' }, 'device');
   const state = device?.push ?? null;
   const prefs = state?.prefs ?? DEFAULT_PREFS;
@@ -38,7 +62,10 @@ function NotificationsBody(): ReactNode {
   const canToggle = online && !push.busy && push.support === 'supported' && !blocked && senderReady;
 
   const setPref = (key: keyof api.PushPrefs, value: boolean) => {
-    void push.setPrefs({ ...prefs, [key]: value });
+    // Freeze both inherited values before changing either parent preference.
+    const next = admin ? { ...prefs, agent_messages: prefs.agent_messages ?? prefs.attention,
+      agent_titles: prefs.agent_titles ?? prefs.show_titles } : prefs;
+    void push.setPrefs({ ...next, [key]: value });
   };
 
   return (
@@ -84,7 +111,7 @@ function NotificationsBody(): ReactNode {
         </div>
       )}
 
-      <Card title="Push" aside={<span className={`chip ${on ? 'ok' : ''}`}>{on ? 'On' : 'Off'}</span>}>
+      <Card title="Delivery" aside={<span className={`chip ${on ? 'ok' : ''}`}>{push.native ? 'Android' : 'Web Push'}</span>}>
         <ToggleRow
           title="Push notifications"
           hint={
@@ -105,6 +132,16 @@ function NotificationsBody(): ReactNode {
             state?.since_unix_ms != null ? ['Since', when(state.since_unix_ms)] : null,
           ]}
         />
+        {admin && <>
+          <button type="button" className="button block spaced" disabled={!online || !on || blocked || push.busy || testing}
+            onClick={() => void testDelivery()}>{testing ? 'Requesting test…' : 'Send test from desktop'}</button>
+          <p className="muted small note">{!on ? 'Turn on push to test delivery to this phone.'
+            : push.native ? 'Press Home after tapping. Android hides alerts while this desktop is visible. The test sends after 10 seconds.'
+            : 'Uses the desktop’s Web Push service, even with this page open.'}</p>
+        </>}
+        {push.native === null && push.support === 'supported' && push.permission === 'granted' && (
+          <button type="button" className="button block spaced" onClick={() => void testNotification()}>Test local notification</button>
+        )}
       </Card>
 
       <Card title="Notify me when">
@@ -129,6 +166,12 @@ function NotificationsBody(): ReactNode {
           disabled={!online || !on || push.busy}
           onChange={(value) => setPref('ended', value)}
         />
+        {admin && <ToggleRow title="An agent sends a message" hint="Independent of approvals and questions."
+          on={prefs.agent_messages ?? prefs.attention} disabled={!online || !on || push.busy}
+          onChange={value => setPref('agent_messages', value)} />}
+      </Card>
+
+      <Card title="Lock screen">
         <ToggleRow
           title="Show session titles"
           hint={
@@ -144,6 +187,10 @@ function NotificationsBody(): ReactNode {
           disabled={!online || !on || push.busy}
           onChange={(value) => setPref('show_titles', value)}
         />
+        {admin && <ToggleRow title="Show agent message titles"
+          hint="Show the session and message titles, never the message body. Off: “An agent sent you a message”."
+          on={prefs.agent_titles ?? prefs.show_titles} disabled={!online || !on || push.busy}
+          onChange={value => setPref('agent_titles', value)} />}
       </Card>
 
       <button type="button" className="button block nav-link" onClick={() => nav.setTab('inbox')}>

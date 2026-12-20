@@ -210,6 +210,12 @@ pub const FEATURE_EDITOR_DRAFT: &str = "editor_draft";
 pub const FEATURE_LIVE_AUDIO: &str = "live_audio";
 /// Read a selected message or first prompt as prose; distinguish agent-authored inbox text.
 pub const FEATURE_PROSE: &str = "prose";
+/// Read the bounded desktop preferences feed and submit individual Manage edits.
+pub const FEATURE_WORKSPACE: &str = "workspace_settings";
+/// Orchestration snapshots and task-agent definitions, in addition to slice 4.
+pub const FEATURE_TEAM: &str = "agent_team";
+pub const FEATURE_RECOVERY: &str = "workspace_recovery";
+pub const FEATURE_ADMIN: &str = "mobile_admin";
 /// Fields of a [`UiFormView`] at most.
 pub const MAX_FORM_FIELDS: usize = 40;
 /// Cards of a [`UiFormView`] at most.
@@ -1055,6 +1061,11 @@ pub struct PushPrefs {
     pub ended: bool,
     /// Include the session title (cut to 80 characters) instead of a generic text.
     pub show_titles: bool,
+    /// Absent on legacy phones: follow Attention and Show titles respectively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_messages: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_titles: Option<bool>,
 }
 
 impl Default for PushPrefs {
@@ -1064,6 +1075,8 @@ impl Default for PushPrefs {
             attention: true,
             ended: true,
             show_titles: false,
+            agent_messages: None,
+            agent_titles: None,
         }
     }
 }
@@ -1196,6 +1209,240 @@ pub enum ApproveDecision {
 impl ApproveDecision {
     /// Every `type` tag.
     pub const NAMES: &'static [&'static str] = &["once", "session", "deny", "grant"];
+}
+
+/// Desktop preferences deliberately exposed to paired phones. Never accept a config path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSwitch {
+    OpenSession,
+    Notify,
+    ShowChanges,
+    RequestReview,
+    Sessions,
+    SendPrompt,
+    WaitSession,
+    AnswerQuestion,
+    FinishWorktree,
+    Report,
+    FanOut,
+    WatchSession,
+    MessageSession,
+    FollowWorktree,
+    ChildChanges,
+    GuessWorktree,
+    Checkpoints,
+    CheckApp,
+    CheckOmp,
+    InheritParking,
+    Pressure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryProfile {
+    Inherit,
+    Performance,
+    Balanced,
+    Saver,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLimit {
+    AgentIdleSecs,
+    MaxIdleAgents,
+    DetachedSecs,
+    CacheSecs,
+    TrimSecs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryLimits {
+    pub agent_idle_secs: u32,
+    pub max_idle_agents: u16,
+    pub detached_secs: u32,
+    pub cache_secs: u32,
+    pub trim_secs: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkspaceChange {
+    Switch { key: WorkspaceSwitch, on: bool },
+    Profile { profile: MemoryProfile },
+    Limit { key: MemoryLimit, value: u32 },
+    Backup { interval: SyncInterval },
+    Sync { interval: SyncInterval },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupJobView {
+    pub id: String,
+    pub label: String,
+    pub cancellable: bool,
+    pub cancelling: bool,
+    pub started_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentChange {
+    Enabled {
+        on: bool,
+    },
+    Override {
+        model: Option<String>,
+    },
+    Model {
+        model: Option<String>,
+    },
+    Prompt {
+        body: String,
+    },
+    Delete {},
+    Customize {
+        name: String,
+    },
+    Create {
+        name: String,
+        description: String,
+        model: Option<String>,
+        body: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDefinition {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub prompt: Option<String>,
+    pub issue: Option<String>,
+    pub disabled: bool,
+    pub model_override: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDirectory {
+    pub id: String,
+    pub scope: String,
+    pub display: String,
+    pub error: Option<String>,
+    pub agents: Vec<AgentDefinition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub title: String,
+    pub handle: Option<String>,
+    pub after: Vec<u32>,
+    pub state: String,
+    pub result: Option<String>,
+}
+
+/// Preorder session rows keep the feed bounded without cutting a dependency list in half.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TeamRow {
+    Plan {
+        id: String,
+        opener: Option<String>,
+        steps: Vec<PlanStep>,
+    },
+    Watch {
+        id: String,
+        watcher: String,
+        watched: String,
+        session: Option<String>,
+        next: bool,
+        background: bool,
+    },
+    Interrupted {
+        display: String,
+        reason: String,
+    },
+    Session(Box<TeamSession>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TeamSession {
+    pub depth: u32,
+    pub handle: Option<String>,
+    pub session: Option<String>,
+    pub title: String,
+    pub status: Status,
+    pub live: bool,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub progress: Option<ProgressView>,
+    pub report: Option<String>,
+    pub result: Option<String>,
+    pub decisions: u32,
+    pub cost: Option<f64>,
+    pub project: Option<String>,
+    pub branch: Option<String>,
+    pub finish: Option<String>,
+    pub blocked: bool,
+    pub overlap: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub warning: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointView {
+    pub seq: u32,
+    pub at_unix_ms: u64,
+    pub prompt: String,
+    pub safety: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDelta {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
+    pub status: char,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountView {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub kind: String,
+    pub active: bool,
+    pub manageable: bool,
+    pub reserve: Option<u32>,
+    pub reclaim: Option<u32>,
+    pub metered: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingRule {
+    pub id: String,
+    pub reserve: Option<u32>,
+    pub reclaim: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AccountChange {
+    Logout {
+        id: String,
+    },
+    Prefer {
+        id: String,
+        project: Option<String>,
+    },
+    Order {
+        provider: String,
+        rules: Vec<RoutingRule>,
+    },
 }
 
 /// Operations (tag `op`): v1 and the slice-4 additions.
@@ -1364,6 +1611,31 @@ pub enum Op {
     UsageRefresh {},
     /// [`Resp::OmpSettings`].
     OmpSettings {},
+    CheckpointPreview {
+        session: String,
+        seq: u32,
+    },
+    LocalBranches {
+        project: String,
+    },
+    AccountsRefresh {},
+    CheckpointRestore {
+        session: String,
+        live: LiveRef,
+        seq: u32,
+        preview: String,
+    },
+    SwitchBranch {
+        project: String,
+        branch: String,
+        current: Option<String>,
+    },
+    AccountChange {
+        change: AccountChange,
+    },
+    AgentCatalog {
+        project: Option<String>,
+    },
     /// [`Resp::BackupList`]: the active destination's config backups.
     BackupList {},
     /// [`Resp::SyncBackups`] of `project` (`None`: all).
@@ -1606,6 +1878,23 @@ pub enum Op {
     EditorDraft {
         live: LiveRef,
     },
+    AgentChange {
+        target: String,
+        change: AgentChange,
+    },
+    WorkspaceSet {
+        change: WorkspaceChange,
+    },
+    PushTest {},
+    AttachmentQuota {
+        gib: u32,
+    },
+    BackupDestination {
+        target: String,
+    },
+    BackupCancel {
+        job: String,
+    },
 }
 
 fn model_pref_ok(text: &str) -> bool {
@@ -1708,6 +1997,19 @@ impl Op {
         "set_bookmark",
         "live_audio",
         "editor_draft",
+        "checkpoint_preview",
+        "local_branches",
+        "accounts_refresh",
+        "checkpoint_restore",
+        "switch_branch",
+        "account_change",
+        "agent_catalog",
+        "agent_change",
+        "workspace_set",
+        "push_test",
+        "attachment_quota",
+        "backup_destination",
+        "backup_cancel",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -1805,6 +2107,19 @@ impl Op {
             Op::SetBookmark { .. } => "set_bookmark",
             Op::LiveAudio { .. } => "live_audio",
             Op::EditorDraft { .. } => "editor_draft",
+            Op::CheckpointPreview { .. } => "checkpoint_preview",
+            Op::LocalBranches { .. } => "local_branches",
+            Op::AccountsRefresh {} => "accounts_refresh",
+            Op::CheckpointRestore { .. } => "checkpoint_restore",
+            Op::SwitchBranch { .. } => "switch_branch",
+            Op::AccountChange { .. } => "account_change",
+            Op::AgentCatalog { .. } => "agent_catalog",
+            Op::AgentChange { .. } => "agent_change",
+            Op::WorkspaceSet { .. } => "workspace_set",
+            Op::PushTest {} => "push_test",
+            Op::AttachmentQuota { .. } => "attachment_quota",
+            Op::BackupDestination { .. } => "backup_destination",
+            Op::BackupCancel { .. } => "backup_cancel",
         }
     }
 
@@ -1851,6 +2166,10 @@ impl Op {
             | Op::UsageActivity { .. }
             | Op::UsageRefresh {}
             | Op::OmpSettings {}
+            | Op::AgentCatalog { .. }
+            | Op::CheckpointPreview { .. }
+            | Op::LocalBranches { .. }
+            | Op::AccountsRefresh {}
             | Op::BackupList {}
             | Op::SyncBackups { .. }
             | Op::Presence { .. }
@@ -1858,6 +2177,7 @@ impl Op {
             | Op::PushAndroidSubscribe { .. }
             | Op::PushUnsubscribe {}
             | Op::PushPrefs { .. }
+            | Op::PushTest {}
             | Op::DeviceRename { .. }
             | Op::Unpair {} => Class::View,
             Op::UploadBegin { .. }
@@ -1894,6 +2214,14 @@ impl Op {
             | Op::DeleteUntracked { .. }
             | Op::WorktreeRemove { .. }
             | Op::OmpSet { .. }
+            | Op::WorkspaceSet { .. }
+            | Op::AgentChange { .. }
+            | Op::CheckpointRestore { .. }
+            | Op::SwitchBranch { .. }
+            | Op::AccountChange { .. }
+            | Op::AttachmentQuota { .. }
+            | Op::BackupDestination { .. }
+            | Op::BackupCancel { .. }
             | Op::OmpReset { .. }
             | Op::UpdateRun { .. }
             | Op::AppUpdate { .. }
@@ -1938,6 +2266,9 @@ impl Op {
     pub fn check(&self) -> Result<(), String> {
         match self {
             Op::Subscribe { feed } | Op::Unsubscribe { feed } => feed.check(),
+            Op::AttachmentQuota { gib } if !(1..=100).contains(gib) => {
+                Err("Attachment quota must be 1–100 GiB".into())
+            }
             Op::LiveAudio {
                 action,
                 call,
@@ -2045,6 +2376,13 @@ pub enum Feed {
     Sync {},
     Updates {},
     Device {},
+    Checkpoints {
+        session: String,
+    },
+    Accounts {},
+    Orchestration {},
+    Workspace {},
+    Admin {},
 }
 
 impl Feed {
@@ -2067,6 +2405,11 @@ impl Feed {
         "sync",
         "updates",
         "device",
+        "checkpoints",
+        "accounts",
+        "orchestration",
+        "workspace",
+        "admin",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -2088,6 +2431,11 @@ impl Feed {
             Feed::Sync {} => "sync",
             Feed::Updates {} => "updates",
             Feed::Device {} => "device",
+            Feed::Checkpoints { .. } => "checkpoints",
+            Feed::Accounts {} => "accounts",
+            Feed::Orchestration {} => "orchestration",
+            Feed::Workspace {} => "workspace",
+            Feed::Admin {} => "admin",
         }
     }
 
@@ -2223,6 +2571,44 @@ pub enum FeedValue {
         app: AppUpdateView,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relay: Option<Box<RelayUpdateView>>,
+    },
+    Checkpoints {
+        items: Vec<CheckpointView>,
+        repo: Option<String>,
+        error: Option<String>,
+        truncated: bool,
+    },
+    Accounts {
+        accounts: Vec<AccountView>,
+        loading: bool,
+        error: Option<String>,
+        truncated: bool,
+    },
+    Orchestration {
+        rows: Vec<TeamRow>,
+        truncated: bool,
+    },
+    Workspace {
+        enabled: Vec<WorkspaceSwitch>,
+        profile: MemoryProfile,
+        custom: MemoryLimits,
+        effective: MemoryLimits,
+        under_pressure: bool,
+    },
+    Admin {
+        quota_gib: u32,
+        omp_found: bool,
+        live_control: bool,
+        gui_clients: u32,
+        jobs: u32,
+        low_memory: bool,
+        using_server: bool,
+        drive_available: bool,
+        drive_signed_in: bool,
+        server: Option<String>,
+        /// Opaque reference to the alternative destination, invalidated on account changes.
+        alternative: Option<String>,
+        job: Option<BackupJobView>,
     },
     /// This device as the gateway sees it.
     Device {
@@ -2772,6 +3158,23 @@ pub enum Resp {
     Activity {
         days: Vec<DayCount>,
     },
+    CheckpointPreview {
+        preview: String,
+        files: Vec<FileDelta>,
+        total: u32,
+        truncated: bool,
+    },
+    LocalBranches {
+        current: Option<String>,
+        branches: Vec<String>,
+        truncated: bool,
+    },
+    AgentCatalog {
+        dirs: Vec<AgentDirectory>,
+        roles: Vec<String>,
+        settings_error: Option<String>,
+        truncated: bool,
+    },
     OmpSettings {
         groups: Vec<SettingsGroup>,
         truncated: bool,
@@ -2820,6 +3223,10 @@ pub enum OutcomeView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DoneView {
+    CheckpointRestored {
+        safety: Option<u32>,
+        changed: u32,
+    },
     Unit {},
     /// `new_session`, `resume`, `restart`.
     Session {

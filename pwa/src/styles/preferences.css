@@ -1,0 +1,98 @@
+html { zoom: var(--phone-scale, 1); }
+/* Viewport lengths are unzoomed; keep the scroll owner and bottom navigation on screen. */
+html #root { position: relative; height: calc(100dvh / var(--phone-scale, 1)); }
+#root > :is(.screen, .update-host) { height: 100%; }
+html .sheet { max-height: calc(88dvh / var(--phone-scale, 1)); }
+.settings .color-options { padding-inline: 15px; }
+.settings-hub .body { container-type: inline-size; }
+@container (max-width: 270px) {
+  .settings .workstation-main { flex-wrap: wrap; gap: 6px; }
+  .settings .workstation-main .grow { flex-basis: 65%; }
+  .settings .workstation-main .status-link { width: 100%; justify-content: space-between; }
+  .settings .workstation-actions, .settings .settings-tiles { grid-template-columns: 1fr; }
+  .settings .workstation-actions button + button { border-left: 0; border-top: 1px solid var(--settings-edge); }
+  .settings .hub-row { flex-wrap: wrap; }
+  .settings .hub-row .hub-value { order: 1; flex: 1 0 100%; max-width: 100%; padding-left: 26px; }
+}
+html .settings-title { flex-wrap: wrap; }
+html .settings-title h2.grow { flex-basis: max-content; }
+html .settings .phone-choice { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.phone-choice .grow { flex: 1 1 105px; }
+.phone-choice select {
+  max-width: 100%; min-height: 42px; border: 1px solid var(--border); border-radius: 10px;
+  color: var(--text); background: var(--raised); font-size: 14px; padding: 6px 9px; margin-left: auto;
+}
+.settings .reading-sample, .settings .terminal-sample { padding: 16px; overflow-wrap: anywhere; }
+.settings .terminal-sample { line-height: 1.5; }
+.settings .terminal-sample[data-palette='Terminal dark'] { background: #080b0e; color: #b8c9d3; }
+.terminal-sample [data-blink='true'] { animation: cursor-pulse 1s steps(1) infinite; }
+@keyframes cursor-pulse { 50% { opacity: 0; } }
+html[data-density='Compact'] { --list-pad: 7px; --row-gap: 5px; --hub-height: 44px; }
+html[data-density='Spacious'] { --list-pad: 18px; --row-gap: 14px; --hub-height: 66px; }
+html[data-density]:not([data-density='Comfortable']) {
+  & .settings .hub-row { min-height: var(--hub-height); padding-block: var(--row-gap); }
+  & .screen :is(.session:not(.row-with-actions), .set-row, .agent-row, .tv-head) { padding-block: var(--list-pad); min-height: 44px; }
+  & .sessions-home .body :is(.session.row-with-actions, .row-main) { min-height: calc(44px + var(--list-pad) * 1.8); }
+  & .sessions-home .row-main { padding-block: var(--row-gap); }
+  & .session:not(.row-with-actions), & .turn .tv-card { margin-block: var(--row-gap); }
+  & .chat-content { padding-block: var(--list-pad); }
+  & .transcript-list .turn { margin-block: var(--list-pad); }
+}
+/* Landscape IMEs can leave less than 160 CSS pixels. Keep the input and its actions
+   on the same row, even when the composer itself scrolls for uploads or recovery. */
+@media (orientation: landscape) and (max-height: 480px) {
+  html[data-theme] .screen.chat:has(.compose-text) .chat-content { padding-block: 0; }
+}
+@media (orientation: landscape) and (max-height: 360px) {
+  html[data-theme] .screen.chat:has(.compose-text) {
+    & .conversation-tools .chat-details { display: none; }
+    & .conversation-tools { padding-block: env(safe-area-inset-top) 2px; }
+    & .composer {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      column-gap: 8px;
+      max-height: calc(100dvh / var(--phone-scale, 1) - 56px);
+      margin: 0;
+      padding: 3px 10px calc(3px + env(safe-area-inset-bottom));
+    }
+    & .composer > * { grid-column: 1 / -1; }
+    & .compose-options { margin-bottom: 0; }
+    & .compose-text { grid-column: 1; min-width: 0; max-height: 48px; font-size: 16px; }
+    & .compose-tools { grid-column: 2; flex-wrap: nowrap; gap: 3px; }
+    & .compose-tools button { min-height: 40px; min-width: 40px; }
+    & .compose-hint { order: 1; margin: 0 3px; }
+  }
+}
+@media (orientation: landscape) and (max-height: 300px) {
+  html[data-theme] .screen.chat:has(.compose-text) .conversation-tools .session-tabs { display: none; }
+}
+@media (orientation: landscape) and (max-height: 220px) {
+  html[data-theme] .screen.chat:has(.compose-text) {
+    & .conversation-tools { display: none; }
+    & .composer { max-height: calc(100dvh / var(--phone-scale, 1)); }
+  }
+}
+html[data-message-size] .screen :is(.answer, .transcript-list .user, .reading-sample) { font-size: var(--message-size); }
+html[data-leading] .screen :is(.answer, .transcript-list .user, .reading-sample, .tr-md) { line-height: var(--message-leading); }
+html[data-code-size] .screen :is(.reading-sample code, .tr-md code, .tv-pre, .tv-diff) { font-size: var(--code-size); }
+.reading-sample code { font-family: var(--mono); color: var(--accent); }
+html[data-wrap='true'] .transcript-list :is(.tr-md pre:not(.drawing pre), .tr-md pre code, .tv-pre, .tv-pre code) {
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+html[data-tools='Compact'] .transcript-list .tv-card:has(.tv-head[aria-expanded='false']) {
+  margin-block: 2px; background: transparent; border-color: transparent; box-shadow: none;
+  & .tv-head { padding-block: 5px; min-height: 36px; }
+}
+.message-source { white-space: pre-wrap; overflow-wrap: anywhere; }
+.speaker button.speaker-age { color: var(--muted); min-width: 40px; }
+html .term.manual-size { overflow-x: auto; touch-action: pan-x; }
+.term.manual-size .xterm { width: max-content; min-width: 100%; }
+html .term.app-palette { color: var(--text); background: var(--bg); }
+html[data-motion='On'] *, html[data-motion='On'] *::before, html[data-motion='On'] *::after {
+  animation-duration: 0.01ms !important; animation-iteration-count: 1 !important;
+  transition-duration: 0s !important; scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-motion='System'] * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}

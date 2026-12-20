@@ -10,6 +10,8 @@ import { ClientError, type DraftImage, composerDraftKey } from '../../client.ts'
 import { download, rasterBlob, upload } from '../../transfer.ts';
 import { SessionProse } from '../../ui/SessionProse.tsx';
 import { useNav, useScreenNavigationGuard } from '../../nav.ts';
+import { DetailHeader } from '../../ui/DetailHeader.tsx';
+import { SettingIcon } from '../settings/common.tsx';
 import { age, dollars, perform, succeeded } from '../../ui/format.ts';
 import { useCan, useClient, useClientState, useLiveFor, useNow } from '../../ui/hooks.ts';
 import { Empty, NeedsS4, Sheet, StaleBanner, useS4 } from '../../ui/kit.tsx';
@@ -152,28 +154,20 @@ export function TreeScreen({ session, title }: { session: string; title: string 
 
   return (
     <div className="screen pushed tree-screen">
-      <header className="top">
-        <div className="eyebrow">Session tree</div>
-        <div className="line">
-          <button type="button" className="back" onClick={nav.pop} aria-label="Back">
-            ‹
-          </button>
-          <h2 className="grow ellipsis">{title}</h2>
-          <span className="count">{tree?.total ?? tree?.nodes.length ?? 0}</span>
-        </div>
-        <div className="segmented" style={{ marginTop: 10 }}>
+      <DetailHeader section="Session tree" title={<h2>{title}</h2>} actions={<span className="count">{tree?.total ?? tree?.nodes.length ?? 0}</span>}>
+        <div className="segmented">
           {FILTERS.map(([id, label]) => (
             <button key={id} type="button" aria-pressed={filter === id} onClick={() => setFilter(id)}>
               {label}
             </button>
           ))}
         </div>
-      </header>
+      </DetailHeader>
       <div className="body" ref={body}>
         <StaleBanner />
         <NeedsS4 what="The session tree">
           <label className="search">
-            <span aria-hidden="true">⌕</span>
+            <SettingIcon name="search" />
             <input type="search" placeholder="Search entries" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search entries" />
             {hereIndex >= 0 && (
               <button
@@ -181,7 +175,7 @@ export function TreeScreen({ session, title }: { session: string; title: string 
                 className="chip accent"
                 onClick={() => body.current?.querySelector('#tree-here')?.scrollIntoView({ block: 'center', behavior: 'smooth' })}
               >
-                ◉ Here
+                <SettingIcon name="navigation" size={15} /> Here
               </button>
             )}
           </label>

@@ -9,7 +9,7 @@ import type { NativeUpdateState } from '../../native.ts';
 import { age } from '../../ui/format.ts';
 import { useNativeUpdate, useNow } from '../../ui/hooks.ts';
 import { Card, KeyValues } from '../../ui/kit.tsx';
-import { Bar, ToggleRow } from './common.tsx';
+import { Bar, SettingIcon, ToggleRow } from './common.tsx';
 import { bytes } from './logic.ts';
 
 const STATUS: Record<NativeUpdateState['phase'], string> = {
@@ -45,7 +45,7 @@ export function AndroidUpdateCard(): ReactNode {
       title="OmpDeck for Android"
       aside={
         <button type="button" className="button" disabled={view.busy || checking || downloading} onClick={() => void controller.check()}>
-          {checking ? <span className="busy" /> : '↻'} Check now
+          {checking ? <span className="busy" /> : <SettingIcon name="sync" size={16} />} Check now
         </button>
       }
     >

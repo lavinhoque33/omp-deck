@@ -1,5 +1,5 @@
-/* The six phone themes, ported from the mockups' per-direction rules (index.html `.d1`…`.d6`).
-   The theme is the `data-theme` attribute on <html>; app.css's :root tokens are 01 Blueprint. */
+/* The theme is the `data-theme` attribute on <html>; app.css's :root tokens are 01 Blueprint. */
+@import './vector.css';
 
 /* 01 Blueprint mobile: the same drafting system as desktop, not just a cyan skin. */
 [data-theme='blueprint'] .screen {
@@ -20,14 +20,6 @@
   outline: 1px solid #2e3540;
   outline-offset: 3px;
   margin-bottom: 15px;
-}
-[data-theme='blueprint'] .accordion {
-  border-radius: 0;
-  background: #111923;
-}
-[data-theme='blueprint'] .acc-head {
-  border-bottom: 1px dashed var(--border);
-  padding-bottom: 6px;
 }
 [data-theme='blueprint'] .sheet {
   border-radius: 4px 4px 0 0;
@@ -89,12 +81,6 @@
 }
 [data-theme='aurora'] .fab {
   border-radius: 28px;
-}
-[data-theme='aurora'] .accordion {
-  background: #454165;
-  border-color: #c4b7ff;
-  border-left-width: 1px;
-  box-shadow: inset 0 1px #ffffff30;
 }
 [data-theme='aurora'] .sheet {
   background: linear-gradient(150deg, #30314b, #181b31);
@@ -193,11 +179,6 @@
 [data-theme='signal'] .fleet-card {
   border-left: 4px solid var(--accent);
 }
-[data-theme='signal'] .accordion {
-  background: #293b1d;
-  border: 1px dashed var(--accent);
-  border-left: 4px solid var(--accent);
-}
 [data-theme='signal'] .sheet {
   border-radius: 7px 7px 0 0;
 }
@@ -271,19 +252,6 @@
   border-radius: 3px;
   border-top: 2px solid var(--text);
 }
-[data-theme='margin'] .accordion {
-  background: #e0d9cc;
-  color: #171615;
-  border: 1px solid #fff;
-  border-left: 4px solid var(--accent);
-}
-[data-theme='margin'] .acc-head,
-[data-theme='margin'] .subagent {
-  color: #28251e;
-}
-[data-theme='margin'] .subagent .go {
-  color: #704022;
-}
 [data-theme='margin'] .sheet {
   border-radius: 3px 3px 0 0;
 }
@@ -356,12 +324,6 @@
 [data-theme='tidal'] .fleet-card {
   border-radius: 21px;
   background: linear-gradient(140deg, #2e384b, #202532);
-}
-[data-theme='tidal'] .accordion {
-  border-radius: 12px;
-  background: #405879;
-  border: 1px solid #a4c8ff;
-  border-left-width: 1px;
 }
 [data-theme='tidal'] .sheet {
   border-radius: 30px 30px 0 0;
@@ -462,15 +424,6 @@
 }
 [data-theme='field'] .fleet-card {
   border-top: 3px double var(--border);
-}
-[data-theme='field'] .accordion {
-  background: #343e20;
-  border: 1px dashed var(--accent);
-  border-left: 4px solid var(--accent);
-}
-[data-theme='field'] .acc-head {
-  border-bottom: 1px dashed var(--border);
-  padding-bottom: 6px;
 }
 [data-theme='field'] .sheet {
   border-radius: 2px;

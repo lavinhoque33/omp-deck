@@ -2424,6 +2424,21 @@ variants!(Op, Some("op"), {
     },
     Op::LiveAudio { .. } => Op::LiveAudio { live: live(), action: "open".into(), call:e(), data:e(),input:0,output:0 },
     Op::EditorDraft { .. } => Op::EditorDraft { live: live() },
+    Op::CheckpointPreview { .. } => Op::CheckpointPreview { session: e(), seq: 1 },
+    Op::LocalBranches { .. } => Op::LocalBranches { project: e() },
+    Op::AccountsRefresh {} => Op::AccountsRefresh {},
+    Op::CheckpointRestore { .. } => Op::CheckpointRestore { session: e(), live: live(), seq: 1, preview: e() },
+    Op::SwitchBranch { .. } => Op::SwitchBranch { project: e(), branch: e(), current: None },
+    Op::AccountChange { .. } => Op::AccountChange { change: AccountChange::Logout { id: e() } },
+    Op::AgentCatalog { .. } => Op::AgentCatalog { project: None },
+    Op::AgentChange { .. } => Op::AgentChange { target: e(), change: AgentChange::Enabled { on: true } },
+    Op::WorkspaceSet { .. } => Op::WorkspaceSet {
+        change: WorkspaceChange::Switch { key: WorkspaceSwitch::Checkpoints, on: true },
+    },
+    Op::PushTest {} => Op::PushTest {},
+    Op::AttachmentQuota { .. } => Op::AttachmentQuota { gib: 12 },
+    Op::BackupDestination { .. } => Op::BackupDestination { target: e() },
+    Op::BackupCancel { .. } => Op::BackupCancel { job: e() },
 });
 
 fn e() -> String {
@@ -2458,6 +2473,11 @@ variants!(Feed, Some("feed"), {
     Feed::Sync {} => Feed::Sync {},
     Feed::Updates {} => Feed::Updates {},
     Feed::Device {} => Feed::Device {},
+    Feed::Checkpoints { .. } => Feed::Checkpoints { session: e() },
+    Feed::Accounts {} => Feed::Accounts {},
+    Feed::Orchestration {} => Feed::Orchestration {},
+    Feed::Workspace {} => Feed::Workspace {},
+    Feed::Admin {} => Feed::Admin {},
 });
 
 variants!(FeedValue, Some("feed"), {
@@ -2551,6 +2571,18 @@ variants!(FeedValue, Some("feed"), {
     },
     FeedValue::Updates { .. } => s4::updates(UpdatePhase::Idle {}),
     FeedValue::Device { .. } => s4::device(),
+    FeedValue::Checkpoints { .. } => FeedValue::Checkpoints { items: vec![], repo: None, error: None, truncated: false },
+    FeedValue::Accounts { .. } => FeedValue::Accounts { accounts: vec![], loading: false, error: None, truncated: false },
+    FeedValue::Orchestration { .. } => FeedValue::Orchestration { rows: vec![], truncated: false },
+    FeedValue::Admin { .. } => FeedValue::Admin {
+        quota_gib: 5, omp_found: true, live_control: true, gui_clients: 1, jobs: 0,
+        low_memory: false, using_server: false, drive_available: true, drive_signed_in: false,
+        server: None, alternative: None, job: None,
+    },
+    FeedValue::Workspace { .. } => FeedValue::Workspace {
+        enabled: vec![], profile: MemoryProfile::Balanced,
+        custom: workspace_limits(), effective: workspace_limits(), under_pressure: false,
+    },
 });
 
 variants!(Status, Some("state"), {
@@ -2686,6 +2718,9 @@ variants!(Resp, Some("type"), {
         truncated: false,
     },
     Resp::Activity { .. } => Resp::Activity { days: vec![] },
+    Resp::CheckpointPreview { .. } => Resp::CheckpointPreview { preview: e(), files: vec![], total: 0, truncated: false },
+    Resp::LocalBranches { .. } => Resp::LocalBranches { current: None, branches: vec![], truncated: false },
+    Resp::AgentCatalog { .. } => Resp::AgentCatalog { dirs: vec![], roles: vec![], settings_error: None, truncated: false },
     Resp::OmpSettings { .. } => Resp::OmpSettings {
         groups: vec![],
         truncated: false,
@@ -2718,6 +2753,7 @@ variants!(OutcomeView, Some("state"), {
 });
 
 variants!(DoneView, Some("type"), {
+    DoneView::CheckpointRestored { .. } => DoneView::CheckpointRestored { safety: None, changed: 1 },
     DoneView::Unit {} => DoneView::Unit {},
     DoneView::Session { .. } => DoneView::Session { live: live() },
     DoneView::Submitted { .. } => DoneView::Submitted {
@@ -3141,6 +3177,72 @@ fn mobile_parity_vectors_round_trip() {
     }
 }
 
+fn workspace_limits() -> MemoryLimits {
+    MemoryLimits {
+        agent_idle_secs: 60,
+        max_idle_agents: 3,
+        detached_secs: 300,
+        cache_secs: 300,
+        trim_secs: 90,
+    }
+}
+
+fn admin_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-admin.json")).unwrap()
+}
+
+fn recovery_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-recovery.json")).unwrap()
+}
+
+fn team_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-team.json")).unwrap()
+}
+
+fn workspace_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-workspace.json")).unwrap()
+}
+
+#[test]
+fn workspace_vectors_require_manage_for_every_write() {
+    for message in workspace_vectors()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(admin_vectors()["messages"].as_array().unwrap())
+        .chain(team_vectors()["messages"].as_array().unwrap())
+        .chain(recovery_vectors()["messages"].as_array().unwrap())
+    {
+        let text = message["json"].as_str().unwrap();
+        if message["type"] == "reply" {
+            assert_eq!(
+                json_text(&serde_json::from_str::<Reply>(text).unwrap()),
+                text
+            );
+        } else if message["type"] == "event" {
+            assert_eq!(
+                json_text(&serde_json::from_str::<Event>(text).unwrap()),
+                text
+            );
+        } else {
+            let request: Request = serde_json::from_str(text).unwrap();
+            assert_eq!(json_text(&request), text);
+            assert_eq!(request.op.journaled(), request.seq.is_some());
+            if request.seq.is_some() {
+                assert_eq!(
+                    request.op.allowed(Permissions {
+                        control: true,
+                        manage: false
+                    }),
+                    Err(Class::Manage)
+                );
+            } else {
+                assert_eq!(request.op.class(), Class::View);
+            }
+        }
+    }
+}
+
 #[test]
 fn the_vectors_cover_every_variant() {
     let file: Value = serde_json::from_str(&std::fs::read_to_string(PATH).unwrap()).unwrap();
@@ -3178,6 +3280,10 @@ fn the_vectors_cover_every_variant() {
             .chain(bookmarks_file["messages"].as_array().unwrap())
             .chain(api_editor_draft::vectors()["messages"].as_array().unwrap())
             .chain(prose_vectors()["messages"].as_array().unwrap())
+            .chain(workspace_vectors()["messages"].as_array().unwrap())
+            .chain(recovery_vectors()["messages"].as_array().unwrap())
+            .chain(team_vectors()["messages"].as_array().unwrap())
+            .chain(admin_vectors()["messages"].as_array().unwrap())
             .chain(
                 serde_json::from_str::<Value>(include_str!("vectors/api-live-audio.json")).unwrap()
                     ["messages"]

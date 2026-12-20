@@ -2,16 +2,18 @@
 // and the 53-week activity heatmap (scrolls sideways on a phone, newest week in view).
 
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { api } from '../../../remote/index.ts';
+import { api } from '../../../remote/index.ts';
+import { useNav } from '../../nav.ts';
+import { useClientState } from '../../ui/hooks.ts';
 import { age, dollars, tokens } from '../../ui/format.ts';
 import { useClient, useFeed, useNow, useOnline } from '../../ui/hooks.ts';
 import { Card, Empty, NeedsS4 } from '../../ui/kit.tsx';
-import { Bar, SectionScreen, ask } from './common.tsx';
+import { Bar, SectionScreen, SettingIcon, ask } from './common.tsx';
 import { ACTIVITY_DAYS, type HeatCell, type Heatmap, buildHeatmap, localDay, percent, remainingTone, untilText } from './logic.ts';
 
 export function UsageSection(): ReactNode {
   return (
-    <SectionScreen eyebrow="Settings" title="Usage">
+    <SectionScreen title="Usage">
       <NeedsS4 what="Usage">
         <UsageBody />
       </NeedsS4>
@@ -19,7 +21,13 @@ export function UsageSection(): ReactNode {
   );
 }
 
+function remainingFraction(limit: api.UsageLimitView): number | null {
+  return limit.remaining_fraction ?? (limit.used_fraction === null ? null : 1 - limit.used_fraction);
+}
+
 function UsageBody(): ReactNode {
+  const nav = useNav();
+  const recovery = useClientState(s => s.welcome?.features.includes(api.FEATURE_RECOVERY));
   const client = useClient();
   const online = useOnline();
   const now = useNow();
@@ -43,27 +51,27 @@ function UsageBody(): ReactNode {
   };
   const usage = feed?.usage ?? null;
   const fetching = feed?.fetching === true || loading;
+  const tightest = usage?.tightest_remaining ?? null;
+  const provider = tightest === null ? null : usage?.reports.find(report => report.limits.some(limit => remainingFraction(limit) === tightest));
+  const limiting = provider?.limits.find(limit => remainingFraction(limit) === tightest);
+  const fetched = feed?.fetched_unix_ms != null ? age(feed.fetched_unix_ms, now) : null;
 
   return (
     <>
+      {recovery && <button className="button" onClick={() => nav.push({ kind: 'settings', section: 'accounts' })}>Accounts</button>}
       <section className="usage-hero card">
         <div className="card-body">
           <div className="line spread">
-            <div>
-              <div className="eyebrow">Tightest remaining</div>
-              <div className={`hero-number ${remainingTone(usage?.tightest_remaining ?? null)}`}>
-                {usage?.tightest_remaining == null ? '—' : percent(usage.tightest_remaining)}
-              </div>
-            </div>
-            <button type="button" className="button" disabled={!online || fetching} onClick={refresh}>
-              {fetching ? <span className="busy" /> : '↻'} Refresh
+            <strong className={`hero-number ${remainingTone(tightest)}`}>
+              {tightest === null ? '—' : percent(tightest)} <small>left</small>
+            </strong>
+            <button type="button" className="refresh-usage" disabled={!online || fetching} onClick={refresh}>
+              {fetching ? <span className="busy" /> : <SettingIcon name="sync" size={16} />} Refresh
             </button>
           </div>
-          {usage?.tightest_remaining != null && <Bar fraction={usage.tightest_remaining} tone={remainingTone(usage.tightest_remaining)} />}
-          <p className="muted small note">
-            {feed?.fetched_unix_ms != null ? `Fetched ${age(feed.fetched_unix_ms, now)} ago` : fetching ? 'Fetching…' : 'Not fetched yet'}
-            {usage !== null && ` · ${usage.reports.length} provider${usage.reports.length === 1 ? '' : 's'}`}
-          </p>
+          <p className="muted small note">Lowest remaining quota{provider && limiting && ` · ${provider.provider} ${limiting.label}`}</p>
+          <small className="muted">{fetching ? 'Refreshing…' : fetched ? `Updated ${fetched}${fetched === 'now' ? '' : ' ago'}` : 'Not fetched yet'}
+            {usage && ` · ${usage.reports.length} provider${usage.reports.length === 1 ? '' : 's'}`}</small>
         </div>
       </section>
       {feed?.error != null && (
@@ -85,32 +93,25 @@ function UsageBody(): ReactNode {
 
 function ReportCard({ report, now }: { report: api.UsageReportView; now: number }): ReactNode {
   return (
-    <Card
-      title={report.provider}
-      aside={
-        <span className="line wrap">
-          {report.plan !== null && <span className="chip accent">{report.plan}</span>}
-          {report.account !== null && <span className="chip">{report.account}</span>}
-        </span>
-      }
-    >
+    <details className="card provider-card" open>
+      <summary>
+        <b>{report.provider}</b>
+        {report.plan && <span className="chip accent">{report.plan}</span>}
+        {report.account && <span className="muted">{report.account}</span>}
+      </summary>
       {report.limits.length === 0 && <p className="muted small">No limits reported.</p>}
       <div className="quota-list">
         {report.limits.map((limit) => (
           <Quota key={limit.id} limit={limit} now={now} />
         ))}
       </div>
-      {report.notes.map((note) => (
-        <p key={note} className="muted small note">
-          {note}
-        </p>
-      ))}
-    </Card>
+      {report.notes.map(note => <p key={note} className="muted small note">{note}</p>)}
+    </details>
   );
 }
 
 function Quota({ limit, now }: { limit: api.UsageLimitView; now: number }): ReactNode {
-  const remaining = limit.remaining_fraction ?? (limit.used_fraction === null ? null : 1 - limit.used_fraction);
+  const remaining = remainingFraction(limit);
   const tone = remainingTone(remaining);
   const amount =
     limit.used !== null && limit.limit !== null
@@ -121,18 +122,16 @@ function Quota({ limit, now }: { limit: api.UsageLimitView; now: number }): Reac
   return (
     <div className="quota">
       <div className="line spread">
-        <b>{limit.label}</b>
+        <b className="grow">{limit.label}</b>
+        {limit.resets_unix_ms !== null && <small className="muted" title={new Date(limit.resets_unix_ms).toLocaleString()}>
+          Resets {untilText(limit.resets_unix_ms, now)}
+        </small>}
         <span className={`quota-left ${tone}`}>{remaining === null ? '—' : `${percent(remaining)} left`}</span>
       </div>
       {remaining !== null && <Bar fraction={remaining} tone={tone} />}
       <div className="quota-meta">
         {limit.window !== null && <span className="chip">{limit.window}</span>}
         {amount !== null && <span className="muted">{amount}</span>}
-        {limit.resets_unix_ms !== null && (
-          <span className="chip accent" title={new Date(limit.resets_unix_ms).toLocaleString()}>
-            resets {untilText(limit.resets_unix_ms, now)}
-          </span>
-        )}
         {limit.status !== 'ok' && limit.status.length > 0 && <span className={`chip ${tone === 'ok' ? 'warn' : tone}`}>{limit.status}</span>}
       </div>
     </div>
@@ -155,7 +154,6 @@ function ActivityCard({ days, loading }: { days: api.DayCount[] | null; loading:
         <Empty title={loading ? 'Loading activity…' : 'No activity loaded'} />
       ) : (
         <>
-          <ActivityStats map={map} />
           <HeatGrid map={map} picked={picked} onPick={setPicked} />
           <div className="heat-foot">
             <span className="muted small">{map.byCost ? 'By cost' : 'By requests'}</span>
@@ -167,6 +165,7 @@ function ActivityCard({ days, loading }: { days: api.DayCount[] | null; loading:
               more
             </span>
           </div>
+          <ActivityStats map={map} />
           {picked !== null && (
             <div className="heat-pick" role="status">
               <b>{new Date(`${picked.day}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}</b>
@@ -182,25 +181,17 @@ function ActivityCard({ days, loading }: { days: api.DayCount[] | null; loading:
 }
 
 function ActivityStats({ map }: { map: Heatmap }): ReactNode {
-  const tiles: [string, string, string][] = [
-    ['Past year', map.byCost ? dollars(map.totalCost) : `${map.totalRequests}`, map.byCost ? `${map.totalRequests} req · ${tokens(map.totalTokens)} tok` : `${tokens(map.totalTokens)} tokens`],
-    ['Active days', `${map.activeDays}`, `longest streak ${map.longestStreak}d`],
-    [
-      'Busiest',
-      map.busiest === null ? '—' : map.byCost ? dollars(map.busiest.cost) : `${map.busiest.requests}`,
-      map.busiest === null ? 'no activity' : new Date(`${map.busiest.day}T12:00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }),
-    ],
-  ];
+  const busiest = map.busiest;
   return (
-    <div className="stat-tiles">
-      {tiles.map(([label, value, sub]) => (
-        <div key={label} className="stat-tile">
-          <span className="eyebrow">{label}</span>
-          <b>{value}</b>
-          <small>{sub}</small>
-        </div>
-      ))}
-    </div>
+    <>
+      <div className="stat-tiles">
+        <div className="stat-tile">Requests<b>{map.totalRequests.toLocaleString()}</b></div>
+        <div className="stat-tile">Tokens<b>{tokens(map.totalTokens)}</b></div>
+        <div className="stat-tile">Cost<b>{map.byCost ? dollars(map.totalCost) : '—'}</b></div>
+      </div>
+      <p className="muted small note">{map.activeDays} active days · Longest streak {map.longestStreak}d</p>
+      {busiest && <small className="muted">Busiest: {new Date(`${busiest.day}T12:00:00`).toLocaleDateString()} · {map.byCost ? dollars(busiest.cost) : `${busiest.requests} requests`}</small>}
+    </>
   );
 }
 

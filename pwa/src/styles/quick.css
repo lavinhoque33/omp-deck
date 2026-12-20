@@ -1,0 +1,58 @@
+/* The command surface is a native modal above the active screen, not another tab. */
+.nav:has(.quick-trigger) { container-type: inline-size; }
+.nav .quick-trigger { order: 1; color: var(--accent); }
+.nav .quick-trigger i { background: color-mix(in srgb, var(--accent) 12%, transparent); border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); border-radius: 12px; }
+.nav button:nth-last-child(-n+2) { order: 2; }
+@container (max-width: 290px) {
+  html .nav button { min-width: 0; font-size: 10px; letter-spacing: -.3px; }
+  .nav button i { width: 38px; }
+  .nav button .badge { right: 0; }
+}
+.quick-heading { position: relative; padding-right: 23px; min-height: 44px; display: flex; flex-direction: column; justify-content: center; }
+.quick-heading .quick-trigger { position: absolute; inset: 0; width: 100%; display: flex; justify-content: flex-end; align-items: center; color: var(--muted); }
+.conversation-tools { container-type: inline-size; }
+@container (max-width: 260px) {
+  .conversation-tools > .line:first-child { flex-wrap: wrap; }
+  .conversation-tools .chat-heading.quick-heading { flex-basis: calc(100% - 55px); }
+  .conversation-tools > .line:first-child > .icon-btn { flex: 1; }
+}
+.settings-title .quick-trigger { color: var(--muted); display: grid; place-items: center; width: 44px; height: 44px; }
+dialog.quick {
+  position: fixed; inset: 0; padding: 0; margin: auto auto 0; color: var(--text); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 22px 22px 0 0; width: min(100%, 560px); max-width: 100%;
+  height: calc(88dvh / var(--phone-scale, 1)); max-height: none; overflow: hidden; box-shadow: var(--shadow);
+  &::backdrop { background: #0009; }
+  &.drawer { margin: 0 auto 0 0; width: min(90%, 390px); border-radius: 0 20px 20px 0; height: calc(100dvh / var(--phone-scale, 1)); }
+  &.drawer header { padding-top: calc(6px + env(safe-area-inset-top)); }
+  & button { min-height: 44px; }
+  & button:disabled { opacity: .5; }
+  & .quick-pane { display: flex; flex-direction: column; height: 100%; }
+  & header { padding: 4px 14px 0; border-bottom: 1px solid var(--border); background: var(--surface); font-size: 13px; color: var(--muted); }
+  & header .grow { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  & header button[aria-label='Close'] { display: grid; place-items: center; width: 44px; margin-right: -9px; }
+  & .quick-field { background: var(--bg); padding: 0 12px; border-radius: var(--r); color: var(--accent); border: 1px solid var(--border); }
+  & .quick-field:focus-within { border-color: var(--accent); }
+  & input { height: 45px; color: var(--text); font-size: 16px; background: none; border: none; outline: none; }
+  & .quick-scopes { display: flex; gap: 18px; overflow-x: auto; scrollbar-width: none; margin-top: 4px; }
+  & .quick-scopes button { flex: none; border-bottom: 2px solid transparent; font-weight: 500; }
+  & .quick-scopes [aria-pressed=true] { border-color: currentColor; color: var(--accent); }
+  & .quick-list { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 0 14px calc(16px + env(safe-area-inset-bottom)); }
+  & h3 { font-size: 13px; color: var(--muted); margin: 17px 0 10px; overflow-wrap: anywhere; }
+  & section > .line button { font-size: 12px; color: var(--accent); }
+  & p { font-size: 13px; color: var(--muted); text-align: center; }
+  & .quick-row { width: 100%; text-align: left; display: flex; align-items: center; gap: 10px; padding: var(--list-pad, 12px) 9px; color: var(--muted); background: var(--surface); border: 1px solid var(--border); }
+  & .quick-row:first-of-type { border-radius: var(--r) var(--r) 0 0; }
+  & .quick-row:last-child { border-bottom-left-radius: var(--r); border-bottom-right-radius: var(--r); margin-bottom: 8px; }
+  & .quick-row + .quick-row { border-top: none; }
+  & .quick-row:is(:active, :focus-visible, [data-active=true]) { background: var(--raised); box-shadow: inset 3px 0 var(--accent); }
+  & .quick-row i { display: grid; place-items: center; width: 30px; height: 30px; color: var(--accent); border-radius: 9px; background: color-mix(in srgb, currentColor 10%, transparent); }
+  & .quick-row b, & .quick-row small { display: block; overflow-wrap: anywhere; }
+  & .quick-row b { color: var(--heading); font-size: 15px; font-weight: 550; letter-spacing: -.25px; }
+  & .quick-row small { font-size: 12px; margin-top: 2px; }
+}
+@media (max-height: 480px) {
+  dialog.quick { height: calc(100dvh / var(--phone-scale, 1)); border-radius: 0; }
+  dialog.quick header > .line:first-child { position: absolute; right: 12px; top: 4px; }
+  dialog.quick header > .line:first-child > :not(button) { display: none; }
+  dialog.quick header .quick-field { margin-right: 40px; }
+}

@@ -89,6 +89,22 @@ pub(crate) struct BackupPlace {
     server: Option<protocol::ServerView>,
 }
 
+/// Bind confirmation to both accounts and the direction of the switch. No paths, user
+/// names, keys or arbitrary URLs cross the link. Changing the server invalidates old taps.
+fn alternative(v: &protocol::BackupView, epoch: crate::controller::ServiceEpoch) -> Option<String> {
+    if (v.destination == Destination::Drive && v.server.is_none())
+        || (v.destination == Destination::Server && !v.drive_available)
+    {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(epoch.0);
+    hash.update(
+        serde_json::to_vec(&(v.destination, &v.server, v.drive_signed_in, &v.drive_email)).ok()?,
+    );
+    Some(format!("{:x}", hash.finalize()))
+}
+
 impl BackupPlace {
     fn of(v: &protocol::BackupView) -> BackupPlace {
         match v.destination {
@@ -126,6 +142,7 @@ impl BackupPlace {
 pub(crate) enum Kind {
     Activity,
     OmpSettings,
+    AgentCatalog(u64),
     BackupList(BackupPlace),
     SyncBackups(BackupPlace, Option<String>),
 }
@@ -462,7 +479,7 @@ impl Engine {
 
     // ---- requests -----------------------------------------------------------------------------
 
-    pub(super) fn device_conn(&self, conn: u64) -> Option<&DeviceConn> {
+    pub(in crate::gateway::engine) fn device_conn(&self, conn: u64) -> Option<&DeviceConn> {
         match &self.conns.get(&conn)?.sink {
             Sink::Device(d) => Some(d),
             Sink::Local(_) => None,
@@ -504,6 +521,26 @@ impl Engine {
         let now = Instant::now();
         let groups = self.groups();
         match op {
+            Op::CheckpointPreview { session, seq } => {
+                let path = resolve_session(&groups, &session)?.path.clone();
+                let out = self.device_out(conn)?;
+                detached("checkpoint-preview", move || {
+                    out.reply(id, super::recovery::preview(&path, seq));
+                });
+                Ok(None)
+            }
+            Op::LocalBranches { project } => {
+                let path = resolve_project(&groups, &project)?.to_owned();
+                let out = self.device_out(conn)?;
+                detached("local-branches", move || {
+                    out.reply(id, super::recovery::branches(&path));
+                });
+                Ok(None)
+            }
+            Op::AccountsRefresh {} => {
+                self.load_omp_accounts();
+                Ok(Some(Resp::Unit {}))
+            }
             Op::Prose { session, entry } => {
                 let path = resolve_session(&groups, &session)?.path.clone();
                 let out = self.device_out(conn)?;
@@ -803,6 +840,21 @@ impl Engine {
                 }
                 Ok(Some(Resp::Unit {}))
             }
+            Op::AgentCatalog { project } => {
+                let groups = self.groups();
+                let projects = project
+                    .map(|id| resolve_project(&groups, &id).map(Path::to_owned))
+                    .transpose()?
+                    .into_iter()
+                    .collect();
+                self.device_query(
+                    conn,
+                    id,
+                    Kind::AgentCatalog(conn),
+                    Query::AgentDefs { projects },
+                );
+                Ok(None)
+            }
             Op::OmpSettings {} => {
                 self.device_query(conn, id, Kind::OmpSettings, Query::OmpSettings);
                 Ok(None)
@@ -885,12 +937,31 @@ impl Engine {
                 self.dirty.mobile = true;
                 Ok(Some(Resp::Unit {}))
             }
+            Op::PushTest {} => {
+                let origin = self
+                    .mobile
+                    .pwa_origin()
+                    .ok_or_else(|| bad("Mobile access is off"))?;
+                let desktop = self.mobile.desktop_id().unwrap_or_default();
+                let d = self
+                    .mobile
+                    .registry()
+                    .and_then(|r| r.get(device))
+                    .ok_or_else(|| bad("Device unavailable"))?;
+                self.notify
+                    .push
+                    .test_delivery(d, &origin, &desktop)
+                    .map_err(bad)?;
+                Ok(Some(Resp::Unit {}))
+            }
             Op::PushPrefs { prefs } => {
                 let reg = self
                     .mobile
                     .registry_mut()
                     .ok_or_else(|| bad("mobile access is off"))?;
                 push::set_prefs(reg, device, prefs).map_err(|e| push_error(&e))?;
+                // A queued notification may still contain a now-private title.
+                self.notify.push.purge(device);
                 self.dirty.mobile = true;
                 Ok(Some(Resp::Unit {}))
             }
@@ -1230,6 +1301,13 @@ impl Engine {
             (Kind::Activity, Ok(Answer::UsageActivity(a))) => ReplyResult::Ok(Resp::Activity {
                 days: views::days(&a),
             }),
+            (Kind::AgentCatalog(conn), Ok(Answer::AgentDefs(c))) => {
+                let (targets, reply) = super::team::catalog(c, canon);
+                if let Some(link) = self.device_mut(conn) {
+                    link.agents = targets;
+                }
+                reply
+            }
             (Kind::OmpSettings, Ok(Answer::OmpSettings(c))) => {
                 views::fit_reply(&views::settings_groups(&c), |groups, truncated| {
                     Resp::OmpSettings { groups, truncated }
@@ -1514,6 +1592,26 @@ impl Engine {
     ) -> Option<Option<Vec<u8>>> {
         let canon = &self.devices.canon;
         Some(match feed {
+            Feed::Checkpoints { .. } => {
+                super::recovery::checkpoints(feed, self.checkpoints_value(st.path.as_ref()?), canon)
+            }
+            Feed::Accounts {} => {
+                let usage = self.sched.usage_view();
+                super::recovery::accounts(
+                    feed,
+                    &format!("{}:{}", self.epoch.to_hex(), self.auth.view.generation),
+                    &self.auth.view,
+                    super::recovery::providers(usage.snapshot.as_ref()),
+                    usage.fetching,
+                )
+            }
+            Feed::Orchestration {} => {
+                let rows = super::team::rows(self.orchestration_value(), &self.groups(), canon);
+                fit_feed(feed, &rows, |rows, truncated| FeedValue::Orchestration {
+                    rows,
+                    truncated,
+                })
+            }
             Feed::Running {} => {
                 let detail = self.devices.s4.running.as_ref()?;
                 let list = self.running_views(detail);
@@ -1744,6 +1842,40 @@ impl Engine {
                 })
                 .ok()
             }
+            Feed::Admin {} => {
+                let v = self.backup_view();
+                serde_json::to_vec(&api::Event::Feed {
+                    feed: feed.clone(),
+                    value: FeedValue::Admin {
+                        quota_gib: self.cfg.attachment_quota_gib,
+                        omp_found: self.omp.is_some(),
+                        live_control: self.ctl_ext.is_some(),
+                        gui_clients: count(self.gui_count()),
+                        jobs: count(self.jobs.len()),
+                        low_memory: self.pressure.low(),
+                        using_server: v.destination == Destination::Server,
+                        drive_available: v.drive_available,
+                        drive_signed_in: v.drive_signed_in,
+                        server: v.server.as_ref().map(|s| canon.scrub(&s.label)),
+                        alternative: alternative(&v, self.epoch),
+                        job: v.busy.as_ref().and_then(|j| {
+                            Some(api::BackupJobView {
+                                id: self.backup_lane.remote_id()?,
+                                label: canon.scrub(&j.label),
+                                cancellable: j.cancellable,
+                                cancelling: j.cancelling,
+                                started_unix_ms: j.started_unix_ms,
+                            })
+                        }),
+                    },
+                })
+                .ok()
+            }
+            Feed::Workspace {} => serde_json::to_vec(&api::Event::Feed {
+                feed: feed.clone(),
+                value: super::workspace::view(&self.cfg, self.pressure.low()),
+            })
+            .ok(),
             Feed::Device {} => {
                 let d = self
                     .mobile
@@ -1751,12 +1883,17 @@ impl Engine {
                     .devices()
                     .iter()
                     .find(|d| d.id == device)?;
+                let mut push = push::state_view(d, self.notify.push.android_config());
+                if !gates.admin {
+                    push.prefs.agent_messages = None;
+                    push.prefs.agent_titles = None;
+                }
                 serde_json::to_vec(&api::Event::Feed {
                     feed: feed.clone(),
                     value: FeedValue::Device {
                         name: d.name.clone(),
                         permissions: super::api_permissions(d.permissions),
-                        push: push::state_view(d, self.notify.push.android_config()),
+                        push,
                         gateway_version: crate::gateway::GATEWAY_VERSION.to_owned(),
                         mode: views::gateway_mode(self.cfg.gateway_mode),
                     },
@@ -1830,6 +1967,19 @@ impl Engine {
         fleet: &mut Vec<deck_core::fleet::FleetTarget>,
     ) {
         match feed {
+            Feed::Checkpoints { .. } => {
+                if let Some(path) = &st.path {
+                    subs.insert(Topic::Checkpoints(path.clone()));
+                }
+            }
+            Feed::Accounts {} => {
+                subs.insert(Topic::OmpAccounts);
+                subs.insert(Topic::Usage);
+            }
+            Feed::Orchestration {} => {
+                subs.insert(Topic::Orchestration);
+                subs.insert(Topic::Sessions);
+            }
             Feed::Inventory { .. } => {
                 subs.insert(Topic::Inventory);
             }
@@ -1889,7 +2039,9 @@ impl Engine {
                 self.live_target(live)?;
                 None
             }
-            Feed::Agents { session } => Some(resolve_session(groups, session)?.path.clone()),
+            Feed::Checkpoints { session } | Feed::Agents { session } => {
+                Some(resolve_session(groups, session)?.path.clone())
+            }
             Feed::Worktrees { project } => Some(resolve_project(groups, project)?.to_path_buf()),
             _ => None,
         })
@@ -2196,6 +2348,87 @@ impl Engine {
             Op::CloseOnDesktop { session } => Mutation::CloseOnDesktop {
                 file: resolve_session(&groups, &session)?.path.clone(),
             },
+            Op::BackupCancel { job } => {
+                if self.backup_lane.remote_id().as_ref() != Some(&job) {
+                    return Err(bad("That backup job has ended"));
+                }
+                Mutation::CancelBackupJob
+            }
+            Op::WorkspaceSet { .. } | Op::AttachmentQuota { .. } | Op::BackupDestination { .. } => {
+                let snap = self.settings.snapshot();
+                let mut edited = (*snap.config).clone();
+                match op {
+                    Op::WorkspaceSet { change } => super::workspace::apply(&mut edited, change)?,
+                    Op::AttachmentQuota { gib } => edited.attachment_quota_gib = gib,
+                    Op::BackupDestination { target } => {
+                        let v = self.backup_view();
+                        if v.busy.is_some()
+                            || v.destination != edited.backup_destination
+                            || alternative(&v, self.epoch).as_ref() != Some(&target)
+                        {
+                            return Err(bad(
+                                "Backup destination changed or busy. Review the current destination.",
+                            ));
+                        }
+                        edited.backup_destination = match v.destination {
+                            Destination::Drive => Destination::Server,
+                            Destination::Server => Destination::Drive,
+                        };
+                    }
+                    _ => unreachable!(),
+                }
+                Mutation::Settings(crate::settings::Edit::between(snap.config, &edited))
+            }
+            Op::CheckpointRestore {
+                session,
+                live,
+                seq,
+                preview,
+            } => {
+                let session = resolve_session(&groups, &session)?.path.clone();
+                let target = self.live_target(&live)?;
+                if preview.len() > 129 || !preview.contains(':') {
+                    return Err(bad("Review a checkpoint first"));
+                }
+                self.device_mut(conn)
+                    .ok_or_else(|| bad("Disconnected"))?
+                    .reviewed_tree = preview;
+                Mutation::CheckpointRestore {
+                    target,
+                    session,
+                    seq,
+                }
+            }
+            Op::SwitchBranch {
+                project,
+                current,
+                branch,
+            } => {
+                let dir = resolve_project(&groups, &project)?.to_owned();
+                self.device_mut(conn)
+                    .ok_or_else(|| bad("Disconnected"))?
+                    .reviewed_branch = current;
+                Mutation::SwitchBranch { dir, branch }
+            }
+            Op::AccountChange { change } => {
+                let usage = self.sched.usage_view();
+                if usage.fetching || self.auth.running() {
+                    return Err(bad("Wait for the account refresh or sign-in to finish"));
+                }
+                super::recovery::change(
+                    &format!("{}:{}", self.epoch.to_hex(), self.auth.view.generation),
+                    &self.auth.view,
+                    super::recovery::providers(usage.snapshot.as_ref()),
+                    &groups,
+                    change,
+                )?
+            }
+            Op::AgentChange { target, change } => {
+                let link = self
+                    .device_mut(conn)
+                    .ok_or_else(|| bad("Device disconnected"))?;
+                return link.agents.change(&target, change);
+            }
             Op::OmpSet { key, value } => Mutation::OmpSet { key, value },
             Op::OmpReset { key } => Mutation::OmpReset { key },
             Op::UpdateRun { kind } => Mutation::RunTool(protocol::Tool::Update(match kind {

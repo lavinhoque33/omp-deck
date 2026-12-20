@@ -44,10 +44,13 @@ use crate::statusfmt::Activity;
 mod audio;
 mod dirs;
 mod previews;
+mod recovery;
 mod s4;
+mod team;
 mod transfer;
 mod tree;
 mod views;
+mod workspace;
 
 pub(super) use s4::DeviceFin;
 
@@ -124,6 +127,10 @@ pub(super) struct DeviceConn {
     transfers: transfer::Transfers,
     /// Folder ids handed to it ([`api::Op::Browse`], [`api::Op::NewSessionIn`]).
     dirs: dirs::DirTokens,
+    agents: team::Targets,
+    // Device mutations are admitted and executed synchronously on the actor.
+    pub(super) reviewed_tree: String,
+    pub(super) reviewed_branch: Option<String>,
     /// The app is in the foreground (`presence`): no Web Push is sent to it.
     visible: bool,
     /// `unpair` was answered: the registry entry goes once the reply is out (or this passes).
@@ -173,6 +180,9 @@ impl DeviceConn {
             features,
             transfers: transfer::Transfers::default(),
             dirs: dirs::DirTokens::default(),
+            agents: team::Targets::default(),
+            reviewed_tree: String::new(),
+            reviewed_branch: None,
             visible: false,
             unpair_at: None,
         }
@@ -235,6 +245,7 @@ impl DeviceConn {
             progress: self.progress(),
             bookmarks: self.bookmarks(),
             prose: self.features.contains(api::FEATURE_PROSE),
+            admin: self.features.contains(api::FEATURE_ADMIN) && self.s4(),
         }
     }
 
@@ -258,11 +269,16 @@ impl DeviceConn {
                     false
                 }
                 (Feed::Transcript { .. }, Topic::Transcript(p))
+                | (Feed::Checkpoints { .. }, Topic::Checkpoints(p))
                 | (Feed::Changes { .. }, Topic::Changes(p)) => st.path.as_ref() == Some(p),
                 // The rows embed the running state; the scanned entries are reused.
                 (Feed::Inventory { .. }, Topic::Inventory | Topic::Running)
                 | (Feed::Usage {}, Topic::Usage)
+                | (Feed::Accounts {}, Topic::OmpAccounts | Topic::Usage)
+                | (Feed::Orchestration {}, Topic::Orchestration | Topic::Sessions)
                 | (Feed::Backup {}, Topic::Backup | Topic::Settings)
+                | (Feed::Workspace {}, Topic::Settings | Topic::Gateway)
+                | (Feed::Admin {}, Topic::Settings | Topic::Gateway | Topic::Backup)
                 | (Feed::Updates {}, Topic::AppUpdate | Topic::OmpUpdate)
                 | (
                     Feed::Agents { .. } | Feed::Context { .. },
@@ -398,6 +414,7 @@ pub(super) struct Gates {
     progress: bool,
     bookmarks: bool,
     prose: bool,
+    admin: bool,
 }
 
 impl Gates {
@@ -408,6 +425,7 @@ impl Gates {
         progress: false,
         bookmarks: false,
         prose: false,
+        admin: false,
     };
 }
 
@@ -1213,6 +1231,10 @@ impl Engine {
             api::FEATURE_EDITOR_DRAFT.to_owned(),
             api::FEATURE_LIVE_AUDIO.to_owned(),
             api::FEATURE_PROSE.to_owned(),
+            api::FEATURE_WORKSPACE.to_owned(),
+            api::FEATURE_TEAM.to_owned(),
+            api::FEATURE_RECOVERY.to_owned(),
+            api::FEATURE_ADMIN.to_owned(),
         ];
         if self.notify.push.android_configured() {
             // Only with a valid FCM service account: a phone must not offer a registration the
@@ -1849,12 +1871,50 @@ impl Engine {
             return;
         };
         let s4 = link.s4();
-        let tree_nav = (link.tree_nav(), link.tree_rich());
         let gated = match &req.op {
             Op::Subscribe { feed } | Op::Unsubscribe { feed } => s4::s4_feed(feed),
             op => s4::s4_op(op),
         };
+        let admin = match &req.op {
+            Op::PushTest {}
+            | Op::AttachmentQuota { .. }
+            | Op::BackupDestination { .. }
+            | Op::BackupCancel { .. }
+            | Op::Subscribe {
+                feed: Feed::Admin {},
+            }
+            | Op::Unsubscribe {
+                feed: Feed::Admin {},
+            } => true,
+            Op::PushPrefs { prefs } => {
+                prefs.agent_messages.is_some() || prefs.agent_titles.is_some()
+            }
+            _ => false,
+        };
         if gated && !s4
+            || recovery::requires_feature(&req.op) && !link.features.contains(api::FEATURE_RECOVERY)
+            || matches!(
+                req.op,
+                Op::AgentChange { .. }
+                    | Op::AgentCatalog { .. }
+                    | Op::Subscribe {
+                        feed: Feed::Orchestration {}
+                    }
+                    | Op::Unsubscribe {
+                        feed: Feed::Orchestration {}
+                    }
+            ) && !link.features.contains(api::FEATURE_TEAM)
+            || matches!(
+                req.op,
+                Op::WorkspaceSet { .. }
+                    | Op::Subscribe {
+                        feed: Feed::Workspace {}
+                    }
+                    | Op::Unsubscribe {
+                        feed: Feed::Workspace {}
+                    }
+            ) && !link.features.contains(api::FEATURE_WORKSPACE)
+            || admin && !link.features.contains(api::FEATURE_ADMIN)
             || matches!(
                 req.op,
                 Op::Navigate {
@@ -1940,7 +2000,7 @@ impl Engine {
                     seq,
                 };
                 let outcome = match self.journal.lookup(&key) {
-                    Ok(Some(o)) => self.outcome_view(&o, Some(&key), s4, tree_nav),
+                    Ok(Some(o)) => self.outcome_view(&o, Some(&key), link),
                     Ok(None) => api::OutcomeView::Unknown {},
                     Err(_) => api::OutcomeView::Expired {},
                 };
@@ -2106,6 +2166,9 @@ impl Engine {
     }
 
     fn device_subscribe(&mut self, conn: u64, feed: Feed) -> Result<Resp, ApiError> {
+        if matches!(feed, Feed::Accounts {}) {
+            self.ensure_omp_accounts();
+        }
         let groups = self.groups();
         let path = match &feed {
             Feed::Projects {} | Feed::Live {} | Feed::Inbox {} => None,
@@ -2544,14 +2607,18 @@ impl Engine {
         &self,
         o: &Outcome,
         key: Option<&RequestKey>,
-        s4: bool,
-        tree_nav: (bool, bool),
+        link: &DeviceConn,
     ) -> api::OutcomeView {
         use api::OutcomeView as O;
         match o {
             Outcome::Running => O::Running {},
+            Outcome::Done(d) if matches!(d.as_ref(), Done::OmpLogout(outcome) if !outcome.removed) => {
+                O::Failed {
+                    message: "That account was not removed. Refresh accounts and try again.".into(),
+                }
+            }
             Outcome::Done(d) => O::Done {
-                result: self.done_view(d, key, s4, tree_nav),
+                result: self.done_view(d, key, link),
             },
             Outcome::Failed(m) => O::Failed {
                 message: match key {
@@ -2570,18 +2637,20 @@ impl Engine {
         }
     }
 
-    fn done_view(
-        &self,
-        d: &Done,
-        key: Option<&RequestKey>,
-        s4: bool,
-        tree_nav: (bool, bool),
-    ) -> api::DoneView {
+    fn done_view(&self, d: &Done, key: Option<&RequestKey>, link: &DeviceConn) -> api::DoneView {
         use api::DoneView as D;
-        if let Some(v) = s4.then(|| s4::s4_done(self, d, key)).flatten() {
+        if let Some(v) = link.s4().then(|| s4::s4_done(self, d, key)).flatten() {
             return v;
         }
         match d {
+            Done::CheckpointRestored { safety, changed }
+                if link.s4() && link.features.contains(api::FEATURE_RECOVERY) =>
+            {
+                D::CheckpointRestored {
+                    safety: *safety,
+                    changed: *changed,
+                }
+            }
             Done::Session(t, _) => D::Session { live: live_ref(t) },
             Done::Submitted(r) => submitted(r),
             Done::Answered(applied) => D::Answered { applied: *applied },
@@ -2610,16 +2679,16 @@ impl Engine {
                 dropped_images,
                 editor_blobs,
                 message,
-            } if tree_nav.0 => D::Moved {
+            } if link.tree_nav() => D::Moved {
                 leaf: leaf.clone(),
                 before_prompt: *before_prompt,
                 editor_text: editor_text.clone(),
-                dropped_images: dropped_images.saturating_sub(if tree_nav.1 {
+                dropped_images: dropped_images.saturating_sub(if link.tree_rich() {
                     editor_blobs.len() as u32
                 } else {
                     0
                 }),
-                editor_blobs: if tree_nav.1 {
+                editor_blobs: if link.tree_rich() {
                     editor_blobs.clone()
                 } else {
                     Vec::new()
@@ -2638,7 +2707,7 @@ impl Engine {
                 duplicate: a.duplicate,
             }),
             Ok(Answer::Outcome(o)) => ReplyResult::Ok(Resp::Outcome {
-                outcome: self.outcome_view(&o, None, d.s4(), (d.tree_nav(), d.tree_rich())),
+                outcome: self.outcome_view(&o, None, d),
             }),
             Ok(Answer::Models(list)) => models_reply(&list, &self.settings.snapshot().config),
             Ok(Answer::Diff(d)) => ReplyResult::Ok(Resp::Diff { diff: diff(&d) }),
@@ -2652,12 +2721,7 @@ impl Engine {
         match ev {
             ServerEvent::Outcome { key, outcome } => Some(Event::Outcome {
                 seq: key.seq,
-                outcome: self.outcome_view(
-                    outcome,
-                    Some(key),
-                    d.s4(),
-                    (d.tree_nav(), d.tree_rich()),
-                ),
+                outcome: self.outcome_view(outcome, Some(key), d),
             }),
             ServerEvent::Progress { key, progress } => Some(Event::Progress {
                 seq: key.seq,

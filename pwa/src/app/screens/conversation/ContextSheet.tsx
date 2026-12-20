@@ -7,6 +7,7 @@ import type { api } from '../../../remote/index.ts';
 import { age, dollars, shortModel, tokens } from '../../ui/format.ts';
 import { useFeed, useNow } from '../../ui/hooks.ts';
 import { KeyValues, Sheet, useS4 } from '../../ui/kit.tsx';
+import { SettingIcon } from '../settings/common.tsx';
 import { contextSegments, percent, thresholdMark, topTools, usedShare } from './context.ts';
 
 export function ContextSheet({
@@ -37,7 +38,7 @@ export function ContextSheet({
   ];
 
   return (
-    <Sheet title="Context" icon="◔" onClose={onClose}>
+    <Sheet title="Context" icon={<SettingIcon name="usage" />} onClose={onClose}>
       {view !== null ? (
         <ContextBreakdown view={view} now={now} />
       ) : (

@@ -38,6 +38,10 @@ export const DEVICE_FEATURES: readonly string[] = [
   api.FEATURE_EDITOR_DRAFT,
   api.FEATURE_LIVE_AUDIO,
   api.FEATURE_PROSE,
+  api.FEATURE_WORKSPACE,
+  api.FEATURE_TEAM,
+  api.FEATURE_RECOVERY,
+  api.FEATURE_ADMIN,
 ];
 
 /** Feeds of protocol v1; every other feed needs a gateway announcing `s4`. */
@@ -121,6 +125,21 @@ export function hasEditorDraft(welcome: api.Welcome | null): boolean {
 
 function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
   if (!hasS4(welcome) && isS4Op(op)) return false;
+  if (!welcome?.features.includes(api.FEATURE_ADMIN) && (
+    op.op === 'push_test' || op.op === 'attachment_quota' || op.op === 'backup_destination' || op.op === 'backup_cancel'
+    || (op.op === 'push_prefs' && (op.prefs.agent_messages !== undefined || op.prefs.agent_titles !== undefined))
+    || ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'admin')
+  )) return false;
+  if ((op.op === 'workspace_set' || ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'workspace'))
+    && !welcome?.features.includes(api.FEATURE_WORKSPACE)) return false;
+  if (!welcome?.features.includes(api.FEATURE_RECOVERY) && (
+    op.op === 'checkpoint_preview' || op.op === 'checkpoint_restore' || op.op === 'switch_branch' ||
+    op.op === 'local_branches' || op.op === 'account_change' || op.op === 'accounts_refresh' ||
+    ((op.op === 'subscribe' || op.op === 'unsubscribe') && (op.feed.feed === 'checkpoints' || op.feed.feed === 'accounts'))
+  )) return false;
+  if ((op.op === 'agent_catalog' || op.op === 'agent_change' ||
+    ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'orchestration'))
+    && !welcome?.features.includes(api.FEATURE_TEAM)) return false;
   if (op.op === 'set_bookmark' && !hasBookmarks(welcome)) return false;
   if (op.op === 'editor_draft' && !hasEditorDraft(welcome)) return false;
   if (op.op === 'live_audio' && !welcome?.features.includes(api.FEATURE_LIVE_AUDIO)) return false;
@@ -324,7 +343,13 @@ export function feedKey(feed: api.Feed): string {
     case 'sync':
     case 'updates':
     case 'device':
+    case 'accounts':
+    case 'orchestration':
+    case 'workspace':
+    case 'admin':
       return feed.feed;
+    case 'checkpoints':
+      return `checkpoints:${feed.session}`;
     case 'sessions':
       return `sessions:${feed.project}:${feed.limit}`;
     case 'cards':
@@ -1338,6 +1363,11 @@ export class Client {
   }
 
   // ---- feeds ------------------------------------------------------------------------------------
+
+  /** A cached snapshot is current only while its subscription is held. */
+  following(feed: api.Feed): boolean {
+    return this.#subs.has(feedKey(feed));
+  }
 
   /**
    * Follows `feed` while the returned function has not been called (reference counted). Survives

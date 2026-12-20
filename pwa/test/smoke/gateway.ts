@@ -52,6 +52,7 @@ interface Upload {
 export class SmokeGateway {
   readonly opts: GatewayOptions;
   readonly t0 = Date.now();
+  inbox = fx.inbox(this.t0);
   readonly epoch = '0badc0ffee0ddba11fee1dead5eed000';
   readonly #conns = new Set<SmokeConnection>();
 
@@ -80,11 +81,38 @@ export class SmokeGateway {
   readonly awaitingConfirm = new Map<string, api.OwnRequest>();
   /** The answers given to those confirmations: `proceed` true = clear and run. */
   readonly confirmAnswers: { request: number; proceed: boolean }[] = [];
+  readonly agentCommands: Extract<api.Op, { op: 'agent_chat' | 'agent_kill' | 'agent_revive' }>[] = [];
   readonly pendingUi = new Map<string, api.UiRequestView | null>(fx.LIVE.map((spec) => [spec.session, spec.ui]));
   lastUiAnswer: api.UiAnswer | null = null;
   readonly activity = new Map<string, fx.LiveSpec['state']>(fx.LIVE.map((spec) => [spec.session, spec.state]));
   readonly extraItems = new Map<string, api.Item[]>();
   permissions: api.Permissions = { control: true, manage: true };
+  workspaceSupported = true;
+  teamSupported = true;
+  recoverySupported = true;
+  currentBranch = 'mobile-relay';
+  checkpoints: api.CheckpointView[] = [
+    { seq: 12, prompt: 'Split the launcher into command and configuration modules', safety: false, at_unix_ms: Date.now() - 300000 },
+    { seq: 11, prompt: 'Keep the workspace environment on restart', safety: false, at_unix_ms: Date.now() - 1800000 },
+  ];
+  accounts: api.AccountView[] = ['Ada', 'Lin'].flatMap((name, i) => (['stored', 'routing'] as const).map(kind => ({
+    id: `${kind}-${i}`, kind, provider: 'Anthropic', label: `${name.toLowerCase()}@example.org`, active: !i && kind === 'stored',
+    manageable: true, metered: true, reserve: i ? null : 10, reclaim: null,
+  })));
+  preference: api.AccountChange | null = null;
+  definitions = fx.definitions();
+  team = fx.teamRows();
+  adminSupported = true;
+  quota = 5;
+  job: api.BackupJobView | null = null;
+  readonly workspaceFlags = new Set<api.WorkspaceSwitch>([
+    'open_session', 'notify', 'sessions', 'watch_session', 'send_prompt', 'wait_session', 'report',
+    'fan_out', 'child_changes', 'checkpoints', 'check_app', 'check_omp', 'pressure',
+  ]);
+  profile: api.MemoryProfile = 'balanced';
+  readonly customLimits: api.MemoryLimits = { agent_idle_secs: 60, max_idle_agents: 3, detached_secs: 300, cache_secs: 300, trim_secs: 90 };
+  backupInterval: api.SyncInterval = 'daily';
+  syncInterval: api.SyncInterval = 'hourly';
   readonly blobRequests: Extract<api.Op, { op: 'blob' }>[] = [];
   readonly forks = new Map<string, fx.LiveSpec>();
   readonly liveOverrides = new Map<string, api.LiveSession>();
@@ -148,6 +176,10 @@ export class SmokeGateway {
             api.FEATURE_UI_RICH,
             api.FEATURE_PROGRESS,
             api.FEATURE_BOOKMARKS,
+            ...(this.workspaceSupported ? [api.FEATURE_WORKSPACE] : []),
+            ...(this.teamSupported ? [api.FEATURE_TEAM] : []),
+            ...(this.recoverySupported ? [api.FEATURE_RECOVERY] : []),
+            ...(this.adminSupported ? [api.FEATURE_ADMIN] : []),
             ...(this.editorDraft ? [api.FEATURE_EDITOR_DRAFT] : []),
             ...(this.audio ? [api.FEATURE_LIVE_AUDIO] : []),
             ...(this.treeNav ? [api.FEATURE_TREE_NAV] : []),
@@ -215,7 +247,7 @@ export class SmokeGateway {
       case 'live':
         return { feed: 'live', sessions: this.liveSessions(), truncated: false };
       case 'inbox':
-        return { feed: 'inbox', inbox: fx.inbox(now), truncated: false };
+        return { feed: 'inbox', inbox: this.inbox, truncated: false };
       case 'cards':
         return { feed: 'cards', cards: feed.sessions.map((s) => fx.card(s)), truncated: false };
       case 'transcript': {
@@ -249,12 +281,38 @@ export class SmokeGateway {
         return { ...fx.usage(now), fetching: this.usageFetching };
       case 'agents':
         return { feed: 'agents', session: feed.session, agents: fx.agents(now, feed.session), truncated: false };
-      case 'worktrees':
-        return fx.worktrees(now, feed.project);
+      case 'worktrees': {
+        const view = fx.worktrees(now, feed.project);
+        if (view.worktree && !view.worktree.linked) view.worktree.branch = this.currentBranch;
+        return view;
+      }
+      case 'accounts':
+        return { feed: 'accounts', accounts: this.accounts, loading: false, error: null, truncated: false };
+      case 'checkpoints':
+        return { feed: 'checkpoints', items: this.checkpoints, repo: '~/PersProject/OmpDeck', error: null, truncated: false };
       case 'backup':
-        return { ...fx.backupFeed(now, this.backupBusy), destination: this.backupDestination };
+        return { ...fx.backupFeed(now, this.backupBusy), destination: this.backupDestination, interval: this.backupInterval };
       case 'sync':
-        return { feed: 'sync', rows: this.syncRows, interval: 'hourly', busy: this.syncBusy, truncated: false };
+        return { feed: 'sync', rows: this.syncRows, interval: this.syncInterval, busy: this.syncBusy, truncated: false };
+      case 'admin': {
+        const using_server = this.backupDestination.kind !== 'drive';
+        return { feed: 'admin', quota_gib: this.quota, omp_found: true, live_control: true, gui_clients: 1,
+          jobs: this.job ? 1 : 0, low_memory: false, using_server, drive_available: true, drive_signed_in: true,
+          server: 'sftp://vault.example', alternative: using_server ? 'to-drive' : 'to-server', job: this.job };
+      }
+      case 'orchestration':
+        return { feed: 'orchestration', rows: this.team, truncated: false };
+      case 'workspace': {
+        const performance = { agent_idle_secs: 420, max_idle_agents: 16, detached_secs: 0, cache_secs: 900, trim_secs: 0 };
+        const effective = {
+          inherit: { ...performance, detached_secs: this.workspaceFlags.has('inherit_parking') ? 300 : 0 },
+          performance,
+          balanced: { agent_idle_secs: 60, max_idle_agents: 3, detached_secs: 300, cache_secs: 300, trim_secs: 90 },
+          saver: { agent_idle_secs: 15, max_idle_agents: 1, detached_secs: 120, cache_secs: 60, trim_secs: 30 },
+          custom: this.customLimits,
+        }[this.profile];
+        return { feed: 'workspace', enabled: [...this.workspaceFlags], profile: this.profile, custom: this.customLimits, effective, under_pressure: false };
+      }
       case 'updates':
         return fx.updates(now, this.appPhase, this.ompChecking);
       case 'device':
@@ -371,6 +429,15 @@ export class SmokeConnection {
     }
     const op = request.op;
     const gw = this.#gw;
+    if (!gw.adminSupported && (op.op === 'push_test' || op.op === 'attachment_quota' || op.op === 'backup_destination'
+      || op.op === 'backup_cancel' || (op.op === 'subscribe' && op.feed.feed === 'admin'))) {
+      this.#reply(request.id, { err: { code: 'unsupported' } });
+      return;
+    }
+    if (api.opClass(op) === 'manage' && !gw.permissions.manage) {
+      this.#reply(request.id, { err: { code: 'not_allowed', need: 'manage' } });
+      return;
+    }
     if (!gw.opts.s4 && isS4Op(op)) {
       this.#reply(request.id, { err: { code: 'unsupported' } });
       return;
@@ -471,6 +538,21 @@ export class SmokeConnection {
           gw.changed('usage');
         }, 1_200);
         return unit;
+      case 'local_branches':
+        return { ok: { type: 'local_branches', current: gw.currentBranch, branches: ['main', 'mobile-relay', 'release/0.10'], truncated: false } };
+      case 'accounts_refresh':
+        gw.changed('accounts');
+        return unit;
+      case 'checkpoint_preview':
+        return { ok: { type: 'checkpoint_preview', preview: `token-${op.seq}`, total: 3, truncated: false,
+          files: [
+            { path: 'crates/deck-core/src/launch.rs', old_path: null, added: 12, removed: 48, status: 'M' },
+            { path: 'crates/deck-core/src/command.rs', old_path: null, added: 36, removed: 0, status: 'A' },
+            { path: 'tests/launcher.rs', old_path: null, added: 8, removed: 2, status: 'M' },
+          ] } };
+      case 'agent_catalog':
+        return { ok: { type: 'agent_catalog', dirs: gw.definitions.filter(d => d.scope !== 'Project' || d.id === op.project),
+          roles: ['@smol = anthropic/claude-haiku-4-5'], settings_error: null, truncated: false } };
       case 'omp_settings':
         return { ok: { type: 'omp_settings', groups: fx.ompSettings(), truncated: false } };
       case 'backup_list':
@@ -492,6 +574,8 @@ export class SmokeConnection {
         gw.push = { ...gw.push, subscribed: false, since_unix_ms: null };
         gw.changed('device');
         return unit;
+      case 'push_test':
+        return gw.push.subscribed ? unit : { err: { code: 'bad_request', message: 'Enable push first' } };
       case 'push_prefs':
         gw.push = { ...gw.push, prefs: op.prefs };
         gw.changed('device');
@@ -729,6 +813,90 @@ export class SmokeConnection {
         gw.changed('live');
         return unit;
       }
+      case 'inbox_open':
+      case 'inbox_dismiss':
+      case 'inbox_clear': {
+        if (!gw.permissions.control) throw new Error('Control required');
+        const entries = op.op === 'inbox_clear' ? [] : gw.inbox.entries.filter(e =>
+          e.live.key !== op.live.key || e.live.generation !== op.live.generation);
+        const warns = entries.some(e => e.kind.type === 'error' || (e.kind.type === 'attention' && !e.agent_message));
+        gw.inbox = { entries, warns, badge: entries.length ? String(entries.length) : null };
+        gw.changed('inbox');
+        return unit;
+      }
+      case 'attachment_quota':
+        gw.quota = op.gib;
+        gw.changed('admin');
+        return unit;
+      case 'backup_destination':
+        if (gw.job || op.target !== (gw.backupDestination.kind === 'drive' ? 'to-server' : 'to-drive')) throw new Error('Destination changed or busy');
+        gw.backupDestination = op.target === 'to-drive' ? { kind: 'drive', label: 'Google Drive' } : { kind: 'sftp', label: 'sftp://vault.example' };
+        gw.changed('admin');
+        gw.changed('backup');
+        gw.changed('sync');
+        return unit;
+      case 'backup_cancel':
+        if (!gw.job?.cancellable || gw.job.id !== op.job) throw new Error('Job ended');
+        gw.job = null;
+        gw.changed('admin');
+        return unit;
+      case 'checkpoint_restore': {
+        if (op.preview !== `token-${op.seq}` || gw.activity.get(op.session) !== 'idle') return { state: 'failed', message: 'Review again' };
+        const safety = gw.checkpoints[0]!.seq + 1;
+        gw.checkpoints = [{ seq: safety, prompt: `Before rollback to checkpoint ${op.seq}`, safety: true, at_unix_ms: Date.now() }, ...gw.checkpoints];
+        gw.changed('checkpoints');
+        return ok({ type: 'checkpoint_restored', safety, changed: 3 });
+      }
+      case 'switch_branch':
+        if (gw.currentBranch !== op.current) return { state: 'failed', message: 'Branch changed' };
+        gw.currentBranch = op.branch;
+        gw.changed('worktrees');
+        return unit;
+      case 'account_change': {
+        const c = op.change;
+        if (c.type === 'prefer') gw.preference = c;
+        if (c.type === 'logout') gw.accounts = gw.accounts.filter(a => a.id !== c.id);
+        if (c.type === 'order') gw.accounts = [...gw.accounts.filter(a => a.kind !== 'routing'), ...c.rules.map(r => ({ ...gw.accounts.find(a => a.id === r.id)!, ...r }))];
+        gw.changed('accounts');
+        return unit;
+      }
+      case 'agent_change': {
+        const c = op.change;
+        const dir = gw.definitions.find(d => d.id === op.target || d.agents.some(a => a.id === op.target));
+        if (!dir) throw new Error('Unknown agent directory');
+        const agent = dir.agents.find(a => a.id === op.target);
+        if (c.type === 'create' || c.type === 'customize') {
+          if (dir.agents.some(a => a.name === c.name)) throw new Error('Already exists');
+          const source = gw.definitions.find(d => d.scope === 'Bundled')!.agents.find(a => a.name === c.name);
+          const id = `${dir.id}:${c.name}`;
+          dir.agents.push(c.type === 'customize' ? { ...source!, id } : { id, name: c.name, prompt: c.body, description: c.description,
+            thinking: null, model: c.model, disabled: false, issue: null, model_override: null });
+        } else if (agent) {
+          if (c.type === 'model') agent.model = c.model;
+          if (c.type === 'prompt') agent.prompt = c.body;
+          if (c.type === 'delete') dir.agents.splice(dir.agents.indexOf(agent), 1);
+          for (const a of gw.definitions.flatMap(d => d.agents).filter(a => a.name === agent.name)) {
+            if (c.type === 'enabled') a.disabled = !c.on;
+            if (c.type === 'override') a.model_override = c.model;
+          }
+        }
+        return unit;
+      }
+      case 'workspace_set': {
+        const change = op.change;
+        switch (change.type) {
+          case 'switch':
+            if (change.on) gw.workspaceFlags.add(change.key);
+            else gw.workspaceFlags.delete(change.key);
+            break;
+          case 'limit': gw.customLimits[change.key] = change.value; break;
+          case 'profile': gw.profile = change.profile; break;
+          case 'backup': gw.backupInterval = change.interval; gw.changed('backup'); return unit;
+          case 'sync': gw.syncInterval = change.interval; gw.changed('sync'); return unit;
+        }
+        gw.changed('workspace');
+        return unit;
+      }
       case 'model_favorite':
         gw.modelFavorites = op.favorite
           ? gw.modelFavorites.includes(op.selector) ? gw.modelFavorites : [...gw.modelFavorites, op.selector]
@@ -736,6 +904,11 @@ export class SmokeConnection {
         return unit;
       case 'model_provider':
         gw.modelProvider = op.provider ?? null;
+        return unit;
+      case 'agent_chat':
+      case 'agent_kill':
+      case 'agent_revive':
+        gw.agentCommands.push(op);
         return unit;
       case 'set_bookmark':
         if (op.bookmarked) gw.bookmarks.add(op.session);

@@ -32,11 +32,11 @@ export function DeviceSection(): ReactNode {
   };
 
   return (
-    <SectionScreen eyebrow="Settings" title="This device">
+    <SectionScreen title="This device">
       <NeedsS4 what="Device settings">
         <NameCard current={device?.name ?? null} />
       </NeedsS4>
-      <Card title="Permissions" aside={<span className="chip">read-only</span>}>
+      <Card title="Permissions" aside={<span className="muted small">Set on desktop</span>}>
         <div className="perm-grid">
           <Permission name="View" on detail="Sessions, transcripts, usage, backups" />
           <Permission name="Control" on={permissions?.control ?? false} detail="Prompts, terminal input, approvals, backups" />
@@ -44,7 +44,7 @@ export function DeviceSection(): ReactNode {
         </div>
         <p className="muted small note">Permissions are changed on the desktop (Settings → Mobile access), never from a phone.</p>
       </Card>
-      <Card title="Gateway">
+      <Card title="Pairing details">
         <KeyValues
           rows={[
             ['Desktop', desktop],
@@ -58,6 +58,7 @@ export function DeviceSection(): ReactNode {
           ]}
         />
       </Card>
+      <h3 className="settings-label">Disconnect from {desktop}</h3>
       <NeedsS4 what="Unpairing from the phone">
         <button type="button" className="button danger block" disabled={!online || busy} onClick={() => setUnpair(true)}>
           Unpair this phone
@@ -134,7 +135,7 @@ function NameCard({ current }: { current: string | null }): ReactNode {
   };
 
   return (
-    <Card title="Name">
+    <Card title="Phone name">
       <label className="field">
         <span>Shown on the desktop</span>
         <input

@@ -11,6 +11,10 @@ use sha2::{Digest, Sha256};
 
 const PINNED: &[(&str, &str)] = &[
     (
+        "api-admin.json",
+        "ca221afb9e354753add1e919090e610f7a388ba233d1cac98ac1afc1740744ba",
+    ),
+    (
         "api-android.json",
         "22d011acbb287ff6bfffe2cff3a1ed22764f7f7c08235041acac4a4d98b3017f",
     ),
@@ -51,8 +55,16 @@ const PINNED: &[(&str, &str)] = &[
         "a1fabde364a0b5230c642bb0e5fe2f0f398575ac53c56e0c15c87f76a04af50a",
     ),
     (
+        "api-recovery.json",
+        "3ba002359355d3c4dd8ac3af0eaaf6c21803a769dbd03d9ec72e42deae8c64ef",
+    ),
+    (
         "api-s4.json",
         "c2f61bf6eb1c7113b250fd891f81ff86f992e54df551c097d8ebeae47ebe1047",
+    ),
+    (
+        "api-team.json",
+        "bb1758c78ddde95d70f349c0d43cfa8c0801e2bf2e057a40ceecf129c489d52a",
     ),
     (
         "api-treenav.json",
@@ -65,6 +77,10 @@ const PINNED: &[(&str, &str)] = &[
     (
         "api-v1.json",
         "461095267dd7e0ae605be1cc57c1b91bfd2d8e1cf7af9615b59578773e5c0197",
+    ),
+    (
+        "api-workspace.json",
+        "daf2526a52247308182c8bda5ee2b0d2ed95851a5a7caa01d056f4860e04ee65",
     ),
     (
         "cacophony-ik.json",

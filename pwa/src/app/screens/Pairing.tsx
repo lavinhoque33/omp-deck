@@ -9,6 +9,7 @@ import { inviteFromText } from '../nav.ts';
 import { useClientState, useDesktops, useDesktopsState } from '../ui/hooks.ts';
 import { Card, InstallHint, KeyValues } from '../ui/kit.tsx';
 import { AndroidUpdateCard } from './settings/AndroidUpdate.tsx';
+import { SettingIcon } from './settings/common.tsx';
 
 function defaultName(): string {
   const ua = navigator.userAgent;
@@ -40,14 +41,14 @@ function PairingProgress({ invite, onInvite }: { invite: string; onInvite: (invi
   if (flow === null) return null;
   const waiting = flow.stage !== 'failed';
   return (
-    <div className="screen pushed">
+    <div className="screen pushed pairing">
       <header className="top">
-        <div className="eyebrow">Pairing</div>
+        <div className="line detail-section"><SettingIcon name="connection" /> Pairing</div>
         <h2>{flow.stage === 'approval' ? 'Approve on your desktop' : flow.stage === 'failed' ? 'Pairing failed' : 'Connecting…'}</h2>
       </header>
       <div className="body">
         <div className="pair-hero">
-          <div className="mark">{waiting ? <span className="busy" style={{ width: 28, height: 28, borderWidth: 3, borderColor: 'currentColor', borderRightColor: 'transparent' }} /> : '!'}</div>
+          <div className="mark">{waiting ? <span className="busy" /> : <SettingIcon name="warning" size={25} />}</div>
           <p className="muted" style={{ margin: 0 }}>
             {flow.stage === 'approval'
               ? 'OmpDeck on your desktop asks whether to allow this phone. Check that it shows this fingerprint:'
@@ -104,14 +105,14 @@ function PairingForm({ invite, onInvite, standalone }: { invite: string | null; 
   const title = paired.length === 0 ? 'Pair with your desktop' : known !== undefined ? `Pair again with ${known.gateway}` : 'Pair another desktop';
   const action = paired.length === 0 ? 'Pair this phone' : known !== undefined ? 'Replace pairing' : 'Pair this desktop';
   return (
-    <div className="screen pushed">
+    <div className="screen pushed pairing">
       <header className="top">
-        <div className="eyebrow">OmpDeck</div>
+        <div className="line detail-section"><SettingIcon name="layers" /> OmpDeck</div>
         <h2>{title}</h2>
       </header>
       <div className="body">
         <div className="pair-hero">
-          <div className="mark">◆</div>
+          <div className="mark"><SettingIcon name="desktops" size={25} /></div>
           <p className="muted" style={{ margin: 0 }}>
             {active !== null
               ? 'Name this phone, then approve it on your desktop.'
@@ -122,7 +123,7 @@ function PairingForm({ invite, onInvite, standalone }: { invite: string | null; 
         <AndroidUpdateCard />
         {known !== undefined && (
           <div className="banner warn">
-            <span>⚠</span>
+            <SettingIcon name="warning" />
             <span className="grow">
               This phone is already paired with {known.gateway} as {known.name}. Pairing again replaces this phone’s pairing with {known.gateway}.
               {others.length > 0 && ` ${others.map((desktop) => desktop.gateway).join(', ')} stay${others.length === 1 ? 's' : ''} paired.`}
@@ -131,7 +132,7 @@ function PairingForm({ invite, onInvite, standalone }: { invite: string | null; 
         )}
         {known === undefined && !invalid && paired.length > 0 && (
           <div className="banner" role="note">
-            <span>◆</span>
+            <SettingIcon name="layers" />
             <span className="grow">
               {paired.map((desktop) => desktop.gateway).join(', ')} {paired.length === 1 ? 'stays' : 'stay'} paired. This adds another desktop; switch between them from the desktop name at the top of the app.
             </span>
@@ -139,7 +140,7 @@ function PairingForm({ invite, onInvite, standalone }: { invite: string | null; 
         )}
         {info?.ok === false && (
           <div className="banner danger" role="alert">
-            <span>⚠</span>
+            <SettingIcon name="warning" />
             <span className="grow">This pairing link is not valid: {info.error}</span>
           </div>
         )}

@@ -66,7 +66,7 @@ Console errors from the page are printed next to each file.
 | `s=<session id>` | The notification deep link: opens that conversation. |
 | `d=<pairing id>` | The desktop a link is for (the hex of its gateway key; `smoke.second.id`): the app switches to it first. A desktop that is not paired drops the link. |
 | `pair=v1.…` | A pairing invite. The harness approves it after about 1 s. |
-| `theme=` | `aurora` (default), `blueprint`, `signal`, `margin`, `tidal`, `field`. Smoke only. |
+| `theme=` | `vector` (default), `vector-light`, `vector-amoled`, `aurora`, `blueprint`, `signal`, `margin`, `tidal`, `field`. Smoke only. |
 | `desktops=2` | Also seeds the Laptop's pairing; the Workstation stays active. Smoke only. |
 | `legacy=1` | Seeds the Workstation as version 1 stored it (database version 1, `pairing/current`) on a fresh profile, so the app's own upgrade migrates it. Smoke only. |
 | `gw=v1` | An old desktop: `Welcome.features` lacks `s4`, and s4 ops answer `unsupported`. Smoke only. |

@@ -1,4 +1,4 @@
-// The six phone themes (the user's mockup directions 01–06). The theme is applied as
+// The phone theme is applied as
 // `data-theme` on <html> and remembered on this device.
 
 export interface ThemeInfo {
@@ -8,9 +8,12 @@ export interface ThemeInfo {
   swatch: readonly [string, string, string, string];
 }
 
-export type ThemeId = 'blueprint' | 'aurora' | 'signal' | 'margin' | 'tidal' | 'field';
+export type ThemeId = 'vector' | 'vector-light' | 'vector-amoled' | 'blueprint' | 'aurora' | 'signal' | 'margin' | 'tidal' | 'field';
 
 export const THEMES: readonly ThemeInfo[] = [
+  { id: 'vector', name: 'Vector', swatch: ['#0e191e', '#15252c', '#74decd', '#ebf3f5'] },
+  { id: 'vector-light', name: 'Vector Light', swatch: ['#f9f8f4', '#fffefa', '#006b5d', '#212b29'] },
+  { id: 'vector-amoled', name: 'Vector AMOLED', swatch: ['#000000', '#0c1315', '#74decd', '#ebf3f5'] },
   { id: 'aurora', name: 'Aurora glass', swatch: ['#0b0c19', '#292c49', '#b4a1ff', '#e4e4fa'] },
   { id: 'blueprint', name: 'Blueprint mobile', swatch: ['#08090b', '#1a1e25', '#22d3ee', '#cdd5df'] },
   { id: 'signal', name: 'Signal / 01', swatch: ['#090d0b', '#203126', '#c9ff45', '#e0efdc'] },
@@ -19,7 +22,7 @@ export const THEMES: readonly ThemeInfo[] = [
   { id: 'field', name: 'Field console', swatch: ['#0e100b', '#2c301e', '#d2e875', '#e4e9bf'] },
 ];
 
-export const DEFAULT_THEME: ThemeId = 'aurora';
+export const DEFAULT_THEME: ThemeId = 'vector';
 
 const STORAGE_KEY = 'ompdeck.theme';
 

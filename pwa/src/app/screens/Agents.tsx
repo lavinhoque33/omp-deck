@@ -1,368 +1,306 @@
-// Agents: a dashboard card per live session (status, model, context, cost, last reply, changed
-// files) with a distinct subagent accordion that loads the session's subagents on demand.
-
 import { type ReactNode, useEffect, useMemo, useState } from 'react';
-import type { api } from '../../remote/index.ts';
+import { api } from '../../remote/index.ts';
+import { feedKey } from '../client.ts';
+import { usePreferences } from '../preferences.ts';
 import { useNav } from '../nav.ts';
 import { subagentIds } from '../transcript/adapter.ts';
-import { age, dollars, perform, shortModel, statusLabel, succeeded, tokens } from '../ui/format.ts';
-import { useCan, useClient, useClientState, useFeed, useNow, useTranscript } from '../ui/hooks.ts';
-import { ConfirmSheet, ConnectionPill, Empty, StaleBanner, useS4 } from '../ui/kit.tsx';
-import { ProgressLine } from '../ui/progress.tsx';
-import { SessionProse } from '../ui/SessionProse.tsx';
-import { findModel } from './Conversation.tsx';
-import '../../styles/fleet.css';
+import { dollars, shortModel, tokens } from '../ui/format.ts';
+import { useClient, useClientState, useFeed, useTranscript } from '../ui/hooks.ts';
+import { ConnectionPill, Empty, Sheet, StaleBanner, useS4 } from '../ui/kit.tsx';
+import { AgentInspector, type AgentDrafts } from './fleet/AgentInspector.tsx';
+import { AgentParent, ParentDetails, ParentModel, type ParentSession } from './fleet/AgentParent.tsx';
+import { type SessionPosition, useSessionPager } from './fleet/SessionFocus.tsx';
+import '../../styles/focus.css';
+import '../../styles/agents.css';
 
-export function AgentsScreen(): ReactNode {
+const FILTERS = { total: 'All', running: 'Running', failed: 'Failed', done: 'Completed' } as const;
+type Filter = keyof typeof FILTERS;
+const VIEW_KEY = 'ompdeck.agentsView';
+// Leave room for live, inbox, card summaries and a bounded background search.
+const MAX_OPEN = 6;
+const SEARCH_BATCH = 3;
+const EMPTY: readonly api.AgentView[] = [];
+
+function initialFleet(): boolean {
+  try { return localStorage.getItem(VIEW_KEY) === 'all'; } catch { return false; }
+}
+
+function category(agent: api.AgentView): Exclude<Filter, 'total'> {
+  if (agent.status === 'running') return 'running';
+  if (agent.status === 'done' || agent.status === 'parked') return 'done';
+  return 'failed';
+}
+
+function counts(agents: readonly api.AgentView[]): api.AgentCounts {
+  const result = { total: agents.length, running: 0, done: 0, failed: 0 };
+  for (const agent of agents) result[category(agent)]++;
+  return result;
+}
+
+function matches(agent: api.AgentView, terms: string[]): boolean {
+  if (!terms.length) return true;
+  const task = `${agent.label} ${agent.id} ${agent.agent ?? ''}`.toLowerCase();
+  return terms.every(term => task.includes(term));
+}
+
+// Keep descendants beside their parent even when a running sibling takes priority.
+function hierarchy(agents: readonly api.AgentView[]): api.AgentView[] {
+  const children = new Map<string, api.AgentView[]>();
+  const ids = new Set(agents.map(agent => agent.id));
+  const roots: api.AgentView[] = [];
+  for (const agent of agents) {
+    if (!agent.parent || !ids.has(agent.parent)) roots.push(agent);
+    else {
+      const group = children.get(agent.parent);
+      if (group) group.push(agent);
+      else children.set(agent.parent, [agent]);
+    }
+  }
+  const result: api.AgentView[] = [];
+  // Push in reverse display order. A deep delegation chain must not exhaust the JS stack.
+  const stack: api.AgentView[] = [];
+  const push = (siblings: api.AgentView[]) => {
+    for (const running of [false, true]) {
+      for (let i = siblings.length - 1; i >= 0; i--) {
+        if ((siblings[i].status === 'running') === running) stack.push(siblings[i]);
+      }
+    }
+  };
+  push(roots);
+  while (stack.length) {
+    const agent = stack.pop()!;
+    result.push(agent);
+    const nested = children.get(agent.id);
+    if (nested) push(nested);
+  }
+  return result;
+}
+
+type Panel = { key: string; agent?: string; created?: number | null };
+
+// A keyed subscription lets one search batch roll over without reconnecting the live groups.
+function AgentFeed({ session }: { session: string }): null {
+  useFeed({ feed: 'agents', session }, 'agents');
+  return null;
+}
+
+export function AgentsScreen({ position, drafts }: {
+  position: { current: SessionPosition | null };
+  drafts: AgentDrafts;
+}): ReactNode {
   const client = useClient();
-  const liveFeed = useFeed({ feed: 'live' }, 'live');
-  const online = useClientState((state) => state.conn.phase === 'online');
-  const models = useClientState((state) => state.models);
-  const sessions = useMemo(
-    () => (liveFeed?.sessions ?? []).filter((live) => live.kind === 'session' && live.session !== null),
-    [liveFeed],
-  );
-  const ids = sessions.map((live) => live.session ?? '').sort();
-  const cards = useFeed(ids.length === 0 ? null : { feed: 'cards', sessions: ids }, 'cards');
+  const nav = useNav();
+  const s4 = useS4();
+  const live = useFeed({ feed: 'live' }, 'live');
+  const team = useClientState(state => state.welcome?.features.includes(api.FEATURE_TEAM));
+  const online = useClientState(state => state.conn.phase === 'online');
+  const epoch = useClientState(state => state.welcome?.epoch);
+  const feeds = useClientState(state => state.feeds);
+  const prefs = usePreferences();
+  const [fleet, setFleet] = useState(() => prefs.agents === 'Last used' ? initialFleet() : prefs.agents === 'All sessions');
+  const [filter, setFilter] = useState<Filter>(() => (Object.keys(FILTERS) as Filter[]).find(key => FILTERS[key] === prefs.agentFilter) ?? 'total');
+  const [search, setSearch] = useState<string | null>(null);
+  const searching = fleet && !!search?.trim();
+  // Inactive feeds are cached, but not current. Refresh them once per search, not per keystroke.
+  const beforeSearch = useMemo(() => searching ? client.getState().feeds : null, [client, searching, online]);
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [settings, setSettings] = useState(false);
+  const [opened, setOpened] = useState<string[] | null>(null);
+  const terms = useMemo(() => search?.trim().toLowerCase().split(/\s+/).filter(Boolean) ?? [], [search]);
   useEffect(() => {
     if (online) client.loadModels().catch(() => undefined);
   }, [client, online]);
-  const working = sessions.filter((live) => live.busy || live.status.state === 'busy').length;
-
+  const sessions = useMemo(() => (live?.sessions ?? []).filter((entry): entry is api.LiveSession & { session: string } =>
+    entry.kind === 'session' && entry.status.state !== 'exited' && entry.session !== null), [live]);
+  const ids = useMemo(() => [...new Set(sessions.map(entry => entry.session))].sort(), [sessions]);
+  const cards = useFeed(ids.length ? { feed: 'cards', sessions: ids.slice(0, api.MAX_CARDS) } : null, 'cards');
+  const parents = useMemo(() => {
+    const byId = new Map(cards?.cards.map(card => [card.session, card]));
+    return sessions.map(entry => ({
+      key: JSON.stringify([epoch, entry.live.key, entry.live.generation, entry.session]),
+      session: entry.session, live: entry, card: byId.get(entry.session),
+    }));
+  }, [sessions, cards, epoch]);
+  const openChat = ({ session, live }: ParentSession) => nav.push({ kind: 'conversation', session, liveKey: live.live.key, title: live.title ?? live.label });
+  const { row, gestures, content, pager, select } = useSessionPager(parents, position, openChat);
+  const open = opened ?? parents.slice(0, 2).map(parent => parent.key);
+  const extraCard = useFeed(!fleet && row && ids.length > api.MAX_CARDS && !row.card
+    ? { feed: 'cards', sessions: [row.session] } : null, 'cards');
+  const toggle = (key: string) => setOpened(open.includes(key) ? open.filter(id => id !== key) : [...open, key].slice(-MAX_OPEN));
+  const changeView = (all: boolean) => {
+    setFleet(all);
+    setSettings(false);
+    try { localStorage.setItem(VIEW_KEY, all ? 'all' : 'session'); } catch { /* Storage is optional. */ }
+  };
+  const current = extraCard?.cards[0] ? { ...row, card: extraCard.cards[0] } : row;
+  const scope = fleet ? parents : current ? [current] : [];
+  const groups = scope.map(parent => {
+    const feed = feeds.get(feedKey({ feed: 'agents', session: parent.session }));
+    const data = feed?.feed === 'agents' ? feed : undefined;
+    const expanded = !fleet || open.includes(parent.key) || panel?.key === parent.key;
+    const agents = data?.agents ?? EMPTY;
+    const summary = data && !data.truncated && expanded ? counts(agents) : parent.card?.agents;
+    return { parent, data, agents, expanded, summary };
+  });
+  const following = new Set<string>();
+  if (s4) {
+    let remaining = SEARCH_BATCH;
+    for (const { expanded, parent, data } of groups) {
+      if (expanded) following.add(parent.session);
+      else if (beforeSearch && remaining > 0 && (!data || data === beforeSearch.get(feedKey({ feed: 'agents', session: parent.session })))) {
+        following.add(parent.session);
+        remaining--;
+      }
+    }
+  }
+  const totals = { total: 0, running: 0, failed: 0, done: 0 };
+  for (const { summary } of groups) {
+    if (summary) for (const key of Object.keys(FILTERS) as Filter[]) totals[key] += summary[key];
+  }
+  const selected = groups.find(group => group.parent.key === panel?.key);
+  const inspected = selected?.agents.find(agent => agent.id === panel?.agent && agent.created_unix_ms === panel?.created);
+  useEffect(() => {
+    if (panel && (!selected || (panel.agent && !inspected))) setPanel(null);
+  }, [panel, selected?.parent.key, inspected]);
+  const visible = groups.filter(({ summary, data, agents }) => {
+    if (!s4 || !fleet) return true;
+    if (terms.length && data) return agents.some(agent => matches(agent, terms) && (filter === 'total' || category(agent) === filter));
+    return filter === 'total' || !summary || summary[filter] > 0;
+  });
+  const searchButton = <button type="button" className="agent-find" aria-label={search === null ? 'Filter tasks' : 'Close task search'}
+    onClick={() => setSearch(search === null ? '' : null)}>
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+      <path d={search === null ? 'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6' : 'M5 5l14 14M5 19 19 5'} />
+    </svg>
+  </button>;
   return (
-    <div className="screen fleet">
-      <header className="top">
-        <div className="line spread">
-          <h2>Agents</h2>
-          <span className="pill">
-            {sessions.length} live{working > 0 ? ` · ${working} working` : ''}
-          </span>
-        </div>
-        <div className="line" style={{ marginTop: 6 }}>
+    <div className="screen agents-home focus-home">
+      {Array.from(following, session => <AgentFeed key={session} session={session} />)}
+      <header className="top" inert={!!panel || settings}>
+        <div className="line focus-tools">
           <ConnectionPill />
+          {searchButton}
+          <button type="button" className="icon-btn" aria-label="Agent views" onClick={() => setSettings(true)}>
+            <svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8" fill="none" aria-hidden="true">
+              <path d="M3 7h6m4 0h8M3 17h10m4 0h4M9 5h4v4H9zM13 15h4v4h-4z" />
+            </svg>
+          </button>
+        </div>
+        <div className="line spread focus-title">
+          <h2>Agents</h2>
+          <button type="button" className="agent-view" onClick={() => setSettings(true)}>
+            <svg width="17" height="17" viewBox="0 0 24 24" stroke="currentColor" fill="none" strokeWidth="1.7" aria-hidden="true">
+              <path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5" />
+            </svg>
+            {fleet ? 'All sessions' : 'By session'} ⌄
+          </button>
         </div>
       </header>
-      <div className="body">
+      <div className="body" inert={!!panel || settings}>
         <StaleBanner />
-        {liveFeed === undefined ? (
-          <Empty title="Loading…" />
-        ) : sessions.length === 0 ? (
-          <Empty title="No sessions running">Open or resume a session from Sessions.</Empty>
-        ) : (
-          sessions.map((live) => (
-            <FleetCard
-              key={live.live.key}
-              live={live}
-              card={cards?.cards.find((card) => card.session === live.session) ?? null}
-              models={models?.models}
-            />
-          ))
-        )}
+        {s4 && team && <div className="team-links">
+          <button className="button" type="button" onClick={() => nav.push({ kind: 'orchestration' })}>Orchestration</button>
+          <button className="button" type="button" onClick={() => nav.push({ kind: 'settings', section: 'task-agents' })}>Task agents</button>
+        </div>}
+        {!live ? <Empty title="Loading sessions…" /> : !row ? <Empty title="No sessions running">Open or resume a session from Sessions.</Empty> : <>
+          {!fleet ? <section className="focus-deck" aria-label="Agent sessions" aria-roledescription="carousel">
+            <AgentParent parent={current} gestures={gestures} content={content} onDetails={() => setPanel({ key: row.key })} />
+            {pager}
+          </section> : <div className="line agent-overview">
+            {parents.length} live {parents.length === 1 ? 'session' : 'sessions'} <span className="grow" />
+            <span className="s-running">{totals.running} running</span>
+            {totals.failed > 0 && <span className="s-failed">{totals.failed} failed</span>}
+          </div>}
+          {!fleet && <div className="line spread agent-heading">
+            <h3>Subagents</h3>
+            <button type="button" onClick={() => setSearch(search === null ? '' : null)}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                <path d="M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6" />
+              </svg>
+              {search === null ? 'Filter tasks' : 'Clear search'}
+            </button>
+          </div>}
+          {search !== null && <input autoFocus className="input task-search" type="search" placeholder="Filter by task, agent or role…"
+            onFocus={event => event.currentTarget.scrollIntoView({ block: 'nearest' })}
+            aria-label="Filter subagents by task" value={search} onChange={event => setSearch(event.target.value)} />}
+          {s4 && <div className="explorer-tabs" role="group" aria-label="Agent status">
+            {(Object.keys(FILTERS) as Filter[]).map(key => <button type="button" key={key} aria-pressed={key === filter}
+              className={key === 'failed' && totals.failed ? 's-failed' : undefined} onClick={() => setFilter(key)}>
+              {FILTERS[key]} <span>{totals[key]}</span>
+            </button>)}
+          </div>}
+          {visible.map(({ parent, agents, data, expanded, summary }) => {
+            const show = expanded || (s4 && searching);
+            return <section key={parent.key} className="agent-group">
+              {fleet && <div className="agent-parent-row">
+                <button type="button" aria-expanded={show} disabled={s4 && searching} onClick={() => toggle(parent.key)}>
+                  <span className="grow"><b>{parent.live.title ?? parent.live.label}</b><small><ParentModel parent={parent} /></small></span>
+                  {summary && <span className="agent-total">{summary.total} {summary.total === 1 ? 'agent' : 'agents'}</span>}
+                  {!(s4 && searching) && <span aria-hidden="true">{show ? '⌄' : '›'}</span>}
+                </button>
+                <button type="button" aria-label={`Inspect ${parent.live.title ?? parent.live.label}`} onClick={() => {
+                  select(parents.indexOf(parent));
+                  changeView(false);
+                }}>↗</button>
+              </div>}
+              {show && (!s4 ? <TranscriptAgents session={parent.session} terms={terms} /> : !data ? <p className="muted">Loading subagents…</p> :
+                <AgentTree agents={agents} terms={terms} filter={filter} onInspect={agent => {
+                  setPanel({ key: parent.key, agent: agent.id, created: agent.created_unix_ms });
+                }} />)}
+              {show && data?.truncated && <p className="muted small">Only part of the agent list was sent.</p>}
+            </section>;
+          })}
+          {!visible.length && <Empty title="No matching subagents" />}
+          {(live.truncated || cards?.truncated || (fleet && ids.length > api.MAX_CARDS)) && <p className="muted small">Some sessions or totals are unavailable.</p>}
+        </>}
       </div>
+      {settings && <Sheet title="Agent views" onClose={() => setSettings(false)}>
+        <div className="option-list">
+          <button type="button" className="option" aria-pressed={!fleet} onClick={() => changeView(false)}>By session</button>
+          <button type="button" className="option" aria-pressed={fleet} onClick={() => changeView(true)}>All sessions</button>
+        </div>
+      </Sheet>}
+      {selected && !panel?.agent && <ParentDetails parent={selected.parent} onClose={() => setPanel(null)} />}
+      {selected && inspected && <AgentInspector key={JSON.stringify(panel)} identity={JSON.stringify(panel)} drafts={drafts}
+        agent={inspected} live={selected.parent.live} onClose={() => setPanel(null)} />}
     </div>
   );
 }
 
-function FleetCard({
-  live,
-  card,
-  models,
-}: {
-  live: api.LiveSession;
-  card: api.Card | null;
-  models: readonly api.Model[] | undefined;
+function AgentTree({ agents, terms, filter, onInspect }: {
+  agents: readonly api.AgentView[];
+  terms: string[];
+  filter: Filter;
+  onInspect: (agent: api.AgentView) => void;
 }): ReactNode {
-  const client = useClient();
-  const nav = useNav();
-  const can = useCan();
-  const [open, setOpen] = useState(false);
-  const [replyOpen, setReplyOpen] = useState(false);
-  const reply = live.session !== null && card?.last_reply != null ? { op: 'last_reply', session: live.session } as const : null;
-  const expandable = reply !== null && can(reply);
-  const title = live.title ?? live.label;
-  const model = card?.model ?? live.model;
-  const info = findModel(models, model);
-  const share =
-    card?.context_tokens != null && info?.context_window != null && info.context_window > 0
-      ? Math.min(1, card.context_tokens / info.context_window)
-      : null;
-  const busy = live.busy || live.status.state === 'busy';
-  const changed = card?.git == null ? 0 : card.git.staged + card.git.unstaged + card.git.untracked;
-  const openConversation = () => nav.push({ kind: 'conversation', session: live.session, liveKey: live.live.key, title });
-  return (
-    <article className="fleet-card">
-      <div className="line spread fleet-title">
-        <button type="button" className="grow" style={{ textAlign: 'left' }} onClick={openConversation}>
-          {title}
-        </button>
-        <span className={`pill${live.status.state === 'attention' ? ' warn' : ''}`}>{statusLabel(live)}</span>
-      </div>
-      <div className="model">
-        <span>
-          {shortModel(model)}
-          {card?.thinking != null ? ` · ${card.thinking}` : ''}
+  const ordered = useMemo(() => hierarchy(agents), [agents]);
+  const visible = ordered.filter(agent => (filter === 'total' || category(agent) === filter) && matches(agent, terms));
+  if (!visible.length) return <p className="muted">{agents.length ? 'No matching subagents.' : 'No subagents.'}</p>;
+  return <div className="agent-tree">
+    {visible.map(agent => (
+      <button type="button" key={agent.id} className="agent-row" onClick={() => onInspect(agent)}
+        style={{ paddingLeft: 17 + Math.min(agent.depth, 4) * 10 }}>
+        <span aria-hidden="true" className={`agent-symbol s-${agent.status}`}>{agent.status === 'running' ? <span className="busy" /> :
+          agent.status === 'done' ? '✓' : agent.status === 'parked' ? 'Ⅱ' : '!'}</span>
+        <span className="grow">
+          <b>{agent.label || agent.id}</b>
+          <span className="agent-meta">{agent.id} · {shortModel(agent.model)}{agent.thinking && ` · ${agent.thinking}`}</span>
+          <span className="agent-price">{tokens(agent.tokens)} tok · {agent.cost === null ? '—' : dollars(agent.cost)}</span>
         </span>
-        <strong>{card?.cost != null ? dollars(card.cost) : ''}</strong>
-      </div>
-      <div className="stats">
-        <span className="track" aria-hidden="true">
-          <i style={{ width: `${Math.round((share ?? 0) * 100)}%` }} />
-        </span>
-        <span>{share !== null ? `${Math.round(share * 100)}% context` : card?.context_tokens != null ? `${tokens(card.context_tokens)} context` : 'context unknown'}</span>
-        <span style={{ marginLeft: 'auto' }}>
-          {card !== null ? `↑${tokens(card.input_tokens)} ↓${tokens(card.output_tokens)}` : ''}
-        </span>
-      </div>
-      <ProgressLine progress={live.progress} />
-      {card?.last_reply != null && (
-        <div>
-          {expandable && (
-            <>
-              <button type="button" className="acc-head" aria-expanded={replyOpen} onClick={() => setReplyOpen(!replyOpen)}>
-                {replyOpen ? '⌄' : '›'} Latest reply
-              </button>
-              {replyOpen && <SessionProse key={`${reply.session}:${card.last_reply}`} source={reply} fallback={card.last_reply} />}
-            </>
-          )}
-          {(!replyOpen || !expandable) &&
-            <div className={`snippet${card.last_turn_failed ? ' warn' : ''}`}>{card.last_reply}</div>}
-        </div>
-      )}
-      <div className="line wrap">
-        {changed > 0 && live.project !== null && (
-          <button
-            type="button"
-            className="files"
-            onClick={() => nav.push({ kind: 'changes', project: live.project ?? '', display: live.display })}
-          >
-            ± {changed} changed file{changed === 1 ? '' : 's'}
-          </button>
-        )}
-        {card?.git != null && <span className="files">⎇ {card.git.branch}</span>}
-      </div>
-      <div className="card-actions">
-        <button type="button" className="button" onClick={openConversation}>
-          Chat
-        </button>
-        <button type="button" className="button" onClick={() => nav.push({ kind: 'terminal', liveKey: live.live.key, title })}>
-          Terminal
-        </button>
-        {busy && (
-          <button
-            type="button"
-            className="button danger"
-            disabled={!can({ op: 'interrupt', live: live.live })}
-            onClick={() => void perform(client, { op: 'interrupt', live: live.live }, `Interrupt “${title}”`)}
-          >
-            Interrupt
-          </button>
-        )}
-      </div>
-      {card !== null && card.agents.total > 0 && live.session !== null && (
-        <div className={`accordion${open ? ' open' : ''}`}>
-          <button type="button" className="acc-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-            <span>
-              {open ? '⌄' : '›'} {card.agents.total} subagent{card.agents.total === 1 ? '' : 's'} · {card.agents.running} running
-              {card.agents.failed > 0 ? ` · ${card.agents.failed} failed` : ''}
-            </span>
-            <span className="acc-toggle">{open ? 'Hide' : 'Show'}</span>
-          </button>
-          {open && <Subagents session={live.session} live={live} />}
-        </div>
-      )}
-    </article>
-  );
-}
-
-function Subagents({ session, live }: { session: string; live: api.LiveSession }): ReactNode {
-  const s4 = useS4();
-  return s4 ? <AgentList session={session} live={live} /> : <TranscriptAgents session={session} />;
-}
-
-const STATUS_TONE: Record<api.AgentStatus, string> = {
-  running: 'accent',
-  done: 'ok',
-  failed: 'danger',
-  aborted: 'warn',
-  interrupted: 'warn',
-  parked: '',
-};
-
-/** The `agents{session}` feed: every subagent with status, model, tokens, cost and its controls. */
-function AgentList({ session, live }: { session: string; live: api.LiveSession }): ReactNode {
-  const feed = useFeed({ feed: 'agents', session }, 'agents');
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const [query, setQuery] = useState('');
-  if (feed === undefined) return <div className="subagent muted">Loading subagents…</div>;
-  if (feed.agents.length === 0) return <div className="subagent muted">No subagents.</div>;
-  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const agents = feed.agents.filter((agent) => {
-    const task = `${agent.label} ${agent.id} ${agent.agent ?? ''}`.toLowerCase();
-    return terms.every((term) => task.includes(term));
-  });
-  return (
-    <div className="agent-list">
-      <input className="input" type="search" aria-label="Filter subagents by task" placeholder="Filter by task…" value={query} onChange={(event) => setQuery(event.target.value)} />
-      {agents.length === 0 && <div className="subagent muted">No matching subagents.</div>}
-      {agents.map((agent) => (
-        <AgentRow
-          key={agent.id}
-          agent={agent}
-          session={session}
-          live={live}
-          open={expanded === agent.id}
-          onToggle={() => setExpanded(expanded === agent.id ? null : agent.id)}
-        />
-      ))}
-      {feed.truncated && <div className="subagent muted">Only part of the list was sent.</div>}
-    </div>
-  );
-}
-
-function AgentRow({
-  agent,
-  session,
-  live,
-  open,
-  onToggle,
-}: {
-  agent: api.AgentView;
-  session: string;
-  live: api.LiveSession;
-  open: boolean;
-  onToggle: () => void;
-}): ReactNode {
-  const client = useClient();
-  const nav = useNav();
-  const can = useCan();
-  const now = useNow();
-  const [text, setText] = useState('');
-  const [confirmKill, setConfirmKill] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const name = agent.label.length > 0 ? agent.label : agent.id;
-  const control = live.live_control && live.status.state !== 'exited';
-  const run = async (op: api.Op, label: string, success: string): Promise<boolean> => {
-    setBusy(true);
-    const ok = succeeded(await perform(client, op, label, success));
-    setBusy(false);
-    return ok;
-  };
-  const chatOp: api.Op = { op: 'agent_chat', live: live.live, agent: agent.id, text: text.trim() };
-  return (
-    <div className={`agent-row${open ? ' open' : ''}`} style={{ marginLeft: Math.min(agent.depth, 4) * 10 }}>
-      <button type="button" className="subagent" aria-expanded={open} onClick={onToggle}>
-        <span className="agent-name">
-          <span className={`agent-dot s-${agent.status}`} aria-hidden="true" />
-          <b>{name}</b>
-          {agent.agent !== null && <small>{agent.agent}</small>}
-        </span>
-        <span className={`chip ${STATUS_TONE[agent.status]}`}>{agent.status}</span>
+        <span className={`agent-state s-${agent.status}`}>{agent.status}</span><span aria-hidden="true">›</span>
       </button>
-      <div className="agent-meta">
-        <span>{shortModel(agent.model)}{agent.thinking !== null ? ` · ${agent.thinking}` : ''}</span>
-        <span>{tokens(agent.tokens)} tok</span>
-        <b>{agent.cost === null ? '—' : dollars(agent.cost)}</b>
-      </div>
-      {open && (
-        <div className="agent-panel">
-          {agent.current !== null && <p className="snippet">{agent.current}</p>}
-          {agent.error !== null && <p className="snippet warn">{agent.error}</p>}
-          <dl className="facts">
-            <div>
-              <dt>Requests</dt>
-              <dd>{agent.requests}</dd>
-            </div>
-            <div>
-              <dt>Tool calls</dt>
-              <dd>{agent.tool_calls}</dd>
-            </div>
-            <div>
-              <dt>Active</dt>
-              <dd>{agent.last_activity_unix_ms === null ? '—' : `${age(agent.last_activity_unix_ms, now)} ago`}</dd>
-            </div>
-          </dl>
-          <div className="card-actions">
-            <button type="button" className="button" onClick={() => nav.push({ kind: 'subagent', session, agent: agent.id })}>
-              Transcript
-            </button>
-            {agent.status === 'parked' && (
-              <button
-                type="button"
-                className="button"
-                disabled={busy || !control || !can({ op: 'agent_revive', live: live.live, agent: agent.id })}
-                onClick={() => void run({ op: 'agent_revive', live: live.live, agent: agent.id }, `Revive ${name}`, `${name} revived.`)}
-              >
-                Revive
-              </button>
-            )}
-            {agent.status === 'running' && (
-              <button
-                type="button"
-                className="button danger"
-                disabled={busy || !control || !can({ op: 'agent_kill', live: live.live, agent: agent.id })}
-                onClick={() => setConfirmKill(true)}
-              >
-                Kill
-              </button>
-            )}
-          </div>
-          <form
-            className="agent-chat"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void run(chatOp, `Message ${name}`, `Sent to ${name}.`).then((ok) => ok && setText(''));
-            }}
-          >
-            <input
-              className="input"
-              value={text}
-              placeholder={agent.status === 'parked' ? 'Message (revives it)' : agent.status === 'running' ? 'Steer this subagent' : 'Prompt this subagent'}
-              onChange={(event) => setText(event.target.value)}
-              aria-label={`Message ${name}`}
-            />
-            <button type="submit" className="button primary" disabled={busy || !control || text.trim().length === 0 || !can(chatOp)}>
-              Send
-            </button>
-          </form>
-          {!control && <small className="refusal">Needs the session running with control here.</small>}
-        </div>
-      )}
-      {confirmKill && (
-        <ConfirmSheet
-          title={`Kill ${name}?`}
-          message="This subagent stops at once; its unfinished work is lost. The session and its other subagents keep running."
-          facts={[
-            ['Subagent', name],
-            ['Session', live.title ?? live.label],
-            ['Spent', agent.cost === null ? `${tokens(agent.tokens)} tokens` : `${dollars(agent.cost)} · ${tokens(agent.tokens)} tokens`],
-          ]}
-          confirm="Kill"
-          busy={busy}
-          onConfirm={() =>
-            void run({ op: 'agent_kill', live: live.live, agent: agent.id }, `Kill ${name}`, `${name} killed.`).then(() => setConfirmKill(false))
-          }
-          onCancel={() => setConfirmKill(false)}
-        />
-      )}
-    </div>
-  );
+    ))}
+  </div>;
 }
 
-/** An older desktop (no `agents` feed): the subagents named in the recent conversation. */
-function TranscriptAgents({ session }: { session: string }): ReactNode {
+/** Older desktops only expose the subagent ids in recent transcripts. */
+function TranscriptAgents({ session, terms }: { session: string; terms: string[] }): ReactNode {
   const nav = useNav();
   const transcript = useTranscript({ feed: 'transcript', session, tail: 300 });
-  const ids = useMemo(() => (transcript === undefined ? [] : subagentIds(transcript.items)), [transcript]);
-  if (transcript === undefined) return <div className="subagent muted">Loading…</div>;
-  if (ids.length === 0) return <div className="subagent muted">No subagents in the recent conversation.</div>;
-  return (
-    <>
-      {ids.map((id) => (
-        <button key={id} type="button" className="subagent" onClick={() => nav.push({ kind: 'subagent', session, agent: id })}>
-          <span>◇ {id}</span>
-          <span className="go">open ›</span>
-        </button>
-      ))}
-    </>
-  );
+  const ids = useMemo(() => transcript ? subagentIds(transcript.items) : [], [transcript]);
+  if (!transcript) return <p className="muted">Loading…</p>;
+  const visible = ids.filter(id => terms.every(term => id.toLowerCase().includes(term)));
+  if (!visible.length) return <p className="muted">No matching subagents in the recent conversation.</p>;
+  return visible.map(id => <button key={id} type="button" className="agent-row"
+    onClick={() => nav.push({ kind: 'subagent', session, agent: id })}>{id} ›</button>);
 }

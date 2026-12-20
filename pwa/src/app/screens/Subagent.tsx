@@ -4,6 +4,7 @@ import { type ReactNode, useMemo, useState } from 'react';
 import { api } from '../../remote/index.ts';
 import type { ToolRenderHost } from '../../vendor/omp-collab/tool-render/index.ts';
 import { useNav } from '../nav.ts';
+import { DetailHeader } from '../ui/DetailHeader.tsx';
 import { adaptTranscript } from '../transcript/adapter.ts';
 import { AgentDirectory, AgentFacts } from '../transcript/AgentFacts.tsx';
 import { useNow, useTranscript } from '../ui/hooks.ts';
@@ -27,19 +28,10 @@ export function SubagentScreen({ session, agent }: { session: string; agent: str
   return (
     <div className="screen pushed chat">
       <AgentDirectory session={session} parent={agent}>
-        <header className="top">
-          <div className="eyebrow">Subagent</div>
-          <div className="line">
-            <button type="button" className="back" onClick={nav.pop} aria-label="Back">
-              ‹
-            </button>
-            <div className="grow">
-              <h2>{agent}</h2>
-              <AgentFacts id={agent} />
-            </div>
-          </div>
-        </header>
-        <div className="chat-content" style={{ paddingBottom: 32 }}>
+        <DetailHeader section="Subagent · Read only" title={<h2>{agent}</h2>}>
+          <AgentFacts id={agent} />
+        </DetailHeader>
+        <div className="chat-content subagent-content">
           <StaleBanner />
           {transcript !== undefined && transcript.start > 0 && tail < api.MAX_TAIL && (
             <button type="button" className="more-row" onClick={() => setTail(api.MAX_TAIL)}>

@@ -5,7 +5,8 @@
 import { type ReactNode, useEffect, useState } from 'react';
 import type { api } from '../../remote/index.ts';
 import { ClientError } from '../client.ts';
-import { useNav } from '../nav.ts';
+import { DetailHeader } from '../ui/DetailHeader.tsx';
+import { SettingIcon } from './settings/common.tsx';
 import { perform, succeeded } from '../ui/format.ts';
 import { useCan, useClient, useFeed, useProjectDisplay } from '../ui/hooks.ts';
 import { ConfirmSheet, Empty, Sheet, StaleBanner, useS4 } from '../ui/kit.tsx';
@@ -33,7 +34,6 @@ function sides(file: api.ChangedFile): api.DiffSide[] {
 export function ChangesScreen({ project, display: routeDisplay }: { project: string; display: string }): ReactNode {
   const { text: display, resolved } = useProjectDisplay(project, routeDisplay);
   const client = useClient();
-  const nav = useNav();
   const can = useCan();
   const feed = useFeed({ feed: 'changes', project }, 'changes');
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -72,25 +72,18 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
   const permitted = can({ op: 'stage', project, files: [] });
 
   return (
-    <div className="screen pushed">
-      <header className="top">
-        <div className="eyebrow">Changes</div>
-        <div className="line">
-          <button type="button" className="back" onClick={nav.pop} aria-label="Back">
-            ‹
-          </button>
-          <h2 className={`grow${resolved ? '' : ' muted'}`}>{display}</h2>
-        </div>
-        <div className="line wrap" style={{ marginTop: 8 }}>
-          {feed?.changes?.branch != null && <span className="pill">⎇ {feed.changes.branch}</span>}
+    <div className="screen pushed changes">
+      <DetailHeader section="Changes" title={<h2 className={resolved ? undefined : 'muted'}>{display}</h2>}>
+        <div className="line spread change-tools">
+          {feed?.changes?.branch != null && <span className="pill"><SettingIcon name="branch" size={16} />{feed.changes.branch}</span>}
           {s4 && (
             <button type="button" className={`pill review-pill${comments > 0 ? ' has' : ''}`} onClick={() => setReviewOpen(true)}>
-              ✎ Review{comments > 0 ? ` · ${comments}` : ''}
+              <SettingIcon name="edit" size={16} />Review{comments > 0 ? ` · ${comments}` : ''}
             </button>
           )}
         </div>
-      </header>
-      <div className="body" style={{ paddingBottom: 120 }}>
+      </DetailHeader>
+      <div className="body">
         <StaleBanner />
         {feed === undefined ? (
           <Empty title="Loading changes…" />
@@ -103,8 +96,8 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
             const isSelected = selected.has(file.path);
             return (
               <div key={file.path} className={`session${isSelected ? ' selected' : ''}${file.conflicted ? ' attention' : ''}`}>
-                <button type="button" className="check" aria-pressed={isSelected} onClick={() => toggle(file.path)} aria-label={`Select ${file.path}`}>
-                  {isSelected ? '✓' : ''}
+                <button type="button" className="check-btn" aria-pressed={isSelected} onClick={() => toggle(file.path)} aria-label={`Select ${file.path}`}>
+                  <span className="check">{isSelected && <SettingIcon name="check" size={15} />}</span>
                 </button>
                 <button type="button" className="copy" style={{ textAlign: 'left' }} onClick={() => setDiffOf(file)}>
                   <b className="mono">{file.path}</b>
@@ -122,7 +115,7 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
         )}
         {feed?.truncated === true && <p className="muted small">The list was cut; only the first files are shown.</p>}
       </div>
-      <div className="fab bulk-bar" role="toolbar" aria-label="Selected files">
+      {chosen.length > 0 && <div className="fab bulk-bar" role="toolbar" aria-label="Selected files">
         <span>{chosen.length} selected</span>
         <button
           type="button"
@@ -151,7 +144,7 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
         <button type="button" className="button danger" disabled={untracked.length === 0 || !permitted || busy} onClick={() => setConfirm('delete')}>
           Delete
         </button>
-      </div>
+      </div>}
       {confirm === 'discard' && (
         <ConfirmSheet
           title={`Discard changes in ${tracked.length} file${tracked.length === 1 ? '' : 's'}?`}
@@ -233,7 +226,7 @@ function DiffSheet({
     };
   }, [client, project, file.path, side]);
   return (
-    <Sheet title={file.path} icon="±" onClose={onClose}>
+    <Sheet title={file.path} icon={<SettingIcon name="branch" />} onClose={onClose}>
       {available.length > 1 && (
         <div className="segmented" style={{ marginBottom: 10 }}>
           {available.map((entry) => (
@@ -258,7 +251,7 @@ function DiffSheet({
             <span className="grow" />
             {s4 && (
               <button type="button" className="chip" onClick={onReview}>
-                ✎ Review · {comments}
+                <SettingIcon name="edit" size={16} />Review · {comments}
               </button>
             )}
           </div>

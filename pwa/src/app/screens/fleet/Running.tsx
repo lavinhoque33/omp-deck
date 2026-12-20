@@ -5,6 +5,7 @@
 import { type ReactNode, useMemo, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
 import { useNav } from '../../nav.ts';
+import { DetailHeader } from '../../ui/DetailHeader.tsx';
 import { perform, shortModel, statusLabel } from '../../ui/format.ts';
 import { useCan, useClient, useFeed, useNow } from '../../ui/hooks.ts';
 import { ConfirmSheet, Empty, NeedsS4, StaleBanner, useS4 } from '../../ui/kit.tsx';
@@ -66,15 +67,7 @@ export function RunningScreen(): ReactNode {
 
   return (
     <div className="screen pushed running">
-      <header className="top">
-        <div className="eyebrow">Session manager</div>
-        <div className="line">
-          <button type="button" className="back" onClick={nav.pop} aria-label="Back">
-            ‹
-          </button>
-          <h2 className="grow">Running</h2>
-          <span className="count">{sessions.length}</span>
-        </div>
+      <DetailHeader section="Session manager" title={<h2>Running</h2>} actions={<span className="count">{sessions.length}</span>}>
         <div className="meter-row">
           <span className="metric">
             <span className="k">Sessions RAM</span>
@@ -93,7 +86,7 @@ export function RunningScreen(): ReactNode {
             {chosen.length === sessions.length && sessions.length > 0 ? 'Clear' : 'Select all'}
           </button>
         </div>
-      </header>
+      </DetailHeader>
       <div className="body">
         <StaleBanner />
         <NeedsS4 what="The running view">

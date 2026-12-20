@@ -8,6 +8,7 @@ import { perform, statusLabel, succeeded } from '../../ui/format.ts';
 import { InlineProse, Prose } from '../../ui/Prose.tsx';
 import { useCan, useClient, useFeed } from '../../ui/hooks.ts';
 import { ConfirmSheet, Sheet, useS4 } from '../../ui/kit.tsx';
+import { SettingIcon } from '../settings/common.tsx';
 import {
   type DraftComment,
   type ReviewDraft,
@@ -101,20 +102,25 @@ export function ReviewDiff({
       <div className="diff-view review-diff" role="list">
         {rows.map((row, index) => {
           const inSelection = selected !== null && index >= selected.from && index <= selected.to;
+          const selectable = s4 && row.newLine !== null;
+          const Row = selectable ? 'button' : 'div';
           const ending = row.newLine === null ? [] : mine.filter((entry) => entry.end === row.newLine && entry.id !== editing?.id);
           return (
             <div key={index} role="listitem">
-              <div
+              <Row
+                type={selectable ? 'button' : undefined}
+                aria-pressed={selectable ? inSelection : undefined}
+                disabled={selectable && editing !== null}
                 className={`drow ${row.kind}${inSelection ? ' selected' : ''}${marked.has(index) ? ' commented' : ''}`}
-                onClick={() => tap(index)}
+                onClick={selectable ? () => tap(index) : undefined}
               >
                 <span className="gutter">{row.oldLine ?? ''}</span>
                 <span className="gutter">{row.newLine ?? ''}</span>
                 <span className="code">{row.text.length === 0 ? ' ' : row.text}</span>
-              </div>
+              </Row>
               {ending.map((comment) => (
                 <button key={comment.id} type="button" className="inline-comment" onClick={() => setEditing({ id: comment.id, text: comment.text })}>
-                  <span className="chip accent">✎ {rangeLabel(comment.start, comment.end)}</span>
+                  <span className="chip accent"><SettingIcon name="edit" size={15} />{rangeLabel(comment.start, comment.end)}</span>
                   <span className="grow"><InlineProse text={comment.text} /></span>
                 </button>
               ))}
@@ -223,7 +229,7 @@ export function ReviewSheet({ project, display, onClose }: { project: string; di
   }
 
   return (
-    <Sheet title={`Review · ${count} comment${count === 1 ? '' : 's'}`} icon="✎" onClose={onClose}>
+    <Sheet title={`Review · ${count} comment${count === 1 ? '' : 's'}`} icon={<SettingIcon name="edit" />} onClose={onClose}>
       <div className="review-sheet">
         {draft.comments.length === 0 && <p className="muted small">No line comments yet: open a file’s diff and tap a line.</p>}
         {[...byFile].map(([file, comments]) => (
@@ -260,7 +266,7 @@ export function ReviewSheet({ project, display, onClose }: { project: string; di
                     <span className="chip">{comment.side}</span>
                     <span className="grow" />
                     <button type="button" className="icon-btn" onClick={() => setEditing({ id: comment.id, text: comment.text })} aria-label="Edit comment">
-                      ✎
+                      <SettingIcon name="edit" />
                     </button>
                     <button
                       type="button"
@@ -268,7 +274,7 @@ export function ReviewSheet({ project, display, onClose }: { project: string; di
                       onClick={() => reviews.dispatch(project, { type: 'delete', id: comment.id })}
                       aria-label="Delete comment"
                     >
-                      🗑
+                      <SettingIcon name="delete" />
                     </button>
                   </div>
                   {comment.quote.length > 0 && <pre className="review-quote">{comment.quote.join('\n')}</pre>}

@@ -226,6 +226,9 @@ describe('composer', () => {
     expect(modesFor('busy')).toEqual(['steer', 'follow_up', 'insert']);
     expect(modesFor('exited')).toEqual([]);
     expect(followMode('send', 'idle', 'busy')).toBe('steer');
+    expect(followMode('send', 'idle', 'busy', 'follow_up')).toBe('follow_up');
+    expect(followMode('insert', 'idle', 'busy', 'follow_up')).toBe('insert');
+    expect(followMode('steer', 'busy', 'busy', 'follow_up')).toBe('steer');
     expect(followMode('follow_up', 'busy', 'idle')).toBe('send');
     expect(followMode('insert', 'idle', 'busy')).toBe('insert');
     expect(followMode('follow_up', 'busy', 'busy')).toBe('follow_up');

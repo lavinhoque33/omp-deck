@@ -13,6 +13,7 @@ pub(super) const NOTHING_RUNNING: &str = "no backup job is running";
 pub(super) const NOT_CANCELLABLE: &str = "this job cannot be cancelled";
 
 struct Held {
+    id: u128,
     job: LaneJob,
     /// Stops the job (honoured only when `job.cancellable`).
     cancel: Arc<AtomicBool>,
@@ -45,7 +46,26 @@ impl BackupLane {
     /// Puts `job` on the lane (`key`: the request job's; `None`: automatic work). Lane jobs are
     /// only started while it is free.
     pub(super) fn claim(&mut self, job: LaneJob, cancel: Arc<AtomicBool>, key: Option<RequestKey>) {
-        self.0 = Some(Held { job, cancel, key });
+        // A stale phone confirmation must not cancel the next occupant, even in the same millisecond.
+        let mut bytes = [0; 16];
+        let id = if getrandom::fill(&mut bytes).is_ok() {
+            u128::from_le_bytes(bytes)
+        } else {
+            0
+        };
+        self.0 = Some(Held {
+            id,
+            job,
+            cancel,
+            key,
+        });
+    }
+
+    pub(super) fn remote_id(&self) -> Option<String> {
+        self.0
+            .as_ref()
+            .filter(|held| held.id != 0)
+            .map(|held| format!("{:032x}", held.id))
     }
 
     /// `key` (`None`: automatic work) holds the lane.
@@ -177,6 +197,18 @@ mod tests {
         assert!(!lane.release(Some(&key(2))));
         assert!(lane.release(Some(&key(1))));
         assert!(lane.is_free());
+    }
+
+    #[test]
+    fn repeated_jobs_in_one_millisecond_have_distinct_remote_handles() {
+        let mut lane = BackupLane::default();
+        let j = job(LaneKind::ConfigBackup, LaneOrigin::Automatic, true);
+        lane.claim(j.clone(), Arc::new(AtomicBool::new(false)), None);
+        let first = lane.remote_id().unwrap();
+        assert!(lane.release(None));
+        assert!(lane.remote_id().is_none());
+        lane.claim(j, Arc::new(AtomicBool::new(false)), None);
+        assert_ne!(lane.remote_id().unwrap(), first);
     }
 
     #[test]

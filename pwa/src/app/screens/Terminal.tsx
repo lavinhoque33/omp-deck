@@ -14,6 +14,9 @@ import type { api } from '../../remote/index.ts';
 import { ApcStripper } from '../apc.ts';
 import { ClientError, type TermView } from '../client.ts';
 import { useNav } from '../nav.ts';
+import { DetailHeader } from '../ui/DetailHeader.tsx';
+import { SettingIcon } from './settings/common.tsx';
+import { usePreferences } from '../preferences.ts';
 import { DraftRecoveryBar, useEditorDraft } from '../ui/draft.tsx';
 import { shortModel, statusLabel } from '../ui/format.ts';
 import { useClient, useClientState } from '../ui/hooks.ts';
@@ -80,14 +83,18 @@ function refusalText(reason: api.InputRefusal): string {
 export function TerminalScreen({ liveKey, title }: { liveKey: string; title: string }): ReactNode {
   const client = useClient();
   const nav = useNav();
-  const live = useLive(liveKey, null);
+  const { live } = useLive(liveKey, null);
   const online = useClientState((state) => state.conn.phase === 'online');
   const control = useClientState((state) => state.welcome?.permissions.control ?? false);
   const host = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const viewRef = useRef<TermView | null>(null);
-  const [mode, setMode] = useState<api.ViewMode>('observe');
+  const prefs = usePreferences();
+  const [chosenMode, setMode] = useState<api.ViewMode | null>(null);
+  const mode = control ? chosenMode ?? (prefs.mode === 'Input' ? 'input' : 'observe') : 'observe';
+  const [focused, setFocused] = useState(false);
+  const showKeys = prefs.keys === 'Always' || (prefs.keys === 'When typing' && focused);
   const [attachEpoch, setAttachEpoch] = useState(0);
   const [ended, setEnded] = useState<string | null>(null);
   const [held, setHeld] = useState(false);
@@ -124,14 +131,18 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
   useEffect(() => {
     const element = host.current;
     if (element === null) return;
+    const colors = getComputedStyle(element);
+    const cursor = prefs.cursor.toLowerCase() as 'bar' | 'block' | 'underline';
     const term = new Terminal({
       allowProposedApi: true,
       disableStdin: true,
-      cursorBlink: false,
-      fontFamily: 'JetBrains, ui-monospace, monospace',
-      fontSize: 12,
-      scrollback: 5000,
-      theme: { background: '#00000000', foreground: '#b8c9d3' },
+      cursorBlink: prefs.blink,
+      cursorStyle: cursor,
+      cursorInactiveStyle: cursor,
+      fontFamily: prefs.terminalFont === 'JetBrains Mono' ? 'JetBrains, ui-monospace, monospace' : 'ui-monospace, monospace',
+      fontSize: Number(prefs.terminalSize),
+      scrollback: Number(prefs.scrollback),
+      theme: { background: '#00000000', foreground: colors.color, cursor: colors.color, cursorAccent: colors.backgroundColor },
       allowTransparency: true,
     });
     const fit = new FitAddon();
@@ -157,9 +168,10 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
     const element = host.current;
     if (term === null || element === null || cols <= 0) return;
     const width = element.clientWidth - 20;
-    const font = Math.max(MIN_FONT, Math.min(MAX_FONT, Math.floor((width / cols / CELL_RATIO) * 10) / 10));
+    const font = prefs.fit ? Math.max(MIN_FONT, Math.min(MAX_FONT, Math.floor((width / cols / CELL_RATIO) * 10) / 10))
+      : Number(prefs.terminalSize);
     if (term.options.fontSize !== font) term.options.fontSize = font;
-  }, []);
+  }, [prefs.fit, prefs.terminalSize]);
 
   // Attach (again on mode change, reconnect, or a manual reattach).
   useEffect(() => {
@@ -209,7 +221,7 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
         setChat(view.chat);
         if (view.mode === 'control') {
           const fit = fitRef.current;
-          term.options.fontSize = 11;
+          term.options.fontSize = Number(prefs.terminalSize);
           const proposed = fit?.proposeDimensions();
           if (proposed !== undefined && proposed.cols > 0 && proposed.rows > 0) {
             term.resize(proposed.cols, proposed.rows);
@@ -272,7 +284,7 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
       const y = event.touches[0]?.clientY;
       if (term === null || y === undefined || lastY === null) return;
       const lineHeight = (term.options.fontSize ?? 12) * 1.2;
-      carry += lastY - y;
+      carry += (lastY - y) * (prefs.scroll === 'Fast' ? 2 : prefs.scroll === 'Slow' ? 0.5 : 1);
       lastY = y;
       const lines = Math.trunc(carry / lineHeight);
       if (lines !== 0) {
@@ -287,7 +299,7 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
       element.removeEventListener('touchstart', start);
       element.removeEventListener('touchmove', move);
     };
-  }, []);
+  }, [prefs.scroll]);
 
   const typing = mode !== 'observe' && attached !== null && attached !== 'observe' && ended === null && online && !held;
   const send = (bytes: Uint8Array<ArrayBuffer>, ctrlC = false) => {
@@ -312,21 +324,13 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
 
   return (
     <div className="screen pushed terminal">
-      <header className="top">
-        <div className="grow">
-          <div className="eyebrow">LIVE TERMINAL</div>
-          <h2>
-            <button type="button" className="back" onClick={nav.pop} aria-label="Back">
-              ‹
-            </button>
-            {live?.title ?? title}
-          </h2>
-        </div>
+      <DetailHeader section="Live terminal" title={<h2>{live?.title ?? title}</h2>} actions={<>
+        {live?.kind === 'session' && <button type="button" className="pill" onClick={openComposer}>Chat</button>}
         <button type="button" className="pill mode" onClick={() => setModeSheet(true)}>
-          ◉ {mode === 'observe' ? 'Observe' : mode === 'input' ? 'Input' : 'Control'}
+          {mode === 'observe' ? 'Observe' : mode === 'input' ? 'Input' : 'Control'}
         </button>
-      </header>
-      <div className="term" ref={host}>
+      </>} />
+      <div className={`term${!prefs.fit && mode !== 'control' ? ' manual-size' : ''}${prefs.palette === 'App theme' ? ' app-palette' : ''}`} ref={host}>
         {ended !== null && (
           <div className="banner danger term-ended">
             <span className="grow">{ended}</span>
@@ -365,7 +369,10 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
           )
         }
       </DraftRecoveryBar>
-      <div className="keys" role="toolbar" aria-label="Terminal keys">
+      {!showKeys && recovery.offered && <button type="button" className="button" onClick={recovery.copy}
+        disabled={!recovery.ready} title={recovery.blocked ?? undefined}>Copy desktop draft</button>}
+      {showKeys && <div className="keys" role="toolbar" aria-label="Terminal keys"
+        onMouseDown={event => event.preventDefault()}>
         {KEYS.slice(0, 2).map(([label, bytes]) => (
           <button key={label} type="button" disabled={!typing} onClick={() => sendText(bytes)}>
             {label}
@@ -390,10 +397,10 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
             onClick={recovery.copy}
             aria-label="Copy desktop draft"
           >
-            {recovery.copying ? '…' : '✎'}
+            {recovery.copying ? '…' : <SettingIcon name="copy" />}
           </button>
         )}
-      </div>
+      </div>}
       <form
         className="term-input"
         onSubmit={(event) => {
@@ -406,6 +413,8 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
         <input
           className="input"
           value={line}
+          onFocus={() => setFocused(true)}
+          onBlur={() => { setFocused(false); setCtrl(false); }}
           disabled={!typing}
           onChange={(event) => onLine(event.target.value)}
           placeholder={
@@ -422,12 +431,12 @@ export function TerminalScreen({ liveKey, title }: { liveKey: string; title: str
           spellCheck={false}
           aria-label="Line to send to the terminal"
         />
-        <button type="submit" className="button primary" disabled={!typing}>
+        <button type="submit" className="button primary" disabled={!typing} aria-label="Enter">
           ⏎
         </button>
       </form>
       {modeSheet && (
-        <Sheet title="Terminal mode" icon="◉" onClose={() => setModeSheet(false)}>
+        <Sheet title="Terminal mode" icon={<SettingIcon name="terminal" />} onClose={() => setModeSheet(false)}>
           <div className="option-list">
             {(
               [

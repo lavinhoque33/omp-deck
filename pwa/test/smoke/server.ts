@@ -63,6 +63,7 @@ export interface SmokeServer {
   second: SmokeDesktop;
   /** `origin/#route=…&theme=…` */
   url(hash: string): string;
+  disconnectDevices(): void;
   stop(): Promise<void>;
 }
 
@@ -141,6 +142,7 @@ export async function startSmoke(options: SmokeOptions = {}): Promise<SmokeServe
   const desktops = [desktop('', 'Workstation', 'd-0123456789abcdef', null), desktop('-laptop', 'Laptop', 'd-fedcba9876543210', '0.11.0')] as const;
   const [workstation, laptop] = desktops;
 
+  const sockets = new Set<ServerWebSocket<SocketData>>();
   const server = Bun.serve<SocketData, never>({
     hostname: '127.0.0.1',
     port: options.port ?? 0,
@@ -225,6 +227,7 @@ export async function startSmoke(options: SmokeOptions = {}): Promise<SmokeServe
             ws.send(msg2);
             const gateway = data.v1 ? d.gateways.v1 : d.gateways.s4;
             log(`device ${device} connected to ${d.label} (${data.v1 ? 'v1' : 's4'} gateway, features ${pending.hello.features.join(',') || 'none'})`);
+            sockets.add(ws);
             data.conn = gateway.connect(
               (records) => {
                 if (ws.readyState !== 1 || data.session === null) return;
@@ -245,6 +248,7 @@ export async function startSmoke(options: SmokeOptions = {}): Promise<SmokeServe
         }
       },
       close(ws) {
+        sockets.delete(ws);
         ws.data.conn?.close();
       },
     },
@@ -263,6 +267,9 @@ export async function startSmoke(options: SmokeOptions = {}): Promise<SmokeServe
     first: view(workstation),
     second: view(laptop),
     url: (hash) => `${origin}/${hash.length === 0 || hash.startsWith('#') ? hash : `#${hash}`}`,
+    disconnectDevices() {
+      for (const ws of sockets) ws.close(1001, 'Gateway restarted');
+    },
     async stop() {
       await server.stop(true);
       rmSync(outdir, { recursive: true, force: true });

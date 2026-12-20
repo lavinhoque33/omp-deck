@@ -5,6 +5,7 @@
 import { type ReactNode, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
 import { useNav } from '../../nav.ts';
+import { SettingIcon } from '../settings/common.tsx';
 import { perform, shortModel, statusLabel, succeeded } from '../../ui/format.ts';
 import { useCan, useClient, useFeed, useLiveFor } from '../../ui/hooks.ts';
 import { BookmarkMark, ConfirmSheet, Sheet, useBookmarks, useS4 } from '../../ui/kit.tsx';
@@ -135,7 +136,7 @@ export function SessionActionsSheet({
   const deskOp: api.Op = { op: 'open_on_desktop', session, split };
   const bookmarkOp: api.Op = { op: 'set_bookmark', session, bookmarked: !bookmarked };
   return (
-    <Sheet title={title} icon="⋯" onClose={onClose}>
+    <Sheet title={title} icon={<SettingIcon name="layers" />} onClose={onClose}>
       <div className="badges sheet-badges">
         {live === null ? (
           <span className="chip">not running</span>
@@ -193,13 +194,13 @@ export function SessionActionsSheet({
           </div>
         </div>
       ) : (
-        <div className="menu">
+        <div className="menu session-menu">
           <button type="button" className="button" onClick={open}>
-            ▸ Open <span className="hint">{running ? 'conversation' : 'transcript'}</span>
+            <SettingIcon name="conversation" /> Open <span className="hint">{running ? 'conversation' : 'transcript'}</span>
           </button>
           {s4 && (
             <button type="button" className="button" onClick={() => setMode('desktop')}>
-              ⧉ Open on desktop <span className="hint">tab or split</span>
+              <SettingIcon name="desktops" /> Open on desktop <span className="hint">tab or split</span>
             </button>
           )}
           {s4 && running && (
@@ -209,7 +210,7 @@ export function SessionActionsSheet({
               disabled={busy || !can({ op: 'close_on_desktop', session })}
               onClick={() => void act({ op: 'close_on_desktop', session }, `Close “${title}” on desktop`, 'Closed on the desktop.')}
             >
-              ⊟ Close on desktop <span className="hint">the session keeps running</span>
+              <SettingIcon name="close" /> Close on desktop <span className="hint">keeps running</span>
             </button>
           )}
           {s4 && (
@@ -221,7 +222,7 @@ export function SessionActionsSheet({
                 nav.push({ kind: 'tree', session, title });
               }}
             >
-              ⑂ Session tree <span className="hint">fork · go here</span>
+              <SettingIcon name="branch" /> Session tree <span className="hint">fork · go here</span>
             </button>
           )}
           {bookmarks && (
@@ -252,22 +253,17 @@ export function SessionActionsSheet({
                 })()
               }
             >
-              ↻ Resume <span className="hint">start omp on it</span>
+              <SettingIcon name="sync" /> Resume <span className="hint">start omp on it</span>
             </button>
           ) : (
             <>
               <button type="button" className="button" disabled={!can({ op: 'restart', live: live.live })} onClick={() => setMode('restart')}>
-                ↻ Restart session
+                <SettingIcon name="sync" /> Restart session
               </button>
               <button type="button" className="button" disabled={!can({ op: 'stop', live: live.live })} onClick={() => setMode('stop')}>
-                ■ Stop <span className="hint">this session only</span>
+                <SettingIcon name="stop" /> Stop <span className="hint">this session only</span>
               </button>
             </>
-          )}
-          {live !== null && (
-            <button type="button" className="button danger-soft" disabled={!can({ op: 'kill', live: live.live })} onClick={() => setMode('kill')}>
-              ✕ Kill <span className="hint">this session only</span>
-            </button>
           )}
           <button
             type="button"
@@ -275,21 +271,27 @@ export function SessionActionsSheet({
             disabled={renameOp === null || !live?.live_control || !can(renameOp)}
             onClick={() => setMode('rename')}
           >
-            ✎ Rename <span className="hint">{live?.live_control === true ? 'omp /rename' : 'needs it running here'}</span>
+            <SettingIcon name="edit" /> Rename <span className="hint">{live?.live_control === true ? 'omp /rename' : 'needs it running here'}</span>
           </button>
           <button type="button" className="button" disabled={!can({ op: 'copy_session', session, project: '' })} onClick={() => setMode('copy')}>
-            ⎘ Copy to project…
+            <SettingIcon name="copy" /> Copy to project…
           </button>
           <button type="button" className="button" disabled={!can({ op: 'move_session', session, project: '' })} onClick={() => setMode('move')}>
-            ⇢ Move to project…
+            <SettingIcon name="move" /> Move to project…
           </button>
+          <h4>Destructive actions</h4>
+          {live !== null && (
+            <button type="button" className="button danger-soft" disabled={!can({ op: 'kill', live: live.live })} onClick={() => setMode('kill')}>
+              <SettingIcon name="close" /> Kill <span className="hint">this session only</span>
+            </button>
+          )}
           <button
             type="button"
             className="button danger"
             disabled={!can({ op: 'delete_sessions', sessions: [session] })}
             onClick={() => setMode('delete')}
           >
-            ⌫ Delete…
+            <SettingIcon name="delete" /> Delete…
           </button>
         </div>
       )}
@@ -315,7 +317,7 @@ export function ProjectPicker({
   const [filter, setFilter] = useState('');
   const needle = filter.trim().toLowerCase();
   return (
-    <Sheet title={title} icon="▣" onClose={onClose}>
+    <Sheet title={title} icon={<SettingIcon name="folder" />} onClose={onClose}>
       <input
         className="input"
         placeholder="Filter folders"

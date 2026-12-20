@@ -237,6 +237,7 @@ export function inbox(now: number): api.Inbox {
   const by = (id: string): LiveSpec => LIVE.find((spec) => spec.session === id) as LiveSpec;
   return {
     entries: [
+      { ...entry(by('s-convo'), { type: 'attention' }, 'The header fits at `320px`. **Ready for review.**', 20_000), agent_message: true },
       entry(by('s-ui-approve'), { type: 'attention' }, 'Needs approval: rm -rf ~/.cache/ompdeck/build-artifacts', 1 * MIN),
       entry(by('s-idle'), { type: 'finished' }, 'Split launch.rs into command.rs and config.rs; 14 tests pass.', 9 * MIN),
       entry(by('s-exited'), { type: 'exited', code: 1 }, 'omp exited with code 1', 3 * HOUR, false),
@@ -950,6 +951,41 @@ export function syncPlan(now: number): api.RestorePlanView {
       { id: 's-laptop-2', title: 'Broken session file', modified_unix_ms: now - 6 * DAY, bytes: 12_000, local: [], problem: 'the session header is not valid JSON' },
     ],
   };
+}
+
+export function teamRows(): api.TeamRow[] {
+  const parent = { type: 'session', depth: 0, handle: null, title: 'Ship mobile relay', session: 's-convo', status: { state: 'busy' },
+    live: true, model: 'anthropic/claude-opus-4-5', thinking: 'high', progress: null, report: 'Progress · Reviewing the relay changes',
+    result: null, decisions: 0, cost: 1.42, project: 'p-ompdeck', branch: 'main', finish: null, blocked: false,
+    overlap: [], conflicts: [], warning: null } satisfies api.TeamRow;
+  return [
+    { type: 'plan', id: 'relay', opener: 's-convo', steps: [
+      { title: 'Refactor tmux launcher', state: 'Succeeded', handle: 's-setup', after: [], result: 'Launcher tests passed.' },
+      { title: 'Verify mobile relay', state: 'Running', handle: 's-check', after: [1], result: null },
+      { title: 'Publish release', state: 'Waiting', handle: null, after: [1, 2], result: null },
+    ] },
+    parent,
+    { ...parent, depth: 1, handle: 's-setup', title: 'Refactor tmux launcher', session: 's-idle', status: { state: 'idle' }, report: null,
+      result: 'Removed duplicate startup checks. All launcher tests passed.', finish: 'Blocked: resolve merge conflicts', blocked: true,
+      conflicts: ['src/launcher.rs'], overlap: ['Cargo.toml'], warning: 'One checkout was unavailable', branch: 'fix/launcher' },
+    { ...parent, depth: 1, handle: 's-check', title: 'Verify mobile relay', session: null, branch: 'test/relay', report: 'Progress · Connected to the test gateway' },
+    { type: 'watch', id: 'w1', watcher: 'Release notes', watched: parent.title, session: 's-convo', next: true, background: true },
+  ];
+}
+
+export function definitions(): api.AgentDirectory[] {
+  const base = { id: 'scout', name: 'scout', description: 'Explore a codebase and report findings.', model: '@smol', thinking: null,
+    prompt: 'Inspect the requested files.', issue: null, disabled: false, model_override: null };
+  return [
+    { id: 'user', scope: 'User', display: 'Personal', error: null, agents: [
+      { ...base, id: 'release', name: 'release-check', description: 'Verify builds and release notes.', model: 'openai/gpt-5:high, @smol' },
+    ] },
+    { id: 'bundled', scope: 'Bundled', display: 'Built-in', error: null, agents: [base,
+      { ...base, id: 'reviewer', name: 'reviewer', description: 'Review code for correctness and safety.', model: null },
+      { ...base, id: 'task', name: 'task', description: 'Delegate a self-contained task.', model: null },
+    ] },
+    { id: 'p-ompdeck', scope: 'Project', display: PROJECTS.ompdeck.display, error: null, agents: [] },
+  ];
 }
 
 export function models(): api.Model[] {

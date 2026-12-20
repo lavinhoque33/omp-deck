@@ -10,8 +10,9 @@ import { useNav, useScreenNavigationGuard } from '../nav.ts';
 import { downloadAndSave, isAbort } from '../transfer.ts';
 import { adaptTranscript } from '../transcript/adapter.ts';
 import { AgentDirectory } from '../transcript/AgentFacts.tsx';
-import { perform, shortModel, statusLabel, succeeded } from '../ui/format.ts';
-import { useCan, useClient, useClientState, useFeed, useNow, useTranscript } from '../ui/hooks.ts';
+import { dollars, perform, shortModel, statusLabel, succeeded, tokens } from '../ui/format.ts';
+import { useCan, useClient, useClientState, useDesktopsState, useFeed, useNow, useTranscript } from '../ui/hooks.ts';
+import { usePreferences, writeIds } from '../preferences.ts';
 import { ConfirmSheet, Empty, Sheet, StaleBanner, useS4 } from '../ui/kit.tsx';
 import { ProgressPill, ProgressSheet } from '../ui/progress.tsx';
 import '../../styles/convo.css';
@@ -22,13 +23,14 @@ import { GoneCard, PendingUiCard } from './conversation/PendingUi.tsx';
 import { EMPTY_TRACKER, GONE_MS, dismissGone, noteAnswer, noteSending, trackPending } from './conversation/pending.ts';
 import { doneResult, resumeFork } from './fleet/common.ts';
 import { TranscriptList } from './Transcript.tsx';
+import { QuickButton } from '../ui/QuickAccess.tsx';
 
 const FIRST_TAIL = 120;
 
 /** A pinned key can follow an unsaved conversation, but must not override a known session id. */
-export function useLive(liveKey: string | null, session: string | null): api.LiveSession | null {
+export function useLive(liveKey: string | null, session: string | null) {
   const feed = useFeed({ feed: 'live' }, 'live');
-  return useMemo(() => {
+  const live = useMemo(() => {
     const sessions = feed?.sessions ?? [];
     if (liveKey !== null) {
       const pinned = sessions.find((entry) => entry.live.key === liveKey && (session === null || entry.session === session));
@@ -37,6 +39,7 @@ export function useLive(liveKey: string | null, session: string | null): api.Liv
     if (session === null) return null;
     return sessions.find((entry) => entry.session === session && entry.status.state !== 'exited') ?? null;
   }, [feed, liveKey, session]);
+  return { live, sessions: feed?.sessions };
 }
 
 /** The model entry a live session's model string names (selector, or provider/id). */
@@ -65,8 +68,14 @@ export function ConversationScreen({
   const can = useCan();
   const now = useNow();
   const [liveKey, setLiveKey] = useState(routeLiveKey);
-  const live = useLive(liveKey, routeSession);
+  const { live, sessions } = useLive(liveKey, routeSession);
+  const [hasUploads, setHasUploads] = useState(false);
   const session = routeSession ?? live?.session ?? null;
+  const prefs = usePreferences();
+  const desktop = useDesktopsState(state => state.activeId);
+  useEffect(() => {
+    if (prefs.resume && session) writeIds(desktop, 'last', [session]);
+  }, [prefs.resume, desktop, session]);
   const [tail, setTail] = useState(FIRST_TAIL);
   const transcript = useTranscript(session === null ? null : { feed: 'transcript', session, tail });
   const cards = useFeed(session === null ? null : { feed: 'cards', sessions: [session] }, 'cards');
@@ -75,7 +84,7 @@ export function ConversationScreen({
   const online = useClientState((state) => state.conn.phase === 'online');
   const allConfirms = useClientState((state) => state.confirms);
   const confirms = live === null ? [] : allConfirms.filter((confirm) => confirm.live.key === live.live.key);
-  const [sheet, setSheet] = useState<'actions' | 'model' | 'meter' | 'progress' | null>(null);
+  const [sheet, setSheet] = useState<'actions' | 'model' | 'meter' | 'progress' | 'compact' | 'handoff' | 'rename' | null>(null);
   const pending = live?.pending_ui ?? [];
   const [tracker, setTracker] = useState(EMPTY_TRACKER);
 
@@ -126,7 +135,10 @@ export function ConversationScreen({
     }
     seenResets.current = resets;
     const element = scroller.current;
-    if (element !== null && pinned.current) element.scrollTop = element.scrollHeight;
+    if (element !== null && (pinned.current || prefs.follow === 'Always')) {
+      element.scrollTop = element.scrollHeight;
+      if (prefs.follow === 'Manual' && entries.length) pinned.current = false;
+    }
   }, [entries, confirms.length, pending.length, tracker.gone.length, transcript?.resets, tail]);
   // Images, expanding cards and the composer (modes, attachment chips) change the heights after
   // render: stay at the bottom while pinned.
@@ -136,14 +148,21 @@ export function ConversationScreen({
     const outer = scroller.current;
     if (element === null || outer === null || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      if (pinned.current) outer.scrollTop = outer.scrollHeight;
+      if (pinned.current || prefs.follow === 'Always') outer.scrollTop = outer.scrollHeight;
     });
     observer.observe(element);
-    const composer = outer.parentElement?.querySelector('.composer');
-    if (composer != null) observer.observe(composer);
+    observer.observe(outer);
     return () => observer.disconnect();
-  }, [live === null, session === null]);
+  }, []);
   const title = live?.title ?? routeTitle;
+  const tabs = useMemo(() => sessions?.filter(entry =>
+    entry.kind === 'session' && (entry === live || entry.status.state !== 'exited')
+  ), [sessions, live]);
+  const showTabs = prefs.tabs && live?.kind === 'session' && tabs !== undefined && tabs.length > 1;
+  const selectedTab = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    selectedTab.current?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }, [showTabs, live?.live.key]);
   const model = live?.model ?? card?.model ?? null;
   const modelInfo = findModel(models?.models, model);
   const effort = card?.thinking ?? null;
@@ -155,55 +174,75 @@ export function ConversationScreen({
 
   return (
     <div className="screen pushed chat">
-      <header className="top">
+      <header className="top conversation-tools">
         <div className="line">
           <button type="button" className="back" onClick={nav.pop} aria-label="Back">
             ‹
           </button>
-          <h2 className="grow">{title}</h2>
-          {busy && <span className="busy" aria-label="Working" />}
+          <div className="grow chat-heading quick-heading">
+            <QuickButton conversation={{ live, session, hasUploads, open: setSheet }} />
+            {showTabs ? <strong>{live.display.split(/[\\/]/).pop() || live.display}</strong> : <h2>{title}</h2>}
+            <div className="chat-state">
+              {busy && <span className="busy" aria-hidden="true" />}
+              {live === null ? 'Not running' : statusLabel(live)}
+              {prefs.counters === 'Always' && card && ` · ${tokens(card.input_tokens + card.output_tokens)} tokens${card.cost === null ? '' : ` · ${dollars(card.cost)}`}`}
+            </div>
+          </div>
+          {live?.project != null && (
+            <button type="button" className="icon-btn" aria-label="± Changes" title="Changes"
+              onClick={() => nav.push({ kind: 'changes', project: live.project ?? '', display: live.display })}>
+              <svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                <path d="M3 8h10M8 3v10M11 17h10" />
+              </svg>
+            </button>
+          )}
           {live !== null && (
             <button type="button" className="icon-btn" onClick={() => nav.push({ kind: 'terminal', liveKey: live.live.key, title })} aria-label="Terminal">
-              ⌨
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m4 5 7 7-7 7m9 0h7" />
+              </svg>
             </button>
           )}
           <button type="button" className="icon-btn" onClick={() => setSheet('actions')} aria-label="Session actions">
             ⋯
           </button>
         </div>
-        <div className="line wrap" style={{ marginTop: 8 }}>
-          <button
-            type="button"
-            className="pill"
-            onClick={() => setSheet('model')}
-            disabled={live === null}
-            aria-label="Model and effort"
-          >
-            {shortModel(model)}
-            {effort !== null ? ` · ${effort}` : ''}
-          </button>
-          <span className="pill" style={{ color: 'var(--accent)' }}>
-            {live === null ? 'Not running' : statusLabel(live)}
-          </span>
-          {live?.project != null && (
-            <button
-              type="button"
-              className="pill"
-              onClick={() => nav.push({ kind: 'changes', project: live.project ?? '', display: live.display })}
-            >
-              ± Changes
-            </button>
-          )}
-          {live?.desktop_controlled === true && <span className="pill warn">Desktop has control</span>}
-          {live?.progress != null && <ProgressPill progress={live.progress} onClick={() => setSheet('progress')} />}
-        </div>
+        {showTabs && (
+          <nav className="session-tabs" aria-label="Open sessions">
+            {tabs.map(entry => {
+              const label = entry.title ?? entry.label;
+              return entry === live ? (
+                <h2 key={entry.live.key} ref={selectedTab} aria-current="page" title={title}>{title}</h2>
+              ) : (
+                <button key={entry.live.key} type="button" title={`${entry.display} · ${statusLabel(entry)}`}
+                  data-state={entry.status.state}
+                  onClick={() => {
+                    if (hasUploads) {
+                      client.notify('Send or remove attached files before switching sessions.', 'warn');
+                      return;
+                    }
+                    nav.replace({ kind: 'conversation', session: entry.session, liveKey: entry.live.key, title: label });
+                  }}>
+                  {label}
+                </button>
+              );
+            })}
+          </nav>
+        )}
+        {(live?.desktop_controlled || live?.progress != null || (prefs.labels && (live === null || live.status.state === 'exited'))) && (
+          <div className="line wrap chat-details">
+            {live?.desktop_controlled && <span className="pill warn">Desktop has control</span>}
+            {live?.progress != null && <ProgressPill progress={live.progress} onClick={() => setSheet('progress')} />}
+            {prefs.labels && (live === null || live.status.state === 'exited') && <span className="pill">{shortModel(model)}{effort && ` · ${effort}`}</span>}
+          </div>
+        )}
       </header>
       <div
         className="chat-content"
         ref={scroller}
         onScroll={(event) => {
           const element = event.currentTarget;
-          pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+          if (prefs.follow === 'At bottom') pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
         }}
       >
         <div ref={flow}>
@@ -249,7 +288,8 @@ export function ConversationScreen({
         </div>
       </div>
       {live !== null && live.status.state !== 'exited' ? (
-        <Composer live={live} busy={busy} share={contextShare} onMeter={() => setSheet('meter')} />
+        <Composer live={live} busy={busy} share={contextShare} onMeter={() => setSheet('meter')}
+          model={shortModel(model)} effort={effort} onModel={() => setSheet('model')} onUploads={setHasUploads} />
       ) : session !== null ? (
         <div className="composer">
           <div className="line spread">
@@ -271,8 +311,9 @@ export function ConversationScreen({
           </div>
         </div>
       ) : null}
-      {sheet === 'actions' && (
+      {(sheet === 'actions' || sheet === 'compact' || sheet === 'handoff' || sheet === 'rename') && (
         <ActionSheet
+          initialMode={sheet === 'actions' ? 'menu' : sheet}
           live={live}
           session={session}
           title={title}
@@ -280,6 +321,10 @@ export function ConversationScreen({
           onTerminal={() => {
             setSheet(null);
             if (live !== null) nav.push({ kind: 'terminal', liveKey: live.live.key, title });
+          }}
+          onCheckpoints={() => {
+            setSheet(null);
+            if (session !== null) nav.push({ kind: 'checkpoints', session, title });
           }}
           onTree={() => {
             setSheet(null);
@@ -370,12 +415,14 @@ function errorText(error: unknown): string {
 }
 
 function ActionSheet({
+  initialMode,
   live,
   session,
   title,
   entries,
   onTerminal,
   onTree,
+  onCheckpoints,
   onForked,
   onClose,
 }: {
@@ -383,15 +430,18 @@ function ActionSheet({
   session: string | null;
   title: string;
   entries: readonly api.Item[];
+  initialMode: ActionMode;
   onTerminal: () => void;
   onTree: () => void;
+  onCheckpoints: () => void;
   onForked: (session: string, liveKey: string | null) => void;
   onClose: () => void;
 }): ReactNode {
   const client = useClient();
   const can = useCan();
   const s4 = useS4();
-  const [mode, setMode] = useState<ActionMode>('menu');
+  const recovery = useClientState(s => s.welcome?.features.includes(api.FEATURE_RECOVERY));
+  const [mode, setMode] = useState<ActionMode>(initialMode);
   const [focus, setFocus] = useState('');
   const [compactMode, setCompactMode] = useState<api.CompactMode>('default');
   const [name, setName] = useState(title);
@@ -574,6 +624,9 @@ function ActionSheet({
               >
                 ⑂ Fork session<span className="hint">{project === null ? 'resume it first' : 'start a copy in its project'}</span>
               </button>
+              {recovery && session && <button type="button" className="button" onClick={onCheckpoints}>
+                Checkpoints<span className="hint">preview changes · restore files</span>
+              </button>}
               <button type="button" className="button" disabled={session === null} onClick={onTree}>
                 ⌥ Session tree<span className="hint">fork at a message · go here</span>
               </button>

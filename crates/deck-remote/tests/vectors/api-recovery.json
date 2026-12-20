@@ -1,0 +1,79 @@
+{
+  "messages": [
+    {
+      "type": "request",
+      "case": "subscribe1",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"checkpoints\",\"session\":\"s\"}}}"
+    },
+    {
+      "type": "request",
+      "case": "subscribe2",
+      "json": "{\"id\":2,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"accounts\"}}}"
+    },
+    {
+      "type": "request",
+      "case": "checkpoint_preview3",
+      "json": "{\"id\":3,\"seq\":null,\"op\":{\"op\":\"checkpoint_preview\",\"session\":\"s\",\"seq\":3}}"
+    },
+    {
+      "type": "request",
+      "case": "local_branches4",
+      "json": "{\"id\":4,\"seq\":null,\"op\":{\"op\":\"local_branches\",\"project\":\"p\"}}"
+    },
+    {
+      "type": "request",
+      "case": "accounts_refresh5",
+      "json": "{\"id\":5,\"seq\":null,\"op\":{\"op\":\"accounts_refresh\"}}"
+    },
+    {
+      "type": "request",
+      "case": "checkpoint_restore6",
+      "json": "{\"id\":6,\"seq\":1,\"op\":{\"op\":\"checkpoint_restore\",\"session\":\"s\",\"live\":{\"key\":\"live\",\"generation\":1},\"seq\":3,\"preview\":\"revision:tree\"}}"
+    },
+    {
+      "type": "request",
+      "case": "switch_branch7",
+      "json": "{\"id\":7,\"seq\":2,\"op\":{\"op\":\"switch_branch\",\"project\":\"p\",\"branch\":\"fix\",\"current\":\"main\"}}"
+    },
+    {
+      "type": "request",
+      "case": "account_change8",
+      "json": "{\"id\":8,\"seq\":3,\"op\":{\"op\":\"account_change\",\"change\":{\"type\":\"prefer\",\"id\":\"a\",\"project\":null}}}"
+    },
+    {
+      "type": "request",
+      "case": "account_change9",
+      "json": "{\"id\":9,\"seq\":4,\"op\":{\"op\":\"account_change\",\"change\":{\"type\":\"order\",\"provider\":\"x\",\"rules\":[{\"id\":\"a\",\"reserve\":15,\"reclaim\":null}]}}}"
+    },
+    {
+      "type": "request",
+      "case": "account_change10",
+      "json": "{\"id\":10,\"seq\":5,\"op\":{\"op\":\"account_change\",\"change\":{\"type\":\"logout\",\"id\":\"a\"}}}"
+    },
+    {
+      "type": "event",
+      "case": "checkpoints",
+      "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"checkpoints\",\"session\":\"s\"},\"value\":{\"feed\":\"checkpoints\",\"items\":[{\"seq\":3,\"at_unix_ms\":1234,\"prompt\":\"Edit\",\"safety\":false}],\"repo\":\"~/project\",\"error\":null,\"truncated\":false}}"
+    },
+    {
+      "type": "event",
+      "case": "accounts",
+      "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"accounts\"},\"value\":{\"feed\":\"accounts\",\"accounts\":[],\"loading\":false,\"error\":null,\"truncated\":false}}"
+    },
+    {
+      "type": "reply",
+      "case": "preview",
+      "json": "{\"id\":3,\"ok\":{\"type\":\"checkpoint_preview\",\"preview\":\"revision:tree\",\"files\":[{\"path\":\"a\",\"old_path\":null,\"added\":1,\"removed\":2,\"status\":\"M\"}],\"total\":1,\"truncated\":false}}"
+    },
+    {
+      "type": "reply",
+      "case": "local",
+      "json": "{\"id\":4,\"ok\":{\"type\":\"local_branches\",\"current\":\"main\",\"branches\":[\"main\",\"fix\"],\"truncated\":false}}"
+    },
+    {
+      "type": "event",
+      "case": "restored",
+      "json": "{\"type\":\"outcome\",\"seq\":1,\"outcome\":{\"state\":\"done\",\"result\":{\"type\":\"checkpoint_restored\",\"safety\":4,\"changed\":1}}}"
+    }
+  ]
+}

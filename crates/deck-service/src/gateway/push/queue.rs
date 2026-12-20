@@ -111,6 +111,10 @@ impl<J: Routed + Send + 'static> Handle<J> {
     }
 
     pub fn send(&self, job: J) {
+        self.send_after(job, Duration::ZERO);
+    }
+
+    pub(super) fn send_after(&self, job: J, delay: Duration) {
         let mut st = lock(&self.shared.state);
         let generation = st.generation(job.device());
         enqueue(
@@ -118,7 +122,7 @@ impl<J: Routed + Send + 'static> Handle<J> {
             Queued {
                 job,
                 attempts: 0,
-                due: Instant::now(),
+                due: Instant::now() + delay,
                 generation,
             },
         );

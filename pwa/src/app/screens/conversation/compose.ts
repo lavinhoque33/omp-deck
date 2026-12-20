@@ -55,12 +55,12 @@ export const MODE_HINT: Record<api.ComposeMode, string> = {
 };
 
 /**
- * The mode after a phase change: entering busy picks steer, entering idle picks send, unless the
+ * The mode after a phase change: entering busy picks the preferred action, idle picks send, unless the
  * user chose insert (valid in both). A mode the phase does not take falls back to its default.
  */
-export function followMode(mode: api.ComposeMode, previous: SessionPhase, phase: SessionPhase): api.ComposeMode {
+export function followMode(mode: api.ComposeMode, previous: SessionPhase, phase: SessionPhase, busy: 'steer' | 'follow_up' = 'steer'): api.ComposeMode {
   const modes = modesFor(phase);
-  const fallback: api.ComposeMode = phase === 'busy' ? 'steer' : phase === 'idle' ? 'send' : 'insert';
+  const fallback: api.ComposeMode = phase === 'busy' ? busy : phase === 'idle' ? 'send' : 'insert';
   if (previous === phase) return modes.includes(mode) ? mode : fallback;
   // Insert stays only when the user picked it: in a phase offering nothing else it was forced.
   if (mode === 'insert' && modes.includes('insert') && modesFor(previous).length > 1) return 'insert';

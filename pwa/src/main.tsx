@@ -1,7 +1,8 @@
 // Boot: theme, deep links (`#pair=`, `#s=`, `#d=`), the key store and the desktops (one `Client`, for
 // the active desktop), the service worker, and wake-ups on network/visibility changes.
 
-import { StrictMode, useCallback, useState } from 'react';
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useState } from 'react';
+import { applyPreferences, resolvedTheme, updatePreferences, usePreferences } from './app/preferences.ts';
 import { createRoot } from 'react-dom/client';
 import { App } from './app/App.tsx';
 import { Client, browserClock } from './app/client.ts';
@@ -19,6 +20,8 @@ import { OpenRouter, PresenceSource, devicePlatform, pressBack, watchNativeLabel
 import { appMarkers, dropNativePush } from './app/native-push.ts';
 import './styles/app.css';
 import './styles/themes.css';
+import './styles/preferences.css';
+import './styles/details.css';
 
 function storage(): Storage | null {
   try {
@@ -59,7 +62,8 @@ const initialLink = linkFromHash(hash);
 if (hash.length > 0) history.replaceState(null, '', `${location.pathname}${location.search}`);
 
 const theme = loadTheme(storage());
-applyTheme(document, theme);
+const light = matchMedia('(prefers-color-scheme: light)');
+applyTheme(document, resolvedTheme(theme, light.matches));
 
 const rootElement = document.getElementById('root');
 if (rootElement === null) throw new Error('index.html lacks #root');
@@ -98,11 +102,24 @@ window.addEventListener('hashchange', () => {
 });
 
 function Root({ desktops }: { desktops: Desktops }) {
-  const [current, setCurrent] = useState<ThemeId>(theme);
+  const prefs = usePreferences();
+  const [manual, setManual] = useState<ThemeId>(theme);
+  const [daylight, setDaylight] = useState(light.matches);
+  const current = resolvedTheme(manual, daylight);
+  useEffect(() => {
+    const change = () => setDaylight(light.matches);
+    light.addEventListener('change', change);
+    change();
+    return () => light.removeEventListener('change', change);
+  }, []);
+  useLayoutEffect(() => {
+    applyTheme(document, current);
+    applyPreferences(document.documentElement, prefs);
+  }, [current, prefs]);
   const onTheme = useCallback((next: ThemeId) => {
-    setCurrent(next);
-    applyTheme(document, next);
+    setManual(next);
     saveTheme(storage(), next);
+    updatePreferences(next === 'vector-light' ? { color: 'Manual' } : { color: 'Manual', dark: next });
   }, []);
   const onDeepLink = useCallback((open: (link: Link) => void) => {
     deepLink = open;

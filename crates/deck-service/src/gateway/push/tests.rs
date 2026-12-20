@@ -1218,6 +1218,102 @@ fn startup_public_android_options_are_cached_and_never_change_device_registratio
 }
 
 #[test]
+fn explicit_test_push_is_private_rate_limited_and_only_for_the_requesting_device() {
+    let rx = Receiver::start(&[201]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = registry(dir.path(), &["phone", "other", "off"]);
+    let ua = Ua::new();
+    subscribe_ua(&mut reg, "phone", &rx.endpoint("phone"), &ua);
+    subscribe_ua(&mut reg, "other", &rx.endpoint("other"), &Ua::new());
+    let mut push = push();
+    assert!(
+        push.test_delivery(reg.get("off").unwrap(), ORIGIN, DESKTOP)
+            .is_err()
+    );
+    let phone = reg.get("phone").unwrap();
+    push.test_delivery(phone, ORIGIN, DESKTOP).unwrap();
+    assert!(push.test_delivery(phone, ORIGIN, DESKTOP).is_err());
+    let received = rx.next();
+    assert_eq!(received.path, "/push/phone");
+    let payload = json(&ua.decrypt(received.body));
+    assert_eq!(
+        payload["notification"]["body"],
+        "Test notification from your desktop"
+    );
+    assert_eq!(payload["notification"]["navigate"], format!("{ORIGIN}/"));
+    rx.quiet(Duration::from_millis(200));
+}
+
+#[test]
+fn android_delivery_test_allows_backgrounding_and_targets_one_registration() {
+    let server = google::Server::google(|_, _| google::Reply::ok());
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = registry(dir.path(), &["phone"]);
+    android(&mut reg, "phone", "only-this-device");
+    let phone = reg.get("phone").unwrap();
+    assert!(push().test_delivery(phone, ORIGIN, DESKTOP).is_err());
+    let mut push = android_push(&server);
+    push.test_delivery(phone, ORIGIN, DESKTOP).unwrap();
+    server.quiet(Duration::from_secs(1));
+    let msg = server.next_message().json();
+    assert_eq!(msg["message"]["token"], "only-this-device");
+    let plain = json(&google::open(&google::KEY, DESKTOP, &msg["message"]["data"]).unwrap());
+    assert_eq!(
+        plain["notification"]["body"],
+        "Test notification from your desktop"
+    );
+}
+
+#[test]
+fn independent_agent_flags_survive_legacy_prefs_and_hide_agent_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = registry(dir.path(), &["phone"]);
+    let rx = Receiver::start(&[201]);
+    let ua = Ua::new();
+    subscribe_ua(&mut reg, "phone", &rx.endpoint("private"), &ua);
+    set_prefs(
+        &mut reg,
+        "phone",
+        PushPrefs {
+            agent_messages: Some(true),
+            agent_titles: Some(false),
+            ..PushPrefs::default()
+        },
+    )
+    .unwrap();
+    set_prefs(
+        &mut reg,
+        "phone",
+        PushPrefs {
+            attention: false,
+            show_titles: true,
+            ..PushPrefs::default()
+        },
+    )
+    .unwrap();
+    let prefs = state_view(reg.get("phone").unwrap(), None).prefs;
+    assert!(!wants(&prefs, MobileKind::Attention));
+    assert!(wants(&prefs, MobileKind::AgentMessage));
+    assert!(!wants(
+        &PushPrefs {
+            agent_messages: Some(false),
+            ..PushPrefs::default()
+        },
+        MobileKind::AgentMessage
+    ));
+    let mut push = push();
+    push.offer(
+        reg.devices(),
+        |_| false,
+        &offer(MobileKind::AgentMessage, &Opens::Session("a".into())),
+    );
+    assert_eq!(
+        json(&ua.decrypt(rx.next().body))["notification"]["body"],
+        "An agent sent you a message"
+    );
+}
+
+#[test]
 fn agent_messages_use_attention_preferences_high_urgency_and_private_text() {
     let rx = Receiver::start(&[201]);
     let dir = tempfile::tempdir().unwrap();

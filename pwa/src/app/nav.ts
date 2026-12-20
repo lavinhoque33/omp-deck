@@ -8,10 +8,19 @@ export type Tab = 'sessions' | 'agents' | 'inbox' | 'settings';
 
 export const TABS: readonly Tab[] = ['sessions', 'agents', 'inbox', 'settings'];
 
-/** The settings sub-screens (slice 4). */
-export type SettingsSection = 'notifications' | 'device' | 'usage' | 'omp' | 'updates' | 'backup' | 'sync';
-
-export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
+/** Local settings remain available even on a desktop without slice 4. */
+export const SETTINGS_SECTIONS = [
+  'appearance',
+  'conversation',
+  'terminal',
+  'navigation',
+  'task-agents',
+  'accounts',
+  'capabilities',
+  'memory',
+  'storage',
+  'desktops',
+  'connection',
   'notifications',
   'device',
   'usage',
@@ -19,7 +28,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   'updates',
   'backup',
   'sync',
-];
+] as const;
+export type SettingsSection = typeof SETTINGS_SECTIONS[number];
 
 export type Screen =
   /** A session's conversation; `liveKey` pins a live session that has no session id yet. */
@@ -29,9 +39,11 @@ export type Screen =
   | { kind: 'terminal'; liveKey: string; title: string }
   | { kind: 'changes'; project: string; display: string }
   | { kind: 'manager' }
+  | { kind: 'orchestration' }
   // slice 4
   /** A session's entry tree (fork, navigate). */
   | { kind: 'tree'; session: string; title: string }
+  | { kind: 'checkpoints'; session: string; title: string }
   /** The desktop-folder browser (new session in a folder). */
   | { kind: 'browse' }
   /** A project's worktree and its parked branches. */
@@ -158,10 +170,10 @@ export function isBaseEntry(state: unknown, desktop: string | null = null): bool
 
 /**
  * Where the app starts: an incoming link wins; otherwise the route the current history entry holds
- * (a reload keeps `history.state`, while the link's hash is long stripped); otherwise the sessions tab.
+ * (a reload keeps `history.state`, while the link's hash is long stripped); then the phone's startup preference.
  */
-export function startRoute(incoming: Route | null, state: unknown, desktop: string | null = null): Route {
-  return incoming ?? routeFromHistory(state, desktop) ?? { tab: 'sessions', stack: [] };
+export function startRoute(incoming: Route | null, state: unknown, desktop: string | null = null, fallback?: () => Route): Route {
+  return incoming ?? routeFromHistory(state, desktop) ?? fallback?.() ?? { tab: 'sessions', stack: [] };
 }
 
 /**
@@ -222,8 +234,12 @@ export function routeFromHash(hash: string): Route | null {
     }
     case 'changes':
       return project === null ? null : on('sessions', { kind: 'changes', project, display: '' });
+    case 'orchestration':
+      return on('agents', { kind: 'orchestration' });
     case 'manager':
       return on('sessions', { kind: 'manager' });
+    case 'checkpoints':
+      return session === null ? null : on('sessions', { kind: 'checkpoints', session, title: 'Session' });
     case 'tree':
       return session === null ? null : on('sessions', { kind: 'tree', session, title: 'Session' });
     case 'browse':

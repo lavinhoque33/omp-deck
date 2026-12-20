@@ -313,7 +313,7 @@ export function adaptTranscript(items: readonly api.Item[], start: number): Tran
   return entries;
 }
 
-/** The subagent ids a session's `task` calls name (for the agents accordion and drill-down). */
+/** The subagent ids a session's `task` calls name (for older desktops without an agents feed). */
 export function subagentIds(items: readonly api.Item[]): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();

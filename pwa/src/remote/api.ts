@@ -81,6 +81,10 @@ export const FEATURE_BOOKMARKS = 'bookmarks';
 export const FEATURE_EDITOR_DRAFT = 'editor_draft';
 export const FEATURE_LIVE_AUDIO = 'live_audio';
 export const FEATURE_PROSE = 'prose';
+export const FEATURE_WORKSPACE = 'workspace_settings';
+export const FEATURE_TEAM = 'agent_team';
+export const FEATURE_RECOVERY = 'workspace_recovery';
+export const FEATURE_ADMIN = 'mobile_admin';
 /** `moved.editor_text` is cut by the gateway to at most this many bytes at a character boundary. */
 export const MAX_MOVED_TEXT = 64 * 1024;
 /**
@@ -223,6 +227,8 @@ export interface PushPrefs {
   attention: boolean;
   ended: boolean;
   show_titles: boolean;
+  agent_messages?: boolean;
+  agent_titles?: boolean;
 }
 
 /** A tool-approval decision (tag `type`). */
@@ -302,7 +308,77 @@ export type Feed =
   | { feed: 'backup' }
   | { feed: 'sync' }
   | { feed: 'updates' }
-  | { feed: 'device' };
+  | { feed: 'device' }
+  | { feed: 'checkpoints'; session: string }
+  | { feed: 'accounts' }
+  | { feed: 'orchestration' }
+  | { feed: 'workspace' }
+  | { feed: 'admin' };
+
+export interface BackupJobView {
+  id: string;
+  label: string;
+  cancellable: boolean;
+  cancelling: boolean;
+  started_unix_ms: number;
+}
+
+export interface CheckpointView { seq: number; at_unix_ms: number; prompt: string; safety: boolean }
+export interface FileDelta { path: string; old_path: string | null; added: number | null; removed: number | null; status: string }
+export interface RoutingRule { id: string; reserve: number | null; reclaim: number | null }
+export interface AccountView extends RoutingRule {
+  provider: string; label: string; kind: 'routing' | 'stored' | 'external'; active: boolean; manageable: boolean; metered: boolean;
+}
+export type AccountChange =
+  | { type: 'logout'; id: string }
+  | { type: 'prefer'; id: string; project: string | null }
+  | { type: 'order'; provider: string; rules: RoutingRule[] };
+
+export type AgentChange =
+  | { type: 'enabled'; on: boolean }
+  | { type: 'override'; model: string | null }
+  | { type: 'model'; model: string | null }
+  | { type: 'prompt'; body: string }
+  | { type: 'delete' }
+  | { type: 'customize'; name: string }
+  | { type: 'create'; name: string; description: string; model: string | null; body: string };
+export interface AgentDefinition {
+  id: string; name: string; description: string; model: string | null; thinking: string | null;
+  prompt: string | null; issue: string | null; disabled: boolean; model_override: string | null;
+}
+export interface AgentDirectory {
+  id: string; scope: string; display: string; error: string | null; agents: AgentDefinition[];
+}
+export interface PlanStep {
+  title: string; handle: string | null; after: number[]; state: string; result: string | null;
+}
+export type TeamRow =
+  | { type: 'plan'; id: string; opener: string | null; steps: PlanStep[] }
+  | { type: 'watch'; id: string; watcher: string; watched: string; session: string | null; next: boolean; background: boolean }
+  | { type: 'interrupted'; display: string; reason: string }
+  | { type: 'session'; depth: number; handle: string | null; session: string | null; title: string; status: Status;
+      live: boolean; model: string | null; thinking: string | null; progress: ProgressView | null;
+      report: string | null; result: string | null; decisions: number; cost: number | null;
+      project: string | null; branch: string | null; finish: string | null; blocked: boolean;
+      overlap: string[]; conflicts: string[]; warning: string | null };
+
+const workspaceSwitches = [
+  'open_session', 'notify', 'show_changes', 'request_review', 'sessions', 'send_prompt', 'wait_session',
+  'answer_question', 'finish_worktree', 'report', 'fan_out', 'watch_session', 'message_session',
+  'follow_worktree', 'child_changes', 'guess_worktree', 'checkpoints', 'check_app', 'check_omp',
+  'inherit_parking', 'pressure',
+] as const;
+const profiles = ['inherit', 'performance', 'balanced', 'saver', 'custom'] as const;
+const limitsKeys = ['agent_idle_secs', 'max_idle_agents', 'detached_secs', 'cache_secs', 'trim_secs'] as const;
+export type WorkspaceSwitch = typeof workspaceSwitches[number];
+export type MemoryProfile = typeof profiles[number];
+export type MemoryLimits = Record<typeof limitsKeys[number], number>;
+export type WorkspaceChange =
+  | { type: 'switch'; key: WorkspaceSwitch; on: boolean }
+  | { type: 'profile'; profile: MemoryProfile }
+  | { type: 'limit'; key: keyof MemoryLimits; value: number }
+  | { type: 'backup'; interval: SyncInterval }
+  | { type: 'sync'; interval: SyncInterval };
 
 /** Operations (tag `op`): v1 and the slice-4 additions. */
 export type Op =
@@ -347,6 +423,14 @@ export type Op =
   | { op: 'usage_activity'; days: number }
   | { op: 'usage_refresh' }
   | { op: 'omp_settings' }
+  | { op: 'checkpoint_preview'; session: string; seq: number }
+  | { op: 'checkpoint_restore'; session: string; live: LiveRef; seq: number; preview: string }
+  | { op: 'local_branches'; project: string }
+  | { op: 'switch_branch'; project: string; branch: string; current: string | null }
+  | { op: 'accounts_refresh' }
+  | { op: 'account_change'; change: AccountChange }
+  | { op: 'agent_catalog'; project: string | null }
+  | { op: 'agent_change'; target: string; change: AgentChange }
   | { op: 'backup_list' }
   | { op: 'sync_backups'; project?: string | null }
   | { op: 'presence'; visible: boolean }
@@ -404,7 +488,12 @@ export type Op =
   | { op: 'set_bookmark'; session: string; bookmarked: boolean }
   // feature `editor_draft`: Control on a session under live control; not journaled, answers `editor_draft`
   | { op: 'live_audio'; live: LiveRef; action: 'open' | 'poll' | 'offer' | 'answer' | 'mute' | 'close' | 'stop'; call: string; data: string; input: number; output: number }
-  | { op: 'editor_draft'; live: LiveRef };
+  | { op: 'editor_draft'; live: LiveRef }
+  | { op: 'workspace_set'; change: WorkspaceChange }
+  | { op: 'push_test' }
+  | { op: 'attachment_quota'; gib: number }
+  | { op: 'backup_destination'; target: string }
+  | { op: 'backup_cancel'; job: string };
 
 export type OpName = Op['op'];
 
@@ -457,6 +546,14 @@ const OP_CLASS: { readonly [K in OpName]: Class } = {
   usage_activity: 'view',
   usage_refresh: 'view',
   omp_settings: 'view',
+  checkpoint_preview: 'view',
+  checkpoint_restore: 'manage',
+  local_branches: 'view',
+  switch_branch: 'manage',
+  accounts_refresh: 'view',
+  account_change: 'manage',
+  agent_catalog: 'view',
+  agent_change: 'manage',
   backup_list: 'view',
   sync_backups: 'view',
   presence: 'view',
@@ -510,6 +607,11 @@ const OP_CLASS: { readonly [K in OpName]: Class } = {
   set_bookmark: 'control',
   editor_draft: 'control',
   live_audio: 'control',
+  workspace_set: 'manage',
+  push_test: 'view',
+  attachment_quota: 'manage',
+  backup_destination: 'manage',
+  backup_cancel: 'manage',
 };
 
 /** Every op tag, in Rust `Op::NAMES` order. */
@@ -599,6 +701,8 @@ function checkOp(op: Op): string | null {
     case 'subscribe':
     case 'unsubscribe':
       return checkFeed(op.feed);
+    case 'attachment_quota':
+      return Number.isInteger(op.gib) && op.gib >= 1 && op.gib <= 100 ? null : 'Attachment quota must be 1–100 GiB';
     case 'tree':
       return op.limit >= 1 && op.limit <= MAX_TREE_LIMIT ? null : `tree limit must be 1..=${MAX_TREE_LIMIT}`;
     case 'usage_activity':
@@ -1119,6 +1223,25 @@ export type FeedValue =
     }
   | { feed: 'sync'; rows: SyncRowView[]; interval: SyncInterval; busy: string | null; truncated: boolean }
   | { feed: 'updates'; omp: OmpUpdateView; app: AppUpdateView; relay?: RelayUpdateView }
+  | { feed: 'checkpoints'; items: CheckpointView[]; repo: string | null; error: string | null; truncated: boolean }
+  | { feed: 'accounts'; accounts: AccountView[]; loading: boolean; error: string | null; truncated: boolean }
+  | { feed: 'orchestration'; rows: TeamRow[]; truncated: boolean }
+  | { feed: 'workspace'; enabled: WorkspaceSwitch[]; profile: MemoryProfile; custom: MemoryLimits; effective: MemoryLimits; under_pressure: boolean }
+  | {
+      feed: 'admin';
+      quota_gib: number;
+      omp_found: boolean;
+      live_control: boolean;
+      gui_clients: number;
+      jobs: number;
+      low_memory: boolean;
+      using_server: boolean;
+      drive_available: boolean;
+      drive_signed_in: boolean;
+      server: string | null;
+      alternative: string | null;
+      job: BackupJobView | null;
+    }
   | {
       feed: 'device';
       name: string;
@@ -1391,6 +1514,7 @@ export interface SessionResult {
 
 /** A final result (tag `type`). */
 export type DoneView =
+  | { type: 'checkpoint_restored'; safety: number | null; changed: number }
   | { type: 'unit' }
   | { type: 'session'; live: LiveRef }
   | { type: 'submitted'; request: number; label: string; delivery: DeliveryView }
@@ -1604,6 +1728,9 @@ export type Resp =
   | { type: 'dir'; dir: string | null; display: string; parent: string | null; entries: DirEntry[]; truncated: boolean }
   | { type: 'activity'; days: DayCount[] }
   | { type: 'omp_settings'; groups: SettingsGroup[]; truncated: boolean }
+  | { type: 'checkpoint_preview'; preview: string; files: FileDelta[]; total: number; truncated: boolean }
+  | { type: 'local_branches'; current: string | null; branches: string[]; truncated: boolean }
+  | { type: 'agent_catalog'; dirs: AgentDirectory[]; roles: string[]; settings_error: string | null; truncated: boolean }
   | { type: 'backup_list'; hosts: BackupHost[]; truncated: boolean }
   | { type: 'sync_backups'; backups: SyncBackupView[]; truncated: boolean }
   | { type: 'upload'; upload: string }
@@ -1875,12 +2002,20 @@ const feed = tagged<Feed, 'feed'>('feed', {
   sync: {},
   updates: {},
   device: {},
+  checkpoints: { session: str },
+  accounts: {},
+  orchestration: {},
+  workspace: {},
+  admin: {},
 });
 
 // Slice-4 shapes of both directions, ahead of their users.
 const diffSide = oneOf<DiffSide>(['staged', 'unstaged', 'untracked']);
 const syncParts = struct<SyncParts>({ omp: bool, sessions: bool, memory: bool });
-const pushPrefs = struct<PushPrefs>({ turn_finished: bool, attention: bool, ended: bool, show_titles: bool });
+const pushPrefs = struct<PushPrefs>({
+  turn_finished: bool, attention: bool, ended: bool, show_titles: bool,
+  agent_messages: optional(bool), agent_titles: optional(bool),
+});
 const treeFilter = oneOf<TreeFilter>(['conversation', 'default', 'all', 'labeled']);
 const imageRef = struct<ImageRef>({ blob: str, mime: str, bytes: u64 });
 const replyImageFields = struct<ReplyImage>({ line: u32, alt: str, image: imageRef, outside: optional(str), start: optional(u32), end: optional(u32) });
@@ -2429,6 +2564,30 @@ const changedFile = struct<ChangedFile>({
   is_dir: bool,
 });
 const changes = struct<Changes>({ branch: nullable(str), files: list(changedFile) });
+const memoryLimits = struct<MemoryLimits>({
+  agent_idle_secs: u32, max_idle_agents: u32, detached_secs: u32, cache_secs: u32, trim_secs: u32,
+});
+const workspaceSwitch = oneOf(workspaceSwitches);
+const memoryProfile = oneOf(profiles);
+const checkpoint = struct<CheckpointView>({ seq: u32, at_unix_ms: u64, prompt: str, safety: bool });
+const delta = struct<FileDelta>({ path: str, old_path: nullable(str), added: nullable(u32), removed: nullable(u32), status: str });
+const ruleFields = { id: str, reserve: nullable(u32), reclaim: nullable(u32) };
+const accountView = struct<AccountView>({ ...ruleFields, provider: str, label: str, kind: oneOf(['routing', 'stored', 'external']), active: bool, manageable: bool, metered: bool });
+const agentDefinition = struct<AgentDefinition>({
+  id: str, name: str, description: str, model: nullable(str), thinking: nullable(str), prompt: nullable(str),
+  issue: nullable(str), disabled: bool, model_override: nullable(str),
+});
+const agentDirectory = struct<AgentDirectory>({ id: str, scope: str, display: str, error: nullable(str), agents: list(agentDefinition) });
+const step = struct<PlanStep>({ title: str, handle: nullable(str), after: list(u32), state: str, result: nullable(str) });
+const teamRow = tagged<TeamRow, 'type'>('type', {
+  plan: { id: str, opener: nullable(str), steps: list(step) },
+  watch: { id: str, watcher: str, watched: str, session: nullable(str), next: bool, background: bool },
+  interrupted: { display: str, reason: str },
+  session: { depth: u32, handle: nullable(str), session: nullable(str), title: str, status, live: bool, model: nullable(str),
+    thinking: nullable(str), progress: nullable(progressView), report: nullable(str), result: nullable(str), decisions: u32,
+    cost: nullable(f64), project: nullable(str), branch: nullable(str), finish: nullable(str), blocked: bool,
+    overlap: list(str), conflicts: list(str), warning: nullable(str) },
+});
 const feedValue = tagged<FeedValue, 'feed'>('feed', {
   projects: { projects: list(project), truncated: bool },
   sessions: { project: str, total: u32, sessions: list(sessionSummary), truncated: bool },
@@ -2462,6 +2621,15 @@ const feedValue = tagged<FeedValue, 'feed'>('feed', {
   sync: { rows: list(syncRowView), interval: syncInterval, busy: nullable(str), truncated: bool },
   updates: { omp: ompUpdateView, app: appUpdateView, relay: optional(relayUpdateView) },
   device: { name: str, permissions, push: pushStateView, gateway_version: str, mode: gatewayMode },
+  checkpoints: { items: list(checkpoint), repo: nullable(str), error: nullable(str), truncated: bool },
+  accounts: { accounts: list(accountView), loading: bool, error: nullable(str), truncated: bool },
+  orchestration: { rows: list(teamRow), truncated: bool },
+  workspace: { enabled: list(workspaceSwitch), profile: memoryProfile, custom: memoryLimits, effective: memoryLimits, under_pressure: bool },
+  admin: {
+    quota_gib: int(1, 100), omp_found: bool, live_control: bool, gui_clients: u32, jobs: u32, low_memory: bool,
+    using_server: bool, drive_available: bool, drive_signed_in: bool, server: nullable(str), alternative: nullable(str),
+    job: nullable(struct<BackupJobView>({ id: str, label: str, cancellable: bool, cancelling: bool, started_unix_ms: u64 })),
+  },
 });
 
 const diff = struct<Diff>({ text: str, binary: bool, truncated: bool, added: u32, removed: u32 });
@@ -2480,6 +2648,7 @@ const model = struct<Model>({
 });
 const sessionResult = struct<SessionResult>({ session: str, error: nullable(str) });
 const doneView = tagged<DoneView, 'type'>('type', {
+  checkpoint_restored: { safety: nullable(u32), changed: u32 },
   unit: {},
   session: { live: liveRef },
   submitted: { request: u64, label: str, delivery },
@@ -2541,6 +2710,9 @@ const resp = tagged<Resp, 'type'>('type', {
   dir: { dir: nullable(str), display: str, parent: nullable(str), entries: list(dirEntry), truncated: bool },
   activity: { days: list(dayCount) },
   omp_settings: { groups: list(settingsGroup), truncated: bool },
+  checkpoint_preview: { preview: str, files: list(delta), total: u32, truncated: bool },
+  local_branches: { current: nullable(str), branches: list(str), truncated: bool },
+  agent_catalog: { dirs: list(agentDirectory), roles: list(str), settings_error: nullable(str), truncated: bool },
   backup_list: { hosts: list(backupHost), truncated: bool },
   sync_backups: { backups: list(syncBackupView), truncated: bool },
   upload: { upload: str },
@@ -2700,6 +2872,21 @@ const opV = tagged<Op, 'op'>('op', {
   usage_activity: { days: u32 },
   usage_refresh: {},
   omp_settings: {},
+  checkpoint_preview: { session: str, seq: u32 },
+  checkpoint_restore: { session: str, live: liveRef, seq: u32, preview: str },
+  local_branches: { project: str },
+  switch_branch: { project: str, branch: str, current: nullable(str) },
+  accounts_refresh: {},
+  account_change: { change: tagged<AccountChange, 'type'>('type', {
+    logout: { id: str }, prefer: { id: str, project: nullable(str) },
+    order: { provider: str, rules: list(struct<RoutingRule>(ruleFields)) },
+  }) },
+  agent_catalog: { project: nullable(str) },
+  agent_change: { target: str, change: tagged<AgentChange, 'type'>('type', {
+    enabled: { on: bool }, override: { model: nullable(str) }, model: { model: nullable(str) },
+    prompt: { body: str }, delete: {}, customize: { name: str },
+    create: { name: str, description: str, model: nullable(str), body: str },
+  }) },
   backup_list: {},
   sync_backups: { project: nullable(str) },
   presence: { visible: bool },
@@ -2707,6 +2894,10 @@ const opV = tagged<Op, 'op'>('op', {
   push_android_subscribe: { token: str, key: str, desktop: str },
   push_unsubscribe: {},
   push_prefs: { prefs: pushPrefs },
+  push_test: {},
+  attachment_quota: { gib: u32 },
+  backup_destination: { target: str },
+  backup_cancel: { job: str },
   device_rename: { name: str },
   unpair: {},
   upload_begin: { name: str, mime: str, size: u64 },
@@ -2752,6 +2943,13 @@ const opV = tagged<Op, 'op'>('op', {
   model_provider: { provider: nullable(str) },
   set_bookmark: { session: str, bookmarked: bool },
   editor_draft: { live: liveRef },
+  workspace_set: { change: tagged<WorkspaceChange, 'type'>('type', {
+    switch: { key: workspaceSwitch, on: bool },
+    profile: { profile: memoryProfile },
+    limit: { key: oneOf(limitsKeys), value: u32 },
+    backup: { interval: syncInterval },
+    sync: { interval: syncInterval },
+  }) },
   live_audio: { live: liveRef, action: oneOf(['open', 'poll', 'offer', 'answer', 'mute', 'close', 'stop']), call: str, data: str, input: int(0, 1000), output: int(0, 1000) },
 });
 const requestV = struct<Request>({ id: u64, seq: nullable(u64), op: opV });

@@ -1,0 +1,39 @@
+{
+  "messages": [
+    {
+      "type": "request",
+      "case": "subscribe",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"admin\"}}}"
+    },
+    {
+      "type": "request",
+      "case": "push_test",
+      "json": "{\"id\":2,\"seq\":null,\"op\":{\"op\":\"push_test\"}}"
+    },
+    {
+      "type": "request",
+      "case": "push_prefs",
+      "json": "{\"id\":3,\"seq\":null,\"op\":{\"op\":\"push_prefs\",\"prefs\":{\"turn_finished\":true,\"attention\":false,\"ended\":true,\"show_titles\":false,\"agent_messages\":true,\"agent_titles\":false}}}"
+    },
+    {
+      "type": "request",
+      "case": "attachment_quota",
+      "json": "{\"id\":4,\"seq\":1,\"op\":{\"op\":\"attachment_quota\",\"gib\":12}}"
+    },
+    {
+      "type": "request",
+      "case": "backup_destination",
+      "json": "{\"id\":5,\"seq\":2,\"op\":{\"op\":\"backup_destination\",\"target\":\"server-id\"}}"
+    },
+    {
+      "type": "request",
+      "case": "backup_cancel",
+      "json": "{\"id\":6,\"seq\":3,\"op\":{\"op\":\"backup_cancel\",\"job\":\"job-id\"}}"
+    },
+    {
+      "type": "event",
+      "case": "active project job",
+      "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"admin\"},\"value\":{\"feed\":\"admin\",\"quota_gib\":12,\"omp_found\":true,\"live_control\":true,\"gui_clients\":1,\"jobs\":1,\"low_memory\":false,\"using_server\":false,\"drive_available\":true,\"drive_signed_in\":true,\"server\":\"sftp://vault.example\",\"alternative\":\"server-id\",\"job\":{\"id\":\"job-id\",\"label\":\"Project backup\",\"cancellable\":true,\"cancelling\":false,\"started_unix_ms\":12000}}}"
+    }
+  ]
+}

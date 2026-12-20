@@ -1,0 +1,9 @@
+{
+  "messages": [
+    {"type":"request","case":"orchestration","json":"{\"id\":1,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"orchestration\"}}}"},
+    {"type":"request","case":"catalog","json":"{\"id\":2,\"seq\":null,\"op\":{\"op\":\"agent_catalog\",\"project\":null}}"},
+    {"type":"request","case":"enable","json":"{\"id\":3,\"seq\":1,\"op\":{\"op\":\"agent_change\",\"target\":\"f-1\",\"change\":{\"type\":\"enabled\",\"on\":true}}}"},
+    {"type":"reply","case":"catalog","json":"{\"id\":2,\"ok\":{\"type\":\"agent_catalog\",\"dirs\":[],\"roles\":[],\"settings_error\":null,\"truncated\":false}}"},
+    {"type":"event","case":"orchestration","json":"{\"type\":\"feed\",\"feed\":{\"feed\":\"orchestration\"},\"value\":{\"feed\":\"orchestration\",\"rows\":[{\"type\":\"plan\",\"id\":\"p\",\"opener\":null,\"steps\":[{\"title\":\"Review\",\"handle\":null,\"after\":[],\"state\":\"Waiting\",\"result\":null}]}],\"truncated\":false}}"}
+  ]
+}

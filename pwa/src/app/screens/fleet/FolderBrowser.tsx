@@ -7,6 +7,8 @@ import { type ReactNode, useCallback, useEffect, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
 import { ClientError } from '../../client.ts';
 import { useNav } from '../../nav.ts';
+import { DetailHeader } from '../../ui/DetailHeader.tsx';
+import { SettingIcon } from '../settings/common.tsx';
 import { perform } from '../../ui/format.ts';
 import { useCan, useClient, useClientState } from '../../ui/hooks.ts';
 import { Empty, NeedsS4, Sheet, StaleBanner, useS4 } from '../../ui/kit.tsx';
@@ -99,7 +101,7 @@ function Breadcrumb({ browser }: { browser: Browser }): ReactNode {
           <span key={crumb.dir ?? 'roots'} className="crumb-wrap">
             {index > 0 && <span className="crumb-sep">›</span>}
             <button type="button" className={`crumb${last ? ' here' : ''}`} disabled={last} onClick={() => browser.open(crumb)}>
-              {crumb.dir === null ? '⌂ Folders' : lastPart(crumb.display)}
+              {crumb.dir === null ? 'Folders' : lastPart(crumb.display)}
             </button>
           </span>
         );
@@ -133,7 +135,7 @@ function FolderRows({
       {listing.dir !== null && (
         <button type="button" className="session folder up" onClick={browser.up}>
           <span className="folder-icon" aria-hidden="true">
-            ↰
+            <SettingIcon name="back" />
           </span>
           <span className="copy">
             <b>Up one level</b>
@@ -157,7 +159,7 @@ function FolderRows({
               }
             >
               <span className="folder-icon" aria-hidden="true">
-                {entry.repo ? '⎇' : '▸'}
+                <SettingIcon name={entry.repo ? 'branch' : 'folder'} />
               </span>
               <span className="copy">
                 <b>{entry.name}</b>
@@ -167,7 +169,7 @@ function FolderRows({
                 </span>
               </span>
               <span className="go" aria-hidden="true">
-                ›
+                <SettingIcon name="next" size={16} />
               </span>
             </button>
             {actions?.(entry)}
@@ -199,16 +201,9 @@ export function BrowseScreen(): ReactNode {
   const here = browser.listing;
   return (
     <div className="screen pushed folders">
-      <header className="top">
-        <div className="eyebrow">Desktop folders</div>
-        <div className="line">
-          <button type="button" className="back" onClick={nav.pop} aria-label="Back">
-            ‹
-          </button>
-          <h2 className="grow">Browse</h2>
-        </div>
+      <DetailHeader section="Desktop folders" title={<h2>Browse</h2>}>
         <Breadcrumb browser={browser} />
-      </header>
+      </DetailHeader>
       <div className="body">
         <StaleBanner />
         <NeedsS4 what="The folder browser">
@@ -240,7 +235,7 @@ export function BrowseScreen(): ReactNode {
                     title="Worktrees"
                     onClick={() => nav.push({ kind: 'worktrees', project: entry.project ?? '', display: entry.name })}
                   >
-                    ⎇
+                    <SettingIcon name="branch" />
                   </button>
                 )}
                 <button
@@ -282,7 +277,7 @@ export function FolderPicker({
   const browser = useBrowser();
   const here = browser.listing;
   return (
-    <Sheet title={title} icon="▣" onClose={onClose}>
+    <Sheet title={title} icon={<SettingIcon name="folder" />} onClose={onClose}>
       <NeedsS4 what="The folder browser">
         <Breadcrumb browser={browser} />
         <div className="picker-list">

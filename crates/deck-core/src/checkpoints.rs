@@ -362,10 +362,31 @@ pub fn create(
     kind: CheckpointKind,
     prompt: &str,
 ) -> Result<Option<Checkpoint>> {
+    create_checked(repo, session_id, kind, prompt, None)
+}
+
+fn check_preview(expected: Option<&str>, current: &str) -> Result<()> {
+    if expected.is_some_and(|tree| tree != current) {
+        return Err(CheckpointError::InvalidData(
+            "Files changed since preview. Review the checkpoint again.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A stale mobile preview must not create a safety ref or evict an older checkpoint.
+pub fn create_checked(
+    repo: &Path,
+    session_id: &str,
+    kind: CheckpointKind,
+    prompt: &str,
+    expected: Option<&str>,
+) -> Result<Option<Checkpoint>> {
     let prefix = prefix(session_id)?;
     let repo = root(repo)?;
     let refs = references(&repo, &prefix)?;
     let current = snapshot(&repo)?;
+    check_preview(expected, &current.tree)?;
     if let Some(latest) = refs.first()
         && tree(&repo, &latest.commit)? == current.tree
     {
@@ -494,10 +515,17 @@ fn diff_trees(repo: &Path, checkpoint: &str, current: &str) -> Result<Vec<FileDe
 
 /// Changes since a checkpoint, including current untracked files and binary/mode-only changes.
 pub fn diff_stat(repo: &Path, commit: &str) -> Result<Vec<FileDelta>> {
+    preview(repo, commit).map(|(_, rows)| rows)
+}
+
+/// The tree and deltas come from one snapshot, so a remote confirmation can identify exactly
+/// what the user reviewed, including changes that leave the line counts identical.
+pub fn preview(repo: &Path, commit: &str) -> Result<(String, Vec<FileDelta>)> {
     let repo = root(repo)?;
     let target = tree(&repo, commit)?;
     let current = snapshot(&repo)?;
-    diff_trees(&repo, &target, &current.tree)
+    let rows = diff_trees(&repo, &target, &current.tree)?;
+    Ok((current.tree, rows))
 }
 
 struct TreeEntry {
@@ -628,6 +656,11 @@ fn preflight_parents(repo: &Path, relative: &Path) -> Result<()> {
 /// Restore nonignored files exactly, preserving the real index. Symlinked/reparse parents,
 /// ignored collisions and changed submodules are refused before working-tree mutation.
 pub fn restore(repo: &Path, commit: &str) -> Result<RestoreReport> {
+    restore_checked(repo, commit, None)
+}
+
+/// Refuse a stale preview before changing any working-tree files.
+pub fn restore_checked(repo: &Path, commit: &str, expected: Option<&str>) -> Result<RestoreReport> {
     let repo = root(repo)?;
     let target = tree(&repo, commit)?;
     let target_entries = entries(&repo, &target)?;
@@ -641,6 +674,7 @@ pub fn restore(repo: &Path, commit: &str) -> Result<RestoreReport> {
         preflight_parents(&repo, &safe_path(path)?)?;
     }
     let current = snapshot(&repo)?;
+    check_preview(expected, &current.tree)?;
     let mut current_entries = entries(&repo, &current.tree)?;
     for entry in &current_entries {
         preflight_parents(&repo, &entry.path)?;

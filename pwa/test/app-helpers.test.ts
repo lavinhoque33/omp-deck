@@ -25,19 +25,17 @@ describe('deep links', () => {
 });
 
 describe('themes', () => {
-  test('six themes, Aurora glass by default', () => {
-    expect(THEMES.map((theme) => theme.id).sort()).toEqual(['aurora', 'blueprint', 'field', 'margin', 'signal', 'tidal']);
-    expect(DEFAULT_THEME).toBe('aurora');
-    expect(loadTheme(null)).toBe('aurora');
-    expect(loadTheme({ getItem: () => 'tidal' })).toBe('tidal');
-    expect(loadTheme({ getItem: () => 'neon' })).toBe('aurora');
+  test('theme preference survives reload; unavailable storage uses the default', () => {
+    for (const { id } of THEMES) expect(loadTheme({ getItem: () => id })).toBe(id);
+    expect(loadTheme(null)).toBe(DEFAULT_THEME);
+    expect(loadTheme({ getItem: () => 'neon' })).toBe(DEFAULT_THEME);
     expect(
       loadTheme({
         getItem: () => {
           throw new Error('denied');
         },
       }),
-    ).toBe('aurora');
+    ).toBe(DEFAULT_THEME);
   });
 });
 

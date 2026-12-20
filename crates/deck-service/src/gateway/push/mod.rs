@@ -388,8 +388,13 @@ pub fn unsubscribe(registry: &mut Registry, id: &str) -> Result<(), PushError> {
 }
 
 /// Sets which events device `id` is pushed.
-pub fn set_prefs(registry: &mut Registry, id: &str, prefs: PushPrefs) -> Result<(), PushError> {
+pub fn set_prefs(registry: &mut Registry, id: &str, mut prefs: PushPrefs) -> Result<(), PushError> {
     let device = registry.get(id).ok_or(PushError::NoDevice)?;
+    // Older companions cannot see the overrides and must not reset them.
+    if let Some((previous, _)) = current(device) {
+        prefs.agent_messages = prefs.agent_messages.or(previous.agent_messages);
+        prefs.agent_titles = prefs.agent_titles.or(previous.agent_titles);
+    }
     match current(device) {
         None => Err(PushError::NotSubscribed),
         Some((p, _)) if p == prefs => Ok(()),
@@ -465,7 +470,8 @@ pub fn topic(seed: &str) -> String {
 fn wants(prefs: &PushPrefs, kind: MobileKind) -> bool {
     match kind {
         MobileKind::TurnFinished => prefs.turn_finished,
-        MobileKind::Attention | MobileKind::AgentMessage => prefs.attention,
+        MobileKind::Attention => prefs.attention,
+        MobileKind::AgentMessage => prefs.agent_messages.unwrap_or(prefs.attention),
         MobileKind::Ended => prefs.ended,
     }
 }
@@ -542,21 +548,23 @@ pub fn payload(
         }
         None => format!("{origin}/"),
     };
-    let encode = |body: String| {
-        serde_json::to_vec(&serde_json::json!({
-            "web_push": 8030,
-            "notification": {
-                "title": "OmpDeck",
-                "body": body,
-                "navigate": navigate,
-                "tag": tag,
-                "silent": false,
-            }
-        }))
-        .ok()
-        .filter(|p| p.len() <= MAX_PAYLOAD)
-    };
-    encode(body(kind, title)).or_else(|| encode(body(kind, None)))
+    encode_notification(&navigate, tag, &body(kind, title))
+        .or_else(|| encode_notification(&navigate, tag, &body(kind, None)))
+}
+
+fn encode_notification(navigate: &str, tag: &str, body: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "web_push": 8030,
+        "notification": {
+            "title": "OmpDeck",
+            "body": body,
+            "navigate": navigate,
+            "tag": tag,
+            "silent": false,
+        }
+    }))
+    .ok()
+    .filter(|p| p.len() <= MAX_PAYLOAD)
 }
 
 /// One canonical event, as the engine offers it.
@@ -590,6 +598,7 @@ pub struct Push {
     android_config: Option<String>,
     android: Option<fcm::Sender>,
     android_gone: Arc<Mutex<Vec<fcm::Gone>>>,
+    last_test: std::collections::HashMap<String, std::time::Instant>,
     wake: Wake,
 }
 
@@ -647,6 +656,7 @@ impl Push {
             android_config: None,
             android: None,
             android_gone: Arc::new(Mutex::new(Vec::new())),
+            last_test: Default::default(),
             wake,
         }
     }
@@ -689,18 +699,65 @@ impl Push {
             if !wants(&prefs, offer.kind) || present(&d.id) {
                 continue;
             }
-            let title = prefs.show_titles.then_some(offer.title);
+            let allow_title = match offer.kind {
+                MobileKind::AgentMessage => prefs.agent_titles.unwrap_or(prefs.show_titles),
+                _ => prefs.show_titles,
+            };
+            let title = allow_title.then_some(offer.title);
             let Some(payload) = payload(offer.kind, title, offer.origin, offer.opens, &topic)
             else {
                 log::warn!("push to {}: the payload does not fit", d.id);
                 continue;
             };
-            match (&d.push, android) {
-                (Some(sub), _) => self.offer_web(d, sub, payload, &topic, offer),
-                (None, Some(a)) => self.offer_android(d, a, &payload, offer),
-                (None, None) => {}
+            if let Some(sub) = &d.push {
+                self.offer_web(
+                    d,
+                    sub,
+                    payload,
+                    &topic,
+                    offer.origin,
+                    matches!(offer.kind, MobileKind::Attention | MobileKind::AgentMessage),
+                );
+            } else if let Some(a) = android {
+                self.offer_android(d, a, &payload, offer.desktop, Duration::ZERO);
             }
         }
+    }
+
+    /// The authenticated phone explicitly requested this; ignore foreground suppression and
+    /// event filters. Queue admission, never a receipt from the provider or operating system.
+    pub(crate) fn test_delivery(
+        &mut self,
+        d: &Device,
+        origin: &str,
+        desktop: &str,
+    ) -> Result<(), &'static str> {
+        self.last_test
+            .retain(|_, at| at.elapsed() < Duration::from_secs(30));
+        if self.last_test.contains_key(&d.id) {
+            return Err("Wait 30 seconds between push tests");
+        }
+        let tag = "ompdeck-test";
+        let data = encode_notification(
+            &format!("{}/", origin.trim_end_matches('/')),
+            tag,
+            "Test notification from your desktop",
+        )
+        .ok_or("Test notification does not fit")?;
+        let queued = if let Some(sub) = &d.push {
+            self.offer_web(d, sub, data, tag, origin, true)
+        } else if let Some(reg) = &d.android_push {
+            // The native receiver suppresses foreground notifications. Allow time to press Home.
+            self.offer_android(d, reg, &data, desktop, Duration::from_secs(10))
+        } else {
+            return Err("Enable push on this phone first");
+        };
+        if !queued {
+            return Err("Desktop push sender is unavailable");
+        }
+        self.last_test
+            .insert(d.id.clone(), std::time::Instant::now());
+        Ok(())
     }
 
     fn offer_web(
@@ -709,15 +766,13 @@ impl Push {
         sub: &PushSub,
         payload: Vec<u8>,
         topic: &str,
-        offer: &Offer<'_>,
-    ) {
+        origin: &str,
+        urgent: bool,
+    ) -> bool {
         let Some(key) = &self.key else {
-            return;
+            return false;
         };
-        let contact = self
-            .contact
-            .clone()
-            .unwrap_or_else(|| offer.origin.to_owned());
+        let contact = self.contact.clone().unwrap_or_else(|| origin.to_owned());
         if self.sender.is_none() {
             let gone = self.gone.clone();
             let wake = self.wake.clone();
@@ -729,7 +784,7 @@ impl Push {
                 Ok(s) => self.sender = Some(s),
                 Err(e) => {
                     log::error!("cannot start the push sender: {e}");
-                    return;
+                    return false;
                 }
             }
         }
@@ -740,33 +795,37 @@ impl Push {
                 p256dh: sub.p256dh.clone(),
                 auth: sub.auth.clone(),
                 payload,
-                urgency: if matches!(offer.kind, MobileKind::Attention | MobileKind::AgentMessage) {
-                    "high"
-                } else {
-                    "normal"
-                },
+                urgency: if urgent { "high" } else { "normal" },
                 topic: topic.to_owned(),
                 contact,
             });
         }
+        self.sender.is_some()
     }
 
-    fn offer_android(&mut self, d: &Device, reg: &AndroidPush, payload: &[u8], offer: &Offer<'_>) {
+    fn offer_android(
+        &mut self,
+        d: &Device,
+        reg: &AndroidPush,
+        payload: &[u8],
+        desktop: &str,
+        delay: Duration,
+    ) -> bool {
         let Some(config) = &self.fcm else {
-            return;
+            return false;
         };
-        if offer.desktop.is_empty() {
-            return;
+        if desktop.is_empty() {
+            return false;
         }
         let Some(key) = parse_key(&reg.key) else {
             log::warn!("push to {}: its stored Android key is unusable", d.id);
-            return;
+            return false;
         };
         let expires_unix_ms =
             now_ms().saturating_add(u64::try_from(fcm::TTL.as_millis()).unwrap_or(u64::MAX));
         let Some(plaintext) = fcm::plaintext(payload, expires_unix_ms) else {
             log::warn!("push to {}: the payload does not fit", d.id);
-            return;
+            return false;
         };
         if self.android.is_none() {
             let gone = self.android_gone.clone();
@@ -779,20 +838,24 @@ impl Push {
                 Ok(s) => self.android = Some(s),
                 Err(e) => {
                     log::error!("cannot start the Android push sender: {e}");
-                    return;
+                    return false;
                 }
             }
         }
         if let Some(s) = &self.android {
-            s.send(fcm::Job {
-                device: d.id.clone(),
-                token: reg.token.clone(),
-                key,
-                desktop: offer.desktop.to_owned(),
-                plaintext,
-                expires_unix_ms,
-            });
+            s.send_after(
+                fcm::Job {
+                    device: d.id.clone(),
+                    token: reg.token.clone(),
+                    key,
+                    desktop: desktop.to_owned(),
+                    plaintext,
+                    expires_unix_ms,
+                },
+                delay,
+            );
         }
+        self.android.is_some()
     }
 
     /// Drops the pushes still queued for device `id` (revoked, unsubscribed or registered

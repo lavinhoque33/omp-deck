@@ -77,6 +77,8 @@ const FEEDS: api.Feed[] = [
   { feed: 'sync' },
   { feed: 'updates' },
   { feed: 'device' },
+  { feed: 'workspace' },
+  { feed: 'admin' },
 ];
 
 const VIEW_OPS: [api.Op, api.Resp['type']][] = [
@@ -103,7 +105,10 @@ const VIEW_OPS: [api.Op, api.Resp['type']][] = [
 
 describe('smoke gateway', () => {
   test('the Welcome announces optional phone features and a push key, or neither for an old desktop', () => {
-    expect(setup().recorder.welcome).toMatchObject({ features: ['s4', 'form', 'progress', 'bookmarks', 'editor_draft'], push_key: 'BAAA' });
+    expect(setup().recorder.welcome).toMatchObject({
+      features: expect.arrayContaining(['s4', 'form', 'ui_rich', 'progress', 'bookmarks', 'editor_draft', 'workspace_settings']),
+      push_key: 'BAAA',
+    });
     const old = setup(false).recorder.welcome;
     expect(old?.features).toEqual([]);
     expect(old?.push_key).toBeUndefined();

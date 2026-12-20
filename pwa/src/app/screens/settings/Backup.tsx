@@ -7,8 +7,10 @@ import type { api } from '../../../remote/index.ts';
 import { age, perform, succeeded } from '../../ui/format.ts';
 import { useClient, useFeed, useNow, useOnline } from '../../ui/hooks.ts';
 import { Card, ConfirmSheet, Empty, KeyValues, NeedsS4, Sheet } from '../../ui/kit.tsx';
-import { ReadOnlyNote, SectionScreen, ask, useControl, useManage } from './common.tsx';
-import { INTERVAL_LABEL, type HostVersions, bytes, sortBackupHosts, totalSize, when, backupDestinationLabel } from './logic.ts';
+import { ReadOnlyNote, SectionScreen, SettingIcon, ask, useControl, useManage } from './common.tsx';
+import { type HostVersions, bytes, sortBackupHosts, totalSize, when, backupDestinationLabel } from './logic.ts';
+import { Schedule } from './Workspace.tsx';
+import { BackupJob, DestinationControl } from './Admin.tsx';
 
 type BackupPlan = Extract<api.RestorePlanView, { type: 'backup' }>;
 
@@ -17,8 +19,9 @@ export function BackupSection(): ReactNode {
   // A destination switch is a new listing scope, including selection and restore handles.
   const destinationKey = JSON.stringify([backup?.destination.kind, backup?.destination.label]);
   return (
-    <SectionScreen eyebrow="Backup" title="Settings backup">
+    <SectionScreen title="Settings backup">
       <NeedsS4 what="Settings backup">
+        <BackupJob />
         <BackupBody key={destinationKey} backup={backup} />
       </NeedsS4>
     </SectionScreen>
@@ -92,8 +95,9 @@ function BackupBody({ backup }: { backup: Extract<api.FeedValue, { feed: 'backup
     if (result?.type === 'restore_plan' && result.plan.type === 'backup') setPlan({ handle: result.handle, plan: result.plan, truncated: result.truncated });
   };
 
+  const switcher = backup && <DestinationControl destination={backup.destination} busy={busy !== null || backup.busy !== null || plan !== null} />;
   if (backup !== undefined && !backup.available) {
-    return <Empty title="Backup destination is not available">Set up a supported backup destination in the desktop app’s Settings → Backup.</Empty>;
+    return <><Empty title="Backup destination is not available">Set up a supported backup destination in the desktop app’s Settings → Backup.</Empty>{switcher}</>;
   }
 
   return (
@@ -105,7 +109,7 @@ function BackupBody({ backup }: { backup: Extract<api.FeedValue, { feed: 'backup
             ['Destination', destination],
             backup?.account != null ? ['Account', backup.account] : null,
             ['Last backup', backup?.last_backup_unix_ms != null ? `${age(backup.last_backup_unix_ms, now)} ago` : 'never'],
-            ['Schedule', <span className="chip">{backup === undefined ? '—' : INTERVAL_LABEL[backup.interval]}</span>],
+            ['Schedule', <Schedule type="backup" interval={backup?.interval} />],
             backup?.busy != null ? ['Working', <span className="chip accent"><span className="busy" /> {backup.busy}</span>] : null,
           ]}
         />
@@ -117,7 +121,7 @@ function BackupBody({ backup }: { backup: Extract<api.FeedValue, { feed: 'backup
             disabled={!control || busy !== null || backup?.busy != null}
             onClick={() => void step('backup', { op: 'backup_run' }, `Back up to ${destination}`, `Backed up to ${destination}.`)}
           >
-            {busy === 'backup' || backup?.busy != null ? 'Backing up…' : `⤒ Back up to ${destination}`}
+            <SettingIcon name="backup" />{busy === 'backup' || backup?.busy != null ? 'Backing up…' : `Back up to ${destination}`}
           </button>
         ) : (
           <>
@@ -133,19 +137,20 @@ function BackupBody({ backup }: { backup: Extract<api.FeedValue, { feed: 'backup
                 disabled={!manage || busy !== null || backup.available === false}
                 onClick={() => void step('signin', { op: 'backup_connect' }, 'Sign in on the desktop', 'Continue in the desktop’s browser.')}
               >
-                {busy === 'signin' ? 'Opening…' : '🖥 Sign in on the desktop'}
+                <SettingIcon name="desktops" />{busy === 'signin' ? 'Opening…' : 'Sign in on the desktop'}
               </button>
             )}
           </>
         )}
       </Card>
 
+      {switcher}
       {connected && (
         <Card
           title="Versions"
           aside={
             <button type="button" className="icon-btn" disabled={!online || loading} onClick={() => void load()} aria-label="Reload versions">
-              {loading ? <span className="busy" /> : '↻'}
+              {loading ? <span className="busy" /> : <SettingIcon name="sync" size={17} />}
             </button>
           }
         >
@@ -155,7 +160,7 @@ function BackupBody({ backup }: { backup: Extract<api.FeedValue, { feed: 'backup
           {hosts?.map((host) => (
             <div key={host.host} className="host-group">
               <div className="host-head">
-                <span className="chip accent">🖥 {host.host}</span>
+                <span className="chip accent"><SettingIcon name="desktops" size={16} />{host.host}</span>
                 <span className="muted small">
                   {host.versions.length} version{host.versions.length === 1 ? '' : 's'} · {bytes(host.versions.reduce((s, v) => s + v.size, 0))}
                 </span>
@@ -260,12 +265,12 @@ function BackupPlanSheet({ prepared, onDone }: { prepared: { handle: number; pla
     );
   }
   return (
-    <Sheet title="Restore plan" icon="⤓" onClose={() => void discard()}>
+    <Sheet title="Restore plan" icon={<SettingIcon name="backup" />} onClose={() => void discard()}>
       <p>Nothing changes until you apply. Closing discards the plan.</p>
       <KeyValues
         rows={[
           ['Backup', <span className="mono">{plan.name}</span>],
-          ['From', <span className="chip accent">🖥 {plan.host}</span>],
+          ['From', <span className="chip accent"><SettingIcon name="desktops" size={16} />{plan.host}</span>],
           ['Taken', when(plan.created_unix_ms)],
         ]}
       />
@@ -277,7 +282,7 @@ function BackupPlanSheet({ prepared, onDone }: { prepared: { handle: number; pla
       </div>
       {prepared.truncated && <p className="muted small note">The lists are cut; the restore applies to every file.</p>}
       <div className="safety">
-        <span className="chip ok">🛟 safety copy</span>
+        <span className="chip ok">Safety copy</span>
         <span className="mono">{plan.safety_display}</span>
       </div>
       {(plan.replaced.length > 0 || plan.removed.length > 0) && (

@@ -7,6 +7,7 @@ import { api } from '../../../remote/index.ts';
 import { perform, succeeded, tokens } from '../../ui/format.ts';
 import { useCan, useClient, useClientState } from '../../ui/hooks.ts';
 import { Sheet } from '../../ui/kit.tsx';
+import { SettingIcon } from '../settings/common.tsx';
 import { buildModelList } from './modelList.ts';
 
 export function ModelSheet({
@@ -114,7 +115,7 @@ export function ModelSheet({
   );
 
   return (
-    <Sheet title="Model and effort" icon="◇" onClose={onClose}>
+    <Sheet title="Model and effort" icon={<SettingIcon name="layers" />} onClose={onClose}>
       {pending !== null && (
         <div className="banner">
           <span className="busy" />

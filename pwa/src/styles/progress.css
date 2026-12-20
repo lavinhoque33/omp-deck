@@ -1,4 +1,4 @@
-/* Shared progress surfaces use the six phone themes' semantic tokens. */
+/* Shared progress surfaces use the phone themes' semantic tokens. */
 .progress-count {
   display: inline-flex;
   flex: none;

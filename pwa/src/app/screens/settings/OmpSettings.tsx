@@ -10,12 +10,12 @@ import { InlineProse } from '../../ui/Prose.tsx';
 import { describeResult } from '../../ui/format.ts';
 import { useClient, useOnline } from '../../ui/hooks.ts';
 import { Card, ConfirmSheet, Empty, NeedsS4, Sheet, Switch } from '../../ui/kit.tsx';
-import { ReadOnlyNote, SectionScreen, ask, useManage } from './common.tsx';
+import { ReadOnlyNote, SectionScreen, SettingIcon, ask, useManage } from './common.tsx';
 import { type Parsed, filterGroups, parseJsonFor, parseNumber, prettyJson, preview, settingLabel, valueText } from './logic.ts';
 
 export function OmpSettingsSection(): ReactNode {
   return (
-    <SectionScreen eyebrow="Settings" title="omp settings">
+    <SectionScreen title="omp settings">
       <NeedsS4 what="The omp settings editor">
         <OmpSettingsBody />
       </NeedsS4>
@@ -33,6 +33,7 @@ function OmpSettingsBody(): ReactNode {
   const [truncated, setTruncated] = useState(false);
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState('');
+  const [modifiedOnly, setModifiedOnly] = useState(false);
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [errors, setErrors] = useState<Readonly<Record<string, string>>>({});
   const [edit, setEdit] = useState<Edit>(null);
@@ -76,7 +77,10 @@ function OmpSettingsBody(): ReactNode {
   const reset = (setting: api.SettingView) =>
     run(setting.key, { op: 'omp_reset', key: setting.key }, `${setting.secret ? 'Clear' : 'Reset'} ${settingLabel(setting.key)}`);
 
-  const shown = groups === null ? [] : filterGroups(groups, query);
+  const matches = groups === null ? [] : filterGroups(groups, query);
+  const shown = modifiedOnly
+    ? matches.map(group => ({ ...group, entries: group.entries.filter(entry => entry.modified) })).filter(group => group.entries.length)
+    : matches;
   const total = groups?.reduce((sum, group) => sum + group.entries.length, 0) ?? 0;
   const modified = groups?.reduce((sum, group) => sum + group.entries.filter((e) => e.modified).length, 0) ?? 0;
 
@@ -84,8 +88,8 @@ function OmpSettingsBody(): ReactNode {
     <>
       {online && !manage && <ReadOnlyNote need="manage" />}
       <div className="search">
-        <span aria-hidden="true">⌕</span>
-        <input type="search" placeholder={`Search ${total} settings`} value={query} onChange={(event) => setQuery(event.target.value)} />
+        <SettingIcon name="search" />
+        <input type="search" aria-label="Search omp settings" placeholder={`Search ${total} settings`} value={query} onChange={(event) => setQuery(event.target.value)} />
         {query.length > 0 && (
           <button type="button" className="icon-btn" aria-label="Clear search" onClick={() => setQuery('')}>
             ✕
@@ -93,11 +97,11 @@ function OmpSettingsBody(): ReactNode {
         )}
       </div>
       <div className="set-summary">
-        <span className="chip">{total} settings</span>
-        <span className="chip accent">● {modified} modified</span>
+        <button type="button" className="setting-filter" aria-pressed={!modifiedOnly} onClick={() => setModifiedOnly(false)}>All {total}</button>
+        <button type="button" className="setting-filter" aria-pressed={modifiedOnly} onClick={() => setModifiedOnly(true)}>Modified {modified}</button>
         {truncated && <span className="chip warn">list cut</span>}
         <button type="button" className="icon-btn" disabled={!online || loading} onClick={() => void load()} aria-label="Reload">
-          {loading ? <span className="busy" /> : '↻'}
+          {loading ? <span className="busy" /> : <SettingIcon name="sync" size={17} />}
         </button>
       </div>
       {groups === null && <Empty title={loading ? 'Loading omp settings…' : 'Not loaded'}>{online ? null : 'Connect to the desktop to read them.'}</Empty>}

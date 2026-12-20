@@ -13,6 +13,7 @@
 import { fingerprint, parsePairingInvite } from '../remote/index.ts';
 import type { Client, PairingStore } from './client.ts';
 import { type StoredPairing, pairingId } from './keystore.ts';
+import { writeIds } from './preferences.ts';
 
 /** What the switcher and the settings list show of one paired desktop (no key material). */
 export interface DesktopSummary {
@@ -250,6 +251,9 @@ export class Desktops {
   }
 
   async #gone(id: string): Promise<void> {
+    writeIds(id, 'last', null);
+    writeIds(id, 'groups', null);
+    writeIds(id, 'recent', null);
     const pairings = await this.#deps.store.list();
     const ids = pairings.map((pairing) => pairingId(pairing.gatewayPublic));
     const was = this.#state.desktops.map((desktop) => desktop.id);

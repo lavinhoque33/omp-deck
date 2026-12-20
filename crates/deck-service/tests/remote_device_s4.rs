@@ -159,6 +159,10 @@ fn slice4_device_ops_through_the_relay() {
             api::FEATURE_EDITOR_DRAFT.to_owned(),
             api::FEATURE_LIVE_AUDIO.to_owned(),
             api::FEATURE_PROSE.to_owned(),
+            api::FEATURE_WORKSPACE.to_owned(),
+            api::FEATURE_TEAM.to_owned(),
+            api::FEATURE_RECOVERY.to_owned(),
+            api::FEATURE_ADMIN.to_owned(),
         ]
     );
     assert!(!a.welcome.push_key.is_empty(), "no push key in the welcome");
@@ -545,6 +549,664 @@ fn slice4_device_ops_through_the_relay() {
         a.poll(SLICE);
     }
     assert!(a.closed.is_some(), "the unpaired device stays connected");
+}
+
+#[test]
+fn recovery_through_the_relay() {
+    if !support::isolated_device_test("recovery_through_the_relay") {
+        return;
+    }
+    let sb = Sandbox::new("rec", OMP_CONFIG);
+    let repo = sb.proj();
+    sb.seed_session("recovery-test");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&repo, &["branch", "fix/test"]);
+    git(&repo, &["update-ref", "refs/remotes/origin/remote", "HEAD"]);
+    let cp = deck_core::checkpoints::create(
+        &repo,
+        "recovery-test",
+        deck_core::checkpoints::CheckpointKind::Turn,
+        "Start",
+    )
+    .unwrap()
+    .unwrap();
+    std::fs::write(repo.join("draft"), "local\n").unwrap();
+    let relay = Relay::start(sb.root.join("relay"));
+    let client = sb.client();
+    wait_for("gateway link", STEP, || {
+        matches!(client.link(), Link::Up(_)).then_some(())
+    });
+    run(
+        &client,
+        Mutation::RelaySet {
+            url: relay.url(),
+            room_key: SecretText::new(relay.key.encode()),
+        },
+    )
+    .unwrap();
+    wait_mobile(&client, "relay", |m| m.link == RelayLink::Up);
+    let features = &[api::FEATURE_S4, api::FEATURE_RECOVERY];
+    let project = api::project_id(repo.to_string_lossy().as_bytes());
+    let branches = Op::LocalBranches {
+        project: project.clone(),
+    };
+    let switch = |name: &str| Op::SwitchBranch {
+        project: project.clone(),
+        current: Some("main".into()),
+        branch: name.to_owned(),
+    };
+    let reader = pair(
+        &client,
+        &relay,
+        "Reader",
+        Permissions {
+            control: true,
+            manage: false,
+        },
+    );
+    let mut old = Device::connect(&relay, &reader, "Reader", true);
+    assert_eq!(
+        old.call(&mut [], None, branches.clone()),
+        ReplyResult::Err(ApiError::Unsupported {})
+    );
+    drop(old);
+    let mut d = Device::connect_with(&relay, &reader, "Reader", features);
+    assert_eq!(
+        d.call(&mut [], None, branches),
+        ReplyResult::Ok(Resp::LocalBranches {
+            current: Some("main".into()),
+            branches: vec!["fix/test".into(), "main".into()],
+            truncated: false
+        })
+    );
+    let session = "recovery-test".to_owned();
+    assert_eq!(
+        d.call(
+            &mut [],
+            None,
+            Op::Subscribe {
+                feed: Feed::Checkpoints {
+                    session: session.clone()
+                }
+            }
+        ),
+        ReplyResult::Ok(Resp::Unit {})
+    );
+    d.take(&mut [], "checkpoints", STEP, |r| match event(r)? {
+        Event::Feed {
+            value: FeedValue::Checkpoints { items, .. },
+            ..
+        } if items.first()?.seq == cp.seq => Some(()),
+        _ => None,
+    });
+    let ReplyResult::Ok(Resp::CheckpointPreview { files, preview, .. }) = d.call(
+        &mut [],
+        None,
+        Op::CheckpointPreview {
+            session: session.clone(),
+            seq: cp.seq,
+        },
+    ) else {
+        panic!("missing preview")
+    };
+    assert_eq!(files[0].path, "draft");
+    assert_eq!(files[0].added, Some(1));
+    let restore = Op::CheckpointRestore {
+        session,
+        live: api::LiveRef {
+            key: "missing".into(),
+            generation: 99,
+        },
+        seq: cp.seq,
+        preview,
+    };
+    for op in [
+        switch("fix/test"),
+        restore.clone(),
+        Op::AccountChange {
+            change: api::AccountChange::Logout {
+                id: "not-a-credential".into(),
+            },
+        },
+    ] {
+        assert_eq!(
+            d.call(&mut [], Some(d.welcome.next_seq), op),
+            ReplyResult::Err(ApiError::NotAllowed {
+                need: api::Class::Manage
+            })
+        );
+    }
+    no_paths(&d, &sb.root.to_string_lossy());
+    drop(d);
+    let manager = pair(
+        &client,
+        &relay,
+        "Manager",
+        Permissions {
+            control: false,
+            manage: true,
+        },
+    );
+    let mut d = Device::connect_with(&relay, &manager, "Manager", features);
+    let mut seq = d.welcome.next_seq;
+    assert!(matches!(
+        d.call(&mut [], Some(seq), restore),
+        ReplyResult::Err(_)
+    ));
+    seq += 1;
+    for name in ["fix/test", "origin/remote", "HEAD~1", "missing"] {
+        assert!(!accepted(d.call(&mut [], Some(seq), switch(name))));
+        assert!(matches!(
+            d.outcome(&mut [], seq, STEP),
+            OutcomeView::Failed { .. }
+        ));
+        seq += 1;
+    }
+    assert_eq!(
+        std::fs::read_to_string(repo.join("draft")).unwrap(),
+        "local\n"
+    );
+    std::fs::remove_file(repo.join("draft")).unwrap();
+    assert!(!accepted(d.call(&mut [], Some(seq), switch("fix/test"))));
+    assert_eq!(done(d.outcome(&mut [], seq, STEP)), DoneView::Unit {});
+    assert_eq!(git(&repo, &["branch", "--show-current"]).trim(), "fix/test");
+}
+
+#[test]
+fn team_catalog_and_orchestration_through_the_relay() {
+    if !support::isolated_device_test("team_catalog_and_orchestration_through_the_relay") {
+        return;
+    }
+    let sb = Sandbox::new("team", OMP_CONFIG);
+    let relay = Relay::start(sb.root.join("relay"));
+    let client = sb.client();
+    wait_for("gateway link", STEP, || {
+        matches!(client.link(), Link::Up(_)).then_some(())
+    });
+    run(
+        &client,
+        Mutation::RelaySet {
+            url: relay.url(),
+            room_key: SecretText::new(relay.key.encode()),
+        },
+    )
+    .unwrap();
+    wait_mobile(&client, "relay", |m| m.link == RelayLink::Up);
+    let features = &[api::FEATURE_S4, api::FEATURE_TEAM];
+    let read = Op::AgentCatalog { project: None };
+    let viewer = pair(
+        &client,
+        &relay,
+        "Viewer",
+        Permissions {
+            control: true,
+            manage: false,
+        },
+    );
+    let mut old = Device::connect(&relay, &viewer, "Viewer", true);
+    assert_eq!(
+        old.call(&mut [], None, read.clone()),
+        ReplyResult::Err(ApiError::Unsupported {})
+    );
+    drop(old);
+    let mut reader = Device::connect_with(&relay, &viewer, "Viewer", features);
+    assert_eq!(
+        reader.call(
+            &mut [],
+            None,
+            Op::Subscribe {
+                feed: Feed::Orchestration {}
+            }
+        ),
+        ReplyResult::Ok(Resp::Unit {})
+    );
+    reader.take(&mut [], "empty team", STEP, |r| match event(r)? {
+        Event::Feed {
+            value:
+                FeedValue::Orchestration {
+                    rows,
+                    truncated: false,
+                },
+            ..
+        } if rows.is_empty() => Some(()),
+        _ => None,
+    });
+    let delete = |target| Op::AgentChange {
+        target,
+        change: api::AgentChange::Delete {},
+    };
+    assert_eq!(
+        reader.call(
+            &mut [],
+            Some(reader.welcome.next_seq),
+            delete("not-a-path".into())
+        ),
+        ReplyResult::Err(ApiError::NotAllowed {
+            need: api::Class::Manage
+        })
+    );
+    drop(reader);
+
+    let manager = pair(
+        &client,
+        &relay,
+        "Manager",
+        Permissions {
+            control: false,
+            manage: true,
+        },
+    );
+    let mut phone = Device::connect_with(&relay, &manager, "Manager", features);
+    let personal = |d: &mut Device| {
+        let ReplyResult::Ok(Resp::AgentCatalog { dirs, .. }) = d.call(&mut [], None, read.clone())
+        else {
+            panic!("catalog unavailable")
+        };
+        dirs.into_iter().find(|dir| dir.scope == "User").unwrap()
+    };
+    let mut seq = phone.welcome.next_seq;
+    let dir = personal(&mut phone);
+    let create = Op::AgentChange {
+        target: dir.id,
+        change: api::AgentChange::Create {
+            name: "review-me".into(),
+            description: "Review".into(),
+            model: Some("@smol".into()),
+            body: "Check the output.".into(),
+        },
+    };
+    assert!(!accepted(phone.call(&mut [], Some(seq), create)));
+    assert_eq!(done(phone.outcome(&mut [], seq, STEP)), DoneView::Unit {});
+    seq += 1;
+    let find = |phone: &mut Device| {
+        personal(phone)
+            .agents
+            .into_iter()
+            .find(|a| a.name == "review-me")
+            .unwrap()
+    };
+    let agent = find(&mut phone);
+    let edit = Op::AgentChange {
+        target: agent.id,
+        change: api::AgentChange::Model {
+            model: Some("openai/gpt-5:high, @smol".into()),
+        },
+    };
+    assert!(!accepted(phone.call(&mut [], Some(seq), edit)));
+    assert_eq!(done(phone.outcome(&mut [], seq, STEP)), DoneView::Unit {});
+    seq += 1;
+    let agent = find(&mut phone);
+    assert_eq!(agent.model.as_deref(), Some("openai/gpt-5:high, @smol"));
+    assert_eq!(agent.prompt.as_deref(), Some("Check the output."));
+    let path = sb.agent().join("agents/review-me.md");
+    std::fs::write(&path, "changed by desktop").unwrap();
+    assert!(!accepted(phone.call(&mut [], Some(seq), delete(agent.id))));
+    assert!(matches!(
+        phone.outcome(&mut [], seq, STEP),
+        OutcomeView::Failed { .. }
+    ));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "changed by desktop");
+}
+
+#[test]
+fn workspace_settings_through_the_relay() {
+    use api::{WorkspaceChange as Change, WorkspaceSwitch as Switch};
+    if !support::isolated_device_test("workspace_settings_through_the_relay") {
+        return;
+    }
+    let sb = Sandbox::new("wsp", OMP_CONFIG);
+    let relay = Relay::start(sb.root.join("relay"));
+    let client = sb.client();
+    wait_for("gateway link", STEP, || {
+        matches!(client.link(), Link::Up(_)).then_some(())
+    });
+    run(
+        &client,
+        Mutation::RelaySet {
+            url: relay.url(),
+            room_key: SecretText::new(relay.key.encode()),
+        },
+    )
+    .expect("relay set");
+    wait_mobile(&client, "relay", |m| m.link == RelayLink::Up);
+    let features = &[api::FEATURE_S4, api::FEATURE_WORKSPACE];
+    let read = Op::Subscribe {
+        feed: Feed::Workspace {},
+    };
+    let toggle = Change::Switch {
+        key: Switch::Checkpoints,
+        on: true,
+    };
+    let viewer = pair(
+        &client,
+        &relay,
+        "Reader",
+        Permissions {
+            control: true,
+            manage: false,
+        },
+    );
+    let mut old = Device::connect(&relay, &viewer, "Reader", true);
+    assert_eq!(
+        old.call(&mut [], None, read.clone()),
+        ReplyResult::Err(ApiError::Unsupported {})
+    );
+    drop(old);
+    let mut reader = Device::connect_with(&relay, &viewer, "Reader", features);
+    assert!(matches!(
+        reader.call(&mut [], None, read.clone()),
+        ReplyResult::Ok(Resp::Unit {})
+    ));
+    assert_eq!(
+        reader.call(
+            &mut [],
+            Some(reader.welcome.next_seq),
+            Op::WorkspaceSet { change: toggle }
+        ),
+        ReplyResult::Err(ApiError::NotAllowed {
+            need: api::Class::Manage
+        })
+    );
+    drop(reader);
+
+    let phone = pair(
+        &client,
+        &relay,
+        "Manager",
+        Permissions {
+            control: true,
+            manage: true,
+        },
+    );
+    let mut d = Device::connect_with(&relay, &phone, "Manager", features);
+    assert!(matches!(
+        d.call(&mut [], None, read),
+        ReplyResult::Ok(Resp::Unit {})
+    ));
+    let changes = [
+        toggle,
+        Change::Switch {
+            key: Switch::FanOut,
+            on: false,
+        },
+        Change::Switch {
+            key: Switch::CheckOmp,
+            on: false,
+        },
+        Change::Switch {
+            key: Switch::CheckApp,
+            on: false,
+        },
+        Change::Profile {
+            profile: api::MemoryProfile::Custom,
+        },
+        Change::Limit {
+            key: api::MemoryLimit::CacheSecs,
+            value: 188,
+        },
+        Change::Backup {
+            interval: api::SyncInterval::Daily,
+        },
+        Change::Sync {
+            interval: api::SyncInterval::ThirtyMinutes,
+        },
+    ];
+    for (seq, change) in (d.welcome.next_seq..).zip(changes) {
+        let op = Op::WorkspaceSet { change };
+        assert!(!accepted(d.call(&mut [], Some(seq), op.clone())));
+        assert_eq!(done(d.outcome(&mut [], seq, STEP)), DoneView::Unit {});
+        assert!(accepted(d.call(&mut [], Some(seq), op)));
+    }
+    d.take(
+        &mut [],
+        "effective workspace policy",
+        STEP,
+        |r| match event(r)? {
+            Event::Feed {
+                value:
+                    FeedValue::Workspace {
+                        enabled, effective, ..
+                    },
+                ..
+            } if enabled.contains(&Switch::Checkpoints)
+                && !enabled.contains(&Switch::FanOut)
+                && effective.cache_secs == 188 =>
+            {
+                Some(())
+            }
+            _ => None,
+        },
+    );
+    let stored =
+        deck_core::config::parse_config(&std::fs::read(&sb.profile.settings).unwrap()).unwrap();
+    assert!(stored.checkpoints && !stored.agent_tools.fan_out);
+    assert!(!stored.check_updates && !stored.check_app_updates);
+    assert_eq!(stored.memory.custom.cache_secs, 188);
+    assert_eq!(
+        stored.drive_backup_interval,
+        deck_core::config::SyncInterval::Daily
+    );
+    assert_eq!(
+        stored.project_sync_interval,
+        deck_core::config::SyncInterval::Every30Minutes
+    );
+    support::device::edit_settings(&client, |cfg| cfg.memory.custom.cache_secs = 111);
+    d.take(
+        &mut [],
+        "desktop edits reach the phone",
+        STEP,
+        |r| match event(r)? {
+            Event::Feed {
+                value: FeedValue::Workspace { custom, .. },
+                ..
+            } if custom.cache_secs == 111 => Some(()),
+            _ => None,
+        },
+    );
+}
+
+#[test]
+fn mobile_admin_through_the_relay() {
+    use deck_core::backup::{
+        Destination, Parts,
+        server::{Protocol, ServerAccount, ServerAuth, ServerConfig, ServerStore},
+    };
+    if !support::isolated_device_test("mobile_admin_through_the_relay") {
+        return;
+    }
+    let sb = Sandbox::new("adm", OMP_CONFIG);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Withhold the FTP greeting so cancellation can target an actual in-flight project backup.
+    ServerStore::at(sb.root.join("config/omp-deck/backup-server.json"))
+        .save(&ServerAccount {
+            config: ServerConfig {
+                protocol: Protocol::Ftp,
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                auth: ServerAuth::Password {
+                    user: "private-login".into(),
+                    password: "private-password".into(),
+                },
+                folder: "private-folder".into(),
+                pinned: None,
+            },
+            last_backup: None,
+            synced_fingerprint: None,
+        })
+        .unwrap();
+    let project = sb.proj();
+    std::fs::create_dir_all(project.join(".omp")).unwrap();
+    std::fs::write(project.join(".omp/config.yml"), OMP_CONFIG).unwrap();
+    let relay = Relay::start(sb.root.join("relay"));
+    let client = sb.client();
+    wait_for("gateway link", STEP, || {
+        matches!(client.link(), Link::Up(_)).then_some(())
+    });
+    run(
+        &client,
+        Mutation::RelaySet {
+            url: relay.url(),
+            room_key: SecretText::new(relay.key.encode()),
+        },
+    )
+    .unwrap();
+    wait_mobile(&client, "relay", |m| m.link == RelayLink::Up);
+    let read = Op::Subscribe {
+        feed: Feed::Admin {},
+    };
+    let features = &[api::FEATURE_S4, api::FEATURE_ADMIN];
+    let viewer = pair(
+        &client,
+        &relay,
+        "Reader",
+        Permissions {
+            control: true,
+            manage: false,
+        },
+    );
+    let mut old = Device::connect(&relay, &viewer, "Reader", true);
+    assert_eq!(
+        old.call(&mut [], None, read.clone()),
+        ReplyResult::Err(ApiError::Unsupported {})
+    );
+    assert_eq!(
+        old.call(&mut [], None, Op::PushTest {}),
+        ReplyResult::Err(ApiError::Unsupported {})
+    );
+    drop(old);
+    let mut reader = Device::connect_with(&relay, &viewer, "Reader", features);
+    assert!(matches!(
+        reader.call(&mut [], None, read.clone()),
+        ReplyResult::Ok(Resp::Unit {})
+    ));
+    assert!(matches!(
+        reader.call(&mut [], None, Op::PushTest {}),
+        ReplyResult::Err(ApiError::BadRequest { .. })
+    ));
+    for op in [
+        Op::AttachmentQuota { gib: 12 },
+        Op::BackupDestination {
+            target: "other".into(),
+        },
+        Op::BackupCancel { job: "old".into() },
+    ] {
+        assert_eq!(
+            reader.call(&mut [], Some(reader.welcome.next_seq), op),
+            ReplyResult::Err(ApiError::NotAllowed {
+                need: api::Class::Manage
+            })
+        );
+    }
+    drop(reader);
+    let phone = pair(
+        &client,
+        &relay,
+        "Manager",
+        Permissions {
+            control: true,
+            manage: true,
+        },
+    );
+    let mut d = Device::connect_with(&relay, &phone, "Manager", features);
+    assert!(matches!(
+        d.call(&mut [], None, read),
+        ReplyResult::Ok(Resp::Unit {})
+    ));
+    let target = d.take(&mut [], "saved server", STEP, |r| match event(r)? {
+        Event::Feed {
+            value:
+                v @ FeedValue::Admin {
+                    alternative: Some(_),
+                    ..
+                },
+            ..
+        } => {
+            assert!(!format!("{v:?}").contains("private-"));
+            let FeedValue::Admin { alternative, .. } = v else {
+                unreachable!()
+            };
+            alternative
+        }
+        _ => None,
+    });
+    let mut seq = d.welcome.next_seq;
+    for gib in [0, 101] {
+        assert!(matches!(
+            d.call(&mut [], Some(seq), Op::AttachmentQuota { gib }),
+            ReplyResult::Err(ApiError::BadRequest { .. })
+        ));
+    }
+    for op in [
+        Op::AttachmentQuota { gib: 1 },
+        Op::AttachmentQuota { gib: 100 },
+        Op::BackupDestination {
+            target: target.clone(),
+        },
+    ] {
+        assert!(!accepted(d.call(&mut [], Some(seq), op.clone())));
+        assert_eq!(done(d.outcome(&mut [], seq, STEP)), DoneView::Unit {});
+        assert!(accepted(d.call(&mut [], Some(seq), op)));
+        seq += 1;
+    }
+    let cfg =
+        deck_core::config::parse_config(&std::fs::read(&sb.profile.settings).unwrap()).unwrap();
+    assert_eq!(cfg.attachment_quota_gib, 100);
+    assert_eq!(cfg.backup_destination, Destination::Server);
+    assert!(matches!(
+        d.call(&mut [], Some(seq), Op::BackupDestination { target }),
+        ReplyResult::Err(ApiError::BadRequest { .. })
+    ));
+    seq += 1;
+    let work = client.mutate(Mutation::ProjectBackup {
+        project,
+        parts: Parts {
+            omp: true,
+            sessions: false,
+            memory: false,
+        },
+        excluded: Default::default(),
+        force: true,
+    });
+    work.accepted.wait(STEP).unwrap().unwrap();
+    let job = d.take(
+        &mut [],
+        "cancellable project backup",
+        STEP,
+        |r| match event(r)? {
+            Event::Feed {
+                value:
+                    FeedValue::Admin {
+                        job: Some(j),
+                        quota_gib: 100,
+                        using_server: true,
+                        ..
+                    },
+                ..
+            } if j.cancellable => Some(j.id),
+            _ => None,
+        },
+    );
+    assert!(matches!(
+        d.call(
+            &mut [],
+            Some(seq),
+            Op::BackupCancel {
+                job: "stale".into()
+            }
+        ),
+        ReplyResult::Err(ApiError::BadRequest { .. })
+    ));
+    seq += 1;
+    let cancel = Op::BackupCancel { job };
+    assert!(!accepted(d.call(&mut [], Some(seq), cancel.clone())));
+    assert_eq!(done(d.outcome(&mut [], seq, STEP)), DoneView::Unit {});
+    drop(listener);
+    assert!(matches!(
+        work.outcome.wait(STEP),
+        Some(Ok(deck_service::gateway::protocol::Outcome::Cancelled))
+    ));
+    assert!(accepted(d.call(&mut [], Some(seq), cancel)));
 }
 
 /// The first session of every `sessions` feed value `d` gets, until one matches `want`.

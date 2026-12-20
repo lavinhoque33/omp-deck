@@ -4,9 +4,12 @@
 // what happens), and continue parked branches (new worktree, main checkout, or switch back).
 
 import { type ReactNode, useState } from 'react';
-import type { api } from '../../../remote/index.ts';
+import { api } from '../../../remote/index.ts';
+import { ask } from '../settings/common.tsx';
 import { isFinal } from '../../client.ts';
 import { useNav } from '../../nav.ts';
+import { DetailHeader } from '../../ui/DetailHeader.tsx';
+import { SettingIcon } from '../settings/common.tsx';
 import { age, perform, requestStatusText, succeeded } from '../../ui/format.ts';
 import { useCan, useClient, useClientState, useFeed, useNow, useProjectDisplay } from '../../ui/hooks.ts';
 import { ConfirmSheet, Empty, NeedsS4, Sheet, StaleBanner, Switch, useS4 } from '../../ui/kit.tsx';
@@ -16,6 +19,7 @@ import '../../../styles/fleet.css';
 
 type Pending =
   | { kind: 'create' }
+  | { kind: 'switch'; list: Extract<api.Resp, { type: 'local_branches' }> }
   | { kind: 'move' }
   | { kind: 'finish' }
   | { kind: 'remove'; park: boolean }
@@ -27,6 +31,7 @@ export function WorktreesScreen({ project, display: routeDisplay }: { project: s
   const nav = useNav();
   const can = useCan();
   const s4 = useS4();
+  const recovery = useClientState(s => s.welcome?.features.includes(api.FEATURE_RECOVERY));
   const now = useNow();
   const feed = useFeed(s4 ? { feed: 'worktrees', project } : null, 'worktrees');
   const liveFeed = useFeed({ feed: 'live' }, 'live');
@@ -55,16 +60,9 @@ export function WorktreesScreen({ project, display: routeDisplay }: { project: s
 
   return (
     <div className="screen pushed worktrees">
-      <header className="top">
-        <div className="eyebrow">Worktrees</div>
-        <div className="line">
-          <button type="button" className="back" onClick={nav.pop} aria-label="Back">
-            ‹
-          </button>
-          <h2 className={`grow ellipsis${resolved ? '' : ' muted'}`}>{lastPart(display)}</h2>
-          {wt?.branch != null && <span className="chip accent">⎇ {wt.branch}</span>}
-        </div>
-      </header>
+      <DetailHeader section="Worktrees" title={<h2 className={resolved ? undefined : 'muted'}>{lastPart(display)}</h2>} actions={
+        wt?.branch != null && <span className="chip accent"><SettingIcon name="branch" size={16} />{wt.branch}</span>
+      } />
       <div className="body">
         <StaleBanner />
         <NeedsS4 what="Worktrees">
@@ -87,7 +85,7 @@ export function WorktreesScreen({ project, display: routeDisplay }: { project: s
                     </div>
                     <div>
                       <dt>Branch</dt>
-                      <dd>{wt.branch === null ? <span className="chip warn">detached</span> : <span className="chip accent">⎇ {wt.branch}</span>}</dd>
+                      <dd>{wt.branch === null ? <span className="chip warn">detached</span> : <span className="chip accent"><SettingIcon name="branch" size={15} />{wt.branch}</span>}</dd>
                     </div>
                     {wt.linked && (
                       <div>
@@ -135,15 +133,23 @@ export function WorktreesScreen({ project, display: routeDisplay }: { project: s
               )}
 
               <div className="action-grid">
+                {recovery && <ActionTile icon={<SettingIcon name="move" />} title="Switch branch" hint="Local branches · clean checkout"
+                  disabled={!resolved || busy || !can({ op: 'switch_branch', project, current: wt.branch, branch: '' })}
+                  onClick={async () => {
+                    setBusy(true);
+                    const list = await ask(client, { op: 'local_branches', project }, 'Local branches');
+                    setBusy(false);
+                    if (list?.type === 'local_branches') setPending({ kind: 'switch', list });
+                  }} />}
                 <ActionTile
-                  icon="+"
+                  icon={<SettingIcon name="plus" />}
                   title="New worktree"
                   hint="A branch in its own folder"
                   disabled={!can({ op: 'worktree_create', project, branch: 'x', open: true })}
                   onClick={() => setPending({ kind: 'create' })}
                 />
                 <ActionTile
-                  icon="⇢"
+                  icon={<SettingIcon name="move" />}
                   title="Move session"
                   hint={movable.length === 0 ? 'No controllable session runs here' : 'Into a new worktree'}
                   disabled={movable.length === 0}
@@ -151,7 +157,7 @@ export function WorktreesScreen({ project, display: routeDisplay }: { project: s
                 />
                 {wt.linked && (
                   <ActionTile
-                    icon="✓"
+                    icon={<SettingIcon name="check" />}
                     title="Finish"
                     hint="Commit, merge, then remove"
                     disabled={finishing !== undefined || !can({ op: 'worktree_finish', project })}
@@ -160,7 +166,7 @@ export function WorktreesScreen({ project, display: routeDisplay }: { project: s
                 )}
                 {wt.linked && (
                   <ActionTile
-                    icon="⏸"
+                    icon={<SettingIcon name="pause" />}
                     title="Park"
                     hint="Keep the branch, drop the folder"
                     disabled={!can({ op: 'worktree_remove', project, park: true })}
@@ -169,7 +175,7 @@ export function WorktreesScreen({ project, display: routeDisplay }: { project: s
                 )}
                 {wt.linked && (
                   <ActionTile
-                    icon="⌫"
+                    icon={<SettingIcon name="delete" />}
                     title="Remove"
                     hint="Merged work only"
                     danger
@@ -188,7 +194,7 @@ export function WorktreesScreen({ project, display: routeDisplay }: { project: s
                 feed.parked.map((parked) => (
                   <article key={parked.id} className="fleet-card parked">
                     <div className="line spread">
-                      <span className="chip accent">⎇ {parked.branch}</span>
+                      <span className="chip accent"><SettingIcon name="branch" size={15} />{parked.branch}</span>
                       <span className="muted small">parked {age(parked.parked_unix_ms, now)} ago</span>
                     </div>
                     <div className="badges">
@@ -215,6 +221,9 @@ export function WorktreesScreen({ project, display: routeDisplay }: { project: s
         </NeedsS4>
       </div>
 
+      {pending?.kind === 'switch' && <BranchSheet list={pending.list} display={display} busy={busy}
+        disabled={!resolved || !wt || wt.branch !== pending.list.current || !can({ op: 'switch_branch', project, current: pending.list.current, branch: '' })}
+        onClose={() => setPending(null)} onSwitch={branch => void run({ op: 'switch_branch', project, current: pending.list.current, branch }, 'Switch branch', `Switched to ${branch}.`)} />}
       {pending?.kind === 'create' && wt !== null && (
         <CreateSheet
           wt={wt}
@@ -326,6 +335,28 @@ export function WorktreesScreen({ project, display: routeDisplay }: { project: s
   );
 }
 
+function BranchSheet({ list, display, disabled, busy, onSwitch, onClose }: {
+  list: Extract<api.Resp, { type: 'local_branches' }>; display: string; disabled: boolean; busy: boolean;
+  onSwitch: (branch: string) => void; onClose: () => void;
+}) {
+  const [branch, select] = useState('');
+  const [confirm, review] = useState(false);
+  const choices = list.branches.filter(name => name !== list.current);
+  if (confirm) return <ConfirmSheet title="Switch branch?" message="This changes the desktop checkout for every session using this folder. Git will refuse uncommitted or untracked changes."
+    facts={[['Project', display], ['From', list.current ?? 'Detached HEAD'], ['To', branch]]} confirm="Switch branch" busy={busy}
+    disabled={disabled} onConfirm={() => onSwitch(branch)} onCancel={() => review(false)} />;
+  return <Sheet title="Switch branch" onClose={onClose}>
+    <strong>{display}</strong>
+    <p className="muted">Currently on {list.current ?? 'detached HEAD'}. Commit or stash changes on the desktop first.</p>
+    {choices.length ? <label className="field">Local branch
+      <select className="input" value={branch} onChange={e => select(e.target.value)}><option value="">Choose a branch</option>
+        {choices.map(name => <option key={name}>{name}</option>)}</select></label> : <p>No other local branches.</p>}
+    {list.truncated && <p>Only the first local branches are shown.</p>}
+    {disabled && <p>Checkout or permissions changed. Close and reopen to refresh.</p>}
+    <button className="button primary" disabled={disabled || !branch} onClick={() => review(true)}>Review switch</button>
+  </Sheet>;
+}
+
 function ActionTile({
   icon,
   title,
@@ -334,7 +365,7 @@ function ActionTile({
   disabled,
   onClick,
 }: {
-  icon: string;
+  icon: ReactNode;
   title: string;
   hint: string;
   danger?: boolean;
@@ -386,7 +417,7 @@ function CreateSheet({
   const [base, setBase] = useState<string | null>(null);
   const [open, setOpen] = useState(true);
   return (
-    <Sheet title="New worktree" icon="⎇" onClose={onClose}>
+    <Sheet title="New worktree" icon={<SettingIcon name="branch" />} onClose={onClose}>
       <BranchField value={branch} onChange={setBranch} />
       <label className="field">
         <span>Start from</span>
@@ -439,7 +470,7 @@ function MoveSheet({
   const [branch, setBranch] = useState('');
   const live = sessions.find((entry) => entry.live.key === chosen) ?? null;
   return (
-    <Sheet title="Move a session to a new worktree" icon="⇢" onClose={onClose}>
+    <Sheet title="Move a session to a new worktree" icon={<SettingIcon name="move" />} onClose={onClose}>
       <p className="sheet-lead">omp’s /wt moves the running session into a new worktree on this branch; its current branch becomes the merge target.</p>
       <div className="option-list">
         {sessions.map((entry) => (
@@ -496,7 +527,7 @@ function ContinueSheet({
 }): ReactNode {
   const [where, setWhere] = useState<api.ContinueWhere>('worktree');
   return (
-    <Sheet title={`Continue ${parked.branch}`} icon="▶" onClose={onClose}>
+    <Sheet title={`Continue ${parked.branch}`} icon={<SettingIcon name="next" />} onClose={onClose}>
       <p className="sheet-lead">
         Main checkout: <span className="mono">{primary}</span>. A checkout with uncommitted changes is refused; nothing is discarded.
       </p>
