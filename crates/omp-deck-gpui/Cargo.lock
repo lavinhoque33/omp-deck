@@ -1463,7 +1463,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "deck-core"
-version = "0.39.0"
+version = "0.39.1"
 dependencies = [
  "base64 0.22.1",
  "deck-host",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "deck-host"
-version = "0.39.0"
+version = "0.39.1"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "deck-remote"
-version = "0.39.0"
+version = "0.39.1"
 dependencies = [
  "base64 0.22.1",
  "blake2",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "deck-service"
-version = "0.39.0"
+version = "0.39.1"
 dependencies = [
  "base64 0.22.1",
  "deck-core",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "deck-term"
-version = "0.39.0"
+version = "0.39.1"
 dependencies = [
  "alacritty_terminal",
  "arboard",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "deck-tsp"
-version = "0.39.0"
+version = "0.39.1"
 dependencies = [
  "base64 0.22.1",
  "log",
@@ -4416,7 +4416,7 @@ dependencies = [
 
 [[package]]
 name = "omp-deck"
-version = "0.39.0"
+version = "0.39.1"
 dependencies = [
  "anyhow",
  "deck-core",
