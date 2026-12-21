@@ -92,6 +92,18 @@ pub(super) fn change(id: Id, env: &Env<'_>) -> Option<Change> {
             d.follow_agent_worktree,
             Change::FollowAgentWorktree
         ),
+        Id::HandoffEnabled => c.handoff.enabled.then_some(Change::HandoffEnabled(false)),
+        Id::HandoffFullContext => changed!(
+            c.handoff.full_context,
+            d.handoff.full_context,
+            Change::HandoffFullContext
+        ),
+        Id::HandoffRules => (!c.handoff.rules.is_empty()).then(|| {
+            Change::Handoff(deck_core::config::HandoffConfig {
+                enabled: c.handoff.enabled,
+                ..Default::default()
+            })
+        }),
         Id::HonorSubagentEffort => changed!(
             c.honor_subagent_effort,
             d.honor_subagent_effort,

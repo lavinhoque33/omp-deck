@@ -51,6 +51,7 @@ pub fn write(
     path: &Path,
     allow_messages: bool,
     honor_subagent_effort: bool,
+    handoff: &crate::config::HandoffConfig,
     memory: MemoryConfig,
     under_pressure: bool,
 ) -> io::Result<()> {
@@ -59,6 +60,14 @@ pub fn write(
     // unknown key into omp's own settings schema.
     if honor_subagent_effort {
         text.push_str("# ompdeck-subagents: honor-effort\n");
+    }
+    if handoff.enabled && !handoff.rules.is_empty() {
+        if handoff.full_context {
+            text.push_str("# ompdeck-handoff-full-context\n");
+        }
+        text.push_str("# ompdeck-handoff: ");
+        text.push_str(&serde_json::to_string(&handoff.rules)?);
+        text.push('\n');
     }
     let trim_secs = memory.policy(under_pressure).trim_secs;
     if memory.profile != MemoryProfile::Inherit && trim_secs != 0 {
@@ -160,6 +169,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn existing_handoff_rules_get_full_context_until_opted_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let mut cfg: crate::config::HandoffConfig = serde_json::from_str(
+            r#"{"enabled":true,"rules":{"p/a":{"targets":[{"model":"p/b","effort":null}],"session_fallback":false}}}"#,
+        ).unwrap();
+        let layer = |cfg: &crate::config::HandoffConfig| {
+            write(&path, false, true, cfg, Default::default(), false).unwrap();
+            std::fs::read_to_string(&path).unwrap()
+        };
+        assert!(layer(&cfg).contains("# ompdeck-handoff-full-context\n"));
+        cfg.full_context = false;
+        let reduced = layer(&cfg);
+        assert!(!reduced.contains("handoff-full-context"));
+        assert!(reduced.contains("p/b"));
+        cfg.enabled = false;
+        cfg.full_context = true;
+        assert!(!layer(&cfg).contains("ompdeck-handoff"));
+    }
+
+    #[test]
     fn profile_changes_and_low_memory_do_not_override_messaging_or_leak_limits() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
@@ -169,7 +199,7 @@ mod tests {
         };
         let trim = std::cell::Cell::new(None);
         let layer = |memory, enabled, low| {
-            write(&path, enabled, true, memory, low).unwrap();
+            write(&path, enabled, true, &Default::default(), memory, low).unwrap();
             let yaml = std::fs::read_to_string(&path).unwrap();
             trim.set(
                 yaml.lines()

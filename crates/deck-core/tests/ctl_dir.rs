@@ -272,8 +272,9 @@ fn install_extension_enforces_file_properties_even_when_content_matches() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    // The symlink's target, the extension, and the advisor module it imports; nothing else.
-    assert_eq!(names.len(), 3, "{names:?}");
+    // The target, extension and its private modules; no temporary files.
+    assert_eq!(mode(&tmp.path().join("ompdeck-handoff.ts")), 0o600);
+    assert_eq!(names.len(), 4, "{names:?}");
 
     // A directory in the way is an error, not silently ignored.
     fs::remove_file(&path).unwrap();

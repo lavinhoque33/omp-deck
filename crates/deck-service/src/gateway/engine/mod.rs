@@ -1489,6 +1489,7 @@ impl Engine {
         if memory_changed
             || old.agent_tools.message_session != self.cfg.agent_tools.message_session
             || old.honor_subagent_effort != self.cfg.honor_subagent_effort
+            || old.handoff != self.cfg.handoff
         {
             self.write_overlay();
         }
@@ -1650,6 +1651,7 @@ fn write_omp_overlay(path: &Path, cfg: &deck_core::config::AppConfig, under_pres
         path,
         cfg.agent_tools.message_session,
         cfg.honor_subagent_effort,
+        &cfg.handoff,
         cfg.memory,
         under_pressure,
     ) {

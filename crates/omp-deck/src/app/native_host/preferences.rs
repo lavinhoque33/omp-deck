@@ -52,6 +52,9 @@ pub enum PreferenceChange {
     AttachmentQuota(u32),
     AgentTools(AgentTools),
     HonorSubagentEffort(bool),
+    Handoff(deck_core::config::HandoffConfig),
+    HandoffEnabled(bool),
+    HandoffFullContext(bool),
     Checkpoints(bool),
     FollowAgentWorktree(bool),
     Notify(NotifyToggle, bool),
@@ -316,6 +319,17 @@ impl Desktop {
             PreferenceChange::AgentTools(v) => A::AgentTools(v),
             PreferenceChange::Checkpoints(v) => A::Checkpoints(v),
             PreferenceChange::HonorSubagentEffort(v) => A::HonorSubagentEffort(v),
+            PreferenceChange::Handoff(v) => A::Handoff(v),
+            PreferenceChange::HandoffEnabled(enabled) => {
+                let mut next = self.app.cfg.handoff.clone();
+                next.enabled = enabled;
+                A::Handoff(next)
+            }
+            PreferenceChange::HandoffFullContext(full_context) => {
+                let mut next = self.app.cfg.handoff.clone();
+                next.full_context = full_context;
+                A::Handoff(next)
+            }
             PreferenceChange::FollowAgentWorktree(v) => A::FollowAgentWorktree(v),
             PreferenceChange::Notify(toggle, v) => A::Notify(match toggle {
                 NotifyToggle::Desktop => NotifyAction::Desktop(v),

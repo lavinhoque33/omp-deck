@@ -437,6 +437,14 @@ export default async function ompdeckCtl(api: any) {
     // Optional: fork_at and the child effort policy depend on this module.
     try { ({ SessionManager } = await import("@oh-my-pi/pi-coding-agent/session/session-manager")); } catch (e) { log("session-manager import failed: " + e); }
     try { await installChildEffort(api, SessionManager, AgentRegistry); } catch (e) { log("child effort API unavailable: " + e); }
+    // Keep live control available on omp builds without the handoff driver.
+    if (overlayFile && !G.__ompdeckHandoff) {
+      try {
+        const { installHandoff } = await import("./ompdeck-handoff.ts");
+        installHandoff(overlayFile);
+        G.__ompdeckHandoff = true;
+      } catch (e) { log("handoff API unavailable: " + e); }
+    }
     // Static imports would fail the entire extension on older omp; only parking depends on these exports.
     let readParkHeader: typeof readSessionHeaderId | undefined;
     let worktreeOnExit: typeof cfgWorktreeOnExit | undefined;

@@ -47,7 +47,8 @@ impl Deck {
     ) -> Div {
         let (control, extra) = self.pref_control(index, item, env, cx);
         let modified = super::reset::change(item.id, env).is_some();
-        let control = if modified {
+        // Each handoff rule has its own removal action; no one-click reset of every model.
+        let control = if modified && item.id != Id::HandoffRules {
             let enabled = super::reset::enabled(item.id, env);
             let reset = action(eid(index, 63), None, "Reset", enabled).tooltip(
                 crate::inventory::tip("Restore the default for this setting"),
@@ -349,6 +350,25 @@ impl Deck {
                     cx,
                 )
                 .into_any_element(),
+            Id::HandoffEnabled => self
+                .toggle(
+                    i,
+                    cfg.handoff.enabled,
+                    true,
+                    Change::HandoffEnabled(!cfg.handoff.enabled),
+                    cx,
+                )
+                .into_any_element(),
+            Id::HandoffFullContext => self
+                .toggle(
+                    i,
+                    cfg.handoff.full_context,
+                    true,
+                    Change::HandoffFullContext(!cfg.handoff.full_context),
+                    cx,
+                )
+                .into_any_element(),
+            Id::HandoffRules => self.handoff_editor(cx).into_any_element(),
             Id::HonorSubagentEffort => self
                 .toggle(
                     i,

@@ -38,10 +38,16 @@ pub use windows::{ctl_dir, prepare_ctl_dir, prune_ctl_dirs};
 /// `OMPDECK_CTL_PIPE` (Windows) is set.
 pub const EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-ctl.ts");
 
-/// Lowercase SHA-256 of the embedded ctl source, before stamping it for installation.
+const HANDOFF_MODULE_SOURCE: &str = include_str!("../assets/ompdeck-handoff.ts");
+
+/// Lowercase SHA-256 of the embedded control and handoff code, before stamping.
 pub fn extension_revision() -> &'static str {
-    static REVISION: LazyLock<String> =
-        LazyLock::new(|| format!("{:x}", Sha256::digest(EXTENSION_SOURCE.as_bytes())));
+    static REVISION: LazyLock<String> = LazyLock::new(|| {
+        let digest = Sha256::new()
+            .chain_update(EXTENSION_SOURCE)
+            .chain_update(HANDOFF_MODULE_SOURCE);
+        format!("{:x}", digest.finalize())
+    });
     REVISION.as_str()
 }
 
@@ -90,6 +96,7 @@ pub fn install_extension(dir: &Path) -> io::Result<PathBuf> {
         )
     });
     install_asset(dir, ADVISOR_MODULE_FILE, ADVISOR_MODULE_SOURCE)?;
+    install_asset(dir, "ompdeck-handoff.ts", HANDOFF_MODULE_SOURCE)?;
     install_asset(dir, EXTENSION_FILE, STAMPED_SOURCE.as_str())
 }
 

@@ -295,6 +295,32 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
 
   </details>
 
+- **Settings → Handoff**: Turn on **Use custom handoff models**, then **Add session model**.
+  Pick the session model first and the model that should summarize it second. Each rule has
+  its own ordered fallbacks, thinking levels and optional **Use session model as last resort**.
+  The first entry is primary. Move entries up or down to change priority. Inherit uses the
+  session's thinking level within the target's capabilities. Providers that require
+  reasoning may use their lowest tier for Off. Unlisted models keep omp's
+  behavior. Turning routing off keeps the rules.
+  - Manual, automatic and background handoffs use the rules at generation time. They don't
+    switch the conversation model or change normal compaction. Restart sessions launched
+    before this feature to load the extension.
+  - **Full handoff context** appears when custom handoff models are enabled. It defaults
+    to on and applies only when a **different model** handles the handoff. The session
+    model always uses omp's native context and effort, even when selected explicitly or
+    used as a last resort. For a different model, the setting restores available content
+    trimmed by Shake, including readable thinking, tool results and images, for this request
+    only. It does not reopen other branches, cleared history or older compactions. Turn it
+    off to send the reduced context. Restored content can increase cost or require a larger
+    model window. A target that cannot fit the input is skipped, not given a shorter version.
+    The notice counts restored messages before provider conversion. Providers can still omit
+    content; a text match in the outgoing request does not guarantee inclusion in the summary.
+  - Every target may receive the session context. A different provider or model may charge
+    for the entire uncached input. Missing credentials, insufficient context and failed
+    generations advance to the next target. A notice identifies the generator and fallback.
+    With no usable target and session fallback off, handoff fails without replacing history;
+    omp's automatic maintenance may still try another configured compaction method.
+
 - **Task agents**: Configure built-in agents and create or customize your own.
 
   <details><summary>More</summary>

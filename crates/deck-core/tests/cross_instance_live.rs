@@ -46,7 +46,15 @@ fn mesh_leases(live: &Live) -> u64 {
 fn the_messaging_toggle_keeps_a_running_session_in_or_out_of_omps_agent_mesh() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join(overlay::FILE_NAME);
-    overlay::write(&file, false, true, Default::default(), false).expect("write the overlay");
+    overlay::write(
+        &file,
+        false,
+        true,
+        &Default::default(),
+        Default::default(),
+        false,
+    )
+    .expect("write the overlay");
     let files = overlay::config_files(&file).expect("PI_CONFIG_FILES");
     let Some(live) = Live::start_with_env(
         "xinst",
@@ -72,7 +80,15 @@ fn the_messaging_toggle_keeps_a_running_session_in_or_out_of_omps_agent_mesh() {
     }
 
     // On: the running session joins without a restart.
-    overlay::write(&file, true, true, Default::default(), false).expect("write the overlay");
+    overlay::write(
+        &file,
+        true,
+        true,
+        &Default::default(),
+        Default::default(),
+        false,
+    )
+    .expect("write the overlay");
     wait_for(
         "the session to join omp's agent mesh",
         support::TURN,
@@ -80,7 +96,15 @@ fn the_messaging_toggle_keeps_a_running_session_in_or_out_of_omps_agent_mesh() {
     );
 
     // Off again: it leaves.
-    overlay::write(&file, false, true, Default::default(), false).expect("write the overlay");
+    overlay::write(
+        &file,
+        false,
+        true,
+        &Default::default(),
+        Default::default(),
+        false,
+    )
+    .expect("write the overlay");
     wait_for(
         "the session to leave omp's agent mesh",
         support::TURN,

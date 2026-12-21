@@ -10,17 +10,19 @@ pub(super) enum Section {
     Appearance,
     Notifications,
     AgentTools,
+    Handoff,
     Memory,
     Mobile,
     Updates,
 }
 
 impl Section {
-    pub(super) const ALL: [Section; 7] = [
+    pub(super) const ALL: [Section; 8] = [
         Section::General,
         Section::Appearance,
         Section::Notifications,
         Section::AgentTools,
+        Section::Handoff,
         Section::Memory,
         Section::Mobile,
         Section::Updates,
@@ -32,6 +34,7 @@ impl Section {
             Section::Appearance => "Appearance",
             Section::Notifications => "Notifications",
             Section::AgentTools => "Agent tools",
+            Section::Handoff => "Handoff",
             Section::Memory => "Device memory",
             Section::Mobile => "Mobile access",
             Section::Updates => "Updates",
@@ -46,6 +49,9 @@ impl Section {
             Section::AgentTools => {
                 "What agents of OmpDeck's sessions can call, and what OmpDeck does around their work"
             }
+            Section::Handoff => {
+                "Choose who summarizes each model’s conversation without switching the session"
+            }
             Section::Memory => "How much memory this device spends on idle sessions and agents",
             Section::Mobile => "Pair devices, configure the gateway and manage mobile attachments",
             Section::Updates => "Keep OmpDeck and omp up to date",
@@ -59,6 +65,7 @@ impl Section {
             Section::Appearance => "\u{e1dd}",
             Section::Notifications => "\u{e059}",
             Section::AgentTools => "\u{e425}",
+            Section::Handoff => "\u{e03e}",
             Section::Memory => "\u{e0a9}",
             Section::Mobile => "\u{e088}",
             Section::Updates => "\u{e07b}",
@@ -91,6 +98,9 @@ pub(super) enum Id {
     Tool(usize),
     GuessWorktree,
     HonorSubagentEffort,
+    HandoffEnabled,
+    HandoffFullContext,
+    HandoffRules,
     Checkpoints,
     MemoryProfile,
     MemoryInheritParking,
@@ -137,7 +147,12 @@ impl Id {
     pub(super) fn stacked(self) -> bool {
         matches!(
             self,
-            Id::Theme | Id::UiFont | Id::ChatOutputFont | Id::MemoryFacts | Id::GatewayStatus
+            Id::Theme
+                | Id::UiFont
+                | Id::ChatOutputFont
+                | Id::MemoryFacts
+                | Id::GatewayStatus
+                | Id::HandoffRules
         )
     }
 }
@@ -492,6 +507,30 @@ pub(super) static ITEMS: &[Item] = &[
         "rollback snapshot"
     ),
     item!(
+        Id::HandoffEnabled,
+        Handoff,
+        "Routing",
+        "Use custom handoff models",
+        "Applies to manual and automatic handoffs. Unlisted session models use omp’s rules. Other compaction methods are unchanged.",
+        "handoff summary override"
+    ),
+    item!(
+        Id::HandoffFullContext,
+        Handoff,
+        "Routing",
+        "Full handoff context",
+        "Only when a different model handles the handoff, restore content trimmed by Shake, including readable thinking and tool results. This can increase cost. The session model always uses omp’s own context.",
+        "handoff full context restore elided thinking tools shake history"
+    ),
+    item!(
+        Id::HandoffRules,
+        Handoff,
+        "Per-model rules",
+        "Session models",
+        "Choose a session model, then its primary summarizer. Each target can receive the conversation, including across providers. Switching models may lose prompt-cache savings.",
+        "handoff fallback thinking effort order context"
+    ),
+    item!(
         Id::MemoryProfile,
         Memory,
         "Memory management",
@@ -640,6 +679,7 @@ pub(super) static ITEMS: &[Item] = &[
 /// Whether `id` applies with the current settings.
 pub(super) fn applies(id: Id, cfg: &AppConfig) -> bool {
     match id {
+        Id::HandoffFullContext => cfg.handoff.enabled,
         Id::MemoryInheritParking => cfg.memory.profile == MemoryProfile::Inherit,
         Id::MemoryAgentIdle
         | Id::MemoryAgentCap

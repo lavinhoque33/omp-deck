@@ -410,6 +410,7 @@ pub enum SettingsAction {
     /// The whole "Agent tools" group after one toggle changed.
     AgentTools(AgentTools),
     HonorSubagentEffort(bool),
+    Handoff(deck_core::config::HandoffConfig),
     /// "Checkpoint the repo before agent edits" (`AppConfig.checkpoints`).
     Checkpoints(bool),
     /// "Guess it from the agent's commands" (`AppConfig.follow_agent_worktree`).

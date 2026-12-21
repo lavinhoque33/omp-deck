@@ -150,6 +150,8 @@ pub struct AppConfig {
     pub agent_tools: AgentTools,
     /// Honor explicit subagent effort above the parent's level on spawn and retry.
     pub honor_subagent_effort: bool,
+    /// Exact source provider/id → ordered handoff targets. Never changes normal compaction.
+    pub handoff: HandoffConfig,
     /// Follow another worktree of this repository in the git chip when the agent runs commands there.
     #[serde(default)]
     pub follow_agent_worktree: bool,
@@ -229,6 +231,37 @@ impl GatewayMode {
 
 /// Most palette commands remembered in [`AppConfig::palette_recent`].
 pub const MAX_PALETTE_RECENT: usize = 20;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandoffConfig {
+    pub enabled: bool,
+    pub full_context: bool,
+    pub rules: BTreeMap<String, HandoffRule>,
+}
+
+impl Default for HandoffConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            full_context: true,
+            rules: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffRule {
+    pub targets: Vec<HandoffTarget>,
+    pub session_fallback: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffTarget {
+    pub model: String,
+    /// None follows the session's effort, clamped to the target's supported levels.
+    pub effort: Option<String>,
+}
 
 /// Tools offered to the main agent of newly launched OmpDeck sessions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +436,7 @@ impl Default for AppConfig {
             notify: NotifyConfig::default(),
             agent_tools: AgentTools::default(),
             honor_subagent_effort: true,
+            handoff: HandoffConfig::default(),
             follow_agent_worktree: false,
             checkpoints: false,
             check_app_updates: true,

@@ -303,6 +303,7 @@ settings! {
     Notify(notify: NotifyConfig) = Shared,
     AgentTools(agent_tools: AgentTools) = Shared,
     HonorSubagentEffort(honor_subagent_effort: bool) = Shared,
+    Handoff(handoff: deck_core::config::HandoffConfig) = Shared,
     FollowAgentWorktree(follow_agent_worktree: bool) = Shared,
     Checkpoints(checkpoints: bool) = Shared,
     CheckAppUpdates(check_app_updates: bool) = Shared,

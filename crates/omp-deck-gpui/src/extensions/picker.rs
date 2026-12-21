@@ -12,6 +12,8 @@ use crate::chrome::ink as rgb;
 pub(super) enum Target {
     Agent(std::rc::Rc<desktop::extensions::AgentModelTarget>, usize),
     Advisor(usize),
+    HandoffSource,
+    HandoffTarget(String, usize),
 }
 
 pub(super) struct Open {
@@ -36,6 +38,11 @@ impl Deck {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(target, Target::HandoffSource | Target::HandoffTarget(..))
+            && !self.desktop.catalog().is_loading()
+        {
+            self.desktop.extensions_model_control(PickerAction::Refresh);
+        }
         let search = cx.new(|cx| Search::new("Search models", cx));
         cx.subscribe(&search, |_, _, _: &Changed, cx| cx.notify())
             .detach();
@@ -53,7 +60,7 @@ impl Deck {
         cx.notify();
     }
 
-    fn extensions_choose(&mut self, pick: ModelPick, cx: &mut Context<Self>) {
+    fn extensions_choose(&mut self, pick: ModelPick, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self.extensions.picker.take() {
             match open.target {
                 Target::Agent(target, index) => self.desktop.agents_edit_models(
@@ -61,9 +68,20 @@ impl Deck {
                     desktop::extensions::AgentModelEdit::Pick(index, pick),
                 ),
                 Target::Advisor(i) => self.desktop.advisor_pick(i, pick),
+                target @ (Target::HandoffSource | Target::HandoffTarget(..)) => {
+                    if let ModelPick::Switch { selector, .. } = pick {
+                        self.handoff_pick(target, selector, w, cx);
+                    }
+                }
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn handoff_picker(&self, cx: &Context<Self>) -> Option<Div> {
+        let p = self.extensions.picker.as_ref()?;
+        matches!(p.target, Target::HandoffSource | Target::HandoffTarget(..))
+            .then(|| self.extensions_picker(p, cx))
     }
 
     pub(super) fn extensions_picker(&self, p: &Open, cx: &Context<Self>) -> Div {
@@ -71,7 +89,8 @@ impl Deck {
         let models = catalog.all();
         let fav = self.desktop.favorites();
         let provider = self.desktop.provider();
-        let roles = catalog.roles();
+        let handoff = matches!(p.target, Target::HandoffSource | Target::HandoffTarget(..));
+        let roles = if handoff { &[][..] } else { catalog.roles() };
         let mut rows =
             desktop::build_rows_with_roles(models, roles, p.search.read(cx).value(), provider, fav);
         if p.clear {
@@ -106,14 +125,14 @@ impl Deck {
             );
         }
         let mut levels = row().flex_wrap().gap_1();
-        if let Some(model) = p.current.as_deref().and_then(|s| catalog.get(s)) {
+        if !handoff && let Some(model) = p.current.as_deref().and_then(|s| catalog.get(s)) {
             for (i, l) in desktop::level_options(Some(model)).into_iter().enumerate() {
                 levels = levels.child(
                     crate::chrome::choice(("ext-level", i), p.level.as_ref() == Some(&l))
                         .flex_shrink_0()
                         .child(l.clone())
-                        .on_click(cx.listener(move |d, _, _, cx| {
-                            d.extensions_choose(ModelPick::Effort(l.clone()), cx);
+                        .on_click(cx.listener(move |d, _, w, cx| {
+                            d.extensions_choose(ModelPick::Effort(l.clone()), w, cx);
                         })),
                 );
             }
@@ -152,6 +171,9 @@ impl Deck {
                             Target::Agent(_, 0) => "Primary model".to_owned(),
                             Target::Agent(_, i) => format!("Fallback {i}"),
                             Target::Advisor(_) => "Model & effort".to_owned(),
+                            Target::HandoffSource => "Session model".to_owned(),
+                            Target::HandoffTarget(_, 0) => "Primary handoff model".to_owned(),
+                            Target::HandoffTarget(_, i) => format!("Handoff fallback {i}"),
                         })
                         .flex_1(),
                     )
@@ -275,7 +297,7 @@ impl Deck {
                     crate::chrome::chosen_row,
                 )
                 .child(div().truncate().child(name))
-                .on_click(cx.listener(move |d, _, _, cx| {
+                .on_click(cx.listener(move |d, _, w, cx| {
                     let pick = if selector.is_empty() {
                         ModelPick::Clear
                     } else {
@@ -284,7 +306,7 @@ impl Deck {
                             level: None,
                         }
                     };
-                    d.extensions_choose(pick, cx);
+                    d.extensions_choose(pick, w, cx);
                 })),
         )
     }

@@ -11,7 +11,7 @@ pub(super) fn eid(index: usize, k: usize) -> (&'static str, usize) {
     ("pref", index * 64 + k)
 }
 
-pub(super) fn switch(id: impl Into<ElementId>, on: bool, enabled: bool) -> Stateful<Div> {
+pub(crate) fn switch(id: impl Into<ElementId>, on: bool, enabled: bool) -> Stateful<Div> {
     let track = row()
         .id(id)
         .w(px(40.))

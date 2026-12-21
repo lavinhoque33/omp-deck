@@ -6,6 +6,7 @@
 
 mod advisor;
 mod agents;
+mod handoff;
 mod picker;
 mod plugins;
 mod studio_search;
@@ -32,6 +33,7 @@ type Push = Box<dyn FnOnce(&mut Desktop)>;
 pub(super) struct State {
     fields: Fields,
     picker: Option<picker::Open>,
+    handoff_source: Option<String>,
     agents: agents::Ui,
     previews: HashSet<String>,
     plugin_focus: Option<String>,

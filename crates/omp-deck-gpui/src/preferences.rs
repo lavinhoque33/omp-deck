@@ -326,6 +326,7 @@ impl Deck {
         let advanced = self.desktop.advanced_page().is_some();
         let locked = self.configuration_locked();
         match k.key.as_str() {
+            "escape" if self.extension_modal_open() && self.dismiss_extension(cx) => {}
             "escape" if extensions && !searching && self.dismiss_extension(cx) => {}
             "escape" if self.advanced_editor_open() => {
                 self.dismiss_advanced_editor(cx);
@@ -400,7 +401,7 @@ impl Deck {
         }
         let query = search.read(cx).value().trim().to_owned();
         let searching = !query.is_empty();
-        let mut picker = None;
+        let mut picker = self.handoff_picker(cx);
         let body = if searching {
             self.flush_extension_draft(cx);
             self.desktop.load_settings(false);
