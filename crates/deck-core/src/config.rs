@@ -1345,9 +1345,10 @@ mod tests {
         assert!(!c.notify.desktop);
         assert!(!c.notify.exited);
         assert!(c.notify.turn_finished, "unlisted fields keep defaults");
-        let json = serde_json::to_string(&c).unwrap();
-        assert!(json.contains(r#""desktop":false"#), "{json}");
-        assert!(!json.contains(r#""enabled""#), "{json}");
+        let json = serde_json::to_value(&c).unwrap();
+        let notify = &json["notify"];
+        assert_eq!(notify["desktop"], false);
+        assert!(notify.get("enabled").is_none(), "{notify}");
     }
 
     #[test]
