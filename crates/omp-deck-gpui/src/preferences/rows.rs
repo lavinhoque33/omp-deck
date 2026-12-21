@@ -349,6 +349,15 @@ impl Deck {
                     cx,
                 )
                 .into_any_element(),
+            Id::HonorSubagentEffort => self
+                .toggle(
+                    i,
+                    cfg.honor_subagent_effort,
+                    true,
+                    Change::HonorSubagentEffort(!cfg.honor_subagent_effort),
+                    cx,
+                )
+                .into_any_element(),
             Id::Checkpoints => self
                 .toggle(
                     i,

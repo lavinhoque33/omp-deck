@@ -50,10 +50,16 @@ const HELPER: &str = concat!(
 pub fn write(
     path: &Path,
     allow_messages: bool,
+    honor_subagent_effort: bool,
     memory: MemoryConfig,
     under_pressure: bool,
 ) -> io::Result<()> {
     let mut text = String::from("# Written by OmpDeck for its interactive sessions.\n");
+    // Only the control extension reads this, at child initialization. Never inject an
+    // unknown key into omp's own settings schema.
+    if honor_subagent_effort {
+        text.push_str("# ompdeck-subagents: honor-effort\n");
+    }
     let trim_secs = memory.policy(under_pressure).trim_secs;
     if memory.profile != MemoryProfile::Inherit && trim_secs != 0 {
         text.push_str(&format!("{RUNTIME_TRIM}{trim_secs}\n"));
@@ -163,7 +169,7 @@ mod tests {
         };
         let trim = std::cell::Cell::new(None);
         let layer = |memory, enabled, low| {
-            write(&path, enabled, memory, low).unwrap();
+            write(&path, enabled, true, memory, low).unwrap();
             let yaml = std::fs::read_to_string(&path).unwrap();
             trim.set(
                 yaml.lines()

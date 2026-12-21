@@ -569,12 +569,7 @@ impl Engine {
             cfg.memory.policy(false).pressure,
             deck_core::platform::memory_pressure,
         );
-        write_omp_overlay(
-            &omp_overlay,
-            cfg.agent_tools.message_session,
-            cfg.memory,
-            pressure.low(),
-        );
+        write_omp_overlay(&omp_overlay, &cfg, pressure.low());
         // The backup credentials belong to the served profile: `app_root()` is `config_dir()` for
         // the default profile, and an explicit profile (`--settings`) keeps its own on every
         // platform (Windows' config dir ignores the environment).
@@ -1491,7 +1486,9 @@ impl Engine {
             // Countdowns are measured against the new idle limit from the same idle start.
             self.dirty.parking = true;
         }
-        if memory_changed || old.agent_tools.message_session != self.cfg.agent_tools.message_session
+        if memory_changed
+            || old.agent_tools.message_session != self.cfg.agent_tools.message_session
+            || old.honor_subagent_effort != self.cfg.honor_subagent_effort
         {
             self.write_overlay();
         }
@@ -1527,12 +1524,7 @@ impl Engine {
 
     /// Rewrites omp's overlay for the current settings and memory pressure; sessions follow it.
     fn write_overlay(&self) {
-        write_omp_overlay(
-            &self.omp_overlay,
-            self.cfg.agent_tools.message_session,
-            self.cfg.memory,
-            self.pressure.low(),
-        );
+        write_omp_overlay(&self.omp_overlay, &self.cfg, self.pressure.low());
     }
 
     fn publish(&mut self) {
@@ -1653,13 +1645,14 @@ impl Engine {
 /// Brings the omp session overlay in line with "Let sessions message each other" and the memory
 /// policy; running sessions follow the rewrite. A failed write leaves them on the file's previous
 /// value (logged).
-fn write_omp_overlay(
-    path: &Path,
-    allow_messages: bool,
-    memory: deck_core::config::MemoryConfig,
-    under_pressure: bool,
-) {
-    if let Err(e) = deck_core::omp::overlay::write(path, allow_messages, memory, under_pressure) {
+fn write_omp_overlay(path: &Path, cfg: &deck_core::config::AppConfig, under_pressure: bool) {
+    if let Err(e) = deck_core::omp::overlay::write(
+        path,
+        cfg.agent_tools.message_session,
+        cfg.honor_subagent_effort,
+        cfg.memory,
+        under_pressure,
+    ) {
         log::warn!("omp session overlay {}: {e}", path.display());
     }
 }

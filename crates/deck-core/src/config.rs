@@ -148,6 +148,8 @@ pub struct AppConfig {
     /// Agent-facing OmpDeck tools enabled for sessions started or restarted afterwards.
     #[serde(default)]
     pub agent_tools: AgentTools,
+    /// Honor explicit subagent effort above the parent's level on spawn and retry.
+    pub honor_subagent_effort: bool,
     /// Follow another worktree of this repository in the git chip when the agent runs commands there.
     #[serde(default)]
     pub follow_agent_worktree: bool,
@@ -400,6 +402,7 @@ impl Default for AppConfig {
             worktree_bases: BTreeMap::new(),
             notify: NotifyConfig::default(),
             agent_tools: AgentTools::default(),
+            honor_subagent_effort: true,
             follow_agent_worktree: false,
             checkpoints: false,
             check_app_updates: true,

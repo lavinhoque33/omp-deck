@@ -51,6 +51,7 @@ pub enum PreferenceChange {
     Memory(MemoryConfig),
     AttachmentQuota(u32),
     AgentTools(AgentTools),
+    HonorSubagentEffort(bool),
     Checkpoints(bool),
     FollowAgentWorktree(bool),
     Notify(NotifyToggle, bool),
@@ -314,6 +315,7 @@ impl Desktop {
             }
             PreferenceChange::AgentTools(v) => A::AgentTools(v),
             PreferenceChange::Checkpoints(v) => A::Checkpoints(v),
+            PreferenceChange::HonorSubagentEffort(v) => A::HonorSubagentEffort(v),
             PreferenceChange::FollowAgentWorktree(v) => A::FollowAgentWorktree(v),
             PreferenceChange::Notify(toggle, v) => A::Notify(match toggle {
                 NotifyToggle::Desktop => NotifyAction::Desktop(v),

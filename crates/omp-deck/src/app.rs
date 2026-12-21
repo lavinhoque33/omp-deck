@@ -1803,6 +1803,10 @@ impl App {
                 self.cfg.agent_tools = v;
                 self.dirty = true;
             }
+            SettingsAction::HonorSubagentEffort(v) => {
+                self.cfg.honor_subagent_effort = v;
+                self.dirty = true;
+            }
             SettingsAction::Checkpoints(v) => {
                 self.cfg.checkpoints = v;
                 self.dirty = true;

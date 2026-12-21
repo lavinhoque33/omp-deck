@@ -23,7 +23,7 @@ fn a_busy_child_blocks_parking_and_a_parked_child_resumes_its_history() {
         },
         ..Default::default()
     };
-    overlay::write(&file, false, memory, false).unwrap();
+    overlay::write(&file, false, true, memory, false).unwrap();
     // The marker a trimming profile writes, with a quiet time short enough for a test.
     let layer = std::fs::read_to_string(&file).unwrap();
     assert!(layer.contains(overlay::RUNTIME_TRIM));
@@ -140,7 +140,7 @@ fn a_busy_child_blocks_parking_and_a_parked_child_resumes_its_history() {
         (trims() > 1).then_some(())
     });
     // A running session follows a profile that stops trimming (Use omp settings: no marker).
-    overlay::write(&file, false, MemoryConfig::default(), false).unwrap();
+    overlay::write(&file, false, true, MemoryConfig::default(), false).unwrap();
     std::thread::sleep(Duration::from_millis(3000));
     let trimmed = trims();
     live.send("after-profile-change");

@@ -313,6 +313,12 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   Files omp skips, agents that replace others and model overrides in omp's config are marked. Changes apply
   to the next task an agent runs, in running sessions too.
 
+  **Settings → Agent tools → Subagents → Honor configured subagent effort** is on by default.
+  An explicit thinking level can exceed the parent’s on the primary model and on fallback.
+  Model capabilities, task limits and a parent set to off still apply. Leave the level unspecified
+  to keep omp’s behavior, or turn off the switch to use omp’s rules for all new subagents.
+  Changing the switch affects the next spawn, not subagents already running.
+
   </details>
 
 - **Google Drive backup**: Back up and restore omp config and prompt history in a private Drive app folder.

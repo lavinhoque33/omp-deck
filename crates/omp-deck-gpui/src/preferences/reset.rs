@@ -92,6 +92,11 @@ pub(super) fn change(id: Id, env: &Env<'_>) -> Option<Change> {
             d.follow_agent_worktree,
             Change::FollowAgentWorktree
         ),
+        Id::HonorSubagentEffort => changed!(
+            c.honor_subagent_effort,
+            d.honor_subagent_effort,
+            Change::HonorSubagentEffort
+        ),
         Id::Checkpoints => changed!(c.checkpoints, d.checkpoints, Change::Checkpoints),
         Id::MemoryProfile => changed!(memory.profile, d.memory.profile, |profile| {
             Change::Memory(deck_core::config::MemoryConfig { profile, ..memory })

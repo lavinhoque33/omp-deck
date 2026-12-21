@@ -302,6 +302,7 @@ settings! {
     ParkedBranches(parked_branches: Vec<ParkedBranch>) = Device,
     Notify(notify: NotifyConfig) = Shared,
     AgentTools(agent_tools: AgentTools) = Shared,
+    HonorSubagentEffort(honor_subagent_effort: bool) = Shared,
     FollowAgentWorktree(follow_agent_worktree: bool) = Shared,
     Checkpoints(checkpoints: bool) = Shared,
     CheckAppUpdates(check_app_updates: bool) = Shared,

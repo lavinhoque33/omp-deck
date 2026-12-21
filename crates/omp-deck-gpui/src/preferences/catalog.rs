@@ -90,6 +90,7 @@ pub(super) enum Id {
     /// Index into [`TOOLS`].
     Tool(usize),
     GuessWorktree,
+    HonorSubagentEffort,
     Checkpoints,
     MemoryProfile,
     MemoryInheritParking,
@@ -345,6 +346,14 @@ pub(super) static ITEMS: &[Item] = &[
         "Test notification",
         "Clicking the notification brings the tab to the front.",
         "send"
+    ),
+    item!(
+        Id::HonorSubagentEffort,
+        AgentTools,
+        "Subagents",
+        "Honor configured subagent effort",
+        "Let new subagents use their configured thinking level even above the parent’s, including on fallback. Task limits still apply. Turn off to use omp’s rules.",
+        "reasoning model parent ceiling thinking level fallback"
     ),
     item!(
         Id::Tool(0),
