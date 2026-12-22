@@ -5320,7 +5320,9 @@ omp 19.3 made the mesh global (one `agents` unit in the daemon's `global` scope;
 instances of any folder); the setting and the overlay are unchanged, the toggle now keeps sessions out of that wider mesh.
 - Overlay `<gateway state dir>/omp-overlay.yml` (`deck_core::omp::overlay`, per profile so test gateways never touch the
   user's file): off adds `crossInstance: false` to `task`, on omits it (the user's own omp setting applies).
-  Explicit memory profiles add two more keys to the same map. With no overrides the layer is `{}`.
+  Explicit memory profiles add two more keys to the same map, and "Honor configured subagent effort"
+  (`AppConfig.honor_subagent_effort`, default on) adds `capEffortAtParent: false` (omp ≥ 19.8.7; off omits it).
+  With no overrides the layer is `{}`.
   Written atomically (`platform::write_private`) only when the text differs, at startup and on policy changes.
 - Every `SessionRole::Session` launch (`sessions.rs` `prepare`) gets `PI_CONFIG_FILES` = the gateway's inherited list
   (empties and the overlay removed) + the overlay last (last layer wins; omp passes it on to child omps). Tool runs get

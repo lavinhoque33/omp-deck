@@ -367,7 +367,7 @@ pub(super) static ITEMS: &[Item] = &[
         AgentTools,
         "Subagents",
         "Honor configured subagent effort",
-        "Let new subagents use their configured thinking level even above the parent’s, including on fallback. Task limits still apply. Turn off to use omp’s rules.",
+        "Let new subagents use their own thinking level even above the parent’s, including on fallback. Turn off to follow omp’s own setting.",
         "reasoning model parent ceiling thinking level fallback"
     ),
     item!(

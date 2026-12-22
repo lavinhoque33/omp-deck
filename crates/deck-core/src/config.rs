@@ -148,7 +148,7 @@ pub struct AppConfig {
     /// Agent-facing OmpDeck tools enabled for sessions started or restarted afterwards.
     #[serde(default)]
     pub agent_tools: AgentTools,
-    /// Honor explicit subagent effort above the parent's level on spawn and retry.
+    /// Turn off omp's `task.capEffortAtParent` in the sessions OmpDeck launches.
     pub honor_subagent_effort: bool,
     /// Exact source provider/id → ordered handoff targets. Never changes normal compaction.
     pub handoff: HandoffConfig,

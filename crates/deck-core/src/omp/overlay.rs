@@ -6,8 +6,10 @@
 //! It carries what OmpDeck's settings decide for omp: while "Let sessions message each other" is
 //! off, `task.crossInstance` (omp ≥ 19's agent messaging between omp instances, on by default
 //! since 19.2; same-folder up to 19.2, across projects since 19.3)
-//! is off too; otherwise the user's own messaging setting applies. Explicit memory profiles
-//! also set the idle lifetime and count limit for newly spawned subagents.
+//! is off too; otherwise the user's own messaging setting applies. While "Honor configured
+//! subagent effort" is on, `task.capEffortAtParent` (omp ≥ 19.8.7) is off; otherwise the user's
+//! own setting applies. Explicit memory profiles also set the idle lifetime and count limit for
+//! newly spawned subagents.
 //!
 //! A profile that trims idle runtimes adds the comment line [`RUNTIME_TRIM`]`<seconds>`. omp
 //! ignores it; OmpDeck's control extension (`assets/ompdeck-ctl.ts`) reads it from this file
@@ -56,11 +58,6 @@ pub fn write(
     under_pressure: bool,
 ) -> io::Result<()> {
     let mut text = String::from("# Written by OmpDeck for its interactive sessions.\n");
-    // Only the control extension reads this, at child initialization. Never inject an
-    // unknown key into omp's own settings schema.
-    if honor_subagent_effort {
-        text.push_str("# ompdeck-subagents: honor-effort\n");
-    }
     if handoff.enabled && !handoff.rules.is_empty() {
         if handoff.full_context {
             text.push_str("# ompdeck-handoff-full-context\n");
@@ -73,21 +70,25 @@ pub fn write(
     if memory.profile != MemoryProfile::Inherit && trim_secs != 0 {
         text.push_str(&format!("{RUNTIME_TRIM}{trim_secs}\n"));
     }
-    if allow_messages && memory.profile == MemoryProfile::Inherit {
+    let overrides = text.len();
+    if !allow_messages {
+        text.push_str("  crossInstance: false\n");
+    }
+    if honor_subagent_effort {
+        text.push_str("  capEffortAtParent: false\n");
+    }
+    if memory.profile != MemoryProfile::Inherit {
+        let policy = memory.policy(under_pressure);
+        text.push_str(&format!(
+            "  agentIdleTtlMs: {}\n  maxIdleAgents: {}\n",
+            policy.agent_idle_secs * 1000,
+            policy.max_idle_agents,
+        ));
+    }
+    if text.len() == overrides {
         text.push_str("{}\n");
     } else {
-        text.push_str("task:\n");
-        if !allow_messages {
-            text.push_str("  crossInstance: false\n");
-        }
-        if memory.profile != MemoryProfile::Inherit {
-            let policy = memory.policy(under_pressure);
-            text.push_str(&format!(
-                "  agentIdleTtlMs: {}\n  maxIdleAgents: {}\n",
-                policy.agent_idle_secs * 1000,
-                policy.max_idle_agents,
-            ));
-        }
+        text.insert_str(overrides, "task:\n");
     }
     ensure(path, &text)
 }
@@ -199,7 +200,7 @@ mod tests {
         };
         let trim = std::cell::Cell::new(None);
         let layer = |memory, enabled, low| {
-            write(&path, enabled, true, &Default::default(), memory, low).unwrap();
+            write(&path, enabled, false, &Default::default(), memory, low).unwrap();
             let yaml = std::fs::read_to_string(&path).unwrap();
             trim.set(
                 yaml.lines()
@@ -246,5 +247,30 @@ mod tests {
         assert_eq!(layer(cfg, false, false), "task:\n  crossInstance: false");
         assert_eq!(trim.get(), None, "Use omp settings never trims");
         assert_eq!(layer(cfg, true, false), "{}");
+    }
+
+    #[test]
+    fn honoring_subagent_effort_lifts_omps_cap_without_touching_other_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let layer = |messages, honor| {
+            write(
+                &path,
+                messages,
+                honor,
+                &Default::default(),
+                Default::default(),
+                false,
+            )
+            .unwrap();
+            let yaml = std::fs::read_to_string(&path).unwrap();
+            yaml.split_once('\n').unwrap().1.to_owned()
+        };
+        assert_eq!(layer(true, true), "task:\n  capEffortAtParent: false\n");
+        assert_eq!(
+            layer(false, true),
+            "task:\n  crossInstance: false\n  capEffortAtParent: false\n"
+        );
+        assert_eq!(layer(true, false), "{}\n", "the user's omp setting applies");
     }
 }

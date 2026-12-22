@@ -340,10 +340,11 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   to the next task an agent runs, in running sessions too.
 
   **Settings → Agent tools → Subagents → Honor configured subagent effort** is on by default.
-  An explicit thinking level can exceed the parent’s on the primary model and on fallback.
-  Model capabilities, task limits and a parent set to off still apply. Leave the level unspecified
-  to keep omp’s behavior, or turn off the switch to use omp’s rules for all new subagents.
-  Changing the switch affects the next spawn, not subagents already running.
+  Each subagent then thinks at its own level on the primary model and on fallback, even when
+  the parent’s is lower or off. It turns off omp’s **Cap Subagent Effort at Parent** in sessions
+  OmpDeck starts, so it needs omp 19.8.7 or later. omp versions before the cap already behave
+  this way. Turn off the switch to follow omp’s own setting. Changing it affects the next spawn,
+  not subagents already running.
 
   </details>
 

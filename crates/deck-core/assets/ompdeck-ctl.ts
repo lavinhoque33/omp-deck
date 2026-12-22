@@ -16,9 +16,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import type { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { readPlanFile } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
-import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
-import type { ExtensionAPI, AgentRegistry as Registry, SessionManager as Manager } from "@oh-my-pi/pi-coding-agent";
-import type { PersistedSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 
 // Replaced by install_extension. Keep the identity in this loaded module: the installed
 // file may be replaced while this process is still serving the older build.
@@ -315,115 +313,6 @@ const overlayFile = (() => {
   return last && path.basename(last) === "omp-overlay.yml" ? last : null;
 })();
 
-// omp ≥19.8.5 clamps the primary to the parent's effort by session_init,
-// but has not dispatched yet. Its retry role still contains the original, resolved selectors.
-async function installChildEffort(api: ExtensionAPI, SessionManager: typeof Manager, AgentRegistry: typeof Registry) {
-  if (!overlayFile || !SessionManager) return;
-  const policyFile = overlayFile;
-  // These internal modules aren't bundled on every supported omp version.
-  const { AgentSession } = await import("@oh-my-pi/pi-coding-agent/session/agent-session");
-  const { TaskTool } = await import("@oh-my-pi/pi-coding-agent");
-  const { ModelControls } = await import("@oh-my-pi/pi-coding-agent/session/model-controls");
-  const { parseRetryFallbackSelector } = await import("@oh-my-pi/pi-coding-agent/session/retry-fallback-chains");
-  const { taskEffortCeiling } = await import("@oh-my-pi/pi-coding-agent/task/settings");
-  const { STANDARD_EFFORTS } = await import("@oh-my-pi/pi-ai");
-  const proto = SessionManager.prototype;
-  const controls = ModelControls.prototype;
-  const append = proto.appendSessionInit;
-  if (typeof append !== "function" || typeof controls.configuredThinkingLevel !== "function"
-      || typeof controls.thinkingLevelCeilingFor !== "function" || !Array.isArray(STANDARD_EFFORTS)
-      || typeof parseRetryFallbackSelector !== "function" || typeof taskEffortCeiling !== "function"
-      || typeof AgentSession !== "function") return;
-
-  // With no retry chain omp can omit the role entirely. Remember the expanded task
-  // selector, not a global "last spawn": siblings and independent calls can interleave.
-  const efforts: readonly unknown[] = STANDARD_EFFORTS;
-  const pending: Map<string, { selector?: string; level?: string }> = G.__ompdeckEffortPending ??= new Map();
-  api.on("before_subagent_spawn", async (event, ctx) => {
-    if (!event.parentToolCallId) return;
-    const key = `${event.parentToolCallId}/${event.agent}`;
-    const selector = event.patterns[0];
-    let level: string | undefined;
-    // A bare model may still have an explicit thinkingLevel in the agent definition.
-    // Use omp's discovery cache and the spawning session's extension roots.
-    try {
-      if (!selector || !parseRetryFallbackSelector(selector, ctx.modelRegistry)?.thinkingLevel) {
-        const parent = AgentRegistry.global().list().find(r => r.session?.sessionManager === ctx.sessionManager)?.session;
-        if (parent instanceof AgentSession) {
-          const agents = await TaskTool.discoverAgents({ cwd: ctx.cwd, effectiveExtensionRoots: () => parent.effectiveExtensionRoots });
-          level = agents.find(a => a.name === event.agent)?.thinkingLevel;
-        }
-      }
-    } catch (e) { log("child definition unavailable: " + e); }
-    if (pending.size >= 256) pending.delete(pending.keys().next().value!);
-    pending.set(key, { selector, level });
-  });
-  if (G.__ompdeckChildEffort) return;
-  const seen = new WeakSet<object>();
-  function configure(manager: Manager, init: PersistedSessionInit) {
-    if (!init.parentEffortCeiling || init.taskEffortCeiling || init.perCallModel || seen.has(manager)) return;
-    seen.add(manager); // omp repeats session_init on prompt changes; never undo a later user edit
-    // Snapshot the gateway's small local overlay once per child, before its first
-    // dispatch. A switch affects future spawns, not a retry in an existing chain.
-    if (!/^# ompdeck-subagents: honor-effort$/m.test(fs.readFileSync(policyFile, "utf8"))) return;
-    const spawn = pending.get(`${init.parentToolCallId}/${init.agent}`);
-    // resolvedModel alone is an outcome, not evidence of a configured effort.
-    const primary = init.retryFallback?.primary ?? spawn?.selector ?? (spawn?.level && init.resolvedModel);
-    if (!primary) return;
-    const child = AgentRegistry.global().list().find(r =>
-      r.kind === "sub" && r.session?.sessionManager === manager)?.session;
-    if (!(child instanceof AgentSession) || !child.model) return;
-    const first = parseRetryFallbackSelector(primary, child.modelRegistry);
-    if (!first || first.provider !== child.model.provider || first.id !== child.model.id) return;
-    const primaryRank = efforts.indexOf(first.thinkingLevel ?? spawn?.level);
-    const levels = new Map<string, number>();
-    for (const raw of [primary, ...(init.retryFallback?.chain ?? [])]) {
-      const selector = raw === primary ? first : parseRetryFallbackSelector(raw, child.modelRegistry);
-      if (!selector) continue;
-      const rank = raw === primary ? primaryRank : efforts.indexOf(selector.thinkingLevel);
-      if (rank < 0) continue; // bare, auto, inherit, off and persistent keep native semantics
-      const key = `${selector.provider}/${selector.id}`;
-      levels.set(key, Math.max(rank, levels.get(key) ?? -1));
-    }
-    if (!levels.size) return;
-    const limit = taskEffortCeiling(child.settings);
-    // AgentSession keeps #models private. Capture only this child's controls during
-    // its synchronous forwarding call. No await, parent mutation or shared ceiling.
-    let instance: typeof controls | undefined;
-    const configured = controls.configuredThinkingLevel;
-    try {
-      controls.configuredThinkingLevel = function () {
-        instance = this;
-        return configured.call(this);
-      };
-      child.configuredThinkingLevel();
-    } finally {
-      controls.configuredThinkingLevel = configured;
-    }
-    if (!instance) return;
-    const original = instance.thinkingLevelCeilingFor;
-    instance.thinkingLevelCeilingFor = function (model: Model | undefined) {
-      const native = original.call(this, model);
-      const requested = model && levels.get(`${model.provider}/${model.id}`);
-      if (requested == null || native == null) return native;
-      const cap = typeof limit === "function" ? limit(model) : limit;
-      const max = efforts.indexOf(cap);
-      if (max < 0) return native;
-      return STANDARD_EFFORTS[Math.min(max, Math.max(requested, efforts.indexOf(native)))];
-    };
-    if (primaryRank >= 0) {
-      child.setThinkingLevel(STANDARD_EFFORTS[primaryRank], false);
-      const identity = first.thinkingLevel ? primary.slice(0, primary.lastIndexOf(":")) : primary;
-      if (child.thinkingLevel) init.resolvedModel = `${identity}:${child.thinkingLevel}`;
-    }
-  }
-  proto.appendSessionInit = function (init: PersistedSessionInit) {
-    try { configure(this, init); } catch (e) { log("child effort unavailable: " + e); }
-    return append.call(this, init);
-  };
-  G.__ompdeckChildEffort = true;
-}
-
 export default async function ompdeckCtl(api: any) {
   if (!DIR && !PIPE) return; // not launched by OmpDeck -> inert
   try {
@@ -434,9 +323,8 @@ export default async function ompdeckCtl(api: any) {
       ({ AgentRegistry } = await import("@oh-my-pi/pi-coding-agent/registry/agent-registry"));
       ({ sessionFileBelongsToRoot } = await import("@oh-my-pi/pi-coding-agent/registry/persisted-agents"));
     } catch (e) { log("internal import failed: " + e); return; }
-    // Optional: fork_at and the child effort policy depend on this module.
+    // Optional: only fork_at needs it; without it that op answers with an error.
     try { ({ SessionManager } = await import("@oh-my-pi/pi-coding-agent/session/session-manager")); } catch (e) { log("session-manager import failed: " + e); }
-    try { await installChildEffort(api, SessionManager, AgentRegistry); } catch (e) { log("child effort API unavailable: " + e); }
     // Keep live control available on omp builds without the handoff driver.
     if (overlayFile && !G.__ompdeckHandoff) {
       try {

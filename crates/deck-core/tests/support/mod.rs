@@ -158,7 +158,7 @@ impl Live {
         Self::launch(tag, script, |_| {}, |_| None, None, false, extra)
     }
 
-    fn launch(
+    pub fn launch(
         tag: &str,
         script: impl FnMut(&Value) -> Reply + Send + 'static,
         seed: impl FnOnce(&Live),
