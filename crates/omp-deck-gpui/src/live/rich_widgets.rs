@@ -253,21 +253,19 @@ impl Widgets<'_, '_> {
                     )
                 }))
             }),
-            Kind::Steps => {
-                let mut number = 0;
-                self.group(d, Kind::Step, render, |run, render| {
-                    column().children(members(run, Kind::Step).enumerate().map(|(i, d)| {
-                        number += 1;
-                        self.step(d, number, i + 1 < run.len(), render)
-                    }))
-                })
-            }
+            Kind::Steps => self.group(d, Kind::Step, render, |run, render| {
+                column().children(
+                    members(run, Kind::Step)
+                        .enumerate()
+                        .map(|(i, d)| self.step(d, i + 1 < run.len(), render)),
+                )
+            }),
             Kind::Stats => self.group(d, Kind::Stat, render, |run, render| {
                 wrap().children(members(run, Kind::Stat).map(|d| self.stat(d, render)))
             }),
             Kind::Tree => self.tree(d, self.group_title(d, render), render),
             Kind::Column => self.column(d, render),
-            Kind::Step => self.step(d, 1, false, render),
+            Kind::Step => self.step(d, false, render),
             Kind::Stat => self.stat(d, render),
             Kind::Branch => self.branch(d, true, render),
         }
@@ -546,13 +544,7 @@ impl Widgets<'_, '_> {
         }
     }
 
-    fn step(
-        &self,
-        d: Directive<'_>,
-        number: usize,
-        continued: bool,
-        render: &mut Render<'_>,
-    ) -> Div {
+    fn step(&self, d: Directive<'_>, continued: bool, render: &mut Render<'_>) -> Div {
         let tone = rgb(match &self.text[d.title.clone()] {
             "✓" => TEAL,
             "✗" => DANGER,
@@ -579,19 +571,7 @@ impl Widgets<'_, '_> {
                         .bg(rgb(LINE)),
                 )
             })
-            .child(
-                row()
-                    .items_start()
-                    .flex_none()
-                    .gap_1()
-                    .text_color(tone)
-                    .child(marker)
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{number}.")),
-                    ),
-            )
+            .child(marker.flex_none().text_color(tone))
             .child(render(content().flex_1(), d.body(), d.children))
     }
 

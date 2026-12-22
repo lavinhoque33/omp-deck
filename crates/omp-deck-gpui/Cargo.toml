@@ -31,6 +31,8 @@ alacritty_terminal = "0.26"
 resvg = "0.49"
 roxmltree = "0.21"
 simplecss = "0.2"
+svgtypes = "0.16"
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 scraper = { version = "0.24", default-features = false }
 ego-tree = "0.10"
 

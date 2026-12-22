@@ -647,6 +647,7 @@ mod tests {
     #[test]
     fn approve_offers_session_and_both_grant_variants_between_once_and_deny() {
         let a = UiApprove {
+            command: None,
             full: "rm -rf x".into(),
             compact: String::new(),
             session: Some("Allow for session".into()),

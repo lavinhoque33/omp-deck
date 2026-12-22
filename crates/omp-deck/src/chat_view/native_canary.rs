@@ -42,6 +42,9 @@ const INTERACTIVE_KINDS: [&str; 9] = [
 const REPLY: &str = "canary-reply";
 const TOOLS: &str = "canary-tools";
 const ASK: &str = "canary-ask";
+const APPROVE: &str = "canary-approve";
+/// Ends the turn when it is denied; it never runs.
+const APPROVE_COMMAND: &str = "echo canary-approval";
 
 // ---- classification -------------------------------------------------------------------------
 
@@ -506,6 +509,8 @@ fn script(form: String) -> impl FnMut(&Value) -> Reply + Send + 'static {
             ),
             (TOOLS, 0) => Reply::tool_call("read", &json!({"path": "canary.txt"})),
             (TOOLS, _) => Reply::text("Tools finished."),
+            (APPROVE, 0) => Reply::tool_call("bash", &json!({"command": APPROVE_COMMAND})),
+            (APPROVE, _) => Reply::text("Approval finished."),
             (ASK, 0) => Reply::tool_call("ask", &json!({"html": form.as_str()})),
             (ASK, _) => Reply::text("Ask finished."),
             (other, _) => Reply::text(&format!("Reply to {other}")),
@@ -561,6 +566,19 @@ fn capture(live: &Live, name: &'static str) -> Capture {
     capture
 }
 
+/// The node a click on `act` addresses, with its click action.
+fn button(doc: &Value, act: &str) -> Option<(String, String)> {
+    support::nodes(doc)
+        .into_iter()
+        .find(|(_, _, p)| {
+            p["actions"]["click"]
+                .as_str()
+                .or_else(|| p["actions"]["click"]["id"].as_str())
+                == Some(act)
+        })
+        .map(|(id, kind, _)| (kind, id))
+}
+
 /// Waits until the document shows `needle` and omp finished the turn (no working row).
 fn wait_for_turn(live: &Live, needle: &str) {
     wait_for(needle, TURN, || {
@@ -574,7 +592,7 @@ fn wait_for_turn(live: &Live, needle: &str) {
 }
 
 /// Starts the sandboxed omp and walks it through the scenarios: the idle composer, the slash
-/// menu, a markdown reply, a tool call, the real `ask` form.
+/// menu, a markdown reply, a tool call, a denied approval, the real `ask` form.
 fn capture_scenarios() -> Option<Canary> {
     let form: Value = serde_json::from_str(include_str!("ask-card.json")).expect("ask fixture");
     let form = form["form"].as_str().expect("the ask form").to_owned();
@@ -587,6 +605,10 @@ fn capture_scenarios() -> Option<Canary> {
                 "canary line one\ncanary line two\n",
             )
             .expect("seed file");
+            let config = live.agent.join("config.yml");
+            let mut text = std::fs::read_to_string(&config).expect("omp config");
+            text.push_str("tools:\n  approval:\n    bash: prompt\n");
+            std::fs::write(&config, text).expect("approval policy");
         },
         |_| None,
     )?;
@@ -634,6 +656,22 @@ fn capture_scenarios() -> Option<Canary> {
     live.send(TOOLS);
     wait_for_turn(&live, "Tools finished.");
     captures.push(capture(&live, "tools"));
+
+    // An approval stands over the composer (`omp.dock.dialog` since 19.7): denied, never run.
+    live.send(APPROVE);
+    let deny = wait_for("the approval", TURN, || {
+        let (_, id) = button(&live.peek(), "deny")?;
+        Some(id)
+    });
+    let approval = capture(&live, "approval");
+    assert!(
+        approval.doc.to_string().contains(APPROVE_COMMAND),
+        "the approval shows its command"
+    );
+    captures.push(approval);
+    let (sf, _) = live.composer().expect("approval surface");
+    live.events(&[super::events::action(&sf, &deny, "deny")]);
+    wait_for_turn(&live, "Approval finished.");
 
     // The ask stays pending: omp waits for an answer nobody gives, the card is on the surface.
     live.send(ASK);
@@ -909,7 +947,7 @@ mod tests {
             }
         }
         // The scenarios the live capture takes.
-        for name in ["idle", "slash", "reply", "tools", "ask"] {
+        for name in ["idle", "slash", "reply", "tools", "approval", "ask"] {
             assert!(contract.scenarios.contains_key(name), "{name}");
         }
         // Proposing a contract from what was seen keeps every review and adds the rest.

@@ -1,6 +1,7 @@
-//! Consecutive toasts of a TSP (chat) session with a real omp (18.15+): two model switches, the way
-//! the GUI's model menu runs them (`status.model` action, then `activate` in the picker), must each show as their own toast in the
-//! mirror's ring, though omp keeps one `toast` node and only changes its text.
+//! Consecutive toasts of a TSP (chat) session with a real omp: two of its receipts must each show as
+//! their own toast in the mirror's ring, though omp may keep one `toast` node and only change its
+//! text. A `/todo export` is a receipt in every version; since 19.6 omp shows no toast for what the
+//! chat shows anyway, such as a model switch.
 //!
 //! Private HOME/XDG tree and own `omp-deck-test-*` namespace; skipped when omp is not installed.
 //! The raw TSP the session sent is recorded to `$TSP_TOAST_RECORD_OUT` (when set) for inspection.
@@ -133,7 +134,7 @@ fn live_toasts(mirror: &Mutex<Mirror>) -> Vec<(u64, String)> {
 }
 
 #[test]
-fn every_model_switch_shows_its_own_toast_though_omp_reuses_one_toast_node() {
+fn every_receipt_shows_its_own_toast_though_omp_reuses_one_toast_node() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -151,12 +152,7 @@ fn every_model_switch_shows_its_own_toast_though_omp_reuses_one_toast_node() {
         let _ = req;
         Reply::text("Fake title")
     });
-    let models = format!(
-        "{}      - id: fake-2\n        name: Fake Two\n        contextWindow: 200000\n        \
-         maxTokens: 4096\n        input: [text, image]\n",
-        model.models_yml()
-    );
-    std::fs::write(sb.agent().join("models.yml"), models).expect("models.yml");
+    std::fs::write(sb.agent().join("models.yml"), model.models_yml()).expect("models.yml");
     let ns = Namespace::new(&sb.ns).expect("namespace");
     let _cleanup = Cleanup(Namespace::new(&sb.ns).expect("namespace"));
 
@@ -179,7 +175,7 @@ fn every_model_switch_shows_its_own_toast_though_omp_reuses_one_toast_node() {
         tsp: true,
     };
     deck_host::start(&ns, &spec, 100, 30).expect("start omp");
-    let (sf, _editor) = wait_for("a sendable composer", TURN, || composer(&peek(&ns)));
+    let (sf, editor) = wait_for("a sendable composer", TURN, || composer(&peek(&ns)));
 
     // A controller that stays attached, its output feeding a mirror like the app's chat view.
     let params = AttachParams {
@@ -210,67 +206,35 @@ fn every_model_switch_shows_its_own_toast_though_omp_reuses_one_toast_node() {
         tx.input(&encode_event(&event, InputEncoding::Apc))
             .expect("send the event");
     };
-    // The GUI's model menu: the composer's model button (role `omp.composer.model`; its id is
-    // generated, e.g. `3.bar/model` or `j.bar/model`) opens the picker (a node of the `layer`), and
-    // activating the model's item switches to it and closes the picker.
-    let switch = |model: &str| {
-        wait_for("the picker to be closed", TURN, || {
-            (!nodes(&peek(&ns)).iter().any(|(_, k, _)| k == "picker")).then_some(())
-        });
-        let button = wait_for("the composer's model button", TURN, || {
-            nodes(&peek(&ns))
-                .into_iter()
-                .find_map(|(id, _, p)| (p["role"] == "omp.composer.model").then_some(id))
-        });
-        write(Event::Action {
+    let send = |text: &str| {
+        write(Event::Send {
             sf: sf.clone(),
-            id: button,
-            act: "status.model".to_owned(),
-            value: None,
-            mods: None,
-        });
-        let picker = wait_for("the model picker", TURN, || {
-            nodes(&peek(&ns)).into_iter().find_map(|(id, k, p)| {
-                let has = p["items"]
-                    .as_array()?
-                    .iter()
-                    .any(|i| i["id"].as_str() == Some(model));
-                (k == "picker" && has).then_some(id)
-            })
-        });
-        write(Event::Activate {
-            sf: sf.clone(),
-            id: picker,
-            item: model.to_owned(),
+            id: editor.clone(),
+            text: text.to_owned(),
         });
     };
     let mut seen = std::collections::BTreeSet::new();
-    let mut next_toast = |what: &str| -> (u64, String) {
+    let mut toast_naming = |file: &str| -> (u64, String) {
         let seen = &mut seen;
-        wait_for(what, Duration::from_secs(20), || {
-            let fresh = live_toasts(&mirror)
+        wait_for(file, Duration::from_secs(20), || {
+            live_toasts(&mirror)
                 .into_iter()
-                .find(|(seq, _)| !seen.contains(seq))?;
-            seen.insert(fresh.0);
-            Some(fresh)
+                .find(|(seq, text)| seen.insert(*seq) && text.contains(file))
         })
     };
 
-    switch("fake/fake-2");
-    let first = next_toast("the first switch's toast");
-    // Let the first toast run out the way a user's does, then switch back.
+    send("/todo append first");
+    send("/todo export one.md");
+    let first = toast_naming("one.md");
+    // Let the first toast run out the way a user's does.
     wait_for("the first toast to end", TURN, || {
         live_toasts(&mirror).is_empty().then_some(())
     });
-    switch("fake/fake-1");
-    let second = next_toast("the second switch's toast");
+    send("/todo export two.md");
+    let second = toast_naming("two.md");
     assert!(
         second.0 > first.0,
         "a fresh record: {first:?} then {second:?}"
-    );
-    assert_ne!(
-        first.1, second.1,
-        "the second toast says what changed: {first:?} {second:?}"
     );
 
     drop(tx);

@@ -1,6 +1,6 @@
 //! Native decisions use the shared desktop answer model. A draft belongs to one gateway
 //! session generation and request, not to a queue position or the currently focused tab.
-mod rich;
+pub(crate) mod rich;
 mod view;
 
 use crate::{Composer, Deck};
@@ -133,6 +133,25 @@ impl Inbox {
         } else {
             None
         })
+    }
+
+    /// The shell command `target`'s waiting approval was asked for, whole and as called; `None`
+    /// when that is not certain (several approvals wait, or no live control reports them).
+    pub(super) fn approval_command(&self, target: &SessionTarget) -> Option<&str> {
+        let controller = self
+            .source
+            .as_deref()?
+            .iter()
+            .find(|c| &c.target == target)?;
+        let mut waiting = controller
+            .pending_ui
+            .iter()
+            .filter_map(|p| p.approve.as_ref());
+        let approval = waiting.next()?;
+        if waiting.next().is_some() {
+            return None;
+        }
+        approval.command.as_deref()
     }
 
     fn select(&mut self, key: Option<Key>) {

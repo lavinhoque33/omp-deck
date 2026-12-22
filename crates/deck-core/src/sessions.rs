@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 
+use crate::secret_chips::SecretChips;
+
 /// Title and session header must start within this many bytes of the file start.
 const HEADER_LIMIT: u64 = 16 * 1024;
 /// Total bytes read per file while looking for the first prompt.
@@ -660,6 +662,8 @@ struct RawLine {
 struct RawMessage {
     role: Option<String>,
     content: Option<RawContent>,
+    #[serde(default, rename = "richText")]
+    chips: SecretChips,
 }
 
 #[derive(Deserialize)]
@@ -676,7 +680,7 @@ struct RawPart {
     text: Option<String>,
 }
 
-fn prompt_text(content: RawContent) -> Option<String> {
+fn prompt_text(content: RawContent, chips: &SecretChips) -> Option<String> {
     let joined = match content {
         RawContent::Text(t) => t,
         RawContent::Parts(parts) => parts
@@ -686,7 +690,11 @@ fn prompt_text(content: RawContent) -> Option<String> {
             .collect::<Vec<_>>()
             .join(" "),
     };
-    let collapsed = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = chips
+        .label(joined)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if collapsed.is_empty() {
         return None;
     }
@@ -743,7 +751,7 @@ fn parse_reader<R: io::Read>(reader: R) -> io::Result<Option<Parsed>> {
                     && msg.role.as_deref() == Some("user")
                     && let Some(content) = msg.content
                 {
-                    prompt = prompt_text(content);
+                    prompt = prompt_text(content, &msg.chips);
                 }
             }
             _ => {}

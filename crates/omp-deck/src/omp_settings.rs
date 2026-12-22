@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use deck_core::omp::presets::{PRESET_KEY, PRESETS_KEY, StartPreset};
 use deck_core::omp::{SECRET_PLACEHOLDER, Setting, SettingKind, SettingsCatalog};
 use serde_json::Value;
 
@@ -185,6 +186,21 @@ impl Model {
             .iter()
             .flat_map(|t| t.rows.iter())
             .find(|r| r.setting.key == key)
+    }
+
+    /// The model preset that new sessions follow instead of setting `key`.
+    pub fn preset_over(&self, key: &str) -> Option<&str> {
+        if key != "modelRoles" && key != THINKING_KEY {
+            return None;
+        }
+        let value = |key| self.find(key).and_then(Row::effective);
+        let preset = StartPreset::from_config(value(PRESET_KEY), value(PRESETS_KEY))?;
+        let sets = if key == THINKING_KEY {
+            preset.level.is_some()
+        } else {
+            preset.sets_roles()
+        };
+        sets.then_some(preset.name)
     }
 
     /// Marks the rows the project's own settings file (`layer`, its parsed JSON; `None` = no file)
@@ -381,7 +397,16 @@ pub fn pretty_json(kind: &SettingKind, value: Option<&Value>) -> String {
         .unwrap_or_else(|_| "[]".to_owned())
 }
 
-const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const THINKING_LEVELS: [&str; 8] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
 
 /// `provider/id:level` → (`provider/id`, `Some(level)`) when the suffix is a thinking level omp
 /// knows (`auto` included); anything else is returned whole.
@@ -392,18 +417,27 @@ pub fn split_level(selector: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// The default model (`modelRoles.default`, an optional `:level` suffix split off) and thinking
-/// level (`defaultThinkingLevel`) a fresh omp session starts with.
 pub fn defaults_from_catalog(catalog: &SettingsCatalog) -> Defaults {
-    let value = |key: &str| {
+    defaults_from(|key| {
         catalog
             .tabs
             .iter()
             .flat_map(|t| &t.settings)
             .find(|s| s.key == key)
-            .and_then(|s| s.value.clone().or_else(|| s.default.clone()))
-    };
-    let role = value("modelRoles")
+            .and_then(|s| s.value.as_ref().or(s.default.as_ref()))
+    })
+}
+
+/// The default model (`modelRoles.default`, an optional `:level` suffix split off) and thinking
+/// level (`defaultThinkingLevel`) a fresh omp session starts with, from the settings' `value`s;
+/// the model preset new sessions start on wins over both.
+pub fn defaults_from<'a>(value: impl Fn(&str) -> Option<&'a Value>) -> Defaults {
+    let preset = StartPreset::from_config(value(PRESET_KEY), value(PRESETS_KEY));
+    let roles = value("modelRoles");
+    let preset_roles = preset.map(|p| p.roles_over(roles));
+    let role = preset_roles
+        .as_ref()
+        .or(roles)
         .and_then(|v| v.get("default").and_then(Value::as_str).map(str::to_owned))
         .filter(|m| !m.trim().is_empty());
     let (model, suffix) = match role.as_deref().map(split_level) {
@@ -411,9 +445,11 @@ pub fn defaults_from_catalog(catalog: &SettingsCatalog) -> Defaults {
         None => (None, None),
     };
     let level = suffix.or_else(|| {
-        value("defaultThinkingLevel")
-            .and_then(|v| v.as_str().map(str::to_owned))
+        preset
+            .and_then(|p| p.level)
+            .or_else(|| value("defaultThinkingLevel").and_then(Value::as_str))
             .filter(|l| !l.is_empty())
+            .map(str::to_owned)
     });
     Defaults { model, level }
 }
@@ -557,6 +593,31 @@ mod tests {
             Defaults {
                 model: Some("a/b".into()),
                 level: Some("low".into())
+            }
+        );
+        // The preset new sessions start on wins over both settings.
+        let c = catalog_with(vec![
+            setting(
+                "modelRoles",
+                SettingKind::Record,
+                Some(json!({"default": "a/b:low"})),
+                None,
+            ),
+            setting(PRESET_KEY, SettingKind::String, Some(json!("fast")), None),
+            setting(
+                PRESETS_KEY,
+                SettingKind::Record,
+                Some(
+                    json!({"fast": {"modelRoles": {"default": "a/fast"}, "defaultThinkingLevel": "high"}}),
+                ),
+                None,
+            ),
+        ]);
+        assert_eq!(
+            defaults_from_catalog(&c),
+            Defaults {
+                model: Some("a/fast".into()),
+                level: Some("high".into())
             }
         );
         // Nothing configured.

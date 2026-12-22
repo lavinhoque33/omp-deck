@@ -424,6 +424,10 @@ pub struct LiveSnapshot {
     /// Main session todo/goal state; `None` from older extensions or on malformed progress.
     #[serde(default)]
     pub progress: Option<Progress>,
+    /// omp's `steeringTarget: aside` (19.8.2): a message typed while it works is answered in a side
+    /// conversation instead of steering the run. [`CtlCommand::Steer`] steers it regardless.
+    #[serde(default)]
+    pub steer_aside: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -474,6 +478,9 @@ pub struct UiGrant {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, serde::Serialize)]
 pub struct UiApprove {
     pub full: String,
+    /// A shell call's command, whole (`full` shortens a long one); omp ≥ 19.7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     #[serde(default)]
     pub compact: String,
     /// Label of the "approve for this session" choice; absent when every call must be approved.
@@ -750,6 +757,9 @@ pub struct LiveModel {
     pub thinking: String,
     /// What the user picked (`auto`, a level), when omp reports it.
     pub thinking_configured: Option<String>,
+    /// Thinking cannot be turned off for this model.
+    #[serde(default)]
+    pub always_thinks: bool,
 }
 
 /// One row of the `/context` category meter.
@@ -925,6 +935,21 @@ pub enum CtlCommand {
     /// refused level.
     SetEffort {
         level: String,
+    },
+    /// Steer the main session's running turn with `text`, whatever omp's `steeringTarget` says
+    /// ([`LiveSnapshot::steer_aside`]); refused when omp is idle. `attachments`: image files are
+    /// attached as images, others go in as their path.
+    Steer {
+        root: PathBuf,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<PathBuf>,
+    },
+    /// omp's check for secrets in a pasted text, for `text` that reaches it another way. A found
+    /// value is protected in the session unless the user calls it harmless, so the reply can take
+    /// as long as they do. Refused when `text` must not be sent.
+    CheckSecrets {
+        text: String,
     },
     /// Answer the pending UI request `id` ([`PendingUi::id`]) with `value`, the dialog
     /// function's own result: a label (`select`), `true`/`false` (`confirm`), text
@@ -1172,6 +1197,8 @@ struct WireHello {
     tools: Vec<String>,
     #[serde(default)]
     extension_revision: Option<String>,
+    #[serde(default)]
+    omp: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1198,6 +1225,8 @@ struct WireSnapshot {
     account: Option<Lenient<WireAccount>>,
     #[serde(default)]
     progress: Option<Lenient<WireProgress>>,
+    #[serde(default, rename = "steerAside")]
+    steer_aside: bool,
 }
 
 #[derive(Deserialize)]
@@ -1287,6 +1316,8 @@ struct WireModel {
     thinking_level: Option<String>,
     #[serde(default)]
     configured: Option<String>,
+    #[serde(default)]
+    always_thinks: bool,
 }
 
 #[derive(Deserialize)]
@@ -1436,6 +1467,7 @@ impl From<WireSnapshot> for LiveSnapshot {
             pending_ui,
             pid: w.pid,
             session_file: w.session_file,
+            steer_aside: w.steer_aside,
             main_idle: w.main_idle,
             leaf: w.leaf,
             tail: w.tail,
@@ -1461,6 +1493,7 @@ impl From<WireSnapshot> for LiveSnapshot {
                     selector: m.selector,
                     thinking: m.thinking_level.unwrap_or_else(|| "off".to_owned()),
                     thinking_configured: m.configured,
+                    always_thinks: m.always_thinks,
                 }),
                 Some(Lenient::Ok(_)) | None => None,
                 Some(Lenient::Bad(_)) => {
@@ -1619,6 +1652,16 @@ fn encode(rid: u64, cmd: &CtlCommand) -> Vec<u8> {
         CtlCommand::SetEffort { level } => {
             serde_json::json!({"rid": rid, "t": "set_effort", "level": level})
         }
+        CtlCommand::Steer {
+            root,
+            text,
+            attachments,
+        } => {
+            serde_json::json!({"rid": rid, "t": "steer", "root": root, "text": text, "attachments": attachments})
+        }
+        CtlCommand::CheckSecrets { text } => {
+            serde_json::json!({"rid": rid, "t": "check_secrets", "text": text})
+        }
         CtlCommand::RefreshProvider { provider } => {
             serde_json::json!({"rid": rid, "t": "refresh_provider", "provider": provider})
         }
@@ -1679,6 +1722,7 @@ struct Shared {
     latest: Mutex<Option<(u64, Arc<LiveSnapshot>)>>,
     replies: Mutex<Vec<(u64, (u64, CtlReply))>>,
     extension_revision: Mutex<Option<String>>,
+    omp_version: Mutex<Option<String>>,
     features: Mutex<Vec<String>>,
     tools: Mutex<Vec<String>>,
     tool_requests: Mutex<Vec<ToolEvent>>,
@@ -1715,6 +1759,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 enum WorkerMessage {
     Command(u64, Option<u64>, CtlCommand),
+    /// Ends the pause between two attempts to connect.
+    Connect,
     Shutdown,
 }
 
@@ -1781,6 +1827,11 @@ impl CtlClient {
         self.shared.connected.load(Ordering::Acquire)
     }
 
+    /// While not connected: try again now instead of after the pause between attempts.
+    pub fn connect_now(&self) {
+        let _ = self.commands.send(WorkerMessage::Connect);
+    }
+
     /// The connected extension wrapped omp's dialog functions, so [`LiveSnapshot::pending_ui`] is
     /// complete and [`CtlCommand::AnswerUi`] can answer. `false` when offline or for an older or
     /// drifted extension.
@@ -1796,6 +1847,12 @@ impl CtlClient {
         } else {
             None
         }
+    }
+
+    /// The omp version this session runs, from the last hello (the process cannot change it, so it
+    /// is kept while offline); `None` from older extensions.
+    pub fn omp_version(&self) -> Option<String> {
+        lock(&self.shared.omp_version).clone()
     }
 
     /// Features advertised by the connected extension; empty while offline.
@@ -1981,7 +2038,7 @@ impl Worker {
                 !self.stopping()
             }
             Ok(WorkerMessage::Shutdown) => false,
-            Err(RecvTimeoutError::Timeout) => !self.stopping(),
+            Ok(WorkerMessage::Connect) | Err(RecvTimeoutError::Timeout) => !self.stopping(),
             Err(RecvTimeoutError::Disconnected) => false,
         }
     }
@@ -2017,8 +2074,10 @@ impl Worker {
                 return Exit::Shutdown;
             }
             while let Ok(message) = self.commands.try_recv() {
-                let WorkerMessage::Command(id, connection, cmd) = message else {
-                    return Exit::Shutdown;
+                let (id, connection, cmd) = match message {
+                    WorkerMessage::Command(id, connection, cmd) => (id, connection, cmd),
+                    WorkerMessage::Connect => continue,
+                    WorkerMessage::Shutdown => return Exit::Shutdown,
                 };
                 if !hello {
                     self.shared.push_reply(id, failure("not connected"));
@@ -2136,6 +2195,7 @@ impl Worker {
                 features,
                 tools,
                 extension_revision,
+                omp,
             }) => {
                 if v != PROTOCOL_VERSION {
                     log::warn!("ctl: unsupported protocol version {v}");
@@ -2144,6 +2204,7 @@ impl Worker {
                 self.shared.connection.fetch_add(1, Ordering::Relaxed);
                 self.shared.ui_hook.store(ui_hook, Ordering::Release);
                 *lock(&self.shared.extension_revision) = extension_revision;
+                *lock(&self.shared.omp_version) = omp;
                 *lock(&self.shared.features) = features;
                 *lock(&self.shared.tools) = tools;
                 *hello = true;
@@ -2263,6 +2324,24 @@ mod tests {
             start.elapsed()
         );
         assert!(!result.recv_timeout(Duration::from_secs(1)).unwrap());
+    }
+
+    #[test]
+    fn connect_now_ends_the_pause_before_the_next_attempt() {
+        let temp = tempfile::tempdir().unwrap();
+        let (commands, receiver) = mpsc::channel();
+        let mut worker = Worker {
+            shared: Arc::default(),
+            commands: receiver,
+            dir: temp.path().to_path_buf(),
+            key_file: temp.path().join("ctl.key"),
+            on_update: Box::new(|| panic!("nothing changed")),
+            pending: HashSet::new(),
+        };
+        commands.send(WorkerMessage::Connect).unwrap();
+        let start = std::time::Instant::now();
+        assert!(worker.wait(BACKOFF_MAX), "the client goes on");
+        assert!(start.elapsed() < BACKOFF_MAX / 2, "{:?}", start.elapsed());
     }
 
     #[test]

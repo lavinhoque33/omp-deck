@@ -57,6 +57,7 @@ impl Conversation {
                 let deck = p.deck.clone();
                 head = head.child(
                     crate::chrome::raised_button(("return-main", n.ord as usize))
+                        .map(crate::chrome::compact)
                         .child("Return to Main")
                         .on_click(move |_, _, cx| {
                             deck.update(cx, |d, cx| d.leave_side(uid, &id, generation, cx));
@@ -66,6 +67,7 @@ impl Conversation {
                 let deck = p.deck.clone();
                 head = head.child(
                     crate::chrome::raised_button(("open-side", n.ord as usize))
+                        .map(crate::chrome::compact)
                         .child(if n.role().ends_with(".folded") {
                             "Expand"
                         } else {

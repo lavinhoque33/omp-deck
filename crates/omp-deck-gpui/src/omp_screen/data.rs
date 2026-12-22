@@ -1,12 +1,12 @@
 use super::*;
+pub(super) use desktop::clean;
 use serde_json::Value;
 use std::{
-    borrow::Cow,
     fmt::Write as _,
     time::{Duration, Instant},
 };
 
-const MONO: &str = "JetBrains Mono";
+pub(super) const MONO: &str = "JetBrains Mono";
 
 /// Construct text from the same span tokens as the transcript. Table cells and card
 /// headers can carry a string or spans (rather than their own text node).
@@ -24,14 +24,6 @@ pub(super) fn value_text(value: &Value) -> Option<AnyElement> {
             )
         }
         _ => None,
-    }
-}
-
-pub(super) fn clean(text: &str) -> Cow<'_, str> {
-    if text.chars().any(is_pua) {
-        Cow::Owned(text.chars().filter(|c| !is_pua(*c)).collect())
-    } else {
-        Cow::Borrowed(text)
     }
 }
 
@@ -303,27 +295,66 @@ impl Surface<'_> {
     }
 
     pub(super) fn compaction_chip(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Div {
+        let mark = n.compaction_mark();
         let mut chip = toned_button(("compact-on-send", n.ord as usize), BLUE)
+            .map(crate::chrome::compact)
             .self_start()
             .flex_wrap()
-            .gap_1()
             .child(glyph("x"))
             .child("Compact on send")
+            .children(mark.map(|what| label(what.to_owned())))
             .children(s.kids(n).map(|c| self.omp_node(s, c, cx)));
-        if let Some(title) = n.str("title") {
+        if mark.is_some() {
+            chip = chip.tooltip(crate::inventory::tip("Cancel compact on send"));
+        } else if let Some(title) = n.str("title") {
             chip = chip.tooltip(crate::inventory::tip(&clean(title)));
         }
         if n.flag("disabled") {
             chip = chip.opacity(0.5).cursor_not_allowed();
         } else {
-            chip = self.bind_screen_action(chip, s, n, Gesture::Click, cx);
+            let cancel = Gesture::Offered(desktop::snap::CANCEL_COMPACTION.to_owned());
+            chip = self.bind_screen_action(chip, s, n, cancel, cx);
         }
         row().w_full().min_w_0().child(chip)
     }
+
+    /// A shell engine's presentation as text. Its rows restate the command (idioms, unwrapped
+    /// scripts), so an approval shows the command it was asked for whenever the session's own
+    /// request carries it.
+    pub(super) fn shell(&self, s: &Snap, n: &SNode) -> Option<Div> {
+        let asked = || {
+            let mut up = n;
+            while up.role() != "omp.approval" {
+                up = s.parent_of(&up.id)?;
+            }
+            let tab = self.deck.tabs.iter().find(|t| t.uid == self.uid)?;
+            self.deck.questions.approval_command(&tab.target)
+        };
+        let text = asked().map_or_else(|| shell_text(n), str::to_owned);
+        code_panel(n, (text, Vec::new()), "Command", "terminal", true)
+    }
 }
 
-pub(super) fn pending_compaction(n: &SNode) -> bool {
-    !n.hidden() && n.role() == "omp.composer.mode" && n.click() == Some("compaction.cancel")
+/// The rows of a `shell` node, spelled out where the engine shortened them.
+fn shell_text(n: &SNode) -> String {
+    let rows = n
+        .obj("presentation")
+        .and_then(|p| p.get("rows"))
+        .and_then(Value::as_array);
+    let mut out = String::new();
+    for (i, line) in rows.into_iter().flatten().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let depth = line.get("depth").and_then(Value::as_u64).unwrap_or(0);
+        out.extend(std::iter::repeat_n("  ", depth.min(16) as usize));
+        let segments = line.get("segments").and_then(Value::as_array);
+        for part in segments.into_iter().flatten() {
+            let text = part.get("expanded").or_else(|| part.get("text"));
+            out.push_str(text.and_then(Value::as_str).unwrap_or_default());
+        }
+    }
+    out
 }
 
 fn key_label(key: &str) -> String {
@@ -348,13 +379,14 @@ fn key_label(key: &str) -> String {
 pub(super) fn keycap(key: &str) -> Div {
     div()
         .flex_none()
-        .px_1p5()
-        .rounded_md()
+        .px_1()
+        .rounded_sm()
         .bg(rgb(MUTED).alpha(0.10))
         .border_1()
         .border_color(rgb(MUTED).alpha(0.35))
         .text_color(rgb(MUTED))
-        .text_size(rems(0.8))
+        .text_size(rems(0.68))
+        .line_height(rems(0.95))
         .font_family(MONO)
         .child(key_label(key))
 }
@@ -384,6 +416,16 @@ fn elapsed_text(ms: f64, clock: bool) -> String {
         format!("{}m {:02}s", (s / 60.) as u64, (s % 60.) as u64)
     } else {
         format!("{}h {:02}m", (s / 3600.) as u64, ((s / 60.) % 60.) as u64)
+    }
+}
+
+/// The countdown of a timed dialog, which omp sends as an `elapsed` with a negative age.
+fn time_left(ms: f64) -> String {
+    let s = (ms / 1000.).ceil().max(0.) as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m {:02}s", s / 60, s % 60)
     }
 }
 
@@ -424,10 +466,12 @@ impl Surface<'_> {
                 }),
             ));
         }
-        label(elapsed_text(
-            age + now.saturating_duration_since(n.changed).as_secs_f64() * 1000.,
-            clock,
-        ))
+        let ms = age + now.saturating_duration_since(n.changed).as_secs_f64() * 1000.;
+        label(if age < 0. {
+            time_left(-ms)
+        } else {
+            elapsed_text(ms, clock)
+        })
         .flex_none()
     }
 }
@@ -481,7 +525,11 @@ pub(super) fn shimmer(n: &SNode) -> Div {
     )
 }
 
-fn code_body(n: &SNode, entries: impl IntoIterator<Item = AnyElement>) -> crate::scrollbar::Area {
+fn code_body(
+    n: &SNode,
+    wrap: bool,
+    entries: impl IntoIterator<Item = AnyElement>,
+) -> crate::scrollbar::Area {
     div()
         .id(("tsp-code", n.ord as usize))
         .flex()
@@ -490,8 +538,8 @@ fn code_body(n: &SNode, entries: impl IntoIterator<Item = AnyElement>) -> crate:
         .font_family(MONO)
         .text_size(px(12.))
         .line_height(px(18.))
-        .when(n.flag("wrap"), |d| d.whitespace_normal().w_full())
-        .when(!n.flag("wrap"), |d| d.whitespace_nowrap())
+        .when(wrap, |d| d.whitespace_normal().w_full())
+        .when(!wrap, |d| d.whitespace_nowrap())
         .p_2()
         .children(entries)
 }
@@ -563,7 +611,7 @@ pub(crate) fn copy_text(s: &Snap, n: &SNode) -> String {
 }
 
 pub(super) fn code(n: &SNode) -> Option<Div> {
-    let ((text, highlights), name, glyph) = match n.kind.as_str() {
+    let (body, name, glyph) = match n.kind.as_str() {
         "json" => (
             (
                 crate::live::structured_text(n).unwrap_or_else(|| n.text().to_owned()),
@@ -575,6 +623,16 @@ pub(super) fn code(n: &SNode) -> Option<Div> {
         "rows" | "ansi" => (crate::live::ansi(&ansi_source(n)), "Output", "terminal"),
         _ => ((n.text().to_owned(), Vec::new()), "Code", "code"),
     };
+    code_panel(n, body, name, glyph, n.flag("wrap"))
+}
+
+fn code_panel(
+    n: &SNode,
+    (text, highlights): (String, Vec<(std::ops::Range<usize>, HighlightStyle)>),
+    name: &str,
+    glyph: &str,
+    wrap: bool,
+) -> Option<Div> {
     if text.is_empty() {
         return None;
     }
@@ -592,7 +650,7 @@ pub(super) fn code(n: &SNode) -> Option<Div> {
                     Some(text.to_string())
                 })),
             )
-            .child(code_body(n, [styled.into_any_element()])),
+            .child(code_body(n, wrap, [styled.into_any_element()])),
     )
 }
 
@@ -667,6 +725,7 @@ pub(super) fn diff(n: &SNode) -> Option<Div> {
     }));
     Some(panel().w_full().child(head).child(code_body(
         n,
+        false,
         [gutter.into_any_element(), lines.into_any_element()],
     )))
 }

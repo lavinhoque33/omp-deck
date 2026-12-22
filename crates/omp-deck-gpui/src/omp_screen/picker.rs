@@ -154,6 +154,10 @@ impl Deck {
             .gap_1()
             .max_h(px(185.))
             .map(crate::scrollbar::vertical);
+        if n.role() == "omp.approval.code" {
+            // Nobody should approve a command without seeing that it goes on.
+            list = list.pinned();
+        }
         let selected = n.str("selected");
         let mut count = 0;
         let mut selected_index = None;
@@ -200,7 +204,12 @@ impl Deck {
                         .min_w_0()
                         .when(ask, |d| d.flex_1().whitespace_normal())
                         .when(!ask, |d| d.flex_shrink_0().max_w(relative(0.55)).truncate())
-                        .child(name),
+                        .child(match item.get("label") {
+                            Some(label) if ask => {
+                                crate::questions::rich::value(label).into_any_element()
+                            }
+                            _ => name.into_any_element(),
+                        }),
                 );
             for key in ["detail", "description", "value"] {
                 if ask && key == "detail" {
@@ -246,8 +255,12 @@ impl Deck {
                         .gap_1()
                         .child(content)
                         .when(ask, |d| {
-                            d.when_some(prop(item, "detail"), |d, note| {
-                                d.child(label(note).whitespace_normal())
+                            d.when_some(item.get("detail"), |d, note| {
+                                d.child(
+                                    label("")
+                                        .whitespace_normal()
+                                        .child(crate::questions::rich::value(note)),
+                                )
                             })
                         })
                         .when_some(identity, |d, a| d.child(a.badges())),
@@ -281,6 +294,7 @@ impl Deck {
             if !n.flag("disabled") && offers_note(item) {
                 answer = answer.child(
                     action::focusable(raised_button(("answer-note", item.ord as usize)))
+                        .map(crate::chrome::compact)
                         .child(if item.get("detail").is_some() {
                             "Edit note"
                         } else {
@@ -412,22 +426,53 @@ impl Surface<'_> {
                     chat_events::action_value(&s.sf, &n.id, action, Some(id))
                 };
                 let current = n.str(action) == Some(id);
+                let text = |key: &str| it.get(key).and_then(Value::as_str);
+                let badge = text("badge").filter(|t| !t.is_empty());
                 let control = if pages {
-                    crate::chrome::page_tab((*key, i), current, name)
+                    let content = row()
+                        .gap_1()
+                        .children(text("icon").map(|icon| {
+                            glyph(icon)
+                                .text_color(rgb(text("tone")
+                                    .map_or(MUTED, |tone| action::tone_named(Some(tone)))))
+                        }))
+                        .child(div().max_w(rems(18.)).truncate().child(name))
+                        .children(badge.map(|t| label(t.to_owned()).flex_none()));
+                    crate::chrome::page_tab((*key, i), current, content)
+                        .when_some(text("aria"), |b, aria| b.aria_label(aria.to_owned()))
+                        .when_some(text("title"), |b, tip| {
+                            b.tooltip(crate::inventory::tip(&data::clean(tip)))
+                        })
                 } else {
                     crate::chrome::choice((*key, i), current)
                         .flex_shrink_0()
                         .child(name)
                 };
-                chips = chips.child(control.map(|b| {
-                    if n.flag("disabled") || it.get("disabled") == Some(&Value::Bool(true)) {
+                let disabled = n.flag("disabled") || it.get("disabled") == Some(&Value::Bool(true));
+                let control = control.map(|b| {
+                    if disabled {
                         b.opacity(0.5).cursor_not_allowed()
                     } else if pages {
                         b.on_click(self.choice(s, n, event, cx))
                     } else {
                         action::focusable(b).on_click(self.choice(s, n, event, cx))
                     }
-                }));
+                });
+                // The jobs sheet's tab of a running job carries its cancel button.
+                let Some(close) = text("close").filter(|_| tabs && !disabled) else {
+                    chips = chips.child(control);
+                    continue;
+                };
+                let event = chat_events::action_value(&s.sf, &n.id, "close-tab", Some(id));
+                chips = chips.child(
+                    row().flex_none().gap(px(2.)).child(control).child(
+                        action::focusable(crate::chrome::icon_button(("close-tab", i), "\u{e1b2}"))
+                            .size(px(22.))
+                            .aria_label(close.to_owned())
+                            .tooltip(crate::inventory::tip(&data::clean(close)))
+                            .on_click(self.choice(s, n, event, cx)),
+                    ),
+                );
             }
             if !n.arr(key).is_empty() {
                 body = body.child(chips);

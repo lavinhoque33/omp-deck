@@ -155,13 +155,8 @@ impl Deck {
             if event.is_held {
                 return;
             }
-            let current = self
-                .desktop
-                .bar()
-                .model_selector
-                .as_deref()
-                .and_then(|s| self.desktop.catalog().get(s));
-            if let Some(level) = desktop::level_options(current).into_iter().nth(n - 1) {
+            let levels = self.desktop.bar().level_options(self.desktop.catalog());
+            if let Some(level) = levels.into_iter().nth(n - 1) {
                 self.desktop.change_model(PickerAction::Effort(level));
                 self.dismiss_models(cx);
             }

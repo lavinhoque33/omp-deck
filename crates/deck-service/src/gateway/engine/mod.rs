@@ -24,9 +24,11 @@ mod notify;
 mod relay_update;
 mod remote;
 mod schedules;
+mod secret_check;
 mod session_ops;
 mod sessions;
 mod spelling;
+mod steer_route;
 pub(super) mod worktree;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};

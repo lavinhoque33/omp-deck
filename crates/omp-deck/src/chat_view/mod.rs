@@ -28,7 +28,7 @@ pub use layer::{
 pub use md::url_ranges;
 pub use redirect::Redirect;
 pub use select::{ComposerSel, caret_edit, line_at, utf16_to_char, word_at};
-pub use text::{node_plain, prop, prop_value};
+pub use text::{clean, node_plain, prop, prop_value, span_text};
 pub use tools::{
     counts_left_out, irc_tool, markdown_document, opaque_tool_body, partial_tool_data, prose_tool,
     read_document, thinking_level,

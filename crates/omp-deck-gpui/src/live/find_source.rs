@@ -102,7 +102,9 @@ fn search_text<'a>(
     if let Some((markdown, prefix)) = prose {
         let source = super::prose::body_text(n);
         if markdown {
-            return Cow::Owned(rich_markdown::Markdown::with_literal_prefix(&source, prefix).text);
+            return Cow::Owned(
+                rich_markdown::Markdown::with_literal_prefix(&source, prefix, &[]).text,
+            );
         }
         return source;
     }
@@ -356,7 +358,7 @@ impl Conversation {
             if raw {
                 choices.set(super::prose::RAW_VIEW, 0);
             }
-            if prose.project().reveal(&choices, at.start) || raw {
+            if prose.project(&[]).reveal(&choices, at.start) || raw {
                 self.remeasure(&n.id);
             }
         }

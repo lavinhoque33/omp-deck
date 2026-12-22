@@ -265,3 +265,10 @@ export default async function ompdeckCtl(api: any) {
   - No composer (import failed, another omp version): a text-only prompt is taken with `ui.setEditorText("")`; a
     prompt with images stays in omp's editor (no `value`), since clearing only the text would leave hidden
     attachments for the next send. The fallback was not exercised against an older omp.
+- `check_secrets {text}` (2026-12-22): omp's paste check for text that reaches it another way. Asks the user about a found
+  value; `{ok: false}` means the text must not be sent. The reply can take as long as the answer (≤ 120 s). A command, not
+  a hello feature: an older loaded extension answers `unknown cmd`.
+- `steer {root, text, attachments}` (2026-12-22, for omp ≥ 19.8.2 `steeringTarget: aside`, reported as snapshot
+  `steerAside`): the check above, then `prompt(text, { streamingBehavior: "steer" })`. Refused when omp is idle.
+- Snapshot and hello additions (2026-12-22, all optional): hello `omp` (the session's omp version), `model.alwaysThinks`,
+  a pending approval's `command`, and `preset` beside the picker's effective `roles`.

@@ -90,7 +90,7 @@ pub(super) fn label_route(controller: Option<(usize, bool)>, holder: Option<Stri
     }
 }
 
-/// A `/reload-plugins` omp turned away or never took: offered again (bounded).
+/// A plugin reload omp turned away or never took: offered again (bounded).
 fn reload_lost(delivery: &Delivery) -> bool {
     matches!(
         delivery,
@@ -113,6 +113,10 @@ pub(super) struct Deferred {
     resumes: HashMap<RequestKey, RequestKey>,
     /// Model and effort changes sent over live control, whose typed twin is the fallback.
     pub(super) model_changes: HashMap<RequestKey, super::model_route::ModelChange>,
+    /// Steers sent over live control ([`super::steer_route`]).
+    pub(super) steers: HashMap<RequestKey, super::steer_route::Steering>,
+    /// Prompts omp is still looking through for secrets ([`super::secret_check`]).
+    pub(super) checked: HashMap<RequestKey, super::secret_check::Checked>,
     seq: u64,
 }
 
@@ -136,6 +140,12 @@ enum What {
         target: SessionTarget,
         file: PathBuf,
         stage: Stage,
+        deadline: Instant,
+    },
+    /// A prompt omp has looked through, held until its question has left the screen.
+    Checked {
+        key: RequestKey,
+        checked: super::secret_check::Checked,
         deadline: Instant,
     },
 }
@@ -182,7 +192,7 @@ impl Engine {
             .any(|item| item.session == target.key)
     }
 
-    /// Types `/reload-plugins` into `target`'s session once it is idle, for `owner`'s
+    /// Types omp's plugin reload into `target`'s session once it is idle, for `owner`'s
     /// confirmations. A session that is gone is dropped silently; one reload per session waits.
     pub(super) fn queue_reload(&mut self, target: &SessionTarget, owner: &str) {
         if target.epoch != self.epoch || self.sess.find(&target.key).is_none() {
@@ -230,6 +240,24 @@ impl Engine {
             },
         });
         self.waker.now();
+    }
+
+    /// Holds a prompt omp has looked through until `deadline` at the latest.
+    pub(super) fn hold_checked(
+        &mut self,
+        key: RequestKey,
+        checked: super::secret_check::Checked,
+        deadline: Instant,
+    ) {
+        self.defer.items.push(Item {
+            session: checked.target.key.clone(),
+            owner: key.client.clone(),
+            what: What::Checked {
+                key,
+                checked,
+                deadline,
+            },
+        });
     }
 
     /// The client has a connection.
@@ -297,7 +325,7 @@ impl Engine {
                 keep.push(item);
             }
         }
-        // Items queued meanwhile (none today) stay behind the kept ones.
+        // Items queued meanwhile stay behind the kept ones.
         keep.append(&mut self.defer.items);
         self.defer.items = keep;
     }
@@ -305,8 +333,8 @@ impl Engine {
     /// `Some`: still waiting.
     fn step_item(&mut self, item: Item) -> Option<Item> {
         let Some(i) = self.sess.find(&item.session) else {
-            // The tab went away: a reload is dropped silently, a resume reports it.
-            if let What::Resume { key, .. } = item.what {
+            // The tab went away: a reload is dropped silently, anything else reports it.
+            if let What::Resume { key, .. } | What::Checked { key, .. } = item.what {
                 self.job_failed(
                     key,
                     GatewayError::Refused("that session is closed".to_owned()),
@@ -320,6 +348,14 @@ impl Engine {
         let gone = self.sess.managed[i].exited();
         let owner_here = self.client_connected(&item.owner);
         match item.what {
+            What::Checked {
+                key,
+                checked,
+                deadline,
+            } => {
+                self.send_checked(key, checked, deadline);
+                None
+            }
             What::Reload { attempts } => {
                 if gone || !owner_here {
                     return None;
@@ -331,7 +367,12 @@ impl Engine {
                         ..item
                     });
                 }
-                let target = self.sess.managed[i].ctl.target().clone();
+                // The command depends on the omp this session runs (not the installed one).
+                let m = &mut self.sess.managed[i];
+                if let Some(version) = m.live.as_ref().and_then(|link| link.client.omp_version()) {
+                    m.ctl.set_omp_version(version);
+                }
+                let target = m.ctl.target().clone();
                 match self.internal_submit(i, &item.owner, target, Command::ReloadPlugins) {
                     Ok(key) => {
                         self.defer
@@ -346,7 +387,10 @@ impl Engine {
                             ..item
                         })
                     }
-                    Err(_) => None,
+                    Err(why) => {
+                        log::warn!("plugins not reloaded in {:?}: {why}", item.session);
+                        None
+                    }
                 }
             }
             What::Resume {

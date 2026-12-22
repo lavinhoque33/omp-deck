@@ -90,6 +90,27 @@ fn fixture_store_groups_by_header_cwd_and_orders_by_mtime() {
     assert_eq!(labels(&groups[0]), ["Other project"]);
 }
 
+/// omp stores a protected secret only as a chip next to the plain text: a session that starts with
+/// nothing but one is still a conversation, not a stub.
+#[test]
+fn a_prompt_that_is_only_a_protected_secret_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("-srv-p");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("2026-01-01T00-00-00-000Z_s.jsonl"),
+        concat!(
+            r#"{"type":"session","version":3,"id":"s","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/srv/p"}"#,
+            "\n",
+            r#"{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":[{"type":"text","text":""}],"richText":[{"type":"secret","id":"e-x","n":1,"ephemeral":true}]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let groups = scan(&SessionsRoot::at(dir.path()));
+    assert_eq!(labels(&groups[0]), ["🔒 #1"]);
+}
+
 #[test]
 fn stubs_garbage_and_subagent_artifacts_are_hidden() {
     let (_d, root) = fixture_store();

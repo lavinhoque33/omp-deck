@@ -93,6 +93,7 @@ const richExtensions = [directiveExtension, alertExtension, detailsExtension, in
 const prose = new Marked(proseOptions);
 prose.use(mathExtension, { extensions: richExtensions }, richRenderers);
 
+const linkedProse = new Marked(proseOptions);
 // Inline labels can live inside buttons: no links, controls, mounts, or block markup.
 const inlineProse = new Marked({
 	...proseOptions,
@@ -104,9 +105,10 @@ const inlineProse = new Marked({
 	},
 });
 
-export function renderInlineProse(text: string): string {
+/** `links` keeps them as anchors, for text outside a button. */
+export function renderInlineProse(text: string, links = false): string {
 	try {
-		return inlineProse.parseInline(text);
+		return (links ? linkedProse : inlineProse).parseInline(text);
 	} catch {
 		return escapeHtml(text);
 	}

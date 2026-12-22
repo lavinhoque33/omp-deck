@@ -649,4 +649,53 @@ mod font_tests {
         }
         Ok(())
     }
+
+    /// Whatever emoji face the system has: Fedora's (COLRv1) comes out blank.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn emoji_are_drawn_in_colour_at_every_weight() -> anyhow::Result<()> {
+        use gpui::{FontWeight, RenderGlyphParams, point};
+        let text = gpui_platform_linux::current_platform(true).text_system();
+        text.add_fonts(super::desktop_fonts())?;
+        for weight in [FontWeight::NORMAL, FontWeight::SEMIBOLD, FontWeight::BOLD] {
+            let mut face = font("Inter");
+            face.weight = weight;
+            face.fallbacks = Some(super::chrome::symbol_fallbacks());
+            let font_id = text.font_id(&face)?;
+            // A family, a flag and a skin tone are one glyph each.
+            for emoji in ["🔒", "🚀", "✅", "🛠️", "👨‍👩‍👧", "🇫🇷", "👍🏽"]
+            {
+                let run = FontRun {
+                    font_id,
+                    len: emoji.len(),
+                };
+                let line = text.layout_line(emoji, px(14.), &[run]);
+                let mut glyphs = 0;
+                for run in &line.runs {
+                    for glyph in run.glyphs.iter() {
+                        let params = RenderGlyphParams {
+                            font_id: run.font_id,
+                            glyph_id: glyph.id,
+                            font_size: px(14.),
+                            subpixel_variant: point(0, 0),
+                            scale_factor: 1.,
+                            is_emoji: glyph.is_emoji,
+                            subpixel_rendering: false,
+                            dilation: 0,
+                        };
+                        let bounds = text.glyph_raster_bounds(&params)?;
+                        if bounds.size.width.0 == 0 {
+                            continue;
+                        }
+                        glyphs += 1;
+                        let (_, pixels) = text.rasterize_glyph(&params, bounds)?;
+                        let coloured = |p: &[u8; 4]| p[0] != p[1] || p[1] != p[2];
+                        assert!(pixels.as_chunks::<4>().0.iter().any(coloured), "{emoji}");
+                    }
+                }
+                assert_eq!(glyphs, 1, "{emoji} at {weight:?}");
+            }
+        }
+        Ok(())
+    }
 }

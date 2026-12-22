@@ -49,6 +49,10 @@
 //! with the next write, so a raw `ESC` … `\r` reached omp as Alt+Enter and left the command
 //! unsent in the composer.
 //!
+//! omp can answer a paste with a question of its own (a secret it found, a long paste). Under TSP
+//! the job then waits up to [`ASK_TIMEOUT`] with the user's keys live, and goes on once the dialog
+//! closed and the composer shows the text.
+//!
 //! Safety rules: a job that started while omp was idle is abandoned (no further bytes) as soon as
 //! omp is no longer idle, so a turn that begins mid-sequence is never interrupted by our `Esc` or
 //! submitted by our `\r`; the caller drops the user's own keystrokes while a job is in flight
@@ -56,7 +60,7 @@
 //!
 //! TSP sessions ([`Env::tsp`] set, chat view): omp's composer is not on the grid, so every step
 //! observes the TSP document instead ([`TspComposer`]: the dock's sendable `editor` in focus, an
-//! `omp.editor.ask*` dialog or a lost focus (omp ≥ 19's ask card holding the keys) reading as
+//! `omp.editor.ask*` / `omp.dock.dialog` or a lost focus (omp ≥ 19's ask card holding the keys) reading as
 //! [`Composer::Missing`], attachments as chips,
 //! the autocomplete overlay as the popup). A slash command and a plain [`ComposeMode::Send`] go as
 //! one [`Write::Send`] (the `send` event, when the program's hello lists it) after the same
@@ -83,6 +87,10 @@ const AFTER_CLEAR: Duration = Duration::from_millis(650);
 const SCREEN_POLL: Duration = Duration::from_millis(30);
 /// omp must show the cleared composer and then the pasted text within this time.
 const SHOW_TIMEOUT: Duration = Duration::from_secs(3);
+/// omp's question about the pasted text (a secret it found, a long paste) stays open this long for
+/// the user's answer, looked at every [`ASK_POLL`].
+const ASK_TIMEOUT: Duration = Duration::from_secs(120);
+const ASK_POLL: Duration = Duration::from_millis(100);
 /// omp reads a pasted attachment's file before its chip shows: an attachment gets this long.
 const ATTACH_SHOW_TIMEOUT: Duration = Duration::from_secs(10);
 /// ... and this long while its chip shows loading (a phone photo is decoded and resized).
@@ -450,6 +458,22 @@ struct Active {
     started_idle: bool,
     /// The question for the current ambiguous composer picture, if any.
     editor_check: Option<EditorCheck>,
+    /// omp asks the user about the pasted text (a secret it found, a long paste).
+    asked: Option<Asked>,
+}
+
+struct Asked {
+    since: Instant,
+    /// The dialog was last seen open at this instant.
+    seen: Instant,
+    open: bool,
+}
+
+impl Active {
+    /// The user answers omp's question about the pasted text: their keys must reach it.
+    fn asking(&self) -> bool {
+        self.asked.as_ref().is_some_and(|q| q.open)
+    }
 }
 
 struct EditorCheck {
@@ -535,11 +559,14 @@ impl Injector {
         self.active = None;
     }
 
-    /// Tab closing: drop every job that has not put a byte into the PTY yet. True when nothing is
+    /// Tab closing: drop every job that has not put a byte into the PTY yet or waits for the
+    /// user's answer to omp's question about its paste. True when nothing is
     /// left, i.e. the injector is at a job boundary and the tab can go now.
     pub fn drop_unstarted(&mut self) -> bool {
         self.queue.clear();
-        if self.active.as_ref().is_some_and(|a| !a.wrote) {
+        // A question about the paste can stay open for as long as the user likes: the text is
+        // omp's by then, so closing the tab does not wait for the answer.
+        if self.active.as_ref().is_some_and(|a| !a.wrote || a.asking()) {
             self.active = None;
         }
         self.active.is_none()
@@ -629,6 +656,7 @@ impl Injector {
             self.last_write = Some(env.now);
         }
         out.hold_for = match &self.active {
+            Some(a) if a.asking() => None,
             Some(a) if a.wrote || a.waiting_for_editor => {
                 Some(out.wake_in.unwrap_or_default() + HOLD_TAIL)
             }
@@ -671,6 +699,7 @@ impl Injector {
                 waiting_for_editor: false,
                 started_idle: env.activity == Activity::Idle,
                 editor_check: None,
+                asked: None,
             });
             return true;
         }
@@ -864,6 +893,9 @@ fn step(a: &mut Active, env: &Env<'_>, ctrl_c: &mut Option<Instant>, out: &mut P
     // Refuse before any write, including a draft-clear or attachment continuation.
     if env.tsp.is_some_and(|read| read().viewing.is_some()) {
         return Step::Dropped(End::DialogOpen);
+    }
+    if let Some(step) = wait_for_answer(a, env) {
+        return step;
     }
     if a.started_idle && env.activity != Activity::Idle && !matches!(a.stage, Stage::Start) {
         return Step::Aborted;
@@ -1173,6 +1205,38 @@ fn after_attach(a: &mut Active, env: &Env<'_>, out: &mut Poll) -> Step {
         settle: None,
     };
     Step::Wait(SCREEN_POLL)
+}
+
+/// omp may ask about pasted text before it reaches the composer: how to keep a secret it found,
+/// how to attach a long paste. The user answers in omp's dialog with live keys; the paste shows
+/// up afterwards (a protected secret as its chip) and the job goes on from there. `None`: no
+/// question, or it was just answered.
+fn wait_for_answer(a: &mut Active, env: &Env<'_>) -> Option<Step> {
+    let Stage::Pasted { at, settle, .. } = &mut a.stage else {
+        return None;
+    };
+    let now = env.now;
+    if env.tsp.is_some_and(|read| read().asking) {
+        let asked = a.asked.get_or_insert(Asked {
+            since: now,
+            seen: now,
+            open: true,
+        });
+        asked.open = true;
+        asked.seen = now;
+        if now >= asked.since + ASK_TIMEOUT {
+            return Some(Step::Stalled);
+        }
+        // The paste gets its full time to show once the dialog closed.
+        *at = now;
+        *settle = None;
+        return Some(Step::Wait(ASK_POLL));
+    }
+    let asked = a.asked.as_mut()?;
+    asked.open = false;
+    // omp's status report can lag behind its document by a moment.
+    (env.activity == Activity::Attention && now < asked.seen + SHOW_TIMEOUT)
+        .then_some(Step::Wait(SCREEN_POLL))
 }
 
 /// Paste written: once omp shows it, the submit key right away (no popup, or omp busy: an `Esc`
@@ -2664,6 +2728,10 @@ mod tests {
         pasted_while_loading: bool,
         /// The chips each Enter submitted.
         submitted_chips: Vec<usize>,
+        /// omp's dialog over the composer, holding the pasted text until it is answered.
+        dialog: Option<String>,
+        /// The next text paste opens that dialog.
+        ask_paste: bool,
         sent: Vec<String>,
         submitted: Vec<String>,
         ctrl_c: bool,
@@ -2689,6 +2757,8 @@ mod tests {
                 now: 0,
                 pasted_while_loading: false,
                 submitted_chips: Vec::new(),
+                dialog: None,
+                ask_paste: false,
                 sent: Vec::new(),
                 submitted: Vec::new(),
                 ctrl_c: false,
@@ -2700,6 +2770,7 @@ mod tests {
         fn composer(&self) -> TspComposer {
             let state = match &self.text {
                 None => Composer::Missing,
+                Some(_) if self.dialog.is_some() => Composer::Missing,
                 Some(t) if t.trim().is_empty() && self.chips > 0 => {
                     Composer::Draft(format!("[{} attachment(s)]", self.chips))
                 }
@@ -2712,6 +2783,7 @@ mod tests {
                     .as_ref()
                     .map(|_| ("s:1".to_owned(), "3.line/input".to_owned())),
                 state,
+                asking: self.dialog.is_some(),
                 viewing: self.viewing.clone().map(composer::ComposerRecipient::Agent),
                 can_send: self.can_send,
                 chips: self.chips,
@@ -2749,6 +2821,8 @@ mod tests {
                         self.chips += 1;
                         self.chip_pastes -= 1;
                         self.loading_until = self.now + self.load_ms;
+                    } else if std::mem::take(&mut self.ask_paste) {
+                        self.dialog = Some(String::from_utf8_lossy(inner).into_owned());
                     } else {
                         text.push_str(&String::from_utf8_lossy(inner));
                         self.popup = text.starts_with('/');
@@ -2889,6 +2963,75 @@ mod tests {
         assert_eq!(writes, vec![CTRL_C_KEY], "no send over the draft");
         assert_eq!(ended, vec![("Prompt".to_owned(), End::Stalled)]);
         assert!(fx.recall.is_empty() && fx.sent.is_empty());
+    }
+
+    #[test]
+    fn a_question_about_the_paste_waits_for_the_user_and_then_sends_what_omp_kept() {
+        // (what the composer holds once the dialog closed, what Enter submitted, the end)
+        for (kept, submitted, end) in [
+            ("use #1 please", vec!["use #1 please"], End::Completed),
+            // Dismissed without inserting anything: nothing to submit.
+            ("", vec![], End::Stalled),
+        ] {
+            let mut fx = TspFixture::new();
+            fx.activity = Activity::Busy;
+            fx.ask_paste = true;
+            let mut inj = Injector::default();
+            inj.push(Job::compose(
+                "Steer",
+                &[],
+                "use hunter2 please",
+                ComposeMode::Steer,
+            ));
+            let mut keys = Vec::new();
+            // Far longer than a paste gets to show; the user's keys stay live meanwhile.
+            for t in (0..20_000).step_by(100) {
+                let p = fx.poll(&mut inj, t);
+                assert!(p.ended.is_empty(), "{t}: {:?}", p.ended);
+                if t > 0 {
+                    assert!(p.writes.is_empty() && p.hold_for.is_none(), "{t}");
+                }
+            }
+            fx.dialog = None;
+            fx.text = Some(kept.to_owned());
+            // The status report still says that omp waits for the user.
+            fx.activity = Activity::Attention;
+            let p = fx.poll(&mut inj, 20_050);
+            assert!(p.ended.is_empty() && p.writes.is_empty() && p.hold_for.is_some());
+            fx.activity = Activity::Busy;
+            let mut ended = Vec::new();
+            for t in (20_100..25_000).step_by(30) {
+                let p = fx.poll(&mut inj, t);
+                keys.extend(p.writes);
+                ended.extend(p.ended.into_iter().map(|e| e.end));
+            }
+            assert_eq!(ended, vec![end], "{kept:?}");
+            assert_eq!(keys.len(), submitted.len());
+            assert_eq!(fx.submitted, submitted);
+        }
+    }
+
+    #[test]
+    fn an_unanswered_question_about_the_paste_neither_blocks_closing_nor_lasts_forever() {
+        let asked = || {
+            let mut fx = TspFixture::new();
+            fx.can_send = false;
+            fx.ask_paste = true;
+            let mut inj = Injector::default();
+            inj.push(Job::text("Prompt", "use hunter2 please", true));
+            fx.poll(&mut inj, 0);
+            assert!(fx.dialog.is_some());
+            fx.activity = Activity::Attention;
+            assert!(fx.poll(&mut inj, 5_000).ended.is_empty());
+            (fx, inj)
+        };
+        let (fx, mut inj) = asked();
+        assert!(inj.can_close(fx.base + Duration::from_secs(6)));
+        let (mut fx, mut inj) = asked();
+        let p = fx.poll(&mut inj, 5_000 + ASK_TIMEOUT.as_millis() as u64);
+        assert_eq!(p.ended.len(), 1);
+        assert_eq!(p.ended[0].end, End::Stalled);
+        assert!(fx.submitted.is_empty());
     }
 
     #[test]

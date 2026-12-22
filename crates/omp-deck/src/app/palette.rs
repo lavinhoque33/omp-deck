@@ -634,7 +634,6 @@ impl App {
             model_why,
         );
         let current = self.current_model();
-        let info = current.as_deref().and_then(|s| self.models.get(s));
         for (i, star) in model_picker::palette_models(self.models.all(), &cfg.favorite_models) {
             let m = &self.models.all()[i];
             let label = format!(
@@ -655,7 +654,7 @@ impl App {
                 why,
             );
         }
-        let levels = model_picker::level_options(info);
+        let levels = self.bar_view.level_options(&self.models);
         let level_why = model_why.or(need(
             current.is_some(),
             "The current model is not known yet",

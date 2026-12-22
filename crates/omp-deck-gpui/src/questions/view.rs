@@ -497,7 +497,7 @@ fn select_card(p: &PendingUi, ui: &Controls<'_>, expanded: bool) -> Div {
                 .child(
                     row()
                         .flex_wrap()
-                        .child(div().min_w_0().child(option.label.clone()))
+                        .child(rich::option_label(&option.label))
                         .when(p.initial == Some(i as u32), |r| {
                             r.child(badge("Initially highlighted", BLUE))
                         }),
@@ -506,7 +506,7 @@ fn select_card(p: &PendingUi, ui: &Controls<'_>, expanded: bool) -> Div {
                     c.child(
                         label("")
                             .whitespace_normal()
-                            .child(crate::live::rich_markdown::inline(value)),
+                            .child(crate::live::rich_markdown::inline_links(value)),
                     )
                 });
             Some(ui.choice(name, p.multi, false, false, Change::Send(answer)))
@@ -545,7 +545,7 @@ fn ask_card(
                             .text_color(rgb(if answered { TEAL } else { GOLD })),
                     ),
             )
-            .child(title("").child(crate::live::rich_markdown::inline(&question.question)));
+            .child(title("").child(crate::live::rich_markdown::inline_links(&question.question)));
         let mut item = card()
             .when(error.is_some(), |c| c.border_color(rgb(DANGER).alpha(0.64)))
             .child(ui.disclosure(group, expanded, caption));
@@ -566,7 +566,7 @@ fn ask_card(
                 .child(
                     row()
                         .flex_wrap()
-                        .child(div().min_w_0().child(option.label.clone()))
+                        .child(rich::option_label(&option.label))
                         .when(question.recommended == Some(j as u32), |r| {
                             r.child(badge("Recommended", TEAL))
                         }),
@@ -575,7 +575,7 @@ fn ask_card(
                     c.child(
                         label("")
                             .whitespace_normal()
-                            .child(crate::live::rich_markdown::inline(value)),
+                            .child(crate::live::rich_markdown::inline_links(value)),
                     )
                 });
             item = item.child(ui.choice(
@@ -606,6 +606,14 @@ fn approval_card(p: &PendingUi, ui: &Controls<'_>, expanded: bool) -> Option<Div
         card().child(ui.disclosure(Group::Approval, expanded, title("Approval details")));
     if !expanded {
         return Some(item);
+    }
+    // omp shortens a long command in its prompt text; the call's own is shown below it.
+    if let Some(command) = approval
+        .command
+        .as_deref()
+        .filter(|command| !approval.full.contains(command))
+    {
+        item = item.child(rich::code("approval-command", command));
     }
     let code = if approval.full.trim().is_empty() {
         &approval.compact
@@ -861,12 +869,13 @@ impl Deck {
                             .as_ref()
                             .filter(|m| !m.trim().is_empty() && m.trim() != headline),
                         |c, m| {
-                            c.child(
-                                div()
-                                    .line_height(rems(1.2))
-                                    .text_color(rgb(MUTED))
-                                    .child(m.clone()),
-                            )
+                            c.child(div().line_height(rems(1.2)).text_color(rgb(MUTED)).child(
+                                if p.kind == Kind::Approve {
+                                    div().child(m.clone())
+                                } else {
+                                    rich::option_label(m)
+                                },
+                            ))
                         },
                     ),
             );

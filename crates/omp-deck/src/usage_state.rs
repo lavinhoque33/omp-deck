@@ -14,8 +14,8 @@ use deck_core::ctl::LiveAccount;
 use deck_core::usage::{
     AccountPolicy, Activity, CardWindow, Heatmap, LimitStatus, OAuthIdentity, PolicyState,
     ProviderCard, ReportIdentity, UnavailableAccount, UsageLimit, UsageReport, UsageSnapshot,
-    format_remaining, limit_fraction, policy_providers, provider_cards, provider_display_name,
-    tightest,
+    balance_text, format_remaining, limit_fraction, policy_providers, provider_cards,
+    provider_display_name, tightest,
 };
 use deck_service::gateway::protocol::UsageView;
 
@@ -898,12 +898,17 @@ fn status_of(l: &UsageLimit, fraction: Option<f64>) -> LimitStatus {
     }
 }
 
-/// `37.7 usd`, `1,200 requests` for a limit with no fraction.
+/// `9.20 usd left`, `1,200 of 5,000 requests` for a limit with no fraction.
 fn amount_text(l: &UsageLimit) -> String {
     let a = &l.amount;
     let num = |v: f64| {
         if v.fract().abs() < 0.005 {
-            crate::statusbar::group_digits(v.max(0.0) as u64)
+            let digits = crate::statusbar::group_digits(v.abs().round() as u64);
+            if v <= -0.5 {
+                format!("-{digits}")
+            } else {
+                digits
+            }
         } else {
             format!("{v:.2}")
         }
@@ -915,8 +920,10 @@ fn amount_text(l: &UsageLimit) -> String {
     };
     let text = match (a.remaining, a.used, a.limit) {
         (Some(r), _, Some(l)) => format!("{} of {}", num(r), num(l)),
+        (Some(r), _, None) if !unit.is_empty() => return balance_text(&num(r), unit),
         (Some(r), _, None) => format!("{} left", num(r)),
         (None, Some(u), Some(l)) => format!("{} of {} used", num(u), num(l)),
+        (None, Some(u), None) if !unit.is_empty() => return format!("{} {unit} used", num(u)),
         (None, Some(u), None) => format!("{} used", num(u)),
         _ => return "—".to_owned(),
     };

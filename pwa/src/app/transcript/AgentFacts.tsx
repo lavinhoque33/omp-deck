@@ -28,7 +28,7 @@ export function useAgent(id: string | null): api.AgentView | undefined {
 export function AgentFacts({ id, model, thinking }: { id: string | null; model?: string | null; thinking?: string | null }): ReactNode {
   const agent = useAgent(id);
   const raw = model?.trim() || agent?.model?.trim();
-  const suffix = raw?.match(/:(off|minimal|low|medium|high|xhigh|max|auto)$/);
+  const suffix = raw?.match(/:(off|minimal|low|medium|high|xhigh|max|persistent|auto)$/);
   const selector = suffix ? raw?.slice(0, suffix.index) : raw;
   const sameModel = !model || selector === agent?.model || selector === (agent?.model && shortModel(agent.model));
   const level = thinking?.trim() || suffix?.[1] || (sameModel ? agent?.thinking?.trim() : null);

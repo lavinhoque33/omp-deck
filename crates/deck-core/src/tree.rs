@@ -34,6 +34,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::platform::{self, FileId};
+use crate::secret_chips::SecretChips;
 
 /// Row text cap (characters).
 const TEXT_LIMIT: usize = 200;
@@ -1002,6 +1003,7 @@ impl<'de> Deserialize<'de> for TaskDetails {
 struct Msg {
     role: Option<String>,
     content: Option<Content>,
+    chips: SecretChips,
     /// Content of a tool result / bash execution: only its search text is kept.
     body: Option<Content<SEARCH_LIMIT>>,
     stop_reason: Option<String>,
@@ -1039,6 +1041,7 @@ impl<'de> Deserialize<'de> for Msg {
                             }
                             _ => msg.content = Some(m.next_value()?),
                         },
+                        "richText" => msg.chips = m.next_value()?,
                         "customType" => msg.custom_type = m.next_value()?,
                         "attribution" => msg.attribution = m.next_value()?,
                         "stopReason" => msg.stop_reason = m.next_value()?,
@@ -1171,6 +1174,13 @@ struct Line<'a> {
     title: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     mode: Option<Cow<'a, str>>,
+    /// `model_preset`: its name, and the session's own edits of it.
+    #[serde(default, borrow)]
+    preset: Option<Cow<'a, str>>,
+    #[serde(default)]
+    roles: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "defaultThinkingLevel")]
+    default_level: Option<serde::de::IgnoredAny>,
     /// `model_usage` usage record.
     #[serde(default)]
     usage: Option<UsageVal>,
@@ -1287,7 +1297,11 @@ fn parse_line(bytes: &[u8], tools: &HashMap<String, String>) -> Result<Option<Pa
             let role = msg.role.take().unwrap_or_else(|| "message".to_owned());
             let kind = kind_of_role(&role);
             stop_reason = msg.stop_reason.take();
-            let content = msg.content.take().unwrap_or_default();
+            let mut content = msg.content.take().unwrap_or_default();
+            if kind == NodeKind::User {
+                content.text = msg.chips.label(content.text);
+                content.has_text |= !is_blank_text(&content.text);
+            }
             has_text = content.has_text;
             let text = match kind {
                 NodeKind::User | NodeKind::Developer => row(&content.text),
@@ -1462,6 +1476,20 @@ fn parse_line(bytes: &[u8], tools: &HashMap<String, String>) -> Result<Option<Pa
             NodeKind::Setting("mode_change".into()),
             format!("[mode: {}]", str_or(&line.mode, "")),
         ),
+        "model_preset" => {
+            let name = line.preset.as_deref().unwrap_or("none");
+            let edited =
+                line.preset.is_some() && (line.roles.is_some() || line.default_level.is_some());
+            parts.push("model preset".to_owned());
+            push_piece(&mut parts, name);
+            (
+                NodeKind::Setting("model_preset".into()),
+                row(&format!(
+                    "[model preset: {name}{}]",
+                    if edited { " (modified)" } else { "" }
+                )),
+            )
+        }
         "credential_pin" => (
             NodeKind::Setting("credential_pin".into()),
             format!("[credential pin: {}]", str_or(&line.provider, "")),
@@ -1520,6 +1548,7 @@ fn parse_line(bytes: &[u8], tools: &HashMap<String, String>) -> Result<Option<Pa
             }
         }
         "reset_boundary" => parts.push("reset boundary".to_owned()),
+        "sampling_change" => parts.push("sampling change".to_owned()),
         "session_init" => parts.push("session init".to_owned()),
         _ => {}
     }
@@ -1593,6 +1622,8 @@ fn type_keyword(kind: &NodeKind) -> &str {
             "credential_pin" => "credential pin",
             "ttsr_injection" => "ttsr injection",
             "reset_boundary" => "reset boundary",
+            "model_preset" => "model preset",
+            "sampling_change" => "sampling change",
             "session_init" => "session init",
             _ => "",
         },
@@ -2376,6 +2407,14 @@ mod search_tests {
         );
         assert_eq!(n.search_text, "user fix login");
         assert!(n.user_request);
+        let n = node(
+            r#"{"type":"message","id":"s","parentId":null,"message":{"role":"user","content":[{"type":"text","text":""}],"richText":[{"type":"secret","id":"e","n":2,"ephemeral":true}]}}"#,
+        );
+        assert_eq!(n.text, "🔒 #2");
+        assert!(
+            n.has_text,
+            "a prompt that is only a protected secret is shown"
+        );
     }
 
     #[test]

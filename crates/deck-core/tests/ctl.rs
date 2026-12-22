@@ -15,8 +15,7 @@ use deck_core::ctl::{
 use deck_core::usage::OAuthIdentity;
 
 const HELLO: &str = r#"{"t":"hello","v":1,"pid":4242}"#;
-const VERSIONED_HELLO: &str =
-    r#"{"t":"hello","v":1,"extension_revision":"older-build","ui_hook":true,"features":["tools"]}"#;
+const VERSIONED_HELLO: &str = r#"{"t":"hello","v":1,"extension_revision":"older-build","ui_hook":true,"features":["tools"],"omp":"19.8.9"}"#;
 
 #[test]
 fn extension_writer_preserves_bytes_order_coalescing_and_backlog_limit() {
@@ -127,6 +126,8 @@ fn parses_hello_and_snapshot_including_parked() {
     assert_eq!(snap.main_idle, Some(true));
     assert_eq!(snap.leaf.as_deref(), Some("e7"));
     assert_eq!(snap.tail, None, "older snapshots have no journal tail");
+    assert!(!snap.steer_aside, "older snapshots never say so");
+    assert_eq!(client.omp_version(), None, "older hellos name no omp");
     // the malformed "2-C" entry is skipped, the rest survive
     let ids: Vec<_> = snap.agents.iter().map(|a| a.id.as_str()).collect();
     assert_eq!(ids, ["0-A", "1-B", "3-D"]);
@@ -196,6 +197,7 @@ fn reconnect_clears_extension_revision_even_when_the_next_hello_is_legacy() {
     say(&mut s, &snapshot_line(1, AGENTS));
     assert_eq!(snapshot(&client).pid, 1);
     assert_eq!(client.extension_revision().as_deref(), Some("older-build"));
+    assert_eq!(client.omp_version().as_deref(), Some("19.8.9"));
 
     drop(s);
     drop(srv); // omp /restart: the socket vanishes
@@ -212,6 +214,41 @@ fn reconnect_clears_extension_revision_even_when_the_next_hello_is_legacy() {
     wait_for("reconnect", || client.latest().is_some_and(|s| s.pid == 2));
     assert!(client.connected());
     assert_eq!(client.extension_revision(), None);
+    assert_eq!(
+        client.omp_version(),
+        None,
+        "the omp behind it may be another"
+    );
+}
+
+#[test]
+fn a_steer_past_the_aside_setting_is_announced_and_encoded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let srv = fake(tmp.path());
+    let client = CtlClient::spawn(tmp.path().to_path_buf(), || {});
+    let mut s = srv.accept();
+    say(&mut s, HELLO);
+    say(
+        &mut s,
+        r#"{"t":"agents","pid":9,"agents":[],"steerAside":true}"#,
+    );
+    assert!(snapshot(&client).steer_aside);
+    let rid = client.send(CtlCommand::Steer {
+        root: "/s/main.jsonl".into(),
+        text: "use the other file".into(),
+        attachments: vec!["/tmp/a.png".into()],
+    });
+    let mut line = String::new();
+    BufReader::new(s.try_clone().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+        serde_json::json!({
+            "rid": rid, "t": "steer", "root": "/s/main.jsonl",
+            "text": "use the other file", "attachments": ["/tmp/a.png"],
+        })
+    );
 }
 
 #[test]
@@ -903,7 +940,7 @@ fn main_model_state_is_parsed_and_absent_or_malformed_is_none() {
     say(
         &mut s,
         &with(
-            r#"{"selector":"anthropic/claude-sonnet-5-5","thinkingLevel":"high","configured":"high"}"#,
+            r#"{"selector":"anthropic/claude-sonnet-5-5","thinkingLevel":"high","configured":"high","alwaysThinks":true}"#,
         ),
     );
     wait_for("model state", || model().is_some());
@@ -913,6 +950,7 @@ fn main_model_state_is_parsed_and_absent_or_malformed_is_none() {
             selector: "anthropic/claude-sonnet-5-5".into(),
             thinking: "high".into(),
             thinking_configured: Some("high".into()),
+            always_thinks: true,
         })
     );
 
@@ -969,7 +1007,7 @@ fn pending_ui_hook_and_answer_round_trip() {
       {"id":3,"kind":"input","title":"Name","message":"your name"},
       {"id":4,"kind":"editor","title":"Edit","prefill":"draft"},
       {"id":5,"kind":"ask","title":"Ask","questions":[{"id":"q1","question":"Color?","header":"H","options":[{"label":"red"},{"label":"blue"}],"multi":false,"recommended":1}]},
-      {"id":6,"kind":"approve","title":"Approval","approve":{"full":"Allow bash","compact":"bash","session":"for session","grants":[{"scope":"folder","label":"Dir","alwaysLabel":"Always dir"}]}},
+      {"id":6,"kind":"approve","title":"Approval","approve":{"full":"Allow bash","command":"rm -rf *build*","compact":"bash","session":"for session","grants":[{"scope":"folder","label":"Dir","alwaysLabel":"Always dir"}]}},
       {"id":7,"kind":"teleport","title":"future kind"},
       {"kind":"select","title":"no id"}
     ]"#
@@ -998,6 +1036,7 @@ fn pending_ui_hook_and_answer_round_trip() {
     assert_eq!(ui[4].questions[0].recommended, Some(1));
     let a = ui[5].approve.as_ref().unwrap();
     assert_eq!(a.session.as_deref(), Some("for session"));
+    assert_eq!(a.command.as_deref(), Some("rm -rf *build*"));
     assert_eq!(a.grants[0].always_label, "Always dir");
 
     let rid = client.send(CtlCommand::AnswerUi {

@@ -362,7 +362,7 @@ impl Conversation {
                         append(&visible[range]);
                     }
                 } else {
-                    let doc = prose.project();
+                    let doc = prose.project(&[]);
                     if let Some(mut visible) = selected(ends, ord, 0, 0, &doc.text) {
                         for hidden in doc.hidden_ranges(&self.markdown_choices(&n.id)) {
                             if hidden.end <= visible.start || hidden.start >= visible.end {
@@ -469,7 +469,7 @@ impl Conversation {
         line: Div,
         p: &cards::Pass,
     ) -> Div {
-        let mut markdown = prose.project();
+        let mut markdown = prose.project(n.arr("links"));
         markdown.highlight_fences(&self.syntax, n, p);
         let (spans, pending) = self.decorate(n, &markdown.text, markdown.spans);
         markdown.spans = spans;
@@ -724,6 +724,7 @@ impl Conversation {
                     return;
                 };
                 let d = open.read(cx);
+                let sf = d.live.snap.sf.clone();
                 let plain = d.desktop.active() == Some(uid)
                     && !d.was_modal
                     && d.live.drag_origin.is_some_and(|origin| {
@@ -734,8 +735,18 @@ impl Conversation {
                         .selection
                         .as_ref()
                         .is_some_and(|s| s.0.node == node && s.0 == s.1);
-                if plain {
+                if !plain {
+                    return;
+                }
+                if rich_markdown::web_link(url) {
                     cx.open_url(url);
+                } else {
+                    // An extension's own scheme: omp hands the click to it.
+                    let event = chat_events::action_value(&sf, &node, "link", Some(url));
+                    open.update(cx, |d, cx| {
+                        d.desktop.chat_event(uid, event);
+                        cx.notify();
+                    });
                 }
             })
         };

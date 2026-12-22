@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 pub mod auth;
 pub mod overlay;
 mod plugins;
+pub mod presets;
 mod sess;
 mod usage_reset;
 
@@ -828,7 +829,26 @@ pub fn parse_settings(
     let build = |key: &str, group: Option<&str>| -> Result<Setting, OmpError> {
         let entry = json.get(key).and_then(Value::as_object);
         let type_name = entry.and_then(|e| e.get("type")).and_then(Value::as_str);
-        let kind = kind_from(type_name, group)?;
+        let mut kind = kind_from(type_name, group)?;
+        let mut description = entry
+            .and_then(|e| e.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if key == presets::PRESET_KEY {
+            // omp describes it as free text; the only values that do anything are its presets.
+            let names = json
+                .get(presets::PRESETS_KEY)
+                .and_then(|e| e.get("value"))
+                .and_then(Value::as_object);
+            if let Some(names) = names.filter(|names| !names.is_empty()) {
+                kind = SettingKind::Enum(names.keys().cloned().collect());
+            }
+            if description.is_empty() {
+                description = "The model preset new sessions start on: its roles and thinking \
+                               level win over the settings here. Save one with /modelpreset save \
+                               in a session.";
+            }
+        }
         let redacted = entry
             .and_then(|e| e.get("redacted"))
             .and_then(Value::as_bool)
@@ -848,17 +868,12 @@ pub fn parse_settings(
                 .and_then(|e| e.get("value"))
                 .cloned()
         };
-        let description = entry
-            .and_then(|e| e.get("description"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
         Ok(Setting {
             key: key.to_string(),
             kind,
             value,
             default,
-            description,
+            description: description.to_owned(),
             secret,
         })
     };
@@ -870,7 +885,12 @@ pub fn parse_settings(
     }
     for key in json.keys() {
         if !seen.contains(key.as_str()) {
-            push("internal", build(key, None)?);
+            let tab = if key == presets::PRESET_KEY {
+                "model"
+            } else {
+                "internal"
+            };
+            push(tab, build(key, None)?);
         }
     }
 
@@ -1338,13 +1358,33 @@ impl Omp {
         }
     }
 
+    /// The roles new sessions start with: `modelRoles` under the configured model preset. An omp
+    /// without presets does not know their settings.
+    fn start_roles(&self) -> Result<Value, OmpError> {
+        use presets::{PRESET_KEY, PRESETS_KEY, StartPreset};
+        std::thread::scope(|s| {
+            let presets = s.spawn(|| {
+                let name = self.get_setting(PRESET_KEY).ok().filter(Value::is_string)?;
+                Some((name, self.get_setting(PRESETS_KEY).ok()?))
+            });
+            let roles = self.get_setting(crate::agent_defs::ROLES_KEY);
+            let presets = presets.join().ok().flatten();
+            let roles = roles?;
+            Ok(presets
+                .as_ref()
+                .and_then(|(name, all)| StartPreset::from_config(Some(name), Some(all)))
+                .map(|preset| preset.roles_over(Some(&roles)))
+                .unwrap_or(roles))
+        })
+    }
+
     /// What omp's config says about task agents: `task.agentModelOverrides`,
-    /// `task.disabledAgents` and `modelRoles` (read concurrently).
+    /// `task.disabledAgents` and the model roles (read concurrently).
     pub fn agent_settings(&self) -> Result<crate::agent_defs::AgentSettings, OmpError> {
-        use crate::agent_defs::{AgentSettings, DISABLED_KEY, OVERRIDES_KEY, ROLES_KEY};
+        use crate::agent_defs::{AgentSettings, DISABLED_KEY, OVERRIDES_KEY};
         let (overrides, disabled, roles) = std::thread::scope(|s| {
             let disabled = s.spawn(|| self.get_setting(DISABLED_KEY));
-            let roles = s.spawn(|| self.get_setting(ROLES_KEY));
+            let roles = s.spawn(|| self.start_roles());
             let overrides = self.get_setting(OVERRIDES_KEY);
             let join = |h: std::thread::ScopedJoinHandle<'_, Result<Value, OmpError>>| {
                 h.join()

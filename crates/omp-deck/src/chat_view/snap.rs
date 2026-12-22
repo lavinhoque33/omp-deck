@@ -118,7 +118,36 @@ impl SNode {
     pub fn dblclick(&self) -> Option<&str> {
         self.obj("actions")?.get("dblclick")?.as_str()
     }
+
+    /// Whether this node shows the compaction queued for the next send, which
+    /// [`CANCEL_COMPACTION`] cancels: a composer mode chip before omp 19.7, a mark on the context
+    /// meter since.
+    pub fn queues_compaction(&self) -> bool {
+        !self.hidden()
+            && match self.role() {
+                "omp.composer.mode" => self.click() == Some(CANCEL_COMPACTION),
+                "omp.composer.context" => self.compaction_mark().is_some(),
+                _ => false,
+            }
+    }
+
+    /// What the context meter's mark says of the queued compaction: its method and budget
+    /// (`Shake to <64k tokens`), without the how-to-cancel hint.
+    pub fn compaction_mark(&self) -> Option<&str> {
+        let mark = self
+            .arr("marks")
+            .iter()
+            .find(|m| m.get("act").and_then(Value::as_str) == Some(CANCEL_COMPACTION))?;
+        let title = mark
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Some(title.split_once(" on send").map_or(title, |(what, _)| what))
+    }
 }
+
+/// The action that drops the compaction queued for the next send.
+pub const CANCEL_COMPACTION: &str = "compaction.cancel";
 
 /// Immutable bytes of one blob.
 #[derive(Debug, Clone)]
@@ -445,11 +474,21 @@ impl Snap {
         moved.map_or_else(|| self.holds_keys(id), |m| m == id)
     }
 
-    /// Whether an ask waits for an answer: omp ≥ 19's card in the transcript, or older omp's ask
-    /// dialog in the dock.
+    /// The dialog omp ≥ 19.7 draws over the composer (a tool approval, an extension's prompt, a
+    /// command's selector). It holds the keys while the surface names no focus; the composer
+    /// stays below it, `folded`, and takes them back once it is focused.
+    pub fn dock_dialog(&self) -> Option<&SNode> {
+        self.find(self.region("dock")?, &|n| {
+            n.role() == "omp.dock.dialog" && !n.hidden() && self.kids(n).any(|c| !c.hidden())
+        })
+    }
+
+    /// Whether an ask or a dialog waits for an answer: omp ≥ 19's card in the transcript, the
+    /// dialog over the composer, or older omp's ask dialog in its place.
     pub fn ask_pending(&self) -> bool {
         self.region("main")
             .is_some_and(|m| self.kids(m).any(|c| c.role() == "omp.ask.card"))
+            || self.dock_dialog().is_some()
             || self.region("dock").is_some_and(|d| {
                 self.find(d, &|c| c.role().starts_with("omp.editor.ask"))
                     .is_some()

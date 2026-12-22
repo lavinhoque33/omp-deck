@@ -80,14 +80,14 @@ function Definitions() {
   </div>;
 }
 
-const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const levels = ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent'];
 function ModelOrder({ patterns, set, roles }: { patterns: string[]; set: (v: string[]) => void; roles: string[] }) {
   const models = useClientState(s => s.models?.models);
   return <>
     <datalist id="agent-models">{roles.map(r => <option key={r} value={r.split(' = ')[0]}>{r}</option>)}{models?.map(m => <option key={m.selector} value={m.selector}>{m.name}</option>)}</datalist>
     {!patterns.length && <p className="muted">No model selected. Use the inherited model.</p>}
     {patterns.map((pattern, i) => {
-      const suffix = pattern.match(/:(off|minimal|low|medium|high|xhigh|max)$/);
+      const suffix = pattern.match(/:(auto|off|minimal|low|medium|high|xhigh|max|persistent)$/);
       const base = suffix ? pattern.slice(0, -suffix[0].length) : pattern;
       const update = (v: string) => set(patterns.with(i, v));
       const label = i ? `Fallback ${i}` : 'Primary';

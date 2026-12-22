@@ -239,7 +239,7 @@ impl Deck {
         let (selector, name, star, enabled) = match r {
             Header(name) => return line.child(label(name.clone()).text_color(rgb(BLUE))),
             FavoritesHeader => return line.child(label("Favorites").text_color(rgb(GOLD))),
-            RolesHeader => return line.child(label("Roles").text_color(rgb(TEAL))),
+            RolesHeader => return line.child(label(cat.roles_title()).text_color(rgb(TEAL))),
             Role(j) => {
                 let role = &cat.roles()[*j];
                 (

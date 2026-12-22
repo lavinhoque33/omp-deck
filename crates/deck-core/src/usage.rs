@@ -944,6 +944,14 @@ fn window_length_ms(w: &UsageWindow) -> Option<i64> {
     Some(n * unit_ms)
 }
 
+/// `9.20 usd left`, or `1.50 usd debt` for an overdrawn dollar balance.
+pub fn balance_text(remaining: &str, unit: &str) -> String {
+    match remaining.strip_prefix('-') {
+        Some(owed) if unit == "usd" => format!("{owed} usd debt"),
+        _ => format!("{remaining} {unit} left"),
+    }
+}
+
 /// `12.3 usd used` / `5 credits left` for windows without a fraction (omp's `C0e`, simplified).
 fn used_text(limits: &[&UsageLimit]) -> Option<String> {
     let first = limits.first()?;
@@ -966,7 +974,7 @@ fn used_text(limits: &[&UsageLimit]) -> Option<String> {
         .iter()
         .filter_map(|l| l.amount.remaining)
         .reduce(f64::max)?;
-    Some(format!("{} {unit} left", num(left)))
+    Some(balance_text(&num(left), unit))
 }
 
 struct Group<'a> {

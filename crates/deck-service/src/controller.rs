@@ -45,7 +45,7 @@ use deck_core::mux::{Mux, MuxKind};
 use deck_term::{InputMeta, ScreenText, Terminal, TerminalEvents};
 use serde::{Deserialize, Serialize};
 
-use crate::composer::TspComposer;
+use crate::composer::{Composer, TspComposer};
 use crate::inject::{
     ComposeMode, Editor, End, Env, HOLD_TAIL, Injector, Job, JobId, Requires, Write,
 };
@@ -69,8 +69,10 @@ pub const WORKTREE_FINISH_LABEL: &str = "Finish worktree";
 pub const MOVE_TO_LABEL: &str = "Move to folder";
 /// Job label of `/resume <name>`: the tab switches to another session file.
 pub const RESUME_LABEL: &str = "Resume session";
-/// Job label of `/reload-plugins` (typed after a plugin change).
+/// Job label of the plugin reload typed after a plugin change.
 pub const RELOAD_PLUGINS_LABEL: &str = "Reload plugins";
+/// First omp whose plugin reload is `/reload keep`; earlier ones know `/reload-plugins` only.
+const RELOAD_KEEP_SINCE: &str = "19.7.1";
 /// Job labels of composer text delivered while omp works.
 pub const STEER_LABEL: &str = "Steer";
 pub const FOLLOW_UP_LABEL: &str = "Follow-up";
@@ -276,7 +278,9 @@ pub enum Command {
     /// typed (omp finds it in this folder's sessions, then in all of them). It aborts a running
     /// turn, so the controller only types it while omp is idle.
     Resume { file: std::path::PathBuf },
-    /// `/reload-plugins`: omp reloads its plugins in this session.
+    /// `/reload keep` (`/reload-plugins` before omp 19.7.1): omp reloads its plugins in this
+    /// session without breaking its prompt cache. Refused while the session's omp version is
+    /// unknown ([`SessionController::set_omp_version`]): an unknown command is a prompt to omp.
     ReloadPlugins,
     /// Text pasted while omp works, then Enter (steer the running turn) or, with `follow_up`,
     /// Ctrl+Q (omp queues it for after the turn). Busy only; a blank text is refused (an empty
@@ -382,6 +386,8 @@ pub enum Rejected {
         "that folder cannot be typed into omp (it must be absolute, without control characters)"
     )]
     BadPath,
+    #[error("this session's omp version is not known; restart the session")]
+    OmpUnknown,
 }
 
 /// Why a job was dropped before its first byte.
@@ -486,6 +492,25 @@ pub struct RequestRecord {
 }
 
 impl RequestRecord {
+    /// A command omp took over live control instead of its composer, reported like a typed one.
+    pub(crate) fn delivered(key: RequestKey, target: SessionTarget, command: &Command) -> Self {
+        RequestRecord {
+            id: RequestId(0),
+            key,
+            target,
+            kind: command.kind(),
+            label: match command {
+                Command::Steer { .. } | Command::Compose { .. } => STEER_LABEL,
+                _ => PROMPT_LABEL,
+            }
+            .to_owned(),
+            delivery: Delivery::Delivered,
+            runtime: Runtime::Untracked,
+            fingerprint: 0,
+            queued_at: None,
+        }
+    }
+
     fn settled(&self) -> bool {
         self.delivery.is_final() && self.runtime != Runtime::Awaiting
     }
@@ -680,6 +705,21 @@ pub struct SessionController {
     /// The snapshot last published to `viewers`.
     published: Option<Arc<SessionSnapshot>>,
     editor: EditorAsk,
+    /// The omp version live control reported, see [`Self::omp_version`].
+    ctl_omp: Option<String>,
+}
+
+/// What reloads plugins in omp `version`, keeping its prompt cache; `None` for an unreadable
+/// version.
+fn reload_command(version: &str) -> Option<&'static str> {
+    use deck_core::selfupdate::is_newer;
+    if version == RELOAD_KEEP_SINCE || is_newer(version, RELOAD_KEEP_SINCE) {
+        Some("/reload keep")
+    } else if is_newer(RELOAD_KEEP_SINCE, version) {
+        Some("/reload-plugins")
+    } else {
+        None
+    }
 }
 
 impl SessionController {
@@ -708,7 +748,22 @@ impl SessionController {
             viewers: Vec::new(),
             published: None,
             editor: EditorAsk::default(),
+            ctl_omp: None,
         }
+    }
+
+    /// The omp version this session runs, as its live control reports it.
+    pub fn set_omp_version(&mut self, version: String) {
+        self.ctl_omp = Some(version);
+    }
+
+    /// The omp version this session runs: its native UI announces it, else its live control.
+    /// `None` when neither did (a terminal session started by an older OmpDeck).
+    fn omp_version(&self) -> Option<String> {
+        self.terminal
+            .tsp()
+            .with(|document| document.program().and_then(|program| program.ver.clone()))
+            .or_else(|| self.ctl_omp.clone())
     }
 
     /// For the trusted native widget, which renders the terminal and must itself honor the
@@ -1110,10 +1165,11 @@ impl SessionController {
                 if self.is_busy() {
                     return Err(Rejected::Busy);
                 }
-                Ok((
-                    Job::slash(RELOAD_PLUGINS_LABEL, "/reload-plugins", Requires::Idle),
-                    None,
-                ))
+                let text = self
+                    .omp_version()
+                    .and_then(|version| reload_command(&version))
+                    .ok_or(Rejected::OmpUnknown)?;
+                Ok((Job::slash(RELOAD_PLUGINS_LABEL, text, Requires::Idle), None))
             }
             Command::Steer { text, follow_up } => {
                 let mode = if *follow_up {
@@ -1129,6 +1185,31 @@ impl SessionController {
                 mode,
             } => self.compose_job(attachments, text, *mode),
         }
+    }
+
+    /// A dialog of omp's stands over the composer, or the terminal still shows one.
+    pub(crate) fn waits_for_the_user(&self) -> bool {
+        self.activity() == Activity::Attention
+            || self.terminal.tsp().with(|document| {
+                let composer = TspComposer::of(document);
+                composer.state == Composer::Missing && composer.viewing.is_none()
+            })
+    }
+
+    /// Whether such a message goes to omp as one native `send` event: atomic, no pasted bytes, and
+    /// so without what omp does to a paste (its search for secrets).
+    pub(crate) fn native_send(
+        &self,
+        attachments: &[std::path::PathBuf],
+        mode: ComposeMode,
+    ) -> bool {
+        mode == ComposeMode::Send
+            && attachments.is_empty()
+            && self.terminal.tsp().with(|document| {
+                document
+                    .program()
+                    .is_some_and(|program| program.supports("send"))
+            })
     }
 
     /// The job of [`Command::Steer`] / [`Command::Compose`].
@@ -1149,16 +1230,8 @@ impl SessionController {
         {
             return Err(Rejected::BadPath);
         }
-        // Native `send` is atomic and does not paste terminal bytes. Reattached TSP
-        // sessions need no bracketed-paste mode for this path.
-        let native_send = mode == ComposeMode::Send
-            && attachments.is_empty()
-            && self.terminal.tsp().with(|document| {
-                document
-                    .program()
-                    .is_some_and(|program| program.supports("send"))
-            });
-        if !native_send && self.terminal.paste_bytes("x").is_none() {
+        // Reattached TSP sessions need no bracketed-paste mode for a native `send`.
+        if !self.native_send(attachments, mode) && self.terminal.paste_bytes("x").is_none() {
             return Err(Rejected::NoBracketedPaste);
         }
         if self.is_busy() || (mode == ComposeMode::Send && self.activity().is_busy()) {
@@ -1644,6 +1717,21 @@ mod tests {
 
     use super::*;
     use crate::session_actions::CompactMode;
+
+    #[test]
+    fn plugins_reload_with_the_command_of_that_omp() {
+        for (version, command) in [
+            ("19.5.1", Some("/reload-plugins")),
+            ("19.7.0", Some("/reload-plugins")),
+            ("19.7.1", Some("/reload keep")),
+            ("19.10.0", Some("/reload keep")),
+            // An unknown command would reach the model as a prompt.
+            ("", None),
+            ("dev", None),
+        ] {
+            assert_eq!(reload_command(version), command, "{version:?}");
+        }
+    }
 
     /// A scripted omp behind a remote terminal: draws a rail composer, takes pastes into it,
     /// submits on Enter and clears on Ctrl+C.

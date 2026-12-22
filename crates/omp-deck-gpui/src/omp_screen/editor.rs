@@ -196,7 +196,7 @@ impl Deck {
             && editor_selection(n, self.live.field_selection.as_ref()).range == (0..0)
             && let Some(chip) = crate::workspace::pending_compaction(snap)
         {
-            let event = chat_events::action(&snap.sf, &chip.id, "compaction.cancel");
+            let event = chat_events::action(&snap.sf, &chip.id, desktop::snap::CANCEL_COMPACTION);
             self.send_editor_edit(uid, snap.stamp, &event);
             return true;
         }
@@ -432,6 +432,7 @@ impl Deck {
             .child(
                 row().justify_end().child(
                     action::focusable(raised_button(("save-note", n.ord as usize)))
+                        .map(crate::chrome::compact)
                         .child("Save note")
                         .on_click(Self::choice_action(
                             Some(uid),

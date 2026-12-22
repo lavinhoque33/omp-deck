@@ -534,12 +534,13 @@ impl Deck {
                         crate::chrome::lift(s)
                     }
                 })
-                .tooltip({
+                // The card would cover the menu opened from this tab.
+                .when(self.menu.is_none(), |t| {
                     let owner = owner.clone();
-                    move |_, cx| {
+                    t.tooltip(move |_, cx| {
                         let card = owner.read(cx).tab_card(uid).unwrap_or_default();
                         cx.new(|_| card).into()
-                    }
+                    })
                 })
                 .on_mouse_down(
                     MouseButton::Right,

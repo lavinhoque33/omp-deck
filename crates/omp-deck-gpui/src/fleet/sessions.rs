@@ -853,17 +853,13 @@ impl Deck {
                 },
                 BLUE,
             ))
-            .child(badge(
-                g::BRAIN,
-                a.thinking.clone().unwrap_or_else(|| {
-                    if v.thinking.is_empty() {
-                        "Default effort".to_owned()
-                    } else {
-                        v.thinking.clone()
-                    }
-                }),
-                MUTED,
-            ));
+            // omp records no level for an agent that never set one.
+            .when_some(
+                a.thinking
+                    .clone()
+                    .or_else(|| Some(v.thinking.clone()).filter(|t| !t.is_empty())),
+                |ids, level| ids.child(badge(g::BRAIN, level, MUTED)),
+            );
         let mut body = column().child(title).child(ids);
         if !a.task.is_empty() {
             let expanded = self.fleet.tasks.contains(&a.path);

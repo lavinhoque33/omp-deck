@@ -11,7 +11,7 @@ use deck_service::gateway::protocol::{Answer, Done, Mutation, Query};
 use super::App;
 use crate::advisor_page::{AdvisorAction, apply_to_active};
 use crate::omp_settings::{
-    SessionLevel, THINKING_KEY, read_project_layer, split_level, thinking_to_apply,
+    SessionLevel, THINKING_KEY, defaults_from, read_project_layer, thinking_to_apply,
 };
 use crate::plugins_page::PluginsAction;
 use crate::statusbar;
@@ -222,16 +222,7 @@ impl App {
         else {
             return;
         };
-        // The level on a model selector (`modelRoles.default`) wins over the setting.
-        let role_has_level = self
-            .settings
-            .omp_effective("modelRoles")
-            .and_then(|v| v.get("default"))
-            .and_then(|v| v.as_str())
-            .is_some_and(|m| split_level(m).1.is_some());
-        if !role_has_level {
-            self.omp_defaults.level = Some(level.clone());
-        }
+        self.omp_defaults.level = defaults_from(|key| self.settings.omp_effective(key)).level;
 
         let live = self.live_target().is_some();
         let snap = self.status_snapshot();

@@ -151,30 +151,11 @@ fn draft(doc: &Value) -> Option<String> {
     Some(editor(doc)?["p"]["text"].as_str()?.to_owned())
 }
 
-/// Whether omp shows its session renamed to `title`: quoted in the composer's placeholder, or in
-/// the rename's status toast. omp ≥ 19 shows its prediction of the next message as ghost text
-/// in the placeholder's place, whenever one arrived.
-fn renamed(doc: &Value, title: &str) -> bool {
-    fn toast(n: &Value, title: &str) -> bool {
-        (n["p"]["role"] == "omp.toast.status"
-            && n["p"]["text"].as_str().is_some_and(|t| t.contains(title)))
-            || n["c"]
-                .as_array()
-                .is_some_and(|c| c.iter().any(|c| toast(c, title)))
-    }
-    let placeholder = match editor(doc).map(|e| &e["p"]["placeholder"]) {
-        Some(Value::String(s)) => s.contains(title),
-        Some(Value::Array(spans)) => spans
-            .iter()
-            .filter_map(|s| s["t"].as_str())
-            .collect::<String>()
-            .contains(title),
-        _ => false,
-    };
-    placeholder
-        || doc["surfaces"]
-            .as_array()
-            .is_some_and(|s| s.iter().any(|s| toast(&s["root"], title)))
+/// Whether omp shows its session renamed to `title`, in the terminal's title. Its composer may show
+/// a predicted message instead, and since 19.6 it has no toast for a rename.
+fn renamed(ns: &Namespace, name: &str, title: &str) -> bool {
+    ns.info(name)
+        .is_ok_and(|info| info.title.is_some_and(|shown| shown.contains(title)))
 }
 
 /// Whether the dock holds a node with `role`.
@@ -753,7 +734,7 @@ fn injected_commands_reach_a_tsp_session() {
     let d = rig.run(Command::Action(Action::Rename("Renamed Chat".to_owned())));
     assert_eq!(d, Delivery::Delivered, "the rename was delivered");
     rig.wait_until("the new title on screen", |r| {
-        renamed(&r.peek(), "Renamed Chat").then_some(())
+        renamed(&r.ns, SESSION, "Renamed Chat").then_some(())
     });
     assert_eq!(draft(&rig.peek()).as_deref(), Some(""));
 
@@ -1170,7 +1151,7 @@ fn escape_withdraws_a_turn_before_any_output_and_interrupts_one_after_it() {
     rig.decline(id);
     assert_eq!(rig.editor_text(), held, "declining keeps every part");
     assert!(
-        !renamed(&rig.peek(), title),
+        !renamed(&rig.ns, SESSION, title),
         "a declined rename is not typed"
     );
     let id = rig.submit_over_draft(
@@ -1180,7 +1161,7 @@ fn escape_withdraws_a_turn_before_any_output_and_interrupts_one_after_it() {
     );
     assert_eq!(rig.clear(id), Delivery::Delivered);
     rig.wait_until("the new title on screen", |r| {
-        renamed(&r.peek(), title).then_some(())
+        renamed(&r.ns, SESSION, title).then_some(())
     });
     rig.wait_until("the cleared composer", |r| {
         (r.editor_text() == "").then_some(())
@@ -1247,7 +1228,7 @@ fn escape_withdraws_a_turn_before_any_output_and_interrupts_one_after_it() {
             &held,
         );
         assert_eq!(chips(&doc), 1, "declining keeps the image");
-        assert!(!renamed(&doc, title));
+        assert!(!renamed(&rig.ns, SESSION, title));
         let id = rig.submit_over_draft(
             Command::Action(Action::Rename(title.to_owned())),
             "the prompt with one attachment",
@@ -1265,7 +1246,7 @@ fn escape_withdraws_a_turn_before_any_output_and_interrupts_one_after_it() {
         );
     }
     rig.wait_until("the new title on screen", |r| {
-        renamed(&r.peek(), title).then_some(())
+        renamed(&r.ns, SESSION, title).then_some(())
     });
     rig.wait_until("the cleared composer", |r| {
         let doc = r.peek();
@@ -1419,7 +1400,7 @@ fn gateway_commands_reach_a_chat_session_that_has_a_view_attached() {
     let d = submit(Command::Action(Action::Rename("View Renamed".to_owned())));
     assert_eq!(d, Delivery::Delivered);
     wait_for("the new title on screen", TURN, || {
-        renamed(&peek(), "View Renamed").then_some(())
+        renamed(&ns, &name, "View Renamed").then_some(())
     });
     wait_for("the view to receive the new title", TURN, || {
         seen("View Renamed").then_some(())

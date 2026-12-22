@@ -8,7 +8,8 @@ import type { api } from '../../../remote/index.ts';
 import { upload } from '../../transfer.ts';
 import { describeResult, perform } from '../../ui/format.ts';
 import { useCan, useClient, useNow } from '../../ui/hooks.ts';
-import { InlineProse, Prose } from '../../ui/Prose.tsx';
+import { linkParts } from '../../ui/links.ts';
+import { InlineProse, OptionLinks, Prose, TextLink } from '../../ui/Prose.tsx';
 import {
   type AskDraft,
   type FormDraft,
@@ -126,7 +127,7 @@ export function PendingUiCard({
 
 function RequestText({ request, text }: { request: api.UiRequestView; text: string }): ReactNode {
   return request.kind === 'ask' || request.kind === 'select' || request.kind === 'confirm'
-    ? <InlineProse text={text} />
+    ? <InlineProse text={text} links />
     : text;
 }
 
@@ -244,8 +245,7 @@ function SelectEditor({
         onChange={(event) => { setQuery(event.target.value); setChoice(null); }} />}
       <div className="option-list ui-options" role={request.multi ? 'group' : 'radiogroup'}>
         {request.options.map((option, index) => !`${option.label} ${option.description ?? ''}`.toLowerCase().includes(term) ? null : (
-          <button
-            key={index}
+          <Fragment key={index}><button
             type="button"
             className="option"
             role={request.multi ? undefined : 'radio'}
@@ -262,7 +262,7 @@ function SelectEditor({
               {option.description !== null && <small><InlineProse text={option.description} /></small>}
             </span>
             {request.multi && <span className="chip">toggle</span>}
-          </button>
+          </button><OptionLinks texts={[option.label, option.description]} /></Fragment>
         ))}
       </div>
       {refining && <textarea className="input" aria-label="Plan feedback" placeholder="What should change?" rows={3} value={feedback}
@@ -343,13 +343,12 @@ function AskEditor({
               <span className="chip accent"><InlineProse text={question.header ?? `Q${number + 1}`} /></span>
               {question.multi && <span className="chip">multiple</span>}
             </legend>
-            <p className="ui-question-text"><InlineProse text={question.question} /></p>
+            <p className="ui-question-text"><InlineProse text={question.question} links /></p>
             <div className="option-list ui-options">
               {question.options.map((option, index) => {
                 const on = draft.selected.includes(index);
                 return (
-                  <button
-                    key={index}
+                  <Fragment key={index}><button
                     type="button"
                     className="option"
                     aria-pressed={on}
@@ -364,7 +363,7 @@ function AskEditor({
                       {option.description !== null && <small><InlineProse text={option.description} /></small>}
                     </span>
                     {question.recommended === index && <span className="chip ok">recommended</span>}
-                  </button>
+                  </button><OptionLinks texts={[option.label, option.description]} /></Fragment>
                 );
               })}
             </div>
@@ -433,16 +432,21 @@ function ApproveEditor({
   );
 }
 
-/** Inline text of a form: `code`/`strong`/`em` runs, `\n` as a line break. */
-function Spans({ spans }: { spans: readonly api.UiSpan[] }): ReactNode {
+function lines(text: string): ReactNode {
+  return text.split('\n').map((line, at) => (
+    <Fragment key={at}>
+      {at > 0 && <br />}
+      {line}
+    </Fragment>
+  ));
+}
+
+/** Inline text of a form: `code`/`strong`/`em` runs, `\n` as a line break. `inert`: links do not open (inside a button). */
+function Spans({ spans, inert = false }: { spans: readonly api.UiSpan[]; inert?: boolean }): ReactNode {
   return spans.map((span, index) => {
-    const lines = span.text.split('\n');
-    const text = lines.map((line, at) => (
-      <Fragment key={at}>
-        {at > 0 && <br />}
-        {line}
-      </Fragment>
-    ));
+    const text = span.style === 'code' ? lines(span.text) : linkParts(span.text).map((part, at) => part.href === undefined || inert
+      ? <Fragment key={at}>{lines(part.text)}</Fragment>
+      : <TextLink key={at} href={part.href}>{part.text}</TextLink>);
     switch (span.style) {
       case 'code':
         return <code key={index}>{text}</code>;
@@ -663,7 +667,7 @@ function FormEditor({
           <legend>
             <span className="chip accent">Card {index + 1}</span>
           </legend>
-          {card.question.length > 0 && <p className="ui-question-text">{card.question}</p>}
+          {card.question.length > 0 && <p className="ui-question-text"><InlineProse text={card.question} links /></p>}
           {card.blocks.map(block)}
           <div className="buttons">
             {([[card.yes, true], [card.no, false], ['Skip', null]] as const).map(([label, verdict]) => {
@@ -810,8 +814,7 @@ function FormField({
           {field.options.map((option, index) => {
             const on = draft.checked.includes(index);
             return (
-              <button
-                key={index}
+              <Fragment key={index}><button
                 type="button"
                 className="option"
                 role={role}
@@ -824,9 +827,9 @@ function FormField({
                   {on ? (field.multi ? '✓' : '●') : ''}
                 </span>
                 <span className="grow">
-                  <Spans spans={option.label} />
+                  <Spans spans={option.label} inert />
                 </span>
-              </button>
+              </button><OptionLinks texts={option.label.map((span) => span.style === 'code' ? null : span.text)} /></Fragment>
             );
           })}
           {field.other && !field.multi && (

@@ -156,6 +156,7 @@ fn slice4_device_ops_through_the_relay() {
             api::FEATURE_FORM_CARDS.to_owned(),
             api::FEATURE_UPDATES_V2.to_owned(),
             api::FEATURE_BOOKMARKS.to_owned(),
+            api::FEATURE_SESSION_INDEX.to_owned(),
             api::FEATURE_EDITOR_DRAFT.to_owned(),
             api::FEATURE_LIVE_AUDIO.to_owned(),
             api::FEATURE_PROSE.to_owned(),

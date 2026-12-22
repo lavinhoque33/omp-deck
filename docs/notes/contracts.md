@@ -3745,8 +3745,10 @@ rewind, `/login`, `/marketplace`. (The agent hub was kept here too; Wave 22 redi
 - **Plugins** page in the omp settings section (omp's "Installed" page): npm + marketplace plugins from `omp plugin list
   --json`; enable/disable (`omp plugin enable|disable <name> --scope user|project --json`); features (`omp plugin features
   <pkg> --set a,b --json`); per-plugin settings from the manifest schema (`omp plugin config list <pkg> --json`, `config
-  set|delete`, string/number/boolean/enum, secrets never displayed). After a change: `/reload-plugins` injected into the
-  active omp tab when idle (else queued until idle), like omp reloading its own session.
+  set|delete`, string/number/boolean/enum, secrets never displayed). After a change: `/reload keep` (`/reload-plugins`
+  before omp 19.7.1, chosen by the version the *session* runs: TSP hello `ver`, else the ctl hello's `omp`) injected into
+  the active omp tab when idle (else queued until idle), like omp reloading its own session. Version unknown → nothing
+  is typed (an unknown slash command would reach the model as a prompt).
 - **Advisor** page (WATCHDOG.yml, scope Project = `<vcs root or cwd>/WATCHDOG.yml` default / User = `<agentDir>/WATCHDOG.yml`):
   shared `instructions`, `maxNotesPerUpdate`, advisors list (`name, model, tools, reviewMode, reviewInterval, syncBacklog,
   instructions, enabled, maxNotesPerUpdate, scope, includeReasoning`). Read/save through omp's own `advisor/config` module
@@ -3821,7 +3823,7 @@ rewind, `/login`, `/marketplace`. (The agent hub was kept here too; Wave 22 redi
   `/rename` injection via the controller, else helper), `SessionLabel { file, entry_id, label }` (live → ctl `SetLabel`,
   else helper), `ForeignImport { source, id, cwd }` → new file, `AdvisorSave { cwd, scope, doc, apply: Option<SessionTarget>
   }`, `ResumeHere { target: SessionTarget, file, force }`. As built (W21Gateway): `Done::Message`/`Done::PluginFeatures`;
-  `Command::{Resume, ReloadPlugins}`; one queued `/reload-plugins` per session, retried ≤ 5, dropped when the session or
+  `Command::{Resume, ReloadPlugins}`; one queued plugin reload per session, retried ≤ 5, dropped when the session or
   requester goes; `UsageResetSpend` refreshes without `usage invalidate` (no flicker); `@role` selectors in `plan_switch`.
   Tree/advisor/task ctl calls use the existing `Mutation::Ctl`.
 
@@ -4121,7 +4123,7 @@ extracted trees; research `agent://OmpHubJobsFacts`, `agent://DeckHubJobsMap`, `
 ### deck-service (`composer.rs`)
 - `TspComposer.viewing: Option<String>` = the `omp.composer.agent` text of an `omp.composer.focus` row in the dock.
   While `Some`, `state = Composer::Missing` and `target = None`: OmpDeck's injected commands (status-bar model/effort,
-  compact, handoff, review Send, queued `/reload-plugins`, Resume here, …) never reach the viewed subagent. Where the
+  compact, handoff, review Send, queued plugin reload, Resume here, …) never reach the viewed subagent. Where the
   refusal reason is shown, it reads "Viewing subagent <id> — press Esc to return to the main session".
 
 ### omp-deck
@@ -5445,7 +5447,10 @@ the dock. Four live gates failed; two were product bugs.
 - `SessionController::editor_question() -> Option<Instant>` / `editor_answered(asked, Option<bool>)`: the controller
   has no channel to omp besides the terminal; its owner relays. The gateway engine (`sessions.rs` `ask_editors`, after
   `drive_live`) sends `EditorState` on the session's connected live link (one in flight per question) and feeds the
-  reply back; without a connected link it answers `None` at once.
+  reply back; without live control it answers `None` at once. While the link may still be connecting (a session just
+  started, the gateway just restarted) the question stays open for the injector's 1 s, and `CtlClient::connect_now`
+  skips the reconnect pause. Answering `None` there took the ghost for a draft (fixed 2026-12-22; `worktree.rs` with a
+  real omp failed in about half of its runs).
 - User rule kept: commands still travel through the terminal; ctl is only asked a fact. omp's predictions are not
   disabled for OmpDeck sessions.
 - Residual limits: a tab without live control (legacy session, extension older than this release still loaded)
@@ -6109,3 +6114,74 @@ there is no alternate renderer or relaunch. Older renderer notes below and above
   paged search and plan review. A search choice or plan response belongs to the revision shown.
   `tree_rich` adds optional branch summaries and prompt image recovery. Old clients retain text-only
   jumps and the missing-image notice.
+
+## omp 19.8.9 — drift since 19.5.1 (2026-12-22)
+
+CI pins `OMP_VERSION: '19.8.9'`. Sessions may still run 19.5.x: every item keeps the older form.
+
+### Messages and secrets (`deck-service`)
+- omp looks for tokens and passwords only in text pasted into its composer. OmpDeck's other routes ask for the same
+  check over live control (`ompdeck-ctl.ts` `protectSecrets`):
+  - **Idle send under TSP** (one `send` event; `gateway/engine/secret_check.rs`): ctl `check_secrets` first, for the
+    desktop composer and the phone. Paste routes are left to omp's own question, so nobody is asked twice.
+  - **Steer over live control** (`gateway/engine/steer_route.rs`, ctl `steer`) and **subagent chat**: checked inside
+    the extension.
+- Only the answers "Protect" and "Not a secret" let the message go. Cancel, 120 s without an answer, a changed session
+  or a socket that does not answer send **nothing**, and the composer keeps the draft. There is no raw fallback.
+  Unchecked sends remain only for an extension from before this check (`unknown cmd`) and for a session proven to run
+  without live control. A session whose socket is still connecting waits (`Managed::may_have_live_control`).
+- omp answers the check before its question has left the screen. The message is held while
+  `SessionController::waits_for_the_user()`, looked at every 50 ms, for at most 2 s.
+- The question is marked `USER_ONLY`: it reaches the user's inbox and phone, never a parent agent.
+- Agent-written prompts to child sessions are not checked: that text already comes from a model.
+- omp can also ask about a paste (secret, long paste). The inject job then waits up to 120 s (`inject.rs`
+  `ASK_TIMEOUT`) with the input hold released, and sends what omp kept. A Steer whose turn ended meanwhile is not sent
+  as a new prompt.
+- `steeringTarget: aside` (19.8.2) answers a typed message in a side conversation. Steer promises to steer, so plain
+  text goes through ctl `steer`, never both ways. `/`, `!`, `$` texts and follow-ups stay typed.
+- A protected secret is only a chip in `richText`. Transcript, tree and titles label it "🔒 #n" (`deck_core::secret_chips`).
+  A saved one keeps `@s:<name>`.
+
+### Dialogs, approvals and the dock (chat view)
+- omp ≥ 19.7 shows prompts as `omp.dock.dialog` over a folded composer. They are drawn whether or not they have the
+  focus, and count as "waits for the user" (`Composer::Missing`).
+- An approval shows the literal command from ctl `approve.command`: monospace, wrapped, no clickable links, and a
+  scrollbar that stays in view when it overflows (`scrollbar::Area::pinned`).
+- A timed dialog's countdown is an `elapsed` with a negative age.
+- `compaction.cancel` moved from a composer mode chip to a mark on `omp.composer.context` (19.7). Both show as
+  "Compact on send" with method and budget; ✕ or Backspace in the empty composer cancels.
+- Jobs sheet: state, age and a cancel button per job, without a confirmation (as in omp).
+- Empty `col`/`row` holders in omp's screens take no gap (`omp_screen::hollow`). Hover buttons of a clickable `row` sit
+  on its own line at the right edge, not on a line above it.
+- Actions inside a chat block are `chrome::compact`. omp's model picker without a title (19.8) is redirected too.
+
+### Questions, links and replies
+- Ask links follow omp: Markdown links and bare URLs in option labels and details, bare URLs only in the question.
+  On the phone an option's links sit in a row below its button (`pwa/src/app/ui/links.ts`).
+- The host advertises `links`: an extension's scheme is live only when the `md` node lists it in `links` (needs omp's
+  `extensionRenderers.assistantText: true`); a click sends action `link` with the address.
+- Math uses omp's delimiter rules and its one-line Unicode output (`live/math.rs`), so prices and shell variables stay
+  text. `\textcolor`, `\colorbox` and `\fcolorbox` color prose.
+- Mermaid (`preview/diagram.rs`, `mermaid-rs-renderer`) is drawn to SVG and still passes the SVG validator. Links are
+  dropped. Kinds with fixed light colors use a white sheet. Source over 24 KiB or invalid stays code.
+
+### Models and thinking
+- `modelPreset`/`modelPresets` (19.6.1) sit above `modelRoles` and `defaultThinkingLevel`. `omp config` prints the plain
+  settings, so OmpDeck applies the preset itself for new-session defaults (`deck_core::omp::presets`) and Settings marks
+  the overridden key. Live sessions report effective roles and their preset name through ctl.
+- `persistent` is an effort everywhere efforts are listed. "Off" is hidden only for the session's current model, when
+  ctl reports `alwaysThinks`.
+
+### Emoji (Linux)
+- Fedora's Noto Color Emoji is COLRv1 only, which GPUI's rasterizer (swash) draws as blanks. `OmpDeckEmoji-Regular.ttf`
+  (COLRv0) is bundled as the last fallback, `cfg(target_os = "linux")`. Windows keeps Segoe UI Emoji.
+- It leaves out the characters replies use as plain text symbols (arrows, ▶, ✔, ™ …), which would turn into colored boxes.
+- Made from `Twemoji.Mozilla.ttf` v0.7.0 (sha256 `6d90152ee0d29e82fe2a87793af5aa4b7ad13e6538360889e141e81ed299ee8e`)
+  with fontTools: keep every mapped character above U+007F outside U+E000–F8FF except
+  `©®™‼⁉ℹ↔↕↖↗↘↙↩↪⏏▪▫▶◀◻◼☑♠♣♥♦✔✖✳✴❇➡⤴⤵⬅⬆⬇〰〽㊗㊙Ⓜ`; all layout features; drop hinting, `FFTM` and `GDEF`; add a blank `m`
+  (advance 512; GPUI refuses a face without one); hhea ascent 450, descent -105, line gap 0 (em 512); rename to
+  "OmpDeck Emoji". Art CC-BY 4.0, `Twemoji-LICENSE.txt`.
+
+### Not drawn (cosmetic)
+- `expansion`, meter `parts`/`hatch`, `typeahead`, effort `levels`, tray `switchModel`/`batch` (its menu entry works), and
+  special styling for spoken messages, audio files and delegations. The phone has no Mermaid or colored text.

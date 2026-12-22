@@ -297,7 +297,8 @@ impl RunStateScanner {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TspFacts {
     /// An approval (or, before omp 19, an `ask`) stands in the composer's place (dock role
-    /// `omp.editor.ask*`). omp ≥ 19's ask is a card in the transcript beside a working row; its
+    /// `omp.editor.ask*`; since omp 19.7 `omp.dock.dialog` over it, any dialog but a picker).
+    /// omp ≥ 19's ask is a card in the transcript beside a working row; its
     /// run-state report (`blocked`) says so, and a held report outranks these facts.
     pub asking: bool,
     /// The dock shows the working row (role `omp.working`): a turn runs.
@@ -318,7 +319,7 @@ impl TspFacts {
 
     fn visit(&mut self, node: deck_tsp::document::NodeRef<'_>) {
         let role = node.str_prop("role").unwrap_or_default();
-        self.asking |= role.starts_with("omp.editor.ask");
+        self.asking |= role.starts_with("omp.editor.ask") || role == "omp.dock.dialog";
         self.working |= role == "omp.working";
         self.composer |= node.kind() == "editor"
             && node.prop("sendable") == Some(&serde_json::Value::Bool(true));
@@ -652,6 +653,7 @@ mod tests {
             "omp.editor.ask",
             "omp.editor.ask.approval",
             "omp.editor.ask.hidden",
+            "omp.dock.dialog",
         ] {
             assert_eq!(
                 facts(serde_json::json!([ask(role)])),

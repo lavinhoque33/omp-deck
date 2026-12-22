@@ -191,7 +191,7 @@ pub fn thinking_fill(level: &str) -> Option<f32> {
         "medium" => 0.5,
         "high" => 0.75,
         "xhigh" => 0.9,
-        "max" => 1.0,
+        "max" | "persistent" => 1.0,
         _ => 0.5,
     })
 }

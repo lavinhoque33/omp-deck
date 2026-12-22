@@ -18,6 +18,7 @@ pub mod omp;
 pub mod orchestration;
 pub mod pins;
 pub mod platform;
+mod secret_chips;
 pub mod selfupdate;
 pub mod sessions;
 pub mod sharpshooter;

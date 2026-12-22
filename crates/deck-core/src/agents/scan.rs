@@ -16,6 +16,7 @@ use super::tail::{
     self, LineTail, allocation_weight, cap_bytes, line_timestamp, line_type, one_line, simple_str,
 };
 use super::{AgentRow, AgentStatus, AgentSummary, AgentsSnapshot};
+use crate::secret_chips::SecretChips;
 
 /// Full assignment text kept per agent.
 const MAX_TASK: usize = 64 * 1024;
@@ -159,6 +160,8 @@ struct MessageEntry<C> {
 #[derive(Deserialize)]
 struct Message<C> {
     content: Option<C>,
+    #[serde(default, rename = "richText")]
+    chips: SecretChips,
     provider: Option<String>,
     model: Option<String>,
     usage: Option<Usage>,
@@ -440,7 +443,8 @@ impl Facts {
                 if self.task.is_empty()
                     && let Some(entry) = parse::<MessageEntry<ContentLite>>(line, "user")
                 {
-                    self.set_task(content_text(entry.message.content));
+                    let m = entry.message;
+                    self.set_task(m.chips.label(content_text(m.content)));
                 }
             }
         }

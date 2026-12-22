@@ -239,9 +239,20 @@ pub(super) struct SendOp {
     handle: String,
     target: SessionTarget,
     client: String,
-    id: RequestId,
+    via: SendVia,
     baseline: Baseline,
     until: Instant,
+}
+
+/// How the prompt went out.
+enum SendVia {
+    /// Through the session's composer.
+    Typed(RequestId),
+    /// A steer over live control (`steer_route`): the request and omp's answer.
+    Ctl {
+        rid: u64,
+        answer: Option<Result<(), String>>,
+    },
 }
 pub(super) struct Waiter {
     handle: String,
@@ -1162,28 +1173,39 @@ impl Engine {
                         offset,
                         prompt: prompt.clone(),
                     };
-                    let submitted = self.sess.managed[i]
-                        .ctl
-                        .submit(Submission {
-                            key: RequestKey {
-                                client: client.clone(),
-                                seq: 1,
-                            },
-                            target: target.clone(),
-                            command: Command::Compose {
-                                attachments: Vec::new(),
-                                text: prompt,
-                                mode,
-                            },
-                        })
-                        .map_err(|e| rejected(e, mode))?;
+                    let command = Command::Compose {
+                        attachments: Vec::new(),
+                        text: prompt,
+                        mode,
+                    };
+                    let steer = self.steer_command(i, &command);
+                    let m = &mut self.sess.managed[i];
+                    let via = match (steer, &m.live) {
+                        (Some(steer), Some(link)) => SendVia::Ctl {
+                            rid: link.client.send(steer),
+                            answer: None,
+                        },
+                        _ => SendVia::Typed(
+                            m.ctl
+                                .submit(Submission {
+                                    key: RequestKey {
+                                        client: client.clone(),
+                                        seq: 1,
+                                    },
+                                    target: target.clone(),
+                                    command,
+                                })
+                                .map_err(|e| rejected(e, mode))?
+                                .id,
+                        ),
+                    };
                     self.agent_tools.operations.insert(
                         request,
                         Operation::Send(Box::new(SendOp {
                             handle,
                             target,
                             client,
-                            id: submitted.id,
+                            via,
                             baseline,
                             until,
                         })),
@@ -1307,6 +1329,20 @@ impl Engine {
         error: Option<String>,
     ) {
         self.agent_tools.acknowledge_reply(key, rid);
+        for operation in self.agent_tools.operations.values_mut() {
+            if let Operation::Send(send) = operation
+                && &send.target.key == key
+                && let SendVia::Ctl { rid: sent, answer } = &mut send.via
+                && *sent == rid
+            {
+                *answer = Some(if ok {
+                    Ok(())
+                } else {
+                    Err(error.clone().unwrap_or_default())
+                });
+                self.waker.now();
+            }
+        }
         self.background_reply_done(key, rid, ok, root_mismatch);
         self.child_report_reply_done(key, rid, ok, root_mismatch, error);
     }
@@ -1643,35 +1679,34 @@ impl Engine {
                     let SendOp {
                         handle,
                         target,
-                        id,
+                        via,
                         baseline,
                         until,
                         ..
                     } = send.as_mut();
+                    let mut sent_to = None;
                     match self.valid_child(handle) {
                         Err(error) => result = Some((false, error)),
                         Ok(i) => {
                             let ctl = &mut self.sess.managed[i].ctl;
                             if ctl.target() != target {
                                 result = Some((false, STALE.to_owned()));
-                            } else if let Some(record) = ctl.request(*id) {
-                                match &record.delivery {
-                                    Delivery::Delivered => {
-                                        self.agent_tools
-                                            .children
-                                            .entries
-                                            .get_mut(handle)
-                                            .expect("child")
-                                            .last = Some(baseline.clone());
+                            } else if let SendVia::Ctl { answer, .. } = via {
+                                match answer.take() {
+                                    Some(Ok(())) => sent_to = Some(i),
+                                    Some(Err(error)) => {
                                         result = Some((
-                                            true,
-                                            format!(
-                                                "Sent to {} ({}). Use ompdeck_wait_session to get the reply.",
-                                                self.sess.managed[i].display_label(),
-                                                home_path(self.sess.managed[i].current_cwd())
-                                            ),
-                                        ));
+                                            false,
+                                            format!("The prompt was not delivered: {error}"),
+                                        ))
                                     }
+                                    None => {}
+                                }
+                            } else if let SendVia::Typed(id) = via
+                                && let Some(record) = ctl.request(*id)
+                            {
+                                match &record.delivery {
+                                    Delivery::Delivered => sent_to = Some(i),
                                     Delivery::AwaitingConfirm { .. } => {
                                         ctl.answer(target, *id, false);
                                         result = Some((false, DRAFT.to_owned()));
@@ -1700,6 +1735,22 @@ impl Engine {
                                 }
                             }
                         }
+                    }
+                    if let Some(i) = sent_to {
+                        self.agent_tools
+                            .children
+                            .entries
+                            .get_mut(handle)
+                            .expect("child")
+                            .last = Some(baseline.clone());
+                        result = Some((
+                            true,
+                            format!(
+                                "Sent to {} ({}). Use ompdeck_wait_session to get the reply.",
+                                self.sess.managed[i].display_label(),
+                                home_path(self.sess.managed[i].current_cwd())
+                            ),
+                        ));
                     }
                     if result.is_none() && now >= *until {
                         result = Some((

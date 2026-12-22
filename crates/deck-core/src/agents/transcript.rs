@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use super::markup::{Segment, bracket_note, segments};
 use super::tail::{self, LineTail, cap_bytes, from_epoch_ms, line_type, one_line};
 use super::{ImageRef, TranscriptItem};
+use crate::secret_chips::SecretChips;
 use crate::status::lock;
 
 const MAX_TOOL_RESULT: usize = 16 * 1024;
@@ -62,6 +63,8 @@ enum MessageRole {
 struct Message {
     role: MessageRole,
     content: Option<Content>,
+    #[serde(default, rename = "richText")]
+    chips: SecretChips,
     attribution: Option<String>,
     timestamp: Option<f64>,
     provider: Option<String>,
@@ -460,7 +463,7 @@ pub fn read_prose(
                     continue;
                 };
                 match m.message.role {
-                    MessageRole::User => text_of(m.message.content, "\n"),
+                    MessageRole::User => m.message.chips.label(text_of(m.message.content, "\n")),
                     MessageRole::Assistant if entry.is_some() => text_of(m.message.content, "\n"),
                     _ if entry.is_some() => return Ok(None),
                     _ => continue,
@@ -843,7 +846,7 @@ fn map_message(line: &[u8], out: &mut Vec<TranscriptItem>) {
             // Attachments ride on the first item the message yields.
             let images = Cell::new(images_of(m.content.as_ref()));
             push_split_irc(
-                cap_bytes(text_of(m.content, "\n"), MAX_TEXT).0,
+                cap_bytes(m.chips.label(text_of(m.content, "\n")), MAX_TEXT).0,
                 out,
                 |text| TranscriptItem::User {
                     text,
@@ -2012,6 +2015,16 @@ mod preview_tests {
         let update = reader.refresh().unwrap();
         assert!(!update.reset && update.items.is_empty());
         assert_eq!(texts(&update.earlier), names(300..400 - shown));
+    }
+
+    #[test]
+    fn a_protected_secret_is_labelled_in_the_message() {
+        let mut out = Vec::new();
+        map_message(
+            r#"{"type":"message","id":"u","message":{"role":"user","content":[{"type":"text","text":"use  please"}],"richText":["use ",{"type":"secret","id":"e-znb","n":1,"ephemeral":true}," please"],"attribution":"user"}}"#.as_bytes(),
+            &mut out,
+        );
+        assert_eq!(texts(&out), ["use 🔒 #1 please"]);
     }
 
     #[test]

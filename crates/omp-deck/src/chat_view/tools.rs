@@ -164,10 +164,19 @@ pub fn counts_left_out(s: &str) -> bool {
 pub fn thinking_level(raw: &str) -> &str {
     let level = raw.trim().trim_start_matches("thinking");
     let level = level.strip_prefix("Level").unwrap_or(level);
-    ["minimal", "low", "medium", "high", "xhigh", "max", "auto"]
-        .into_iter()
-        .find(|name| level.eq_ignore_ascii_case(name))
-        .unwrap_or("")
+    [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "persistent",
+        "auto",
+    ]
+    .into_iter()
+    .find(|name| level.eq_ignore_ascii_case(name))
+    .unwrap_or("")
 }
 
 /// The [`AgentMeta`] a job tile names: a task job's title is its agent id (omp's
@@ -227,6 +236,7 @@ mod tests {
         for (raw, want) in [
             ("thinkingXhigh", "xhigh"),
             ("thinkingMax", "max"),
+            ("thinkingPersistent", "persistent"),
             ("thinkingLevelMax", "max"),
             ("max", "max"),
             ("thinkingHigh", "high"),

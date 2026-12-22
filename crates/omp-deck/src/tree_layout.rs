@@ -232,6 +232,8 @@ fn is_settings(n: &TreeNode) -> bool {
                 | "ttsr_injection"
                 | "session_init"
                 | "reset_boundary"
+                | "model_preset"
+                | "sampling_change"
         ),
         _ => false,
     }

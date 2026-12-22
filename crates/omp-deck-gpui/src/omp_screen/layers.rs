@@ -467,6 +467,36 @@ impl Surface<'_> {
         .into_any_element()
     }
 
+    /// The composer under a dialog: one row with the kept draft. Pressing it hands the keys back
+    /// to the composer, which omp then unfolds.
+    pub(super) fn folded_composer(&self, s: &Snap, cx: &Context<Deck>) -> Div {
+        let Some(field) = s.composer() else {
+            return div();
+        };
+        let draft = field.text().lines().find(|line| !line.trim().is_empty());
+        let text = draft
+            .or_else(|| field.str("placeholder"))
+            .unwrap_or("Write a message…");
+        let line = crate::chrome::neutral_button("folded-composer")
+            .w_full()
+            .min_w_0()
+            .aria_label("Return to the composer")
+            .tooltip(crate::inventory::tip("Write a message instead"))
+            .child(glyph("edit").text_color(rgb(MUTED)))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .when(draft.is_none(), |d| d.text_color(rgb(MUTED)))
+                    .child(data::clean(text).into_owned()),
+            );
+        div()
+            .w_full()
+            .min_w_0()
+            .child(self.bind_screen_action(line, s, field, Gesture::Focus, cx))
+    }
+
     pub(super) fn jobs_split(&self, s: &Snap, root: &SNode, cx: &Context<Deck>) -> Div {
         row()
             .w_full()

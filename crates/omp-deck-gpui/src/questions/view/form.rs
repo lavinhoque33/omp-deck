@@ -79,7 +79,7 @@ pub(super) fn render(
                     ),
             )
             .when(show_title, |c| {
-                c.child(title("").child(crate::live::rich_markdown::inline(&entry.question)))
+                c.child(title("").child(crate::live::rich_markdown::inline_links(&entry.question)))
             });
         let item = card().child(ui.disclosure(group, expanded, card_header));
         if !expanded {

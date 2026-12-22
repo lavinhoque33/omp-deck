@@ -19,6 +19,7 @@ pub(crate) mod directives;
 pub(crate) mod explorer;
 mod find_source;
 mod interaction;
+mod math;
 mod menu;
 pub(crate) mod prose;
 pub(crate) mod rich_markdown;
@@ -99,7 +100,8 @@ pub(super) fn structured_text(n: &SNode) -> Option<String> {
 
 /// A node with nothing to show: hidden, or a container whose children are all blank.
 pub(super) fn blank(snap: &Snap, n: &SNode) -> bool {
-    if n.hidden() || n.role() == "omp.run.foot" {
+    // The side card's own header already says "BTW".
+    if n.hidden() || matches!(n.role(), "omp.run.foot" | "omp.btw.note.tag") {
         return true;
     }
     match n.kind.as_str() {
@@ -274,6 +276,7 @@ impl Conversation {
                                 | "omp.editor.ask"
                                 | "omp.editor.ask.hidden"
                                 | "omp.editor.ask.approval"
+                                | "omp.dock.dialog"
                         ) || (region == "dock" && n.role() == "omp.composer.chip"))
                             && Some(n.id.as_str()) != replaced
                             && !self.hosted.hides_branch(&self.snap, n)

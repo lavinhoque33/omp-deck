@@ -130,6 +130,8 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   In desktop chat, pasted text goes through omp's secret checks and large-paste menu. Pasting a
   command prefix such as `!` doesn't run it. Click a paste chip to inspect or edit it. For a mixed
   clipboard, omp checks each text fragment separately and keeps the parts in order.
+  Messages you send or steer from the desktop composer or the phone get the same secret check on sessions with
+  live control: **Protect** keeps the value out of the conversation, and nothing is sent until you answer.
   In chat view, click a `/tan` or `/btw` heading to send follow-ups there. Click outside to return to Main.
   Hover a running job to show its details or cancel it. `/rewind` highlights the selected turn and dims later turns.
   Hovering the context meter shows omp's `/context` breakdown (system prompt, tools, skills, messages, free space,
@@ -250,7 +252,8 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   view" in the sidebar menus open one on demand. In the chat view omp describes its UI to
   OmpDeck (omp's Tern Surface Protocol), which draws it natively: your messages as bubbles, replies as formatted
   text, tool calls as cards with output, thinking, todos, approvals, questions, the model picker and slash
-  commands, in the colors of the active style. Chat uses a local draft until you send or insert it into omp.
+  commands, in the colors of the active style. Replies show LaTeX math, colored text and Mermaid diagrams.
+  Chat uses a local draft until you send or insert it into omp. Links in a question and its answers open on click.
   In an omp question, choose **Note** beside an answer to add a multiline note without selecting that answer.
   Choose **Save note** to return to the form. "Switch to chat / terminal
   view" on an open tab restarts that session in the other view, only while omp is idle. Chat sessions always run in
@@ -1262,6 +1265,9 @@ and [Victor Mono](https://github.com/rubjo/victor-mono-font) (SIL Open Font Lice
 `crates/omp-deck/assets/fonts/UI-FONTS-OFL.txt`), [lucide](https://lucide.dev) icons (ISC,
 `crates/omp-deck/assets/fonts/lucide-LICENSE.txt`) and [Symbols Nerd Font Mono](https://github.com/ryanoasis/nerd-fonts)
 (adapted as OmpDeck Symbols) for session icons (`crates/omp-deck/assets/fonts/NerdFonts-LICENSE.txt`).
+Linux builds draw emoji with [Twemoji](https://github.com/twitter/twemoji) (from
+[Twemoji Mozilla](https://github.com/mozilla/twemoji-colr), adapted as OmpDeck Emoji, CC-BY 4.0,
+`crates/omp-deck/assets/fonts/Twemoji-LICENSE.txt`).
 The Windows build ships Microsoft's ConPTY
 (`conpty.dll`, `OpenConsole.exe` from the `Microsoft.Windows.Console.ConPTY` package, MIT).
 

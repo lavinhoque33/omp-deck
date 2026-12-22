@@ -7,6 +7,8 @@ pub(super) enum Gesture {
     Close,
     Outside,
     Models,
+    /// Give the field omp's keys.
+    Focus,
     Offered(String),
 }
 
@@ -107,18 +109,17 @@ pub(super) fn focusable(b: Stateful<Div>) -> Stateful<Div> {
 }
 
 pub(super) fn glyph(name: &str) -> Div {
-    icon(desktop::chat_glyph(match name {
-        "icon.git" => "git-branch",
-        "tool.bash" => "terminal",
-        "pen" => "edit",
-        other => other,
-    }))
-    .text_size(px(14.))
-    .flex_none()
+    icon(desktop::chat_glyph(name))
+        .text_size(px(14.))
+        .flex_none()
 }
 
 pub(super) fn tone(n: &SNode) -> u32 {
-    match n.tone().or_else(|| n.str("status")) {
+    tone_named(n.tone().or_else(|| n.str("status")))
+}
+
+pub(super) fn tone_named(tone: Option<&str>) -> u32 {
+    match tone {
         Some("success" | "ok" | "done") => TEAL,
         Some("warning" | "warn") => GOLD,
         Some("error" | "danger" | "failed") => crate::live::DANGER,
@@ -300,6 +301,14 @@ impl Surface<'_> {
                     cx.notify();
                     return;
                 }
+                if matches!(gesture, Gesture::Focus) {
+                    cx.stop_propagation();
+                    d.desktop
+                        .chat_event(uid, chat_events::focus_field(&doc.sf, &n.id));
+                    d.return_to_omp(e, w, cx);
+                    cx.notify();
+                    return;
+                }
                 let act = match &gesture {
                     Gesture::Click => {
                         let name = if e.click_count() == 2 {
@@ -312,7 +321,7 @@ impl Surface<'_> {
                     }
                     Gesture::Fold => "toggle",
                     Gesture::Zoom => "zoom",
-                    Gesture::Close | Gesture::Outside => return,
+                    Gesture::Close | Gesture::Outside | Gesture::Focus => return,
                     Gesture::Models => "status.model",
                     Gesture::Offered(act) => act.as_str(),
                 };
@@ -417,7 +426,14 @@ impl Surface<'_> {
         } else {
             None
         };
-        let mut b = if let Some(color) = semantic.filter(|_| enabled && !pressed) {
+        // The choice Enter takes: omp's `primary`, which it also names by an accent tone.
+        let primary = n.kind == "button"
+            && !pressed
+            && enabled
+            && (n.str("variant") == Some("primary") || n.tone() == Some("accent"));
+        let mut b = if primary {
+            accent_button(("omp-action", n.ord as usize))
+        } else if let Some(color) = semantic.filter(|_| enabled && !pressed) {
             toned_button(("omp-action", n.ord as usize), color)
         } else if enabled {
             button(("omp-action", n.ord as usize))
@@ -435,6 +451,7 @@ impl Surface<'_> {
             .flex_none()
             .when(
                 !toggle
+                    && !primary
                     && (pressed
                         || (semantic.is_none()
                             && (labeled
@@ -450,6 +467,11 @@ impl Surface<'_> {
                 },
             )
             .when(n.role() == "omp.composer.send" && enabled, raised)
+            // Full pages keep full-size controls, and the composer's match its own row.
+            .when(
+                self.live.hosted_page().is_none() && !n.role_under("omp.composer"),
+                crate::chrome::compact,
+            )
             .when(toggle, |b| {
                 let collapsed = n.flag("collapsed");
                 b.aria_expanded(!collapsed).child(glyph(if collapsed {
@@ -479,6 +501,14 @@ impl Surface<'_> {
         b = b.aria_label(data::clean(&accessible).into_owned());
         if let Some(name) = name.or_else(|| (symbol.is_none() && !toggle).then(fallback)) {
             b = b.child(div().min_w_0().whitespace_normal().child(name));
+        }
+        if n.kind == "button"
+            && !primary
+            && s.parent_of(&n.id)
+                .is_some_and(|p| p.role() == "omp.actions")
+            && !n.arr("keys").is_empty()
+        {
+            b = b.child(data::keycaps(n.arr("keys")));
         }
         if enabled {
             b = self.bind_screen_action(b, s, n, Gesture::Click, cx);
@@ -556,6 +586,30 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::prelude::v1::test;
+
+    #[test]
+    fn only_holders_that_show_and_offer_nothing_are_skipped() {
+        let (_, s) = super::super::hosted_fixture(json!([
+            ["add","empty","layer",null,{"id":"empty","k":"col","c":[
+                {"id":"empty/a","k":"row"},
+                {"id":"empty/b","k":"col","c":[{"id":"empty/b/c","k":"row"}]}
+            ]}],
+            ["add","deep","layer",null,{"id":"deep","k":"col","c":[
+                {"id":"deep/a","k":"row","c":[{"id":"deep/a/t","k":"text","p":{"text":"3 jobs"}}]}
+            ]}],
+            ["add","click","layer",null,{"id":"click","k":"row","p":{"actions":{"click":"open"}}}],
+            ["add","menu","layer",null,{"id":"menu","k":"row","p":{"tools":["job.cancel=1"]}}],
+            ["add","image","layer",null,{"id":"image","k":"image"}]
+        ]));
+        let skipped: Vec<_> = s
+            .region("layer")
+            .into_iter()
+            .flat_map(|root| s.kids(root))
+            .filter(|n| super::super::hollow(&s, n))
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(skipped, ["empty"]);
+    }
 
     #[test]
     fn held_escape_cannot_reach_a_replaced_layer_or_another_surface_epoch() {

@@ -340,6 +340,10 @@ export default async function ompdeckCtl(api: any) {
       ({ readSessionHeaderId: readParkHeader } = await import("@oh-my-pi/pi-coding-agent/session/session-loader"));
       ({ cfgWorktreeOnExit: worktreeOnExit } = await import("@oh-my-pi/pi-coding-agent/task/settings"));
     } catch (e) { log("parking API import failed: " + e); }
+    // Optional (omp >= 19.8.2): `steeringTarget`. Under `aside` a message typed while omp works is answered in a side
+    // conversation instead of steering the run; the `steer` command is the way to steer it anyway.
+    let steeringTarget: { get(settings: unknown): unknown } | undefined;
+    try { steeringTarget = ((await import("@oh-my-pi/pi-coding-agent/modes/settings")) as Record<string, any>).cfgSteeringTarget; } catch {}
     // Optional: the /context breakdown. Literal specifiers; a missing module just omits `context` from snapshots.
     let contextRuntime: any;
     try { contextRuntime = await import("@oh-my-pi/pi-coding-agent/session/context-usage-runtime"); } catch (e) { log("context-usage-runtime import failed: " + e); }
@@ -754,9 +758,10 @@ export default async function ompdeckCtl(api: any) {
       let contextKey = "";
       const toolTokenCaches = new WeakMap<object, [WeakMap<object, number>, WeakMap<object, number>]>(); // tokenizer -> [full, pruned descriptions] -> tool -> tokens
       const mainSession = (): any => { try { return registry.list().find((r: any) => r.kind === "main")?.session; } catch { return undefined; } };
+      const steersAside = (): boolean => { try { return steeringTarget?.get(mainSession()?.settings) === "aside"; } catch { return false; } };
       const modelKey = (): string => { const m = mainSession()?.model; return m ? `${m.provider}/${m.id}` : ""; };
       // The main session's in-memory model and thinking level: the file records them only once the session is persisted (first message).
-      const mainModel = (): { selector: string; thinkingLevel: string | null; configured: string | null } | null => {
+      const mainModel = (): { selector: string; thinkingLevel: string | null; configured: string | null; alwaysThinks?: true } | null => {
         try {
           const sess = mainSession();
           const key = modelKey();
@@ -767,6 +772,8 @@ export default async function ompdeckCtl(api: any) {
             selector: key,
             thinkingLevel: typeof level === "string" ? level : null,
             configured: typeof configured === "string" ? configured : null,
+            // omp's `canTurnThinkingOff`: "off" runs such a model at its lowest effort.
+            ...(sess.model?.thinking?.requiresEffort && !sess.model.thinking.suppressWhenOff ? { alwaysThinks: true as const } : {}),
           };
         } catch (e) { log("model state failed: " + e); return null; }
       };
@@ -916,7 +923,7 @@ export default async function ompdeckCtl(api: any) {
               unread: unreadOf(r.id),
             }));
         } catch (e) { log("snapshot failed: " + e); }
-        return { t: "agents", pid: process.pid, sessionFile: root, mainIdle: mainIdle(), leaf: mainLeaf(), tail: mainTail(), agents, context: contextCache, model: mainModel(), account: mainAccount(), progress: mainProgress(), pendingUi: [...pendingUi.values()].map(p => p.summary) };
+        return { t: "agents", pid: process.pid, sessionFile: root, mainIdle: mainIdle(), leaf: mainLeaf(), tail: mainTail(), agents, context: contextCache, model: mainModel(), account: mainAccount(), progress: mainProgress(), pendingUi: [...pendingUi.values()].map(p => p.summary), ...(steersAside() ? { steerAside: true } : {}) };
       };
       let lastSnapshot = "";
       const push = (m: unknown) => {
@@ -1142,7 +1149,7 @@ export default async function ompdeckCtl(api: any) {
             return {
               kind: "approve", title: "Approval", timeoutMs,
               approve: {
-                full: str(p.full) ?? "", compact: str(p.compact) ?? "", session: str(p.session),
+                full: str(p.full) ?? "", compact: str(p.compact) ?? "", command: str(p.shellCommand, 65536), session: str(p.session),
                 grants: (Array.isArray(p.grants) ? p.grants : []).slice(0, 20).map((g: any) => ({ scope: String(g?.scope ?? ""), label: str(g?.label) ?? "", alwaysLabel: str(g?.alwaysLabel) ?? "" })),
               },
             };
@@ -1239,6 +1246,7 @@ export default async function ompdeckCtl(api: any) {
         ["showSearchSelector", "searchSelect", 2],
       ];
       const MARK = Symbol.for("ompdeck.wrapped");
+      const USER_ONLY = Symbol.for("ompdeck.userOnly"); // option of our own `ctx.ui` dialogs: listed as `internal`
       const wrapController = () => {
         if (!uiProto || Object.hasOwn(uiProto, MARK)) return;
         uiProto[MARK] = true;
@@ -1271,7 +1279,7 @@ export default async function ompdeckCtl(api: any) {
         for (const [m, at] of members) {
           const orig = ui[m];
           if (typeof orig !== "function") { log(`ui.${m} is not a function: not hooked`); continue; }
-          ui[m] = (...args: any[]) => hookDialog(ui, orig, m, at, args, false);
+          ui[m] = (...args: any[]) => hookDialog(ui, orig, m, at, args, args[at]?.[USER_ONLY] === true);
           if (m in sigAt) wrapped++;
         }
         // A partial wrap would hide the requests of the skipped members, so only a complete one reports a hook.
@@ -1470,7 +1478,7 @@ export default async function ompdeckCtl(api: any) {
             included.push(`${m.provider}/${m.id}`);
           }
         }
-        return { ok: true, value: { roles, providers, included, compactFirst: typeof sess.switchOverrunsNativeCompaction === "function" } };
+        return { ok: true, value: { roles, preset: sess.settings.sessionModelPreset?.preset ?? null, providers, included, compactFirst: typeof sess.switchOverrunsNativeCompaction === "function" } };
       }
       async function switchModel(cmd: any): Promise<any> {
         const sess = mainSession();
@@ -1658,8 +1666,95 @@ export default async function ompdeckCtl(api: any) {
         return { ok: true, value: { deleted, skipped } };
       }
 
+      // prompt() may resolve only when the whole turn ends: reply once it has been accepted (it did not reject within the
+      // grace window) and only log a later failure.
+      async function accepted(prompt: unknown, what: string): Promise<{ ok: boolean; error?: string }> {
+        const turn = Promise.resolve(prompt);
+        const early = await Promise.race([
+          turn.then(() => undefined, (e: any) => ({ error: String(e?.message ?? e) })),
+          Bun.sleep(300).then(() => undefined),
+        ]);
+        turn.catch((e: any) => log(what + " turn failed: " + e));
+        return early ? { ok: false, error: early.error } : { ok: true };
+      }
+
+      // omp checks text pasted into its composer for secrets and keeps a found one out of the conversation. Text sent here
+      // skips that paste, so it gets the same check: `prompt()` replaces every value registered with the session. The
+      // error of a question nobody answered: nothing may be sent then.
+      async function protectSecrets(sess: any, text: string): Promise<string | undefined> {
+        if (typeof sess.registerNamedSecret !== "function") return; // an omp without named secrets has no such check either
+        const [{ detectPastedSecrets }, { cfgSecretsEnabled, isSecretsPasteEnabled }, { generateEphemeralSecretId }] = await Promise.all([
+          import("@oh-my-pi/pi-coding-agent/secrets/detect"),
+          import("@oh-my-pi/pi-coding-agent/secrets/settings"),
+          import("@oh-my-pi/pi-coding-agent/secrets/id"),
+        ]);
+        if (!isSecretsPasteEnabled(cfgSecretsEnabled.get(sess.settings))) return;
+        const found = new Map<string, string>(detectPastedSecrets(text).map(s => [s.value, s.label]));
+        if (!found.size) return;
+        const store = await sess.userSecretStore.catch(() => undefined);
+        for (const value of [...found.keys()]) {
+          const known = sess.obfuscator?.findNamedSecretIdByValue(value);
+          const saved = known ? undefined : store?.findIdByValue(value);
+          if (saved) await sess.registerNamedSecret(saved, value);
+          if (known || saved) found.delete(value);
+        }
+        if (!found.size) return;
+        const protect = "Protect", plain = "Not a secret";
+        const answer = await mainCtx.ui.select(
+          `Secret detected: ${[...new Set(found.values())].join(", ")}`,
+          [
+            { label: protect, description: "The model sees a placeholder; tools get the value, in this session only" },
+            { label: plain, description: "Send it to the model as written" },
+          ],
+          // Not `timeout`: when that runs out, omp picks the highlighted option.
+          { signal: AbortSignal.timeout(120_000), [USER_ONLY]: true },
+        );
+        if (answer === plain) return;
+        if (answer !== protect) return "it may contain a secret, and the question about that was not answered";
+        const ids = new Set<string>(sess.obfuscator?.getNamedSecrets().map((s: { id: string }) => s.id));
+        for (const value of found.keys()) {
+          const id = generateEphemeralSecretId(ids);
+          ids.add(id);
+          await sess.registerNamedSecret(id, value, { ephemeral: true });
+        }
+      }
+
+      // == Enter while omp works under `steeringTarget: steer` (input-controller.ts #promptSteer), whatever the setting says.
+      // Attachments load like paths pasted into the composer: images as images, anything else as its path.
+      async function steer(cmd: any): Promise<any> {
+        if (!sameRoot(cmd)) return { ok: false, error: "session changed" };
+        const sess = mainSession();
+        if (typeof sess?.prompt !== "function") return { ok: false, error: "steering unavailable" };
+        const images: unknown[] = [], paths: string[] = [];
+        for (const file of Array.isArray(cmd.attachments) ? cmd.attachments : []) {
+          if (typeof file !== "string") continue;
+          const { loadImageInput } = await import("@oh-my-pi/pi-coding-agent/utils/image-loading");
+          const image = await loadImageInput({ path: file, cwd: mainCtx.sessionManager.getCwd(), autoResize: false });
+          if (image) images.push({ type: "image", data: image.data, mimeType: image.mimeType });
+          else paths.push(/\s/.test(file) ? JSON.stringify(file) : file);
+        }
+        const text = [...paths, String(cmd.text ?? "")].join(paths.length ? " " : "");
+        if (!text.trim() && !images.length) return { ok: false, error: "nothing to send" };
+        const refused = await protectSecrets(sess, text);
+        if (refused) return { ok: false, error: refused };
+        // An image to load or a question to answer takes time: by now this could reach another session or start a new turn.
+        if (!sameRoot(cmd)) return { ok: false, error: "session changed" };
+        if (sess.isStreaming !== true) return { ok: false, error: "omp is idle: nothing to steer" };
+        return accepted(sess.prompt(text, { streamingBehavior: "steer", ...(images.length ? { images } : {}) }), "steer");
+      }
+
       async function handle(cmd: any): Promise<any> {
         if (cmd.t === "list") return { ok: true, snapshot: snapshot() };
+        if (cmd.t === "steer") return steer(cmd);
+        // Before text that reaches omp as one `send` event: only omp's paste handler looks for secrets.
+        if (cmd.t === "check_secrets") {
+          const sess = mainSession();
+          if (!sess) return { ok: false, error: "no main session" };
+          const root = rootFile();
+          const refused = await protectSecrets(sess, String(cmd.text ?? ""));
+          if (refused) return { ok: false, error: refused };
+          return mainSession() === sess && rootFile() === root ? { ok: true } : { ok: false, error: "session changed" };
+        }
         if (cmd.t === "editor_draft") {
           if (cmd.root !== rootFile()) return { ok: false, code: "root_mismatch" };
           if (mainIdle() !== true || navigationInFlight || pendingUi.size) return { ok: false, code: "busy" };
@@ -1946,15 +2041,11 @@ export default async function ompdeckCtl(api: any) {
             await lifecycle.ensureLive(ref.id); return { ok: true, status: registry.get(ref.id)?.status };
           default: { // chat == transcript-viewer input: revives parked, steers running, prompts idle
             const s = await lifecycle.ensureLive(ref.id);
-            // prompt() resolves when the whole turn ends: reply once it has been accepted (it did not reject
-            // within the grace window) and only log a later failure.
-            const turn = Promise.resolve(s.prompt(String(cmd.text ?? ""), { streamingBehavior: "steer" }));
-            const early = await Promise.race([
-              turn.then(() => undefined, (e: any) => ({ error: String(e?.message ?? e) })),
-              new Promise<undefined>(r => setTimeout(r, 300)),
-            ]);
-            turn.catch((e: any) => log("chat turn failed: " + e));
-            return early ? { ok: false, error: early.error } : { ok: true };
+            const text = String(cmd.text ?? "");
+            const refused = await protectSecrets(s, text);
+            if (refused) return { ok: false, error: refused };
+            if (cmd.root !== rootFile()) return { ok: false, error: "session changed" };
+            return accepted(s.prompt(text, { streamingBehavior: "steer" }), "chat");
           }
         }
       }
@@ -2142,6 +2233,7 @@ export default async function ompdeckCtl(api: any) {
           t: "hello", v: 1, pid: process.pid,
           ui_hook: uiState.hook,
           extension_revision: EXTENSION_REVISION,
+          omp: String(VERSION),
           features: tools.length ? ["tools", "deliver", "deliver_no_wake", "park_idle"] : ["park_idle"],
           ...(tools.length ? { tools } : {}),
         }) + "\n");

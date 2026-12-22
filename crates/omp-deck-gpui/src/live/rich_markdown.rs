@@ -2,11 +2,13 @@
 //! byte ranges in the same text as the virtualized transcript, not separate documents.
 use super::directives::{Kind, Part};
 use super::{
+    math,
     text::{Highlights, Links, parse_markdown},
     *,
 };
 use crate::preview::{Drawing, Format, Input, MAX_SOURCE};
 use pulldown_cmark::Alignment;
+use serde_json::Value;
 use std::{cell::Cell, ops::Range, path::Path, sync::Mutex};
 
 #[derive(Default)]
@@ -202,6 +204,8 @@ impl Block {
 pub(crate) struct Markdown {
     // History can be parsed on a worker and remain mounted across theme changes.
     palette: Option<Palette>,
+    /// Math or color commands were drawn.
+    math: bool,
     pub text: String,
     pub spans: Highlights,
     pub links: Links,
@@ -290,10 +294,11 @@ impl Markdown {
     }
 
     pub fn new(source: &str) -> Self {
-        Self::with_literal_prefix(source, 0)
+        Self::with_literal_prefix(source, 0, &[])
     }
 
-    pub(crate) fn with_literal_prefix(source: &str, prefix: usize) -> Self {
+    /// `schemes`: the link schemes omp handles itself (see [`link_target`]).
+    pub(crate) fn with_literal_prefix(source: &str, prefix: usize, schemes: &[Value]) -> Self {
         let mut doc = Self {
             text: String::with_capacity(source.len()),
             ..Default::default()
@@ -302,10 +307,11 @@ impl Markdown {
         let prose = &source[prefix..];
         if let Some(parts) = directives::parse(prose) {
             doc.palette = Some(palette());
-            doc.blocks = doc.project(parts, &mut 0);
+            doc.blocks = doc.project(parts, schemes, &mut 0);
         } else {
-            text::append_markdown(
+            doc.math = text::append_markdown(
                 prose,
+                schemes,
                 Some(&mut doc.blocks),
                 &mut doc.text,
                 &mut doc.spans,
@@ -319,17 +325,18 @@ impl Markdown {
         if let Some(parts) = directives::parse(source) {
             return Some(Self::structured(source, parts));
         }
-        // Transcript readers only switch to this projection when it has controls.
+        // Transcript readers only switch to this projection when it has controls or math.
         if !(source.contains('<')
             || source.contains("![")
             || source.contains("```")
-            || source.contains("~~~"))
+            || source.contains("~~~")
+            || math::possible(source))
         {
             return None;
         }
         let mut doc = Self::new(source);
         doc.palette = Some(palette());
-        doc.blocks.iter().any(Block::interactive).then_some(doc)
+        (doc.math || doc.blocks.iter().any(Block::interactive)).then_some(doc)
     }
 
     fn structured(source: &str, parts: Vec<Part<'_>>) -> Self {
@@ -338,13 +345,18 @@ impl Markdown {
             palette: Some(palette()),
             ..Default::default()
         };
-        doc.blocks = doc.project(parts, &mut 0);
+        doc.blocks = doc.project(parts, &[], &mut 0);
         doc
     }
 
     /// One byte space for every nested fragment, including titles. Project to
     /// the same text regardless of which tab the reader happens to be viewing.
-    fn project(&mut self, parts: Vec<Part<'_>>, serial: &mut usize) -> Vec<Block> {
+    fn project(
+        &mut self,
+        parts: Vec<Part<'_>>,
+        schemes: &[Value],
+        serial: &mut usize,
+    ) -> Vec<Block> {
         let mut blocks = Vec::new();
         for part in parts {
             if let Part::Markdown(s) = &part
@@ -360,6 +372,7 @@ impl Markdown {
                 Part::Markdown(s) => {
                     text::append_markdown(
                         &s,
+                        schemes,
                         Some(&mut blocks),
                         &mut self.text,
                         &mut self.spans,
@@ -376,6 +389,7 @@ impl Markdown {
                     if !title.is_empty() {
                         text::append_markdown(
                             &title,
+                            schemes,
                             None,
                             &mut self.text,
                             &mut self.spans,
@@ -383,7 +397,7 @@ impl Markdown {
                         );
                     }
                     let title = start..self.text.len();
-                    let children = self.project(children, serial);
+                    let children = self.project(children, schemes, serial);
                     blocks.push(Block::Directive {
                         id,
                         range: start..self.text.len(),
@@ -552,7 +566,7 @@ fn section(
                     .when_some(key, |h, key| {
                         h.child(
                             button(format!("source-{node}-{i}"))
-                                .py(px(2.))
+                                .map(compact)
                                 .child(
                                     label(if preview { "Source" } else { "Preview" })
                                         .text_color(rgb(BLUE)),
@@ -697,6 +711,18 @@ pub(super) fn web_link(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
 }
 
+/// Whether a Markdown link to `url` opens: a web address, or one of the schemes extensions
+/// registered with omp, whose links omp follows.
+pub(super) fn link_target(url: &str, schemes: &[Value]) -> bool {
+    web_link(url)
+        || !schemes.is_empty()
+            && url.split_once(':').is_some_and(|(scheme, _)| {
+                schemes
+                    .iter()
+                    .any(|s| s.as_str().is_some_and(|s| s.eq_ignore_ascii_case(scheme)))
+            })
+}
+
 /// Match the click handler's byte ranges even when a link wraps. The text
 /// still owns presses and drags; only a cursor change needs a repaint.
 pub(crate) fn link_cursor<T: 'static>(
@@ -735,6 +761,56 @@ pub(crate) fn link_cursor<T: 'static>(
 
 pub(crate) fn hosted(source: &str, controls: Controls<'_>) -> Div {
     Markdown::new(source).render_hosted(controls)
+}
+
+/// Open the link under a click that starts and ends on it. The press stays with the link, so a
+/// button around the text does not also act.
+fn link_clicks(line: Div, layout: TextLayout, links: text::Links) -> Div {
+    let links = Rc::new(links);
+    let line = link_cursor(line, layout.clone(), links.clone());
+    let down = Rc::new(Cell::new(None));
+    let up = down.clone();
+    let (down_layout, down_links) = (layout.clone(), links.clone());
+    line.on_mouse_down(MouseButton::Left, move |event, _, cx| {
+        let at = down_layout.index_for_position(event.position).ok();
+        down.set(at);
+        if at.is_some_and(|at| down_links.iter().any(|(range, _)| range.contains(&at))) {
+            cx.stop_propagation();
+        }
+    })
+    .on_mouse_up(MouseButton::Left, move |event, _, cx| {
+        if let Some(start) = up.take()
+            && let Ok(end) = layout.index_for_position(event.position)
+            && let Some((_, url)) = links
+                .iter()
+                .find(|(range, _)| range.contains(&start) && range.contains(&end))
+        {
+            cx.open_url(url);
+        }
+    })
+}
+
+/// Text whose links open on click, also inside a button.
+pub(crate) fn linked(
+    text: String,
+    spans: text::Highlights,
+    links: text::Links,
+    style: impl FnOnce(StyledText) -> StyledText,
+) -> Div {
+    let styled = style(StyledText::new(text).with_highlights(spans));
+    let layout = styled.layout().clone();
+    let line = div().min_w_0().child(styled);
+    if links.is_empty() {
+        line
+    } else {
+        link_clicks(line, layout, links)
+    }
+}
+
+/// [`inline`] with links that open.
+pub(crate) fn inline_links(source: &str) -> Div {
+    let (text, spans, links) = parse_markdown(source, None);
+    linked(text, spans, links, |text| text)
 }
 
 /// Inline prose in labels. Links here are descriptive, not separate click targets.
@@ -798,30 +874,12 @@ impl Markdown {
         self.render(controls, |line, text, spans, links, _| {
             let styled = StyledText::new(text).with_highlights(spans);
             let layout = styled.layout().clone();
+            let line = line.child(styled);
             if links.is_empty() {
-                return (line.child(styled), layout);
+                (line, layout)
+            } else {
+                (link_clicks(line, layout.clone(), links), layout)
             }
-            let down_layout = layout.clone();
-            let up_layout = layout.clone();
-            let links = Rc::new(links);
-            let line = link_cursor(line.child(styled), layout.clone(), links.clone());
-            let down = Rc::new(Cell::new(None));
-            let up = down.clone();
-            let line = line
-                .on_mouse_down(MouseButton::Left, move |event, _, _| {
-                    down.set(down_layout.index_for_position(event.position).ok());
-                })
-                .on_mouse_up(MouseButton::Left, move |event, _, cx| {
-                    if let Some(start) = up.take()
-                        && let Ok(end) = up_layout.index_for_position(event.position)
-                        && let Some((_, url)) = links
-                            .iter()
-                            .find(|(range, _)| range.contains(&start) && range.contains(&end))
-                    {
-                        cx.open_url(url);
-                    }
-                });
-            (line, layout)
         })
     }
 }

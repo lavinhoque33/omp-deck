@@ -42,8 +42,8 @@ pub use chat_view::{
     partial_tool_data, prose_tool, read_document, thinking_level, toast_of, url_ranges,
 };
 pub use chat_view::{
-    ComposerSel, Hl, Source, SyntaxCache, Tok, caret_edit, events as chat_events, line_at,
-    node_plain, snap, utf16_to_char, word_at,
+    ComposerSel, Hl, Source, SyntaxCache, Tok, caret_edit, clean, events as chat_events, line_at,
+    node_plain, snap, span_text, utf16_to_char, word_at,
 };
 pub use chat_view::{PickerEntry, PickerItems, ordered, prop, prop_value, refresh_items};
 pub use panes::Dir;
@@ -118,10 +118,13 @@ pub use crate::app::native_host::{
 pub use crate::{panes::Side, sidebar::SidebarAction, transfer::TransferKind};
 
 pub fn bundled_fonts() -> impl Iterator<Item = &'static [u8]> {
-    ui_fonts::FACES
+    let faces = ui_fonts::FACES
         .iter()
         .map(|(_, _, data)| *data)
-        .chain(std::iter::once(ui_fonts::NERD_SYMBOLS))
+        .chain(std::iter::once(ui_fonts::NERD_SYMBOLS));
+    #[cfg(target_os = "linux")]
+    let faces = faces.chain(std::iter::once(ui_fonts::EMOJI));
+    faces
 }
 use crate::cli::Parsed;
 

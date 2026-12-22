@@ -479,6 +479,9 @@ impl App {
         );
         let direct = Rc::new(Cell::new(false));
         let handled = Rc::clone(&direct);
+        // Refused before it was accepted: told (or deliberately not) at that moment.
+        let refused = Rc::new(Cell::new(false));
+        let turned_away = Rc::clone(&refused);
         self.gw.submit(
             target.clone(),
             command,
@@ -487,10 +490,18 @@ impl App {
                     handled.set(submitted.is_none());
                     app.ctx.request_repaint();
                 }
-                Err(GatewayError::Rejected(why)) => app.report_rejected(&why, quiet_exit),
-                Err(e) => app.toasts.error(&app.ctx, format!("Nothing was sent: {e}")),
+                Err(e) => {
+                    turned_away.set(true);
+                    match e {
+                        GatewayError::Rejected(why) => app.report_rejected(&why, quiet_exit),
+                        e => app.toasts.error(&app.ctx, format!("Nothing was sent: {e}")),
+                    }
+                }
             },
             move |app, result| {
+                if refused.get() {
+                    return;
+                }
                 if direct.get() {
                     match direct_notice(result, quiet_exit) {
                         DirectNotice::Success(text) => app.toasts.success(&app.ctx, text),

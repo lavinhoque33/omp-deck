@@ -133,7 +133,8 @@ impl Deck {
         }
         if self.desktop.plugins_live() {
             root = root.child(label(
-                "Changes apply to the open omp session once it is idle.",
+                "Changes apply to the open omp session once it is idle. \
+                 Extension hooks and tools need a session restart.",
             ));
         }
         if let Some(e) = v.error {

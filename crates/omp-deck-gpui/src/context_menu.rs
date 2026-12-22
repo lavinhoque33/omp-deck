@@ -548,6 +548,8 @@ pub(super) fn popup_focused(window: &Window, cx: &App) -> bool {
 pub(super) fn focus_popup(focus: &FocusHandle, window: &mut Window, cx: &mut App) {
     cx.set_global(PopupFocus(focus.downgrade()));
     focus.focus(window, cx);
+    // A popup opened on press keeps the focus the pressed button would take next.
+    window.prevent_default();
 }
 
 pub(super) fn keyboard_open(key: &Keystroke) -> bool {

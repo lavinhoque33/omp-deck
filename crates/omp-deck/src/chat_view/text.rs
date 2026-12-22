@@ -9,12 +9,31 @@ pub fn is_pua(c: char) -> bool {
     matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
 }
 
-/// `s` without private-use characters (borrowed when it has none).
+/// The icon omp writes for a protected secret (`chip.secret`). Unlike its other icons it is
+/// content: without it "deploy with ⟨lock⟩ #1" reads as a bare "#1".
+const SECRET_CHIP: char = '\u{f023}';
+
+/// `s` without private-use characters, a secret's chip as 🔒 (borrowed when it has none).
 pub fn clean(s: &str) -> std::borrow::Cow<'_, str> {
     if s.chars().any(is_pua) {
-        s.chars().filter(|c| !is_pua(*c)).collect::<String>().into()
+        let shown = |c| match c {
+            SECRET_CHIP => Some('🔒'),
+            c => (!is_pua(c)).then_some(c),
+        };
+        s.chars().filter_map(shown).collect::<String>().into()
     } else {
         s.into()
+    }
+}
+
+/// What a span with the style `tokens` shows; `None` hides it. Of omp's `icon` spans only a
+/// secret's chip says something. omp drops the spaces beside an icon, for the terminal to add.
+pub fn span_text<'a>(t: &'a str, tokens: &str) -> Option<std::borrow::Cow<'a, str>> {
+    let mut tokens = tokens.split_whitespace();
+    match tokens.find(|x| matches!(*x, "icon" | "hide")) {
+        None => Some(clean(t)),
+        Some("icon") if t.contains(SECRET_CHIP) => Some(" 🔒 ".into()),
+        _ => None,
     }
 }
 
@@ -30,11 +49,8 @@ pub fn spans_plain(spans: &[Value]) -> String {
             ),
             _ => continue,
         };
-        if !tokens
-            .split_whitespace()
-            .any(|x| x == "icon" || x == "hide")
-        {
-            s.push_str(&clean(t));
+        if let Some(text) = span_text(t, tokens) {
+            s.push_str(&text);
         }
     }
     s
@@ -75,6 +91,10 @@ mod tests {
     fn private_use_glyphs_are_dropped_everywhere() {
         assert_eq!(clean("a\u{f121}b\u{e0b0}c"), "abc");
         assert_eq!(clean("plain"), "plain");
+        assert_eq!(
+            clean("deploy with \u{f023} #1 now"),
+            "deploy with 🔒 #1 now"
+        );
         assert!(is_pua('\u{F0001}'));
         assert!(!is_pua('é'));
         let spans = [
@@ -82,5 +102,11 @@ mod tests {
             json!({"t": " home \u{e0a0}", "s": "strong"}),
         ];
         assert_eq!(spans_plain(&spans), " home ");
+        let queued = [
+            json!({"t": "deploy with"}),
+            json!({"t": "\u{f023}", "s": "warning strong icon"}),
+            json!({"t": "#1 now"}),
+        ];
+        assert_eq!(spans_plain(&queued), "deploy with 🔒 #1 now");
     }
 }

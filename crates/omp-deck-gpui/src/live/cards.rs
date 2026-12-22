@@ -716,11 +716,7 @@ impl Conversation {
 
     fn icon_button(&self, n: &SNode, p: &Pass) -> AnyElement {
         let name = n.str("name").unwrap_or_default();
-        let code = desktop::chat_glyph(match name {
-            "icon.git" => "git-branch",
-            "tool.bash" => "terminal",
-            other => other,
-        });
+        let code = desktop::chat_glyph(name);
         let caption = n
             .str("title")
             .or_else(|| n.str("aria"))
@@ -777,6 +773,7 @@ impl Conversation {
         ) || matches!(
             n.role(),
             "omp.job.tile"
+                | "omp.error.action"
                 | "omp.ask.fold"
                 | "omp.ask.well"
                 | "omp.ask.well.multi"
@@ -1086,7 +1083,16 @@ impl Conversation {
                 || generic_fold
                 || n.kind == "image" && n.str("href").is_some())
         {
-            let controls = menu::hover_actions(self, n, p);
+            let mut controls = menu::hover_actions(self, n, p);
+            // A line of its own above a single row would read as a blank one.
+            let body = match controls.take_if(|_| n.kind == "row" && !generic_fold) {
+                Some(actions) => row()
+                    .items_start()
+                    .child(div().min_w_0().flex_1().child(body))
+                    .child(actions)
+                    .into_any_element(),
+                None => body,
+            };
             let card = column()
                 .id(("chat-card-surface", n.ord as usize))
                 .w_full()
@@ -1358,15 +1364,18 @@ impl Conversation {
             n.role(),
             "omp.ask.fold" | "omp.ask.well" | "omp.ask.well.multi"
         ) && n.click().is_some();
-        if n.kind == "button" {
+        // omp draws a failed request's actions as rows of a label and its keys.
+        let row_action = n.role() == "omp.error.action";
+        if n.kind == "button" || row_action {
             let action = n.click().unwrap_or_default();
+            let label = self.snap.kids(n).find(|c| row_action && c.kind == "text");
             let name = n
                 .get("label")
-                .or_else(|| n.get("title"))
+                .or_else(|| n.get("title").filter(|_| label.is_none()))
                 .map(prop_value)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| {
-                    let text = desktop::node_plain(n);
+                    let text = desktop::node_plain(label.unwrap_or(n));
                     if text.trim().is_empty() {
                         menu::action_label(action)
                     } else {
@@ -1384,10 +1393,21 @@ impl Conversation {
                 raised_button(key)
             } else {
                 crate::chrome::neutral_button(key)
-            };
+            }
+            .map(crate::chrome::compact);
+            let keys = self
+                .snap
+                .kids(n)
+                .filter(|c| row_action && c.kind == "kbd")
+                .filter_map(|c| self.node(c, p, f));
             return Some(
                 button
                     .child(name)
+                    .children(keys)
+                    .when_some(
+                        label.and_then(|_| n.str("title")).map(str::to_owned),
+                        |b, title| b.tooltip(crate::inventory::tip(&title)),
+                    )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when(enabled, |b| b.on_click(self.node_click(n, p, false)))
                     .when(!enabled, |b| b.cursor_not_allowed().opacity(0.6))
@@ -1794,6 +1814,14 @@ impl Conversation {
             return self.generic(n, p, f);
         }
         let gold = tint(GOLD);
+        let (edge, fill) = if irc {
+            (gold, wash(gold, 0.06))
+        } else if n.role() == "omp.error" {
+            let danger = tint(DANGER);
+            (wash(danger, 0.7), wash(danger, 0.07))
+        } else {
+            (rgb(LINE), rgb(PANEL))
+        };
         Some(
             column()
                 .w_full()
@@ -1802,8 +1830,8 @@ impl Conversation {
                 .py(px(8.))
                 .rounded_lg()
                 .border_1()
-                .border_color(if irc { gold } else { rgb(LINE) })
-                .bg(if irc { wash(gold, 0.06) } else { rgb(PANEL) })
+                .border_color(edge)
+                .bg(fill)
                 .when(irc, |c| {
                     c.child(
                         row().gap(px(6.)).child(glyph("\u{e40d}", 12., gold)).child(

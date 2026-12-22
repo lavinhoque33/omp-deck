@@ -36,6 +36,7 @@ install -m 0644 LICENSE-MIT LICENSE-APACHE README.md "$stage/"
 mkdir -p "$stage/licenses"
 install -m 0644 crates/omp-deck/assets/fonts/UI-FONTS-OFL.txt \
     crates/omp-deck/assets/fonts/NerdFonts-LICENSE.txt \
+    crates/omp-deck/assets/fonts/Twemoji-LICENSE.txt \
     crates/omp-deck/assets/fonts/lucide-LICENSE.txt "$stage/licenses/"
 
 tar -C dist --owner=0 --group=0 --sort=name -czf "dist/$name.tar.gz" "$name"

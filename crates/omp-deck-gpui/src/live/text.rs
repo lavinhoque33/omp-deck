@@ -2,6 +2,7 @@
 //! window a folded tool's preview keeps. Selection, copy and painting all derive from `shown`,
 //! so the text, its highlights and the offsets a drag records always agree.
 use super::*;
+pub(super) use desktop::clean;
 use desktop::{DiffKind, Tok, classify_diff, parse_diff_hunk};
 use serde_json::Value;
 use std::{borrow::Cow, ops::Range};
@@ -70,15 +71,6 @@ pub(super) fn preview_clamp(preview: Preview, n: &SNode) -> Option<Clamp> {
     }
 }
 
-/// `s` without the private-use glyphs omp's Nerd-Font icons arrive as.
-pub(super) fn clean(s: &str) -> Cow<'_, str> {
-    if s.chars().any(is_pua) {
-        s.chars().filter(|c| !is_pua(*c)).collect::<String>().into()
-    } else {
-        s.into()
-    }
-}
-
 pub(super) fn alpha(token: u32, a: f32) -> Hsla {
     let mut c = rgb(token);
     c.a = a;
@@ -94,12 +86,11 @@ fn hex(s: &str) -> Option<u32> {
         .flatten()
 }
 
-/// Style a span's space separated tokens ask for; `None` hides the span.
-fn span_style(tokens: &str) -> Option<HighlightStyle> {
+/// Style a span's space separated tokens ask for.
+fn span_style(tokens: &str) -> HighlightStyle {
     let mut st = HighlightStyle::default();
     for t in tokens.split_whitespace() {
         let color = match t {
-            "icon" | "hide" => return None,
             "muted" | "dim" | "typo" | "thinkingText" => Some(MUTED),
             "strong" | "toolTitle" => {
                 st.font_weight = Some(FontWeight::SEMIBOLD);
@@ -140,43 +131,85 @@ fn span_style(tokens: &str) -> Option<HighlightStyle> {
             st.color = Some(rgb(c).into());
         }
     }
-    Some(st)
+    st
 }
 
 /// A node's `spans` as plain text plus the styling their tokens ask for.
 pub(super) fn spans_text(n: &SNode) -> (String, Highlights) {
-    spans(n.arr("spans"))
+    let mut values = n.arr("spans");
+    // omp leads a side line with a `btw` or `tan` tag; the card's header already names it.
+    if matches!(
+        n.role(),
+        "omp.btw.note.topic" | "omp.tan.note.name" | "omp.tan.note.line"
+    ) && let [tag, rest @ ..] = values
+        && matches!(tag.get("t").and_then(Value::as_str), Some("btw" | "tan"))
+    {
+        values = match rest {
+            [gap, rest @ ..]
+                if gap
+                    .get("t")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.trim().is_empty()) =>
+            {
+                rest
+            }
+            rest => rest,
+        };
+    }
+    spans(values)
 }
 
 pub(crate) fn spans(values: &[Value]) -> (String, Highlights) {
     let mut out = String::new();
     let mut hl = Vec::new();
-    for span in values {
-        let (t, tokens, fg) = match span {
-            Value::String(s) => (s.as_str(), "", None),
-            Value::Object(o) => (
-                o.get("t").and_then(Value::as_str).unwrap_or_default(),
-                o.get("s").and_then(Value::as_str).unwrap_or_default(),
-                o.get("fg").and_then(Value::as_str).and_then(hex),
-            ),
-            _ => continue,
-        };
-        let Some(mut st) = span_style(tokens) else {
-            continue;
-        };
-        if t.is_empty() {
-            continue;
-        }
-        if let Some(c) = fg {
-            st.color = Some(rgb(c).into());
-        }
+    for (text, style) in values.iter().filter_map(span) {
         let start = out.len();
-        out.push_str(&clean(t));
-        if out.len() > start && st != HighlightStyle::default() {
-            hl.push((start..out.len(), st));
+        out.push_str(&text);
+        if out.len() > start && style != HighlightStyle::default() {
+            hl.push((start..out.len(), style));
         }
     }
     (out, hl)
+}
+
+/// One span's text and style; `None` for one that is hidden.
+pub(crate) fn span(span: &Value) -> Option<(Cow<'_, str>, HighlightStyle)> {
+    let (text, tokens, fg) = match span {
+        Value::String(s) => (s.as_str(), "", None),
+        Value::Object(o) => (
+            o.get("t")?.as_str()?,
+            o.get("s").and_then(Value::as_str).unwrap_or_default(),
+            o.get("fg").and_then(Value::as_str).and_then(hex),
+        ),
+        _ => return None,
+    };
+    let text = desktop::span_text(text, tokens)?;
+    let mut style = span_style(tokens);
+    if let Some(color) = fg {
+        style.color = Some(rgb(color).into());
+    }
+    Some((text, style))
+}
+
+/// Bare URLs as links, drawn over whatever style their text has.
+fn url_links(text: &str, spans: &mut Highlights) -> Links {
+    let urls = desktop::url_ranges(text);
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    let style = HighlightStyle {
+        color: Some(rgb(BLUE).into()),
+        underline: Some(UnderlineStyle {
+            thickness: px(1.),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let ranges = urls.iter().map(|&(start, end)| (start..end, style));
+    *spans = combine_highlights(std::mem::take(spans), ranges).collect();
+    urls.into_iter()
+        .map(|(start, end)| (start..end, text[start..end].to_owned()))
+        .collect()
 }
 
 // ---- ANSI ------------------------------------------------------------------------------------
@@ -752,7 +785,7 @@ impl Conversation {
                     hidden,
                 };
             }
-            let doc = prose.project();
+            let doc = prose.project(n.arr("links"));
             return Shown {
                 text: doc.text,
                 spans: doc.spans,
@@ -764,15 +797,21 @@ impl Conversation {
             "diff" => DiffInput::of(n).shown(clamp, false).0,
             kind if line_kind(kind) => self.shown_lines(n, syn, clamp),
             _ => {
-                let (text, spans) = if n.arr("spans").is_empty() {
+                let (text, mut spans) = if n.arr("spans").is_empty() {
                     (clean(n.text()).into_owned(), Vec::new())
                 } else {
                     spans_text(n)
                 };
+                // omp leaves a question's links to whoever draws it.
+                let links = if n.role_under("omp.ask") || n.role_under("omp.swipe") {
+                    url_links(&text, &mut spans)
+                } else {
+                    Vec::new()
+                };
                 Shown {
                     text,
                     spans,
-                    links: Vec::new(),
+                    links,
                     hidden: 0,
                 }
             }
@@ -895,17 +934,19 @@ pub(super) fn parse_markdown(
     let mut out = String::with_capacity(source.len());
     let mut spans = Vec::new();
     let mut links = Vec::new();
-    append_markdown(source, blocks, &mut out, &mut spans, &mut links);
+    append_markdown(source, &[], blocks, &mut out, &mut spans, &mut links);
     (out, spans, links)
 }
 
+/// Returns whether math or a color command was drawn, which only this projection understands.
 pub(super) fn append_markdown(
     source: &str,
+    schemes: &[Value],
     mut blocks: Option<&mut Vec<rich_markdown::Block>>,
     out: &mut String,
     spans: &mut Highlights,
     links: &mut Links,
-) {
+) -> bool {
     use crate::preview::markup::{self, MAX_IMAGE_TAG, Raw};
     use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
     use rich_markdown::{Block, Media};
@@ -927,6 +968,11 @@ pub(super) fn append_markdown(
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut link: Option<(usize, String)> = None;
     let mut bare = Vec::new();
+    let math = math::possible(source);
+    let mut converted = false;
+    // Where the paragraph, cell or item holding the current text begins and ends.
+    let mut inline = 0..0;
+    let mut in_cell = false;
     // Only unresolved shortcut references qualify. Real links and literal
     // examples inside code never reach this callback.
     let mut inference = None;
@@ -961,6 +1007,15 @@ pub(super) fn append_markdown(
         }
         let start = out.len();
         let mut inline_code = false;
+        let mut opened = false;
+        if let Event::Start(
+            tag @ (Tag::Paragraph | Tag::Heading { .. } | Tag::Item | Tag::TableCell),
+        ) = &e
+        {
+            inline = offset.clone();
+            in_cell = matches!(tag, Tag::TableCell);
+            opened = matches!(tag, Tag::Paragraph | Tag::Heading { .. });
+        }
         match e {
             Event::Start(Tag::Paragraph) => {
                 if lists.is_empty() {
@@ -1120,7 +1175,7 @@ pub(super) fn append_markdown(
             Event::End(TagEnd::Link) => {
                 if let Some((from, url)) = link.take()
                     && out.len() > from
-                    && rich_markdown::web_link(&url)
+                    && rich_markdown::link_target(&url, schemes)
                 {
                     links.push((from..out.len(), url));
                 }
@@ -1146,7 +1201,7 @@ pub(super) fn append_markdown(
                         _ => {}
                     }
                 }
-                out.push_str(&source[offset]);
+                out.push_str(&source[offset.clone()]);
                 let media = Media::ImageLink {
                     src: dest_url.into_string().into(),
                     alt: alt.into(),
@@ -1213,23 +1268,59 @@ pub(super) fn append_markdown(
                 inline_code = true;
             }
             Event::Text(s) if !code_block && link.is_none() && inference.is_none() => {
-                for (a, b) in desktop::url_ranges(&s) {
-                    let range = start + a..start + b;
-                    links.push((range.clone(), s[a..b].to_owned()));
-                    bare.push((
-                        range,
-                        HighlightStyle {
-                            color: Some(rgb(BLUE).into()),
-                            underline: Some(UnderlineStyle {
-                                thickness: px(1.),
-                                color: None,
-                                wavy: false,
-                            }),
-                            ..Default::default()
-                        },
-                    ));
+                let mut plain = |s: &str, out: &mut String, bare: &mut Highlights| {
+                    let start = out.len();
+                    for (a, b) in desktop::url_ranges(s) {
+                        let range = start + a..start + b;
+                        links.push((range.clone(), s[a..b].to_owned()));
+                        bare.push((
+                            range,
+                            HighlightStyle {
+                                color: Some(rgb(BLUE).into()),
+                                underline: Some(UnderlineStyle {
+                                    thickness: px(1.),
+                                    color: None,
+                                    wavy: false,
+                                }),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    out.push_str(s);
+                };
+                // An entity or a wrapped line's text is not its source, so nothing opens in it.
+                if !math || s.len() != offset.len() {
+                    plain(&s, out, &mut bare);
+                } else {
+                    let mut at = offset.start.max(raw_until);
+                    // Markdown reads `\(` as an escape and keeps only the bracket.
+                    let escape = usize::from(
+                        at == offset.start
+                            && s.starts_with(['(', '['])
+                            && source[..at].ends_with('\\'),
+                    );
+                    let mut from = at - escape;
+                    while let Some(span) = math::next(source, from..offset.end, inline.end) {
+                        plain(&source[at..span.range.start.max(at)], out, &mut bare);
+                        let alone = span.display
+                            && lists.is_empty()
+                            && quote == 0
+                            && !in_cell
+                            && source[inline.start..span.range.start].trim().is_empty()
+                            && source[span.range.end..inline.end].trim().is_empty();
+                        math::project(source, &span, alone, quote > 0, in_cell, out, &mut bare);
+                        converted = true;
+                        at = span.range.end;
+                        from = at;
+                        raw_until = at;
+                        if at >= offset.end {
+                            break;
+                        }
+                    }
+                    if at < offset.end {
+                        plain(&source[at..offset.end], out, &mut bare);
+                    }
                 }
-                out.push_str(&s);
             }
             Event::Html(s) | Event::InlineHtml(s) if raw_until > offset.start => {
                 if offset.len() == s.len() {
@@ -1272,6 +1363,18 @@ pub(super) fn append_markdown(
                 spans.push((start..out.len(), st));
             }
         }
+        if math
+            && opened
+            && lists.is_empty()
+            && quote == 0
+            && let Some(span) = math::block(source, offset.start)
+        {
+            // Its lines may look like lists, headings or code; none of that is Markdown.
+            math::project(source, &span, true, false, false, out, &mut bare);
+            converted = true;
+            let rest = &source[span.range.end..];
+            raw_until = source.len() - rest.trim_start().len();
+        }
     }
     // Preserve blank lines inside a final fence: its source range, Find and Copy
     // all address the same projected bytes, including in a nested card.
@@ -1296,6 +1399,7 @@ pub(super) fn append_markdown(
     }
     trim(spans, end);
     trim(links, end);
+    converted
 }
 
 #[cfg(test)]

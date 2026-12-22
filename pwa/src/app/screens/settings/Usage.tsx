@@ -117,7 +117,9 @@ function Quota({ limit, now }: { limit: api.UsageLimitView; now: number }): Reac
     limit.used !== null && limit.limit !== null
       ? `${fmtAmount(limit.used)} / ${fmtAmount(limit.limit)} ${limit.unit}`
       : limit.remaining !== null
-        ? `${fmtAmount(limit.remaining)} ${limit.unit} left`
+        ? limit.remaining < 0 && limit.unit === 'usd'
+          ? `${fmtAmount(-limit.remaining)} usd debt`
+          : `${fmtAmount(limit.remaining)} ${limit.unit} left`
         : null;
   return (
     <div className="quota">

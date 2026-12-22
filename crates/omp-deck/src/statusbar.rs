@@ -15,7 +15,7 @@ use crate::cost_tip::CostTip;
 use crate::ctx_tip::CtxTip;
 use crate::usage_state::{CardView, CredentialIssue, Serving, Summary};
 
-use crate::model_picker::{LoadState, ModelsCache};
+use crate::model_picker::{LoadState, ModelsCache, level_options};
 use deck_service::statusfmt::{
     ContextLevel, context_label, context_level, context_percent, fmt_cost, fmt_tokens,
 };
@@ -412,6 +412,16 @@ impl BarView {
     pub fn current_level(&self) -> Option<&str> {
         self.configured.as_deref().or(self.level.as_deref())
     }
+
+    /// The levels the current model offers. "off" is left out where omp says it cannot stop
+    /// thinking; the catalog does not carry that.
+    pub fn level_options(&self, catalog: &ModelsCache) -> Vec<String> {
+        let mut levels = level_options(self.model_selector.as_deref().and_then(|s| catalog.get(s)));
+        if self.live_model.as_ref().is_some_and(|m| m.always_thinks) {
+            levels.retain(|l| l != "off");
+        }
+        levels
+    }
 }
 
 fn git_view(g: &GitInfo) -> GitView {
@@ -789,6 +799,7 @@ mod tests {
             selector: "anthropic/claude-opus-5-5".into(),
             thinking: "low".into(),
             thinking_configured: Some("low".into()),
+            always_thinks: true,
         };
         let fresh = Arc::new(SessionStatus {
             fresh: true,
@@ -808,6 +819,8 @@ mod tests {
         assert_eq!(v.model_name, "Claude Opus 5.5");
         assert_eq!(v.level.as_deref(), Some("low"));
         assert_eq!(v.current_level(), Some("low"));
+        // omp cannot turn this one's thinking off, whatever the catalog lists.
+        assert_eq!(v.level_options(&catalog()), ["auto", "low", "high"]);
         assert_eq!(v.ctx_label, "?%/1M", "the live model's window");
         // A thinking change is a new state: rebuilt.
         let high = LiveModel {
@@ -841,6 +854,7 @@ mod tests {
             selector: "p/live".into(),
             thinking: "off".into(),
             thinking_configured: Some("off".into()),
+            always_thinks: false,
         };
         let live_state = ModelState {
             model: Some("p/live"),

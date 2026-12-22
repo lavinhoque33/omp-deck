@@ -55,7 +55,7 @@ impl WorkspaceRich {
         {
             *slot = Some(CachedRich {
                 position,
-                document: Box::new(Markdown::with_literal_prefix(source, prefix)),
+                document: Box::new(Markdown::with_literal_prefix(source, prefix, &[])),
             });
         }
         let markdown = &slot.as_ref().expect("cached above").document;

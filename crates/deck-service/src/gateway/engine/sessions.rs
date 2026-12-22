@@ -472,9 +472,34 @@ impl Managed {
             || (name.is_some() && self.mux_name.as_deref() == name)
     }
 
+    /// The session's control socket is connected, or known to exist from `running`.
+    fn live_control(&self, running: Option<&RunningSnapshot>) -> bool {
+        self.live.as_ref().is_some_and(|l| l.client.connected())
+            || self
+                .ctl_key
+                .as_deref()
+                .zip(running)
+                .is_some_and(|(key, running)| running.has_ctl(key))
+    }
+
+    /// [`Self::live_control`], or the socket may still be on its way: omp shows its composer
+    /// before the gateway has connected.
+    pub(super) fn may_have_live_control(&self, running: Option<&RunningSnapshot>) -> bool {
+        (self.ctl_key.is_some() && !self.ctl_probed) || self.live_control(running)
+    }
+
     /// The launch created the session with the control extension.
     pub(super) fn ctl_expect(&self) -> bool {
         self.ctl_expect
+    }
+
+    /// omp answers a message typed while it works in a side conversation
+    /// ([`LiveSnapshot::steer_aside`]).
+    pub(super) fn steers_aside(&self) -> bool {
+        self.live
+            .as_ref()
+            .and_then(|link| link.seen.1.as_ref())
+            .is_some_and(|snapshot| snapshot.steer_aside)
     }
 
     pub(super) fn is_direct(&self) -> bool {
@@ -800,11 +825,7 @@ impl Engine {
                     .values()
                     .filter(|v| v.target.key == target.key)
                     .count();
-                let live_control = m.live.as_ref().is_some_and(|l| l.client.connected())
-                    || m.ctl_key
-                        .as_deref()
-                        .zip(snap.as_deref())
-                        .is_some_and(|(k, s)| s.has_ctl(k));
+                let live_control = m.live_control(snap.as_deref());
                 let snapshot = m.live.as_ref().and_then(|link| link.client.latest());
                 ControllerInfo {
                     progress: snapshot
@@ -1917,22 +1938,27 @@ impl Engine {
     }
 
     /// Relays each controller's question about omp's editor buffer
-    /// ([`SessionController::editor_question`]) over live control; without a connected link
-    /// nobody can say, and the controller hears that at once. The answer returns through
+    /// ([`SessionController::editor_question`]) over live control; without live control nobody
+    /// can say, and the controller hears that at once. The answer returns through
     /// [`drive_live`](Self::drive_live).
     fn ask_editors(&mut self, now: Instant) {
+        let running = self.running.latest();
         for m in &mut self.sess.managed {
             let Some(since) = m.ctl.editor_question() else {
                 continue;
             };
-            match m.live.as_mut().filter(|link| link.client.connected()) {
-                Some(link) => {
+            let expected = m.may_have_live_control(running.as_deref());
+            match m.live.as_mut() {
+                Some(link) if link.client.connected() => {
                     if !link.editor.iter().any(|(_, sent)| *sent >= since) {
                         link.editor
                             .push((link.client.send(CtlCommand::EditorState), now));
                     }
                 }
-                None => m.ctl.editor_answered(now, None),
+                // Its socket is there or about to be. The question stays open: the controller
+                // stops waiting for an answer by itself.
+                Some(link) if expected => link.client.connect_now(),
+                _ => m.ctl.editor_answered(now, None),
             }
         }
     }
@@ -2210,6 +2236,14 @@ impl Engine {
         for (key, result) in finished {
             if let Some(change) = self.defer.model_changes.remove(&key) {
                 self.model_change_finished(key, change, result);
+                continue;
+            }
+            if let Some(steering) = self.defer.steers.remove(&key) {
+                self.steer_finished(key, steering, result);
+                continue;
+            }
+            if let Some(checked) = self.defer.checked.remove(&key) {
+                self.secret_check_finished(key, checked, result);
                 continue;
             }
             let label = self.jobs.get(&key).map(|j| j.label);

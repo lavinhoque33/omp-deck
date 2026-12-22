@@ -2,6 +2,7 @@
 //! TSP pictures share one bounded decode across the thumbnail, hover, and viewer.
 mod blob;
 pub(crate) use blob::BlobPicture;
+mod diagram;
 mod html;
 pub(crate) mod markup;
 mod raster;
@@ -55,6 +56,7 @@ impl Palette {
 pub(crate) enum Format {
     Svg,
     Html,
+    Mermaid,
 }
 
 impl Format {
@@ -63,6 +65,8 @@ impl Format {
             Some(Self::Svg)
         } else if lang.eq_ignore_ascii_case("html") || lang.eq_ignore_ascii_case("htm") {
             Some(Self::Html)
+        } else if lang.eq_ignore_ascii_case("mermaid") || lang.eq_ignore_ascii_case("mmd") {
+            Some(Self::Mermaid)
         } else {
             None
         }
@@ -72,6 +76,7 @@ impl Format {
         match self {
             Self::Svg => "SVG",
             Self::Html => "HTML",
+            Self::Mermaid => "Diagram",
         }
     }
 }
@@ -101,6 +106,8 @@ enum Content {
 struct Preview {
     alt: SharedString,
     content: Content,
+    /// Drawn no wider than this.
+    width: Option<f32>,
 }
 
 fn image(src: &str, alt: SharedString, palette: Palette, root: Option<&Path>) -> Preview {
@@ -114,7 +121,11 @@ fn image(src: &str, alt: SharedString, palette: Palette, root: Option<&Path>) ->
     } else {
         Content::Inline(raster::load(src, root).map(Picture::Decoded))
     };
-    Preview { alt, content }
+    Preview {
+        alt,
+        content,
+        width: None,
+    }
 }
 
 impl Input {
@@ -122,8 +133,16 @@ impl Input {
         let plain = |picture| Preview {
             alt: SharedString::default(),
             content: Content::Inline(Ok(picture)),
+            width: None,
         };
         match self {
+            Self::Markup(Format::Mermaid, source) => {
+                let diagram = diagram::to_svg(source, palette)?;
+                Ok(vec![Preview {
+                    width: Some(diagram.width),
+                    ..plain(drawing(&diagram.svg, palette)?)
+                }])
+            }
             Self::Markup(Format::Svg, source) => Ok(vec![plain(drawing(source, palette)?)]),
             Self::Markup(Format::Html, source) => {
                 let mut refs = Vec::new();
@@ -309,6 +328,7 @@ fn outside_warning(
         )
         .child(
             toned_button(id, GOLD)
+                .map(crate::chrome::compact)
                 .role(Role::Button)
                 .tab_index(0)
                 .focus_visible(|style| style.border_color(ink(BLUE)))
@@ -416,6 +436,9 @@ impl RenderOnce for Drawing {
             } else {
                 height * ratio
             };
+            let width = preview
+                .width
+                .map_or(width, |natural| width.min(px(natural)));
             let tip = if preview.alt.is_empty() {
                 "Enlarge preview".into()
             } else {

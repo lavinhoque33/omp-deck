@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use deck_core::omp::presets::{PRESET_KEY, PRESETS_KEY, StartPreset};
 use deck_core::omp::{ModelInfo, Pricing, SettingsCatalog};
 use serde_json::Value;
 
@@ -31,6 +32,8 @@ pub struct ModelsCache {
     /// The quick roles of omp's `modelRoles` config (see [`roles_from_config`]).
     roles: Vec<RoleEntry>,
     session_roles: Option<Vec<RoleEntry>>,
+    /// The model preset the session is on.
+    session_preset: Option<String>,
     provider_names: HashMap<String, String>,
     included: std::collections::HashSet<String>,
     picker_request: u64,
@@ -50,6 +53,7 @@ impl Default for ModelsCache {
             index: HashMap::new(),
             roles: Vec::new(),
             session_roles: None,
+            session_preset: None,
             provider_names: HashMap::new(),
             included: Default::default(),
             picker_request: 0,
@@ -113,9 +117,18 @@ impl ModelsCache {
         self.session_roles.as_deref().unwrap_or(&self.roles)
     }
 
+    /// The heading above them, naming the session's model preset.
+    pub fn roles_title(&self) -> String {
+        match &self.session_preset {
+            Some(preset) => format!("Roles · preset {preset}"),
+            None => "Roles".to_owned(),
+        }
+    }
+
     pub(crate) fn reset_session(&mut self) -> u64 {
         self.picker_request = self.picker_request.wrapping_add(1);
         if self.session_roles.take().is_some() {
+            self.session_preset = None;
             self.provider_names.clear();
             self.included.clear();
             self.generation += 1;
@@ -128,6 +141,7 @@ impl ModelsCache {
             return;
         }
         self.session_roles = Some(roles_from_config(info.get("roles")));
+        self.session_preset = info["preset"].as_str().map(str::to_owned);
         self.provider_names = info["providers"]
             .as_object()
             .into_iter()
@@ -277,7 +291,7 @@ pub fn roles_from_config(value: Option<&Value>) -> Vec<RoleEntry> {
     roles
 }
 
-/// The quick roles and the configured task-agent model (`task.agentModelOverrides.task`, first
+/// The quick roles new sessions start with and the configured task-agent model (`task.agentModelOverrides.task`, first
 /// pattern of a list) of omp's settings catalog.
 pub fn roles_from_catalog(catalog: &SettingsCatalog) -> (Vec<RoleEntry>, Option<String>) {
     let value = |key: &str| {
@@ -298,7 +312,12 @@ pub fn roles_from_catalog(catalog: &SettingsCatalog) -> (Vec<RoleEntry>, Option<
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    (roles_from_config(value("modelRoles")), task)
+    let preset = StartPreset::from_config(value(PRESET_KEY), value(PRESETS_KEY));
+    let roles = match preset {
+        Some(preset) => roles_from_config(Some(&preset.roles_over(value("modelRoles")))),
+        None => roles_from_config(value("modelRoles")),
+    };
+    (roles, task)
 }
 
 /// A search that starts with `@` browses the quick roles, as omp's picker does; the text after

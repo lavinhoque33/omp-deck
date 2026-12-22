@@ -147,13 +147,19 @@ pub fn catch_page(page: &Snap) -> Option<Caught> {
     })
 }
 
-/// What the layer node `n` is, if one of the redirected screens: the Alt+P picker ("Switch
-/// model"; the task and role pickers carry other titles), the usage overlay, the session picker
-/// of `/resume`, the tree picker, the agents hub, the provider pickers of `/login` and `/logout`.
+/// What the layer node `n` is, if one of the redirected screens: the session's model picker, the
+/// usage overlay, the session picker of `/resume`, the tree picker, the agents hub, the provider
+/// pickers of `/login` and `/logout`.
 fn layer_screen(n: &SNode) -> Option<Redirect> {
     match n.kind.as_str() {
         "picker" => match (n.str("title"), n.str("noun"), n.str("icon")) {
-            (Some("Switch model"), ..) => Some(Redirect::ModelPicker),
+            // Only the session's own picker offers roles; the ones for tasks and agents do not.
+            // Since 19 omp titles it only while it shows an error.
+            (Some("Switch model") | None, Some("models" | "roles"), Some("cpu"))
+                if n.str("placeholder").is_some_and(|p| p.contains("@ for")) =>
+            {
+                Some(Redirect::ModelPicker)
+            }
             (Some("Session tree"), ..) if n.str("layout") == Some("tree") => Some(Redirect::Tree),
             // Foreign import pickers (including /resume @agy) use the same
             // icon and noun, but only local sessions have management actions.
@@ -396,6 +402,41 @@ mod tests {
             sync_doc(&mut page, &mirror);
             let caught = catch_page(&page).or_else(|| catch_layer(&session));
             assert_eq!(caught.map(|hit| hit.redirect), want, "{case}");
+        }
+    }
+
+    /// omp's pickers of a model for the session, for Task subagents and for selected agents.
+    #[test]
+    fn only_the_sessions_own_model_picker_is_redirected() {
+        use crate::chat_view::snap::tests::{feed_frame, fixture_mirror, sync_doc};
+        for (title, placeholder, want) in [
+            (None, "Search, @ for roles…", Some(Redirect::ModelPicker)),
+            (
+                Some("Switch model"),
+                "Search, @ for roles…",
+                Some(Redirect::ModelPicker),
+            ),
+            (None, "Search Task models…", None),
+            (Some("Switch model"), "Search models…", None),
+        ] {
+            let mut mirror = fixture_mirror(3);
+            let mut picker = serde_json::json!({"id":"models", "k":"picker", "p":{
+                "noun":"models", "icon":"cpu", "placeholder":placeholder
+            }});
+            if let Some(title) = title {
+                picker["p"]["title"] = title.into();
+            }
+            feed_frame(
+                &mut mirror,
+                &serde_json::json!([["add", "models", "layer", null, picker]]),
+            );
+            let mut session = Snap::default();
+            sync_doc(&mut session, &mirror);
+            assert_eq!(
+                layer_screen(session.get("models").unwrap()),
+                want,
+                "{title:?} {placeholder}"
+            );
         }
     }
 

@@ -13,8 +13,13 @@ pub(super) struct Prose<'a> {
 }
 
 impl Prose<'_> {
-    pub fn project(&self) -> super::rich_markdown::Markdown {
-        super::rich_markdown::Markdown::with_literal_prefix(&self.source, self.literal_prefix)
+    /// `schemes`: the node's `links` (see [`super::rich_markdown::link_target`]).
+    pub fn project(&self, schemes: &[Value]) -> super::rich_markdown::Markdown {
+        super::rich_markdown::Markdown::with_literal_prefix(
+            &self.source,
+            self.literal_prefix,
+            schemes,
+        )
     }
 }
 

@@ -84,6 +84,7 @@ assets = [
     ["assets/fonts/UI-FONTS-OFL.txt", "usr/share/doc/omp-deck/UI-FONTS-OFL.txt", "644"],
     ["assets/fonts/lucide-LICENSE.txt", "usr/share/doc/omp-deck/lucide-LICENSE.txt", "644"],
     ["assets/fonts/NerdFonts-LICENSE.txt", "usr/share/doc/omp-deck/NerdFonts-LICENSE.txt", "644"],
+    ["assets/fonts/Twemoji-LICENSE.txt", "usr/share/doc/omp-deck/Twemoji-LICENSE.txt", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -110,6 +111,7 @@ assets = [
     { source = "assets/fonts/UI-FONTS-OFL.txt", dest = "/usr/share/licenses/omp-deck/UI-FONTS-OFL.txt", mode = "644", doc = true },
     { source = "assets/fonts/lucide-LICENSE.txt", dest = "/usr/share/licenses/omp-deck/lucide-LICENSE.txt", mode = "644", doc = true },
     { source = "assets/fonts/NerdFonts-LICENSE.txt", dest = "/usr/share/licenses/omp-deck/NerdFonts-LICENSE.txt", mode = "644", doc = true },
+    { source = "assets/fonts/Twemoji-LICENSE.txt", dest = "/usr/share/licenses/omp-deck/Twemoji-LICENSE.txt", mode = "644", doc = true },
 ]
 
 [package.metadata.generate-rpm.requires]

@@ -6,19 +6,18 @@ use super::{
 use crate::chrome::ink as rgb;
 use desktop::{
     chat_events,
-    snap::{SNode, Snap},
+    snap::{CANCEL_COMPACTION, SNode, Snap},
 };
 use gpui::{prelude::*, *};
 
 pub(super) fn pending_compaction(snap: &Snap) -> Option<&SNode> {
-    snap.find(snap.region("dock")?, &|node| {
-        !node.hidden()
-            && node.role() == "omp.composer.mode"
-            && node.click() == Some("compaction.cancel")
-    })
+    snap.find(snap.region("dock")?, &SNode::queues_compaction)
 }
 
 fn compaction_label(snap: &Snap, node: &SNode) -> String {
+    if let Some(what) = node.compaction_mark() {
+        return what.to_owned();
+    }
     let mut text = String::new();
     for part in snap
         .kids(node)
@@ -815,7 +814,7 @@ impl Deck {
                         && d.desktop.drop_target(uid, &tab.target)
                         && let Some(node) = pending_compaction(snap)
                     {
-                        let event = chat_events::action(&snap.sf, &node.id, "compaction.cancel");
+                        let event = chat_events::action(&snap.sf, &node.id, CANCEL_COMPACTION);
                         d.desktop.chat_event(uid, event);
                     }
                 }
@@ -1586,6 +1585,45 @@ pub(crate) mod tests {
         assert!(
             matches!(chat_events::action(&snap.sf, &node.id, node.click().unwrap()),
             Event::Action { id, act, .. } if id == "mode" && act == "compaction.cancel")
+        );
+
+        // Since omp 19.7 it is a mark on the context meter, whose own click opens the breakdown.
+        let meter = |marks: serde_json::Value| {
+            editor_fixture(
+                json!({"sendable":true,"text":""}),
+                json!([["add","context","dock","editor",{"id":"context","k":"meter","p":{
+                    "role":"omp.composer.context","actions":{"click":"status.context"},"marks":marks
+                }}]]),
+            )
+        };
+        let auto = json!({"at":0.8,"title":"Auto-compact at 80%"});
+        assert!(pending_compaction(&meter(json!([auto]))).is_none());
+        let snap = meter(json!([auto, {
+            "at":0.2,"act":"compaction.cancel",
+            "title":"Shake to <64k tokens on send (model switch) · ⌫ at start or click to cancel"
+        }]));
+        let node = pending_compaction(&snap).unwrap();
+        assert_eq!(node.id, "context");
+        assert_eq!(compaction_label(&snap, node), "Shake to <64k tokens");
+        assert!(text_draft(&snap, false).is_some());
+    }
+
+    #[test]
+    fn a_dialog_over_the_composer_takes_the_keys_until_the_composer_is_focused() {
+        let dialog = |body: serde_json::Value| {
+            editor_fixture(
+                json!({"sendable":true,"text":"draft"}),
+                json!([["add","dialog","dock","editor",{
+                    "id":"dialog","k":"col","p":{"role":"omp.dock.dialog"},"c":body
+                }]]),
+            )
+        };
+        let snap = dialog(json!([{"id":"approval","k":"col","p":{"role":"omp.approval"}}]));
+        assert!(snap.ask_pending());
+        assert!(text_draft(&snap, false).is_none());
+        assert!(
+            !dialog(json!([])).ask_pending(),
+            "an empty slot is no dialog"
         );
     }
 }

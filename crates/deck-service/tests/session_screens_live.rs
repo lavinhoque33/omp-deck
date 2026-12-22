@@ -600,7 +600,7 @@ fn the_screens_mutations_reach_a_running_session() {
         Some(file.clone()),
         "nothing resumed while the turn runs"
     );
-    // A plugin change while the turn runs: the change is made at once, `/reload-plugins` is
+    // A plugin change while the turn runs: the change is made at once, omp's reload command is
     // typed only once omp is idle.
     let plug = sb.root.join("plugin-src");
     std::fs::create_dir_all(plug.join("tools")).expect("plugin dir");

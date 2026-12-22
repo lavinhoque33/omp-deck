@@ -95,3 +95,7 @@ pub(crate) static FACES: [(UiFont, &str, &[u8]); 18] = [
 ];
 pub(crate) static NERD_SYMBOLS: &[u8] =
     include_bytes!("../assets/fonts/OmpDeckSymbols-Regular.ttf");
+/// Colour emoji in a format GPUI's Linux rasterizer draws. It leaves the glyphs of a COLRv1 face
+/// blank, and that is all some distributions install (Fedora's Noto Color Emoji).
+#[cfg(target_os = "linux")]
+pub(crate) static EMOJI: &[u8] = include_bytes!("../assets/fonts/OmpDeckEmoji-Regular.ttf");

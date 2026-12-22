@@ -106,6 +106,14 @@
 .ui-options {
   margin-bottom: 10px;
 }
+.ui-option-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 0 12px 2px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
 .ui-options .option {
   justify-content: flex-start;
 }

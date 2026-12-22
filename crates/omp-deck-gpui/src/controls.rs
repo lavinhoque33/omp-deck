@@ -1753,7 +1753,7 @@ impl Deck {
         let effort = if tasks {
             Vec::new()
         } else {
-            desktop::level_options(bar.model_selector.as_deref().and_then(|s| catalog.get(s)))
+            bar.level_options(catalog)
         };
         let levels = (!effort.is_empty()).then(|| {
             row()
@@ -1970,7 +1970,7 @@ impl Deck {
                 );
             }
             FavoritesHeader => return catalog_heading(line, "\u{e176}", "Favorites", GOLD),
-            RolesHeader => return catalog_heading(line, "\u{e180}", "Roles", TEAL),
+            RolesHeader => return catalog_heading(line, "\u{e180}", cat.roles_title(), TEAL),
             Role(j) => {
                 let role = &cat.roles()[*j];
                 let selector = role.selector();

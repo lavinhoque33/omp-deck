@@ -5,7 +5,7 @@
 //! only and is written but never displayed).
 //!
 //! Pure UI: state in, [`PluginsAction`]s out; `app/plugins.rs` runs them over the gateway, which
-//! also asks the active omp session to `/reload-plugins` once it is idle.
+//! also asks the active omp session to reload its plugins once it is idle.
 
 use std::collections::{HashMap, HashSet};
 

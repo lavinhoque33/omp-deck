@@ -77,8 +77,13 @@ use gpui::{prelude::*, *};
 const SYMBOL_FACE: &str = "OmpDeck Symbols";
 
 pub(super) fn symbol_fallbacks() -> FontFallbacks {
-    static SYMBOLS: std::sync::LazyLock<FontFallbacks> =
-        std::sync::LazyLock::new(|| FontFallbacks::from_fonts(vec![SYMBOL_FACE.into()]));
+    static SYMBOLS: std::sync::LazyLock<FontFallbacks> = std::sync::LazyLock::new(|| {
+        let mut faces = vec![SYMBOL_FACE.to_owned()];
+        if cfg!(target_os = "linux") {
+            faces.push("OmpDeck Emoji".to_owned());
+        }
+        FontFallbacks::from_fonts(faces)
+    });
     SYMBOLS.clone()
 }
 
@@ -508,6 +513,17 @@ pub(super) fn neutral_button(id: impl Into<ElementId>) -> Stateful<Div> {
     neutral(button(id).flex_shrink_0())
 }
 
+/// The size of an action inside a chat block: no taller than the line of text it sits on.
+pub(crate) fn compact<T: Styled>(button: T) -> T {
+    button
+        .px(px(6.))
+        .py_0()
+        .gap_1()
+        .rounded_md()
+        .text_size(rems(0.8))
+        .line_height(rems(1.35))
+}
+
 /// A square glyph action of a header: close, refresh, settings.
 pub(super) fn icon_button(id: impl Into<ElementId>, glyph: &'static str) -> Stateful<Div> {
     (if glyph == "\u{e1b2}" {
@@ -628,11 +644,8 @@ impl RenderOnce for CopyBlock {
         } = self;
         let timer = window.use_keyed_state(id.clone(), cx, |_, _| None::<Task<()>>);
         let copied = timer.read(cx).is_some();
-        button(id)
+        compact(button(id))
             .flex_none()
-            .px_2()
-            .py(px(2.))
-            .gap_1()
             .map(raised)
             .child(
                 icon(if copied {
@@ -979,21 +992,18 @@ impl Deck {
                                     },
                                 )
                                 .child(
-                                    label(format!(
-                                        "{} · {}",
-                                        if info.short_model.is_empty() {
+                                    label({
+                                        let model = if info.short_model.is_empty() {
                                             "Unknown model"
                                         } else {
                                             &info.short_model
-                                        },
-                                        a.thinking.as_deref().unwrap_or_else(|| {
-                                            if info.thinking.is_empty() {
-                                                "Default effort"
-                                            } else {
-                                                &info.thinking
-                                            }
-                                        })
-                                    ))
+                                        };
+                                        // omp records no level for an agent that never set one.
+                                        match a.thinking.as_deref().unwrap_or(&info.thinking) {
+                                            "" => model.to_owned(),
+                                            level => format!("{model} · {level}"),
+                                        }
+                                    })
                                     .min_w_0()
                                     .max_w_full()
                                     .truncate(),

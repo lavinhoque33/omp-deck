@@ -315,6 +315,15 @@ pub(crate) struct Area {
     inner: Stateful<Div>,
     axis: Axis,
     handle: Option<ScrollHandle>,
+    look: Look,
+}
+
+impl Area {
+    /// Keeps the bar in view, for content whose hidden part must not go unnoticed.
+    pub(crate) fn pinned(mut self) -> Self {
+        self.look.pinned = true;
+        self
+    }
 }
 
 pub(crate) fn vertical(inner: Stateful<Div>) -> Area {
@@ -322,6 +331,7 @@ pub(crate) fn vertical(inner: Stateful<Div>) -> Area {
         inner: inner.overflow_y_scroll(),
         axis: Axis::Vertical,
         handle: None,
+        look: Look::default(),
     }
 }
 
@@ -330,6 +340,7 @@ pub(crate) fn horizontal(inner: Stateful<Div>) -> Area {
         inner: inner.overflow_x_scroll(),
         axis: Axis::Horizontal,
         handle: None,
+        look: Look::default(),
     }
 }
 
@@ -369,6 +380,7 @@ impl RenderOnce for Area {
             handle,
             id,
             axis: self.axis,
+            look: self.look,
         }
     }
 }
@@ -378,6 +390,7 @@ struct Surface {
     handle: ScrollHandle,
     id: ElementId,
     axis: Axis,
+    look: Look,
 }
 impl Element for Surface {
     type RequestLayoutState = ();
@@ -418,7 +431,7 @@ impl Element for Surface {
             -self.handle.offset().along(self.axis),
             Target::Scroll(self.handle.clone()),
             w.use_keyed_state(self.id.clone(), cx, |_, _| Bar::default()),
-            Look::default(),
+            self.look,
             w,
         )
     }

@@ -429,8 +429,9 @@ pub enum ComposerRecipient {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TspComposer {
     /// [`Composer::Missing`] when no sendable `editor` stands in the dock or the cursor is not
-    /// in it: an `omp.editor.ask*` (approval; an ask before omp 19) replaces the composer, a
-    /// dialog takes its focus, or [`Self::viewing`] redirects input to a subagent. omp ≥ 19's
+    /// in it: an `omp.editor.ask*` (approval; an ask before omp 19) replaces the composer, an
+    /// `omp.dock.dialog` (omp ≥ 19.7: any prompt but a picker) stands over it, another dialog
+    /// takes its focus, or [`Self::viewing`] redirects input to a subagent. omp ≥ 19's
     /// ask is a card in the transcript that leaves the composer in the dock: the composer is
     /// missing while the card holds the keys and addressable once omp gives them back (a
     /// message sent from it skips the questions, a slash command does not). Otherwise its text.
@@ -449,6 +450,8 @@ pub struct TspComposer {
     /// omp's autocomplete popup (an `omp.autocomplete` overlay) is open over the editor: Enter
     /// would pick its entry instead of submitting.
     pub popup: bool,
+    /// A dialog or approval stands over the composer and waits for the user.
+    pub asking: bool,
 }
 
 impl TspComposer {
@@ -464,6 +467,7 @@ impl TspComposer {
             chips: scan.chips,
             loading: scan.loading,
             popup,
+            asking: scan.asking,
         };
         let Some(surface) = document.inline() else {
             return missing(&DockScan::default(), false);
@@ -505,6 +509,7 @@ impl TspComposer {
             chips: scan.chips,
             loading: scan.loading,
             popup,
+            asking: false,
         }
     }
 
@@ -575,7 +580,7 @@ impl<'a> DockScan<'a> {
 
     fn visit(&mut self, node: NodeRef<'a>) {
         let role = node.str_prop("role").unwrap_or_default();
-        self.asking |= role.starts_with("omp.editor.ask");
+        self.asking |= role.starts_with("omp.editor.ask") || role == "omp.dock.dialog";
         self.popup |= role == "omp.autocomplete";
         if node.kind() == "row" && role == "omp.composer.focus" {
             self.viewing = focused_agent(node);
@@ -1038,14 +1043,16 @@ mod tests {
             let c = of(dock, none.clone(), focus);
             assert_eq!((c.state, c.target), (Composer::Missing, None));
         }
-        // An ask dialog replaces the composer, whatever else the dock holds.
-        let ask = serde_json::json!({"id": "ask", "k": "col", "p": {"role": "omp.editor.ask"}});
-        let c = of(
-            serde_json::json!([editor("", true), ask]),
-            none.clone(),
-            Some("ed"),
-        );
-        assert_eq!(c.state, Composer::Missing);
+        // An ask dialog takes the composer's place, whatever else the dock holds.
+        for role in ["omp.editor.ask", "omp.dock.dialog"] {
+            let ask = serde_json::json!({"id": "ask", "k": "col", "p": {"role": role}});
+            let c = of(
+                serde_json::json!([editor("", true), ask]),
+                none.clone(),
+                Some("ed"),
+            );
+            assert_eq!(c.state, Composer::Missing, "{role}");
+        }
 
         // Attachment chips and the autocomplete popup are seen wherever they sit in their region.
         let chip = serde_json::json!({"id": "c1", "k": "card", "p": {"role": "omp.composer.chip"}});

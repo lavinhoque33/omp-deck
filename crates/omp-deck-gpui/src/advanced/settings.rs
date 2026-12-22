@@ -858,6 +858,23 @@ impl Deck {
                     ))),
             );
         }
+        if let Some(preset) = self
+            .desktop
+            .settings_catalog()
+            .0
+            .and_then(|m| m.preset_over(&key))
+        {
+            title = title.child(
+                div()
+                    .id(("preset", ix))
+                    .child(pill(format!("preset {preset}"), GOLD))
+                    .tooltip(tip(&format!(
+                        "New sessions start on the model preset {preset}, which sets its own \
+                         value here. Change the preset with /modelpreset in a session, or \
+                         reset “modelPreset” to use this setting again."
+                    ))),
+            );
+        }
         if s.secret {
             title = title.child(pill("write-only", MUTED));
         }

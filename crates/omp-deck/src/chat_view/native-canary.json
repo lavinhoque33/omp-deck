@@ -1,10 +1,12 @@
 {
- "reviewed_with": "omp 19.5.1 and 19.8.4",
+ "reviewed_with": "omp 19.5.1 and 19.8.9",
  "note": "Reviewed native renderer contract (see native_canary.rs). Controls include the legacy Note button and the inline editor used since 19.7. Kinds, roles and props are cosmetic vocabulary. Review proposed changes in OMPDECK_CANARY_DIR before updating.",
  "controls": [
   "button|omp.ask.pill|click:pick:*",
   "button|omp.ask.pill|native",
+  "button|omp.btn|click:approve",
   "button|omp.btn|click:cancel",
+  "button|omp.btn|click:deny",
   "button|omp.btn|click:note",
   "button|omp.btn|click:submit",
   "button|omp.btn|native",
@@ -27,6 +29,7 @@
   "icon|omp.user.tool|click:edit-turn",
   "item|omp.ask.option|menu:note",
   "kbd|omp.composer.send|click:submit",
+  "list|omp.approval.code|native",
   "list|omp.ask.options|native",
   "list|omp.select|native",
   "meter|omp.composer.context|click:status.context",
@@ -35,9 +38,11 @@
   "text|omp.composer.stop|click:interrupt",
   "text|omp.composer.usage|click:status.cost",
   "tool|omp.tool.ask|toggle",
+  "tool|omp.tool.bash|toggle",
   "tool|omp.tool.read|href"
  ],
  "kinds": [
+  "ansi",
   "button",
   "card",
   "code",
@@ -54,6 +59,7 @@
   "meter",
   "overlay",
   "row",
+  "shell",
   "shimmer",
   "spacer",
   "spinner",
@@ -64,6 +70,17 @@
  ],
  "roles": [
   "omp.actions",
+  "omp.approval",
+  "omp.approval.bar",
+  "omp.approval.cmd",
+  "omp.approval.code",
+  "omp.approval.details",
+  "omp.approval.hint",
+  "omp.approval.icon",
+  "omp.approval.ps1",
+  "omp.approval.shell",
+  "omp.approval.term",
+  "omp.approval.title",
   "omp.ask.bullets",
   "omp.ask.card",
   "omp.ask.card.body",
@@ -102,6 +119,7 @@
   "omp.composer.send",
   "omp.composer.stop",
   "omp.composer.usage",
+  "omp.dock.dialog",
   "omp.editor",
   "omp.field",
   "omp.hud",
@@ -111,8 +129,15 @@
   "omp.hud.judge",
   "omp.hud.status",
   "omp.notice.info",
+  "omp.run",
+  "omp.run.foot",
+  "omp.run.state",
+  "omp.run.time",
   "omp.select",
   "omp.tool.ask",
+  "omp.tool.bash",
+  "omp.tool.bash.command",
+  "omp.tool.bash.output",
   "omp.tool.read",
   "omp.tray",
   "omp.turn.copy",
@@ -136,6 +161,10 @@
   "omp.working.stop"
  ],
  "props": [
+  "ansi|follow",
+  "ansi|preview",
+  "ansi|role",
+  "ansi|text",
   "button|actions",
   "button|icon",
   "button|keys",
@@ -180,6 +209,8 @@
   "effort|title",
   "elapsed|age",
   "elapsed|format",
+  "elapsed|role",
+  "elapsed|stopped",
   "icon|actions",
   "icon|aria",
   "icon|name",
@@ -229,6 +260,15 @@
   "row|title",
   "row|tone",
   "row|wrap",
+  "shell|focus",
+  "shell|lang",
+  "shell|liveOrigin",
+  "shell|presentation",
+  "shell|preview",
+  "shell|replayEpoch",
+  "shell|role",
+  "shell|steps",
+  "shell|stream",
   "shimmer|mode",
   "shimmer|palette",
   "shimmer|role",
@@ -260,6 +300,7 @@
   "tool|at",
   "tool|collapsed",
   "tool|collapsible",
+  "tool|command",
   "tool|frame",
   "tool|href",
   "tool|key",
@@ -270,7 +311,8 @@
   "tool|status",
   "tool|target",
   "tool|targetKind",
-  "tool|title"
+  "tool|title",
+  "tool|took"
  ],
  "scenarios": {
   "idle": {
@@ -321,6 +363,14 @@
     "item|omp.ask.option|menu:note",
     "list|omp.ask.options|native",
     "tool|omp.tool.ask|toggle"
+   ]
+  },
+  "approval": {
+   "required": [
+    "button|omp.btn|click:approve",
+    "button|omp.btn|click:deny",
+    "button|omp.btn|native",
+    "list|omp.approval.code|native"
    ]
   }
  }

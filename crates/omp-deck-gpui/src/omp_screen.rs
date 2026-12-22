@@ -270,7 +270,7 @@ impl Deck {
             snap.kids(root)
                 .find(|n| n.role() == "omp.app.git" && n.kind == "row")
         });
-        let shown = |n: &&SNode| surface.shows(n);
+        let shown = |n: &&SNode| surface.draws(snap, n);
         self.live.hosted.anchors.clear();
         let layer = snap.region("layer");
         let content = column()
@@ -544,7 +544,7 @@ impl Deck {
         // paint its redirected screen. Actual Esc and native routing wait for activation.
         let caught_layer = (!page).then(|| desktop::catch_layer(snap)).flatten();
         let shown = |n: &&SNode| {
-            surface.shows(n) && !caught_layer.as_ref().is_some_and(|caught| {
+            surface.draws(snap, n) && !caught_layer.as_ref().is_some_and(|caught| {
                 matches!(&caught.surface, desktop::RedirectSurface::Node(id) if id == &n.id)
             })
         };
@@ -600,6 +600,11 @@ impl Surface<'_> {
         !n.hidden() && !self.live.hosted.hides(n) && !matches!(n.kind.as_str(), "spacer" | "toast")
     }
 
+    /// [`Self::shows`], and `n` is more than an empty holder, which would still take a gap.
+    fn draws(&self, s: &Snap, n: &SNode) -> bool {
+        self.shows(n) && !hollow(s, n)
+    }
+
     fn omp_node(&self, s: &Snap, n: &SNode, cx: &Context<Deck>) -> Div {
         let body = self.omp_node_body(s, n, cx);
         self.live.hosted.anchors.hosted(s, n, body)
@@ -618,23 +623,26 @@ impl Surface<'_> {
         // Keep the editor actions here; the session dock already owns the facts.
         if self.live.hosted_page().is_none() {
             match n.role() {
-                "omp.composer.line" if s.kids(n).any(data::pending_compaction) => {
+                "omp.composer.line" if s.kids(n).any(SNode::queues_compaction) => {
                     return column()
                         .w_full()
                         .gap_1()
                         .children(
                             s.kids(n)
-                                .filter(|c| data::pending_compaction(c))
+                                .filter(|c| c.queues_compaction())
                                 .map(|c| self.omp_node(s, c, cx)),
                         )
                         .children(
                             s.kids(n)
-                                .filter(|c| !data::pending_compaction(c))
+                                .filter(|c| !c.queues_compaction())
                                 .map(|c| self.omp_node(s, c, cx)),
                         );
                 }
-                "omp.composer.mode" if data::pending_compaction(n) => {
+                "omp.composer.mode" | "omp.composer.context" if n.queues_compaction() => {
                     return self.compaction_chip(s, n, cx);
+                }
+                "omp.editor" if n.flag("folded") && s.dock_dialog().is_some() => {
+                    return self.folded_composer(s, cx);
                 }
                 "omp.composer.context" | "omp.composer.usage" => return div(),
                 "omp.composer.extras" => {
@@ -692,10 +700,45 @@ impl Surface<'_> {
             return self.document(s, n, cx);
         }
         if n.kind == "list" {
-            return self.grouped_list(s, n, cx);
+            let list = self.grouped_list(s, n, cx);
+            // The command to approve, character for character.
+            return if n.role() == "omp.approval.code" {
+                list.font_family(data::MONO)
+            } else {
+                list
+            };
         }
         match n.role() {
             "omp.jobs.split" => return self.jobs_split(s, n, cx),
+            "omp.dock.dialog" => {
+                return column()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(GOLD).alpha(0.55))
+                    .bg(rgb(PANEL))
+                    .children(s.kids(n).map(|c| self.omp_node(s, c, cx)));
+            }
+            // The command panel's header names it already; its prompt sign only pushed it aside.
+            "omp.approval.ps1" => return div(),
+            "omp.actions" => {
+                // omp pushes the buttons to the end with a growing spacer.
+                return row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(s.kids(n).map(|c| {
+                        if c.kind == "spacer" && !c.hidden() {
+                            div().flex_1()
+                        } else {
+                            self.omp_node(s, c, cx)
+                        }
+                    }));
+            }
             "omp.hud.job" if n.kind == "row" => return self.dock_job(s, n, cx),
             "omp.hud.job.hook" => return div().flex_none().text_color(rgb(MUTED)).child("└"),
             "omp.hud.job.dot" | "omp.hud.job.dot.queued" => {
@@ -726,8 +769,8 @@ impl Surface<'_> {
         // as one interrupt target instead of appending them to that title.
         if n.role() == "omp.working.stop" && n.click() == Some("interrupt") {
             let mut stop = toned_button(("omp-action", n.ord as usize), crate::live::DANGER)
+                .map(crate::chrome::compact)
                 .flex_none()
-                .gap_1()
                 .child("Stop");
             if s.kids(n).any(|c| {
                 !c.hidden() && c.kind == "kbd" && c.arr("keys").iter().any(|key| key == "escape")
@@ -740,6 +783,40 @@ impl Surface<'_> {
                 self.bind_screen_action(stop, s, n, Gesture::Click, cx)
             };
             return row().flex_none().child(stop).children(offered);
+        }
+        // Rows omp uses as buttons: their children are the label, and the title only repeats it.
+        if n.kind == "row"
+            && n.click().is_some()
+            && matches!(
+                n.role(),
+                "omp.queue.edit"
+                    | "omp.error.action"
+                    | "omp.btn"
+                    | "omp.composer.exit"
+                    | "omp.info.copy"
+                    | "omp.hud.seg"
+            )
+        {
+            let mut b = raised_button(("omp-action", n.ord as usize))
+                .map(crate::chrome::compact)
+                .flex_none()
+                .children(
+                    // The label comes first, whatever side omp puts the key on.
+                    s.kids(n)
+                        .filter(|c| c.kind != "kbd")
+                        .chain(s.kids(n).filter(|c| c.kind == "kbd"))
+                        .map(|c| self.omp_node(s, c, cx)),
+                )
+                .when_some(
+                    n.str("title").or_else(|| n.str("aria")).map(data::clean),
+                    |b, title| b.tooltip(crate::inventory::tip(&title)),
+                );
+            b = if n.flag("disabled") {
+                b.cursor_not_allowed().opacity(0.5)
+            } else {
+                self.bind_screen_action(b, s, n, Gesture::Click, cx)
+            };
+            return row().flex_none().child(b).children(offered);
         }
         match n.kind.as_str() {
             "elapsed" => return self.elapsed(s, n, cx),
@@ -845,6 +922,7 @@ impl Surface<'_> {
             "kv" => self.key_values(s, n),
             "diff" => data::diff(n),
             "json" | "code" | "pre" | "ansi" | "rows" => data::code(n),
+            "shell" => self.shell(s, n),
             _ => None,
         };
         let framed = matches!(
@@ -856,13 +934,12 @@ impl Surface<'_> {
         let collapsed = fold && n.flag("collapsed");
         let selected = n.flag("selected") || s.focus.as_deref() == Some(&n.id);
         let picked = n.str("mark") == Some("pick");
-        let mut body = if matches!(n.kind.as_str(), "row" | "status") {
-            row().flex_wrap()
-        } else {
-            column()
-        };
+        let across = matches!(n.kind.as_str(), "row" | "status");
+        let mut body = if across { row().flex_wrap() } else { column() };
+        // Capped so that long text in a row wraps; shrinking would squeeze columns' heights too.
         body = body
             .min_w_0()
+            .max_w_full()
             .flex_shrink_0()
             .gap_1()
             .when(selected || picked, |d| {
@@ -1020,9 +1097,22 @@ impl Surface<'_> {
                 });
             }
         }
-        body.children(offered)
-            .children(s.kids(n).map(|c| self.omp_node(s, c, cx)))
+        body.children(offered).children(
+            s.kids(n)
+                .filter(|c| across || self.draws(s, c))
+                .map(|c| self.omp_node(s, c, cx)),
+        )
     }
+}
+
+/// A plain row or column with nothing in it, at any depth. omp keeps such holders in its dock for
+/// parts that come and go (downloads, compaction, tray, chips).
+fn hollow(s: &Snap, n: &SNode) -> bool {
+    matches!(n.kind.as_str(), "col" | "row")
+        && n.click().is_none()
+        && n.dblclick().is_none()
+        && crate::live::offered_actions(n).next().is_none()
+        && s.kids(n).all(|c| c.hidden() || hollow(s, c))
 }
 
 #[cfg(test)]

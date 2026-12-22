@@ -662,6 +662,8 @@ fn rejected(r: &Rejected) -> api::RejectedView {
         Rejected::Expired => R::Expired {},
         Rejected::InputHeld => R::InputHeld {},
         Rejected::BadPath => R::BadPath {},
+        // Only a plugin reload, which no device asks for.
+        Rejected::OmpUnknown => R::NotInjected {},
     }
 }
 

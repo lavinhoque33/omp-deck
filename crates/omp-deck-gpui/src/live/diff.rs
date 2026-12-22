@@ -316,8 +316,7 @@ impl Conversation {
                 })
         });
         let copy = button(("copy-diff", n.ord as usize))
-            .px_2()
-            .py(px(2.))
+            .map(compact)
             .child(icon(desktop::chat_glyph("copy")).text_size(px(13.)))
             .tooltip(crate::inventory::tip("Copy diff"))
             .on_click(move |_, _, cx| {

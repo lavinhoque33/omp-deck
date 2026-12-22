@@ -49,7 +49,7 @@ pub(super) enum Post {
     OmpAccounts(String),
     /// The result is the app-update state after the job.
     AppView,
-    /// A plugin change succeeded: type `/reload-plugins` into this session once it is idle.
+    /// A plugin change succeeded: reload this session's plugins once it is idle.
     ReloadPlugins(SessionTarget),
 }
 
@@ -616,6 +616,8 @@ impl Engine {
     ) {
         // A model change that ended another way than through its reply (the session closed).
         self.defer.model_changes.remove(&key);
+        self.defer.steers.remove(&key);
+        self.defer.checked.remove(&key);
 
         let mut result = result.map(Into::into);
         if let Some(state) = self.jobs.get_mut(&key)
@@ -979,7 +981,10 @@ impl Engine {
                 let Some(i) = index else {
                     return self.vanished(conn, id, key);
                 };
-                if self.try_model_ctl(conn, id, &key, i, &target, &command) {
+                if self.try_model_ctl(conn, id, &key, i, &target, &command)
+                    || self.try_steer_ctl(conn, id, &key, i, &target, &command)
+                    || self.try_secret_check(conn, id, &key, i, &target, &command)
+                {
                     return;
                 }
                 self.submit_now(conn, id, key, i, target, command);
