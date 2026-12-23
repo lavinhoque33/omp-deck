@@ -84,7 +84,8 @@ checkout is v18.4.10, too old for `worktree.*` settings) unless marked "observed
   model call, nothing appended for the model; the old bucket dir is left empty. Observed: `✔ Moved to <dir>`.
 - Headless: `omp --mode rpc --resume <abs path>` + `{"type":"prompt","message":"/move <dir>"}` →
   `{"success":true,"data":{"agentInvoked":false}}` + `command_output` `Moved to <dir>.`; works whether or not the
-  worktree still exists.
+  worktree still exists. With an unknown saved model omp exits 1 first (contracts.md "Headless runs on a session whose
+  model is gone").
 - `--resume <path>` (contains `/` or ends `.jsonl`) never relocates (`main.ts:1295-1304`), even when the header cwd
   is gone: it opens from the launch dir and appends `session_exit`. Id-prefix resumes relocate only worktrees in
   `git worktree list` (also `prunable`) or named `<slug>-<hashPath(primary)>[-n]` (`session-paths.ts:238-300`);

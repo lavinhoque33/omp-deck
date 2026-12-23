@@ -70,6 +70,10 @@ pub const SESS_EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-sess.ts"
 /// `OMPDECK_LIMITS_OUT` is set.
 pub const LIMITS_EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-limits.ts");
 
+/// Registers the model [`crate::omp`] names for a headless run on a session whose own model omp
+/// cannot restore.
+pub const NOMODEL_EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-nomodel.ts");
+
 /// Provider login/list/logout helper: inert unless all `OMPDECK_AUTH_*` variables are set.
 pub const AUTH_EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-auth.ts");
 
@@ -84,6 +88,7 @@ const SESS_EXTENSION_FILE: &str = "ompdeck-sess.ts";
 const ADVISOR_MODULE_FILE: &str = "ompdeck-advisor.ts";
 const AUTH_EXTENSION_FILE: &str = "ompdeck-auth.ts";
 const LIMITS_EXTENSION_FILE: &str = "ompdeck-limits.ts";
+const NOMODEL_EXTENSION_FILE: &str = "ompdeck-nomodel.ts";
 /// Longest accepted protocol line; longer ones are dropped.
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const PROTOCOL_VERSION: u32 = 1;
@@ -129,6 +134,11 @@ pub fn install_auth_extension(dir: &Path) -> io::Result<PathBuf> {
 /// [`install_extension`] for the model-limits helper, with the same hardening.
 pub fn install_limits_extension(dir: &Path) -> io::Result<PathBuf> {
     install_asset(dir, LIMITS_EXTENSION_FILE, LIMITS_EXTENSION_SOURCE)
+}
+
+/// [`install_extension`] for the placeholder model, with the same hardening.
+pub fn install_nomodel_extension(dir: &Path) -> io::Result<PathBuf> {
+    install_asset(dir, NOMODEL_EXTENSION_FILE, NOMODEL_EXTENSION_SOURCE)
 }
 
 fn install_asset(dir: &Path, file: &str, source: &str) -> io::Result<PathBuf> {

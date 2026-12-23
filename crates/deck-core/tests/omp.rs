@@ -410,6 +410,120 @@ fn copy_session_finds_the_fork_omp_wrote_before_failing_to_restore_the_model() {
     assert_eq!(top_level.len(), 1, "exactly one new session file");
 }
 
+/// omp opens no session without a UI once it cannot restore the session's saved model. Forking
+/// and moving ask no model anything: both go on, and the session keeps the model it had.
+#[test]
+fn a_session_whose_model_is_gone_is_forked_and_moved_and_keeps_that_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _strays = strays::Guard(tmp.path().to_path_buf());
+    let agent = tmp.path().join("agent");
+    let cwd = tmp.path().join("proj");
+    let dest = tmp.path().join("dest");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    let Some(omp) = sandboxed(tmp.path()) else {
+        return;
+    };
+    // An id of its own: omp's live-writer check looks across agent dirs.
+    let shared = write_session(&agent, &cwd);
+    let own = |s: &str| s.replace("8000-000000000001", "8000-000000000077");
+    let src = shared.with_file_name(own(shared.file_name().unwrap().to_str().unwrap()));
+    fs::write(&src, own(&fs::read_to_string(&shared).unwrap())).unwrap();
+    fs::remove_file(&shared).unwrap();
+    let models = |file: &Path| -> Vec<String> {
+        fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["type"] == "model_change")
+            .map(|v| v["model"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // The model is known, its provider switched off.
+    let config = agent.join("config.yml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("disabledProviders:\n  - fake\n");
+    fs::write(&config, text).unwrap();
+    let fork = omp.fork_at(&src, "a1").unwrap();
+    assert_eq!(entry_ids(&fork), ["u1", "a1"]);
+    assert_eq!(models(&fork), ["fake/fake-1"]);
+    assert_eq!(models(&src), ["fake/fake-1"]);
+
+    // Nothing knows the model anymore.
+    fs::remove_file(agent.join("models.yml")).unwrap();
+    let moved = omp.relocate_session(&src, &dest).unwrap();
+    assert!(!src.exists() && moved.is_file(), "{}", moved.display());
+    let text = fs::read_to_string(&moved).unwrap();
+    let header = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["type"] == "session")
+        .unwrap();
+    assert_eq!(header["cwd"].as_str(), dest.to_str());
+    assert_eq!(entry_ids(&moved), ["u1", "a1", "u2", "a2"]);
+    assert_eq!(models(&moved), ["fake/fake-1"]);
+}
+
+/// Only omp's refusal to restore the model starts a second run, and only one: with a model of
+/// OmpDeck's own, whose extension is there while omp runs.
+#[cfg(unix)]
+#[test]
+fn a_model_omp_cannot_restore_is_replaced_for_one_more_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    let dest = tmp.path().join("dest");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    let src = write_session(&tmp.path().join("agent"), &cwd);
+    let runs = tmp.path().join("runs");
+    let script = |name: &str, body: &str| {
+        let p = tmp.path().join(name);
+        let _ = fs::remove_file(&runs);
+        install_exec(
+            &p,
+            &format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nrefuse() {{ printf '%s\\n' '7 |   restore();' '      ^' 'SessionModelRestoreError: Could not restore model a/b' '      at x (/y.js:7:3)' >&2; exit 1; }}\n{body}\n",
+                runs.display()
+            ),
+        );
+        Omp::at(p).with_env("PI_CODING_AGENT_DIR", tmp.path().join("agent"))
+    };
+    let argv = || -> Vec<String> {
+        fs::read_to_string(&runs)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let answers = r#"case "$*" in *"--model ompdeck-placeholder/none"*) ;; *) refuse ;; esac
+while [ "$1" != "-e" ]; do shift; done
+grep -q registerProvider "$2" || { echo "error: no extension" >&2; exit 1; }
+read a; read b
+echo '{"id":"1","type":"response","command":"fork","success":true,"data":{"cancelled":false}}'
+echo '{"id":"2","type":"response","command":"get_state","success":true,"data":{"sessionFile":"/new/fork.jsonl"}}'
+cat >/dev/null"#;
+    let forked = script("answers.sh", answers).fork_at(&src, "a1").unwrap();
+    assert_eq!(forked, Path::new("/new/fork.jsonl"));
+    let [first, second] = &argv()[..] else {
+        panic!("runs: {:?}", argv());
+    };
+    assert_eq!(*first, format!("--mode rpc --resume {}", src.display()));
+    assert!(second.starts_with(&format!("{first} -e ")), "{second}");
+
+    // Refused again: omp's text, no third run.
+    let e = script("refuses.sh", "refuse").relocate_session(&src, &dest);
+    assert_eq!(e.unwrap_err().to_string(), "Could not restore model a/b");
+    assert_eq!(argv().len(), 2);
+
+    // Any other failure is final.
+    let other = script("other.sh", "echo 'Error: disk full' >&2; exit 1");
+    let e = other.fork_at(&src, "a1").unwrap_err().to_string();
+    assert_eq!(e, "disk full");
+    assert_eq!(argv().len(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn copy_session_failure_without_a_fork_reports_only_the_error_line() {

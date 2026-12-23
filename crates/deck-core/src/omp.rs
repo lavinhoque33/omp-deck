@@ -658,26 +658,56 @@ fn strip_error_prefix(s: &str) -> &str {
         .unwrap_or(s)
 }
 
+/// The message of an `error: …`, `Error: …` or named (`SessionModelRestoreError: …`) error line.
+fn error_line(line: &str) -> Option<&str> {
+    let (name, message) = line.trim_start().split_once(": ")?;
+    let class = name.strip_suffix("Error");
+    let named = class.is_some_and(|c| c.chars().all(|c| c.is_ascii_alphanumeric()));
+    (named || name == "error").then_some(message)
+}
+
 /// Builds the error for a non-zero exit. A runtime crash dump (source excerpt, caret, the
-/// `error: …` line, stack frames) is reduced to its `error:` line; the full text is logged.
+/// `error: …` or `<Class>Error: …` line, stack frames) is reduced to that line's message; the
+/// full text is logged.
 fn failure(code: Option<i32>, stdout: &str, stderr: &str) -> OmpError {
     let src = if stderr.trim().is_empty() {
         stdout
     } else {
         stderr
     };
-    let message = match src
-        .lines()
-        .map(str::trim_start)
-        .find(|l| l.starts_with("error: ") || l.starts_with("Error: "))
-    {
-        Some(line) if src.trim().lines().nth(1).is_some() => {
-            log::debug!("omp failed (exit {code:?}): {}", src.trim());
-            strip_error_prefix(line).to_string()
+    let message = match src.lines().find_map(error_line) {
+        Some(message) => {
+            if src.trim().lines().nth(1).is_some() {
+                log::debug!("omp failed (exit {code:?}): {}", src.trim());
+            }
+            message.trim().to_string()
         }
-        _ => strip_error_prefix(src).to_string(),
+        None => src.trim().to_string(),
     };
     OmpError::Failed { code, message }
+}
+
+/// Whether omp refused to open a session because it cannot restore the session's saved model
+/// (provider logged out, disabled or removed). omp ≥ 18.6.3 does so for every run without a UI,
+/// at start-up, before it handles a request.
+fn model_not_restored(e: &OmpError) -> bool {
+    matches!(e, OmpError::Failed { message, .. } if message.starts_with("Could not restore model "))
+}
+
+/// Makes the next headless run with `args` use the placeholder model
+/// ([`crate::ctl::NOMODEL_EXTENSION_SOURCE`]) instead of the session's own. Only for runs that
+/// ask no model anything; omp records no model change for it, so the session keeps its model.
+/// The returned directory holds the extension and must outlive that run.
+fn use_placeholder_model(args: &mut Vec<OsString>) -> Result<tempfile::TempDir, OmpError> {
+    let dir = tempfile::Builder::new().prefix("ompdeck-model").tempdir()?;
+    let extension = crate::ctl::install_nomodel_extension(dir.path())?;
+    args.extend([
+        OsString::from("-e"),
+        extension.into_os_string(),
+        OsString::from("--model"),
+        OsString::from("ompdeck-placeholder/none"),
+    ]);
+    Ok(dir)
 }
 
 /// Parses `omp update --check` stdout.
@@ -1468,8 +1498,9 @@ impl Omp {
     /// reaps the process. omp cuts a tool batch after its last result, like `/fork`. The source's
     /// conversation is untouched; omp ≥ 19.4 appends a `session_activation` marker to it on
     /// resume, so its modification time is put back ([`ReadOnlyResume`]) and the sidebar's order
-    /// and relative age stay. Fails with omp's own text when a live omp holds the session lease.
-    /// 30 s timeout. Blocking: run on a worker.
+    /// and relative age stay. A session whose saved model omp cannot restore is forked in a second
+    /// run ([`use_placeholder_model`]); the fork keeps the saved model. Fails with omp's own text
+    /// when a live omp holds the session lease. 30 s timeout per run. Blocking: run on a worker.
     pub fn fork_at(&self, session_file: &Path, entry_id: &str) -> Result<PathBuf, OmpError> {
         let file = std::path::absolute(session_file)?;
         let cwd = crate::sessions::header_cwd(&file)
@@ -1477,13 +1508,17 @@ impl Omp {
             .or_else(dirs::home_dir)
             .unwrap_or_else(platform::root_dir);
         let stamp = ReadOnlyResume::before(&file);
-        let args = vec![OsString::from("--resume"), file.into_os_string()];
-        let forked = self.rpc_session_file(
-            &args,
-            cwd,
-            Some(entry_id),
-            std::time::Duration::from_secs(30),
-        );
+        let mut args = vec![OsString::from("--resume"), file.into_os_string()];
+        let fork = |args: &[OsString]| {
+            let timeout = std::time::Duration::from_secs(30);
+            self.rpc_session_file(args, cwd.clone(), Some(entry_id), timeout)
+        };
+        let forked = match fork(&args) {
+            Err(e) if model_not_restored(&e) => {
+                use_placeholder_model(&mut args).and_then(|_extension| fork(&args))
+            }
+            done => done,
+        };
         if let Some(stamp) = stamp {
             stamp.restore();
         }
@@ -1498,8 +1533,10 @@ impl Omp {
     /// `dest`'s bucket, verified by its header cwd). `dest` must be an existing absolute
     /// directory without control characters; `file` a `.jsonl` regular file. A header cwd that
     /// already is `dest` returns `file` without running omp. A live omp holding the session is
-    /// retried for ~3 s before its message is returned. 60 s timeout, process tree killed.
-    /// Blocking: run on a worker.
+    /// retried for ~3 s before its message is returned. A session whose saved model omp cannot
+    /// restore (always the case for a model of the user's own extension, which is not loaded) is
+    /// moved in a second run ([`use_placeholder_model`]) and keeps that model. 60 s timeout per
+    /// run, process tree killed. Blocking: run on a worker.
     pub fn relocate_session(&self, file: &Path, dest: &Path) -> Result<PathBuf, OmpError> {
         use std::time::{Duration, Instant};
 
@@ -1526,11 +1563,12 @@ impl Omp {
             return Ok(file);
         }
         let message = format!("/move {}", dest.display());
-        let args = vec![
+        let mut args = vec![
             OsString::from("--resume"),
             file.clone().into_os_string(),
             OsString::from("--no-extensions"),
         ];
+        let mut placeholder = None;
         let requests = [
             serde_json::json!({"id": "1", "type": "prompt", "message": message}),
             serde_json::json!({"id": "2", "type": "get_state"}),
@@ -1582,6 +1620,9 @@ impl Omp {
                         && e.to_string().contains("another live omp process") =>
                 {
                     std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) if placeholder.is_none() && model_not_restored(&e) => {
+                    placeholder = Some(use_placeholder_model(&mut args)?);
                 }
                 Err(e) => return Err(e),
             }
@@ -2423,6 +2464,12 @@ mod tests {
         assert_eq!(e.to_string(), "Session \"x\" not found.");
         let e = failure(Some(1), "Current version: 1\n", "");
         assert_eq!(e.to_string(), "Current version: 1");
+        // A crash dump names the error's class; the source it quotes is not the message.
+        let dump = "36586 |   throw new Error(`Error: ${x}`);\n36591 |   restoreSessionModel();\n                          ^\nSessionModelRestoreError: Could not restore model a/b\n      at iE (/$bunfs/root/cli.js:36591:19)\n\nBun v1.3.7 (Linux x64)\n";
+        let e = failure(Some(1), "", dump);
+        assert_eq!(e.to_string(), "Could not restore model a/b");
+        let e = failure(Some(1), "", "could not read a: b\nParse Error: c\n");
+        assert_eq!(e.to_string(), "could not read a: b\nParse Error: c");
     }
 
     #[test]
