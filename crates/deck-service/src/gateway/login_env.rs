@@ -69,7 +69,7 @@ fn overrides_from(
 
 /// The login variables of the systemd user manager (the desktop session imports its own there
 /// on every login), else this process's.
-fn current_login() -> Vec<(String, String)> {
+pub(super) fn current_login() -> Vec<(String, String)> {
     #[cfg(target_os = "linux")]
     match systemd_environment() {
         Ok(env) => return login_vars_of(&env),

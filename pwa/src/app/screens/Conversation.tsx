@@ -130,6 +130,7 @@ export function ConversationScreen({
   // Keep the view pinned to the newest entry while the reader is at the bottom.
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const lastTop = useRef(0);
   const seenResets = useRef(0);
   useLayoutEffect(() => {
     const resets = transcript?.resets ?? 0;
@@ -273,7 +274,11 @@ export function ConversationScreen({
         ref={scroller}
         onScroll={(event) => {
           const element = event.currentTarget;
-          if (prefs.follow === 'At bottom') pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+          const atEnd = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+          // The content may have grown since the scroll this event reports: only moving up leaves
+          // the end.
+          if (prefs.follow === 'At bottom' && (atEnd || element.scrollTop < lastTop.current)) pinned.current = atEnd;
+          lastTop.current = element.scrollTop;
         }}
       >
         <div ref={flow}>
@@ -291,7 +296,8 @@ export function ConversationScreen({
           <Empty title="No messages yet">Send the first prompt below.</Empty>
         ) : (
           <AgentDirectory session={hasAgentRefs ? session : null} parent={null}>
-            <TranscriptList key={transcript.resets} entries={entries} busy={busy} host={host} now={now} source={source} />
+            <TranscriptList key={transcript.resets} entries={entries} busy={busy} host={host} now={now} source={source}
+              following={() => pinned.current || prefs.follow === 'Always'} />
           </AgentDirectory>
         )}
         {confirms.map((confirm) => (

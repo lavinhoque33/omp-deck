@@ -1062,17 +1062,17 @@ impl Composer {
             .unwrap_or_else(|| self.selection())
     }
 
-    pub(super) fn drop_paths(
+    pub(super) fn insert_fitted(
         &mut self,
-        mut paths: String,
+        what: &crate::workspace::Insert,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        crate::workspace::separate_paths(&self.text, self.selection(), &mut paths);
-        self.insert_paths(&paths, window, cx);
+        let text = what.fit(&self.text, self.selection());
+        self.insert_text(&text, window, cx);
     }
 
-    pub(super) fn insert_paths(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn insert_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         if !text.is_empty() {
             self.replace(self.selection(), text, None, window, cx);
         }

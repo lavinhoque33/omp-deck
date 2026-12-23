@@ -1269,6 +1269,7 @@ impl Render for Deck {
                 if e.button == MouseButton::Left
                     && !e.modifiers.shift
                     && d.menu.is_none()
+                    && !d.on_selection_bar(e.position)
                     && d.live.clear_selection()
                 {
                     cx.notify();
@@ -1277,10 +1278,9 @@ impl Render for Deck {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|d, _, _, cx| {
-                    d.live.end_drag();
                     d.nav.end_dock_drag();
                     d.review.resize = None;
-                    if d.end_sidebar_drag() {
+                    if d.live.end_drag() | d.end_sidebar_drag() {
                         cx.notify();
                     }
                 }),
@@ -1288,10 +1288,9 @@ impl Render for Deck {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|d, _, _, cx| {
-                    d.live.end_drag();
                     d.nav.end_dock_drag();
                     d.review.resize = None;
-                    if d.end_sidebar_drag() {
+                    if d.live.end_drag() | d.end_sidebar_drag() {
                         cx.notify();
                     }
                 }),
@@ -1300,8 +1299,7 @@ impl Render for Deck {
                 if e.pressed_button != Some(MouseButton::Left) {
                     d.nav.end_dock_drag();
                     d.review.resize = None;
-                    d.live.end_drag();
-                    if d.end_sidebar_drag() {
+                    if d.live.end_drag() | d.end_sidebar_drag() {
                         cx.notify();
                     }
                 } else if d.drag_dock(e.position.y, w.viewport_size().height, cx)
@@ -1385,7 +1383,10 @@ impl Render for Deck {
             .when(expanded, |d| {
                 d.child(self.changes_panel(window.viewport_size().width, window, cx))
             })
-            .when(review_open, |d| d.children(self.file_menu(window, cx)))
+            .when(review_open, |d| {
+                d.children(self.file_menu(window, cx))
+                    .children(self.compare_menu(window, cx))
+            })
             .when_some(self.tools.as_ref(), |d, menu| {
                 d.child(self.tools_menu(menu, window, cx))
             })

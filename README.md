@@ -261,6 +261,10 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   commands, in the colors of the active style. Replies show LaTeX math, colored text and Mermaid diagrams.
   When a reply ends with numbered options, buttons above the composer answer it, one or several at once
   (**Pick several**), here and on the phone. Your draft stays as it is.
+  Once the answer is there, the steps before it become one line ("Worked for 39s · 12 steps · +40 −3"). Click it to
+  open them, or switch this off in Settings → Appearance → "Fold finished work".
+  Select text in the conversation or in a diff and choose **Add to message** (Ctrl+Alt+Shift+L) to put it into your draft
+  with its file and line numbers. Nothing is sent until you send it.
   Chat uses a local draft until you send or insert it into omp. Links in a question and its answers open on click.
   In an omp question, choose **Note** beside an answer to add a multiline note without selecting that answer.
   Choose **Save note** to return to the form. "Switch to chat / terminal
@@ -433,6 +437,9 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   delete untracked files (both confirmed first) and copy the whole diff. Click a diff line (Shift+click for a
   range) to leave a review comment; **Insert into omp** puts all comments with file and line references into
   omp's input for you to edit, **Send** submits them when omp is idle.
+  The menu at the top chooses what you review: the uncommitted changes, everything since the branch left its base, or
+  one commit. Comments stay until omp has them, also after a restart and on the phone, and move along with
+  their lines when the file changes. One whose lines were changed or deleted says so.
 
   </details>
 
@@ -949,7 +956,11 @@ and **Project sync**. These edits affect the connected desktop and require **Man
 can switch future backups between Google Drive and the server saved on the desktop. Existing
 backups stay put. Both backup screens show running jobs and let you stop cancellable ones.
 These changes also require **Manage**. Tap the connection status to inspect the gateway and ping it.
-In **Notifications**, control agent messages and their lock-screen titles separately. **Send test
+In **Notifications**, **Quiet while I am at the computer** (on) holds pushes back while you use the desktop and sends
+them once you step away, unless you saw them there. **Show questions and answer them** (off) puts the question
+itself, such as the command to run, into the notification with **Allow** and **Deny**, or up to three answers.
+Allow appears only when the whole command is shown. On Android it asks you to unlock the phone first; a browser cannot,
+and iOS shows no buttons. Control agent messages and their lock-screen titles separately. **Send test
 from desktop** uses this phone's push subscription, not a local preview. On Android press Home
 within ten seconds so the foreground app doesn't suppress the test.
 In **Sessions**, swipe the running card left or right to change sessions, then tap to open one.

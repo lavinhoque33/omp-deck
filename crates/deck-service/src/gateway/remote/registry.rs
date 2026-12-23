@@ -42,6 +42,9 @@ pub struct Device {
     /// never present together with `push`. Absent in older files and for browsers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub android_push: Option<AndroidPush>,
+    /// Its app shows answers on notifications (`push_answers`, as of its last connection).
+    #[serde(default)]
+    pub push_answers: bool,
 }
 
 impl Device {
@@ -215,6 +218,7 @@ mod tests {
             last_seen_unix_ms: 1,
             push: None,
             android_push: None,
+            push_answers: false,
         }
     }
 

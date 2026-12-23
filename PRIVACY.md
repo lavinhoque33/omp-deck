@@ -88,6 +88,14 @@ are encrypted with Android Keystore; pairing data and keys are excluded from And
 service-account private key stays on the desktop, outside the APK, and is used only to authorize FCM sends.
 Do not put it in the app or share it with the phone.
 
+Notifications name no session, command or question unless you turn on titles or questions for that phone. Then the text is
+part of the encrypted message and shows on the phone, on its lock screen too if your phone shows notification content there.
+
+To hold notifications back while you are at the computer, the desktop checks whether the keyboard and pointer were
+used in the last minute and whether the screen is locked. It never reads what you type, and nothing of this is
+stored or leaves the computer. Turning off "Quiet while I am at the computer" on every phone stops the check at the next
+start of the background service.
+
 Notifications require permission and can be disabled per desktop/event in the companion or in Android's
 app settings. The desktop you are currently viewing while connected is suppressed. Google Play Services is
 required for native FCM. See [Android setup](docs/android.md) for configuration and credential removal.

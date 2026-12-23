@@ -1021,10 +1021,13 @@ dependencies = [
  "tokio",
  "tungstenite",
  "ureq",
+ "wayland-client",
+ "wayland-protocols",
  "web-push-native",
  "webpki-roots",
  "windows",
  "windows-sys 0.61.2",
+ "x11rb",
  "zbus",
  "zeroize",
 ]

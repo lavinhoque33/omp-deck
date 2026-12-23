@@ -30,6 +30,8 @@ pub(super) struct Tree {
     rows: Vec<TreeRow>,
     scroll: UniformListScrollHandle,
     filtering: bool,
+    /// The row to scroll to once the rows are built.
+    wanted: Option<FileKey>,
 }
 
 impl Tree {
@@ -56,6 +58,7 @@ impl Tree {
             });
         }
         self.revision = None;
+        self.wanted = Some(key.clone());
     }
     fn max_width(available: Pixels) -> Pixels {
         (available - px(315.))
@@ -254,11 +257,15 @@ impl Deck {
             ChangesLoad::NotRepo => "Not a Git repository",
             ChangesLoad::Failed(e) => e,
             ChangesLoad::NoTab => "No session selected",
-            ChangesLoad::Ready if v.files.is_empty() => "Working tree clean",
+            ChangesLoad::Ready if v.files.is_empty() => match v.compare {
+                Compare::Uncommitted => "Working tree clean",
+                Compare::Branch => "Nothing changed since the base",
+                Compare::Commit { .. } => "This commit changes no files",
+            },
             ChangesLoad::Ready if tree.rows.is_empty() => "No matching files",
             _ => "",
         };
-        if let Some((key, _, _, _)) = &self.review.jump
+        if let Some(key) = &tree.wanted.take()
             && let Some(pos) = tree.rows.iter().position(|row| matches!(row, TreeRow::File(s, i, _) if *s == key.section && v.files[*i].path == key.path))
         {
             tree.scroll.scroll_to_item_strict(pos, ScrollStrategy::Center);
@@ -333,6 +340,7 @@ impl Deck {
             section,
             path: v.files[index].path.clone(),
         };
+        self.review.jump = None;
         self.review
             .tree
             .scroll
@@ -415,10 +423,14 @@ impl Deck {
                     .text_color(rgb(BLUE))
                     .child(icon(if closed { "\u{e06f}" } else { "\u{e06d}" }))
                     .child(
-                        heading(section.label())
-                            .text_size(rems(0.83))
-                            .flex_1()
-                            .min_w_0(),
+                        heading(if section == Section::Compared {
+                            compare_label(v).into()
+                        } else {
+                            SharedString::from(section.label())
+                        })
+                        .text_size(rems(0.83))
+                        .flex_1()
+                        .min_w_0(),
                     )
                     .child(label(count.to_string()).flex_none())
                     .when(!filtering, |r| {
@@ -438,13 +450,16 @@ impl Deck {
                     .rounded_md()
                     .bg(rgb(SELECT))
                     .child(title)
-                    .when(!filtering && v.busy.is_none(), |r| {
-                        r.when(
-                            matches!(section, Section::Changes | Section::Untracked),
-                            |r| r.child(self.bulk_key(section, true, cx)),
-                        )
-                        .child(self.bulk_key(section, false, cx))
-                    })
+                    .when(
+                        !filtering && v.busy.is_none() && section != Section::Compared,
+                        |r| {
+                            r.when(
+                                matches!(section, Section::Changes | Section::Untracked),
+                                |r| r.child(self.bulk_key(section, true, cx)),
+                            )
+                            .child(self.bulk_key(section, false, cx))
+                        },
+                    )
                     .into_any_element()
             }
             TreeRow::Folder(section, dir, depth) => {
@@ -629,6 +644,7 @@ impl Deck {
                             if let Some(focus) = &d.review.focus {
                                 focus.focus(w, cx);
                             }
+                            d.review.jump = None;
                             d.desktop.changes_action(Act::Select(key.clone()));
                             cx.notify();
                         }
@@ -642,17 +658,18 @@ impl Deck {
 
 type FileOp = (&'static str, fn(Vec<usize>) -> Act);
 pub(super) fn file_ops(section: Section) -> impl Iterator<Item = FileOp> {
-    let first: FileOp = match section {
-        Section::Staged => ("Unstage", Act::Unstage),
-        Section::Conflicted => ("Mark resolved", Act::Stage),
-        _ => ("Stage", Act::Stage),
+    let first: Option<FileOp> = match section {
+        Section::Staged => Some(("Unstage", Act::Unstage)),
+        Section::Conflicted => Some(("Mark resolved", Act::Stage)),
+        Section::Changes | Section::Untracked => Some(("Stage", Act::Stage)),
+        Section::Compared => None,
     };
     let other: Option<FileOp> = match section {
         Section::Changes => Some(("Discard…", Act::Discard)),
         Section::Untracked => Some(("Delete…", Act::DeleteUntracked)),
         _ => None,
     };
-    std::iter::once(first).chain(other)
+    first.into_iter().chain(other)
 }
 fn indent(depth: usize) -> Pixels {
     px(7. + depth.min(5) as f32 * 10.)

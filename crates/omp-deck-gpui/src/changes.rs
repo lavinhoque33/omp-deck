@@ -6,7 +6,9 @@ use crate::{
     search::{Changed, Search},
 };
 use deck_service::review::Side;
-use desktop::{ChangesAction as Act, ChangesLoad, DiffPane, FileKey, Loc, RowKind, Section};
+use desktop::{
+    ChangesAction as Act, ChangesLoad, Compare, DiffPane, FileKey, Loc, RowKind, Section,
+};
 use gpui::{prelude::*, *};
 use std::{
     collections::{HashMap, HashSet},
@@ -15,9 +17,12 @@ use std::{
 
 mod checkpoints;
 mod comments;
+mod compare;
 mod diff;
 mod diff_document;
 mod files;
+
+use compare::compare_label;
 
 const RED: u32 = 0xff8f8f;
 const SURFACE: u32 = 0x101d30;
@@ -31,6 +36,7 @@ pub(super) struct ReviewPanel {
     width: Option<Pixels>,
     pub(super) resize: Option<(Pixels, Pixels)>,
     pub(super) menu: Option<FileMenu>,
+    compare_menu: Option<crate::context_menu::Popup>,
     drafts: HashMap<PathBuf, Draft>,
     focus: Option<FocusHandle>,
     scope: Option<(Option<u64>, Option<PathBuf>)>,
@@ -39,7 +45,7 @@ pub(super) struct ReviewPanel {
     tree: files::Tree,
     diff: diff::Diff,
     hide_comments: bool,
-    jump: Option<(FileKey, Side, u32, u32)>,
+    jump: Option<comments::Jump>,
 }
 struct Draft {
     edit: Entity<Composer>,
@@ -47,6 +53,10 @@ struct Draft {
     id: Option<u64>,
     loc: Option<Loc>,
     anchor: Option<(Side, u32)>,
+    /// On its way to the gateway.
+    saving: Option<desktop::SaveSlot>,
+    /// Why the last attempt to save failed.
+    error: Option<String>,
 }
 
 fn pill(text: impl Into<SharedString>, color: u32) -> Div {
@@ -129,9 +139,12 @@ impl ReviewPanel {
             false
         }
     }
+    /// Drops the text selected in the shown diff.
+    pub(super) fn clear_selection(&mut self) -> bool {
+        self.diff.clear_selection()
+    }
     fn end_drag(&mut self) -> bool {
-        self.diff.end_drag();
-        self.tree.divider_drag.take().is_some()
+        self.diff.end_drag() | self.tree.divider_drag.take().is_some()
     }
 }
 
@@ -141,6 +154,7 @@ impl Deck {
         self.review.diff.clear_selection();
         self.review.focus = None;
         self.review.menu = None;
+        self.review.compare_menu = None;
         self.review.expanded = false;
         self.review.resize = None;
         self.desktop.changes_action(Act::Close);
@@ -224,12 +238,11 @@ impl Deck {
         let ask = v.ask.as_ref()?;
         let key = (self.desktop.active(), ask.request);
         let expanded = self.review.ask_expanded == Some(key);
-        let (comments, editing) = v.root.as_ref().map_or((false, false), |r| {
-            (
-                v.reviews.of(r).is_some_and(|r| r.len() > 0),
-                self.review.drafts.contains_key(r),
-            )
-        });
+        let comments = !v.review.is_empty();
+        let editing = v
+            .root
+            .as_ref()
+            .is_some_and(|r| self.review.drafts.contains_key(r));
         let has_details = ask.summary.is_some() || !ask.paths.is_empty();
         let title = row()
             .gap_2()
@@ -411,6 +424,7 @@ impl Deck {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.settle_drafts();
         let Some(v) = self.desktop.changes() else {
             return div();
         };
@@ -428,6 +442,13 @@ impl Deck {
             self.review.jump = None;
             self.review.checkpoint_hidden = None;
         }
+        if !v.show_checkpoints {
+            self.sync_diff();
+            self.follow_jump();
+        }
+        let Some(v) = self.desktop.changes() else {
+            return div();
+        };
         let expanded = self.review.expanded;
         let compact = width < px(970.);
         let short = window.viewport_size().height < px(760.);
@@ -472,6 +493,7 @@ impl Deck {
                         .tooltip(crate::inventory::tip(&branch)),
                 )
             })
+            .when(!checkpoints, |r| r.child(self.compare_button(compact, cx)))
             .child(div().flex_1())
             .child(quick("Refresh", Act::Refresh, compact, cx))
             .when(v.load == ChangesLoad::Ready && v.busy.is_none(), |r| {
@@ -575,7 +597,8 @@ impl Deck {
             .capture_any_mouse_down(cx.listener(|d, e: &MouseDownEvent, _, cx| {
                 if e.button == MouseButton::Left
                     && !e.modifiers.shift
-                    && d.review.diff.clear_selection()
+                    && !d.on_selection_bar(e.position)
+                    && d.review.clear_selection()
                 {
                     cx.notify();
                 }

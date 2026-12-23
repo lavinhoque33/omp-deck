@@ -1,8 +1,8 @@
-// Review comments on a project's changes: unified-diff line numbering (comments name lines of the
-// file after the change, as deck-service's review prompt does), line/range selection, and the
-// per-project comment store (memory plus sessionStorage, so a reload keeps the draft review).
+// Review comments on a project's changes: unified-diff line numbering, picking lines, finding a
+// comment's lines in a diff again, and the comments of a desktop that keeps none itself (memory
+// plus sessionStorage, so a reload keeps them).
 
-import type { api } from '../../../remote/index.ts';
+import * as api from '../../../remote/api.ts';
 
 // ---- diff rows ------------------------------------------------------------------------------
 
@@ -59,147 +59,169 @@ export function diffRows(text: string): DiffRow[] {
   return rows;
 }
 
+// ---- lines a comment is on --------------------------------------------------------------------
+
+export type Lines = Pick<api.CommentAt, 'side' | 'start' | 'end' | 'quote' | 'more'>;
+
+/** The side and line a comment on `row` names: the old file's for a deleted row, else the new one's. */
+export function lineOf(row: DiffRow | undefined): { side: api.LineSide; line: number } | null {
+  if (row === undefined) return null;
+  if (row.newLine !== null) return { side: 'new', line: row.newLine };
+  return row.oldLine === null ? null : { side: 'old', line: row.oldLine };
+}
+
 /**
- * The new-file line range rows `a..=b` (either order) cover, or null when it holds no such line
- * or crosses a hunk header.
+ * The lines between rows `a` and `b` (either order) on their common side, with their quoted text;
+ * rows of the other side in between are not part of it. Null when a row names no line, the rows
+ * are on different sides, or the diff leaves lines out between them.
  */
-export function selectionRange(rows: readonly DiffRow[], a: number, b: number): { start: number; end: number } | null {
-  const from = Math.min(a, b);
-  const to = Math.max(a, b);
-  let start: number | null = null;
-  let end: number | null = null;
-  for (let index = from; index <= to; index += 1) {
-    const row = rows[index];
-    if (row === undefined) return null;
-    if (row.kind === 'hunk' || row.kind === 'meta') {
-      if (index !== from && index !== to) return null;
-      continue;
-    }
-    if (row.newLine === null) continue;
-    start ??= row.newLine;
-    end = row.newLine;
+export function selectLines(rows: readonly DiffRow[], a: number, b: number): Lines | null {
+  const first = lineOf(rows[a]);
+  if (first === null || lineOf(rows[b])?.side !== first.side) return null;
+  const lines: number[] = [];
+  const quote: string[] = [];
+  for (const row of rows.slice(Math.min(a, b), Math.max(a, b) + 1)) {
+    const at = lineOf(row);
+    if (at === null || at.side !== first.side) continue;
+    const last = lines.at(-1);
+    if (last !== undefined && at.line !== last + 1) return null;
+    lines.push(at.line);
+    if (quote.length < api.MAX_QUOTE_LINES) quote.push(row.text.slice(1));
   }
-  return start === null || end === null ? null : { start, end };
+  const [start, end] = [lines[0], lines.at(-1)];
+  if (start === undefined || end === undefined) return null;
+  return { side: first.side, start, end, quote, more: lines.length > api.MAX_QUOTE_LINES };
 }
 
-/** The rows a comment covers in this diff (to mark them). */
-export function rowsOf(rows: readonly DiffRow[], comment: { start: number; end: number }): Set<number> {
-  const out = new Set<number>();
-  rows.forEach((row, index) => {
-    if (row.newLine !== null && row.newLine >= comment.start && row.newLine <= comment.end) out.add(index);
+/**
+ * The first and last row `lines` are on in this diff: the quoted text nearest its line numbers
+ * (another listing's diff numbers the same lines differently). Text that is no longer in the file
+ * falls back to the numbers. Null when the diff does not show them.
+ */
+export function locate(rows: readonly DiffRow[], lines: Lines, place: api.LinePlace): { from: number; to: number } | null {
+  const side = rows.flatMap((row, index) => {
+    const at = lineOf(row);
+    return at?.side === lines.side ? [{ index, line: at.line, text: row.text.slice(1) }] : [];
   });
-  return out;
-}
-
-/** The quoted text of a range (without diff markers), at most `max` lines. */
-export function quoteOf(rows: readonly DiffRow[], start: number, end: number, max = 3): string[] {
-  const out: string[] = [];
-  for (const row of rows) {
-    if (row.newLine === null || row.newLine < start || row.newLine > end) continue;
-    out.push(row.text.slice(1));
-    if (out.length === max) break;
+  // The row of line `end`, or the last one before it this diff shows.
+  const span = (from: number, end: number): { from: number; to: number } | null => {
+    const first = side[from];
+    if (first === undefined) return null;
+    let to = first.index;
+    for (let i = from; i < side.length; i += 1) {
+      const row = side[i];
+      if (row === undefined || row.line > end) break;
+      to = row.index;
+    }
+    return { from: first.index, to };
+  };
+  const { quote, start, end } = lines;
+  if (quote.length > 0) {
+    let best: { from: number; line: number } | null = null;
+    side.forEach((row, from) => {
+      const here = quote.every((text, i) => side[from + i]?.text === text && side[from + i]?.line === row.line + i);
+      if (here && (best === null || Math.abs(row.line - start) < Math.abs(best.line - start))) best = { from, line: row.line };
+    });
+    const found = best as { from: number; line: number } | null;
+    if (found !== null) return span(found.from, found.line + (end - start));
+    if (place === 'exact') return null;
   }
-  return out;
+  return span(side.findIndex((row) => row.line >= start && row.line <= end), end);
 }
 
 /** "12", "12–15". */
-export function rangeLabel(start: number, end: number): string {
-  return start === end ? String(start) : `${start}–${end}`;
+export function rangeLabel(lines: { start: number; end: number }): string {
+  return lines.start === lines.end ? String(lines.start) : `${lines.start}–${lines.end}`;
 }
 
 // ---- comments -------------------------------------------------------------------------------
 
-export interface DraftComment {
-  id: number;
+/** The diff of `file` on screen: what it is of, and the listing side of an uncommitted one. */
+export interface DiffView {
   file: string;
-  side: api.DiffSide;
-  start: number;
-  end: number;
-  text: string;
-  /** The first quoted lines, for the list. */
-  quote: string[];
+  about: api.CommentAbout;
+  listed: api.DiffSide | null;
 }
 
-export interface ReviewDraft {
-  comments: readonly DraftComment[];
-  general: string;
+/** Whether the lines of `comment` can be in `view`: a commit's comments are in that commit only. */
+export function isIn(comment: api.SavedComment, view: DiffView): boolean {
+  if (comment.at === null || comment.at.file !== view.file) return false;
+  const { about } = comment.at;
+  if (about.type === 'commit' || view.about.type === 'commit') {
+    return about.type === 'commit' && view.about.type === 'commit' && about.id === view.about.id;
+  }
+  return true;
 }
 
-export const EMPTY_REVIEW: ReviewDraft = { comments: [], general: '' };
+/** What a comment says beside its line numbers: the branch or commit it is on, and what became of the lines. */
+export function commentNotes(comment: api.SavedComment): { about: string | null; moved: string | null } {
+  const about = comment.at?.about;
+  return {
+    about:
+      about === undefined || about.type === 'uncommitted'
+        ? null
+        : about.type === 'branch'
+          ? `since ${about.base}`
+          : `${about.short} ${about.subject}`.trim(),
+    moved: comment.place === 'exact' ? null : comment.place === 'edited' ? 'lines changed since' : 'lines deleted since',
+  };
+}
+
+// ---- comments a desktop without FEATURE_REVIEW does not keep --------------------------------
+
+export interface DraftComment extends api.SavedComment {
+  /** The listing side of the diff it was written in. */
+  listed: api.DiffSide | null;
+}
 
 export type ReviewAction =
-  | { type: 'add'; comment: Omit<DraftComment, 'id'> }
+  | { type: 'add'; at: api.CommentAt | null; listed: api.DiffSide | null; text: string }
   | { type: 'edit'; id: number; text: string }
-  | { type: 'delete'; id: number }
-  | { type: 'general'; text: string }
-  | { type: 'clear' };
+  | { type: 'remove'; ids: readonly number[] };
 
-export function reviewReducer(state: ReviewDraft, action: ReviewAction): ReviewDraft {
+export function reviewReducer(state: readonly DraftComment[], action: ReviewAction): readonly DraftComment[] {
   switch (action.type) {
     case 'add': {
-      const id = state.comments.reduce((max, entry) => Math.max(max, entry.id), 0) + 1;
-      const comments = [...state.comments, { ...action.comment, id }].sort(
-        (a, b) => a.file.localeCompare(b.file) || a.start - b.start || a.id - b.id,
-      );
-      return { ...state, comments };
+      const id = state.reduce((max, entry) => Math.max(max, entry.id), 0) + 1;
+      return [...state, { id, at: action.at, listed: action.listed, place: 'exact', text: action.text }];
     }
     case 'edit':
-      return { ...state, comments: state.comments.map((entry) => (entry.id === action.id ? { ...entry, text: action.text } : entry)) };
-    case 'delete':
-      return { ...state, comments: state.comments.filter((entry) => entry.id !== action.id) };
-    case 'general':
-      return { ...state, general: action.text };
-    case 'clear':
-      return EMPTY_REVIEW;
+      return state.map((entry) => (entry.id === action.id ? { ...entry, text: action.text } : entry));
+    case 'remove':
+      return state.filter((entry) => !action.ids.includes(entry.id));
   }
 }
 
-/** The `review` op's comments and general text; null when there is nothing to send. */
-export function reviewPayload(draft: ReviewDraft): { comments: api.ReviewComment[]; general: string | null } | null {
-  const comments = draft.comments
-    .filter((entry) => entry.text.trim().length > 0)
-    .map((entry) => ({ file: entry.file, side: entry.side, start: entry.start, end: entry.end, text: entry.text.trim() }));
-  const general = draft.general.trim();
-  if (comments.length === 0 && general.length === 0) return null;
-  return { comments, general: general.length > 0 ? general : null };
+/** The `review` op's comments and general text. */
+export function reviewPayload(draft: readonly DraftComment[]): { comments: api.ReviewComment[]; general: string | null } {
+  const general = draft.filter((entry) => entry.at === null).map((entry) => entry.text);
+  return {
+    comments: draft.flatMap(({ at, listed, text }) =>
+      at === null || listed === null ? [] : [{ file: at.file, side: listed, start: at.start, end: at.end, text }],
+    ),
+    general: general.length > 0 ? general.join('\n\n') : null,
+  };
 }
-
-/** Number of comments that would be sent (line comments plus the general one). */
-export function reviewCount(draft: ReviewDraft): number {
-  return draft.comments.filter((entry) => entry.text.trim().length > 0).length + (draft.general.trim().length > 0 ? 1 : 0);
-}
-
-// ---- store ----------------------------------------------------------------------------------
 
 const STORAGE_PREFIX = 'ompdeck.review.';
+const EMPTY: readonly DraftComment[] = [];
 
-function isDraft(value: unknown): value is ReviewDraft {
-  if (typeof value !== 'object' || value === null) return false;
-  const { comments, general } = value as Record<string, unknown>;
-  return (
-    typeof general === 'string' &&
-    Array.isArray(comments) &&
-    comments.every((entry: unknown) => {
-      if (typeof entry !== 'object' || entry === null) return false;
-      const c = entry as Record<string, unknown>;
-      return (
-        typeof c['id'] === 'number' &&
-        typeof c['file'] === 'string' &&
-        (c['side'] === 'staged' || c['side'] === 'unstaged' || c['side'] === 'untracked') &&
-        typeof c['start'] === 'number' &&
-        typeof c['end'] === 'number' &&
-        typeof c['text'] === 'string' &&
-        Array.isArray(c['quote']) &&
-        (c['quote'] as unknown[]).every((line) => typeof line === 'string')
-      );
-    })
-  );
+/** Throws on anything that is not a stored list. */
+function readDraft(json: string): DraftComment[] {
+  const value: unknown = JSON.parse(json);
+  if (!Array.isArray(value)) throw new Error('not a list of comments');
+  return value.map((entry: unknown) => {
+    const comment = api.readSavedComment(entry);
+    const { listed } = entry as { listed?: unknown };
+    if (listed !== 'staged' && listed !== 'unstaged' && listed !== 'untracked' && comment.at !== null) throw new Error('no listing side');
+    return { ...comment, listed: comment.at === null ? null : (listed as api.DiffSide) };
+  });
 }
 
-/** Per-project review drafts, kept in memory and mirrored to `storage` (sessionStorage). */
+/** Per-project comments, kept in memory and mirrored to `storage` (sessionStorage). */
 export class ReviewStore {
   readonly #storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
-  readonly #drafts = new Map<string, ReviewDraft>();
+  readonly #drafts = new Map<string, readonly DraftComment[]>();
   readonly #listeners = new Set<() => void>();
 
   constructor(storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null) {
@@ -211,16 +233,13 @@ export class ReviewStore {
     return () => this.#listeners.delete(listener);
   };
 
-  get(project: string): ReviewDraft {
+  get(project: string): readonly DraftComment[] {
     const cached = this.#drafts.get(project);
     if (cached !== undefined) return cached;
-    let draft = EMPTY_REVIEW;
+    let draft = EMPTY;
     try {
       const raw = this.#storage?.getItem(STORAGE_PREFIX + project) ?? null;
-      if (raw !== null) {
-        const parsed: unknown = JSON.parse(raw);
-        if (isDraft(parsed)) draft = parsed;
-      }
+      if (raw !== null) draft = readDraft(raw);
     } catch {
       // Unreadable storage: start empty.
     }
@@ -232,10 +251,10 @@ export class ReviewStore {
     const next = reviewReducer(this.get(project), action);
     this.#drafts.set(project, next);
     try {
-      if (next.comments.length === 0 && next.general.length === 0) this.#storage?.removeItem(STORAGE_PREFIX + project);
+      if (next.length === 0) this.#storage?.removeItem(STORAGE_PREFIX + project);
       else this.#storage?.setItem(STORAGE_PREFIX + project, JSON.stringify(next));
     } catch {
-      // Storage full or unavailable: the draft stays in memory.
+      // Storage full or unavailable: the comments stay in memory.
     }
     for (const listener of this.#listeners) listener();
   }
@@ -249,5 +268,5 @@ function sessionStore(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | n
   }
 }
 
-/** The app's review drafts. */
+/** The app's comments for desktops that keep none. */
 export const reviews = new ReviewStore(sessionStore());

@@ -9,7 +9,6 @@
 
 import { toHex } from '../remote/bytes.ts';
 import { nextTimestamp } from '../remote/index.ts';
-import type { PairingStore } from './client.ts';
 
 const DB_NAME = 'ompdeck';
 const DB_VERSION = 2;
@@ -42,6 +41,14 @@ export interface StoredPairing {
   /** The last handshake timestamp sent with this key (unix ms). */
   last: number;
   pairedUnixMs: number;
+}
+
+/** One desktop's record, as its `Client` uses it. */
+export interface PairingStore {
+  load(): Promise<StoredPairing | null>;
+  save(pairing: StoredPairing): Promise<void>;
+  reserveTimestamp(nowMs: number): Promise<number>;
+  clear(): Promise<void>;
 }
 
 export class KeyStoreError extends Error {

@@ -23,6 +23,7 @@ use crate::gateway::protocol::{
     Accepted, Answer, Done, GatewayError, LaneJob, LaneKind, LaneOrigin, LaunchSpec, Mutation,
     Outcome, Progress, Role, ServerEvent, SessionRole, Tool, UpdatePhase,
 };
+use crate::review::saved::{ReviewEdit, check_loc};
 use crate::settings::{Field, SettingsError, Snapshot};
 use deck_core::backup::Destination;
 use deck_core::config::SessionView;
@@ -417,6 +418,13 @@ impl Engine {
                     None
                 }
             }
+            Mutation::ReviewSend { ids, .. } if ids.is_empty() => {
+                refused("There are no review comments yet")
+            }
+            Mutation::ReviewEdit {
+                edit: ReviewEdit::Add { loc: Some(loc), .. },
+                ..
+            } => check_loc(loc).err().and_then(refused),
             Mutation::BackupConnectOnDesktop
                 if self.cfg.backup_destination != Destination::Drive =>
             {
@@ -1913,7 +1921,26 @@ impl Engine {
                     target,
                     send,
                     result: build_review(&root, &comments, general.as_deref()),
+                    handed: None,
                 });
+            }
+            Mutation::ReviewSend {
+                target,
+                root,
+                ids,
+                send,
+            } => {
+                if index.is_none() {
+                    return self.vanished(conn, id, key);
+                }
+                self.track(&key, "review", Post::None);
+                self.accepted(conn, id, &key);
+                self.review_send(key, target, super::reviews::Handed { root, ids }, send);
+            }
+            Mutation::ReviewEdit { root, edit } => {
+                self.track(&key, "review-edit", Post::None);
+                self.accepted(conn, id, &key);
+                self.review_edit(key, root, edit);
             }
             Mutation::AnswerUi {
                 request, answer, ..
@@ -2237,6 +2264,7 @@ impl Engine {
         target: crate::controller::SessionTarget,
         send: bool,
         result: Result<String, GatewayError>,
+        handed: Option<super::reviews::Handed>,
     ) {
         self.jobs.remove(&key);
         self.dirty.gateway = true;
@@ -2256,6 +2284,7 @@ impl Engine {
         self.dirty.controllers = true;
         match submitted {
             Ok(_) => {
+                self.review_handed(&key, handed);
                 self.sess.submits.insert(key, session);
                 self.waker.now();
             }
@@ -2279,6 +2308,8 @@ pub(super) fn build_review(
             loc: Some(Loc {
                 path: c.file.path.clone(),
                 span: crate::review::span_on_side(&diff.text, c.start, c.end, c.line_side),
+                about: Default::default(),
+                place: Default::default(),
             }),
             body: c.text.clone(),
         });

@@ -27,7 +27,7 @@ use deck_core::backup::{
     ProjectBackupOutcome, ProjectRestorePlan, ProjectRestoreReport, ProjectSizes, ProjectSyncState,
     RestoreReport,
 };
-use deck_core::changes::{ChangedFile, Changes, DiffSide, FileDiff};
+use deck_core::changes::{BranchBase, ChangedFile, Changes, DiffSide, FileDiff, History, Scope};
 use deck_core::config::{GatewayMode, SessionView};
 use deck_core::ctl::{CtlCommand, LiveSnapshot};
 use deck_core::fleet::{FleetSnapshot, FleetTarget};
@@ -56,6 +56,7 @@ use crate::controller::{
     SessionKey, SessionTarget, Submitted,
 };
 use crate::notifications::inbox::Kind as InboxKind;
+use crate::review::saved::{ReviewEdit, Saved};
 use crate::settings::{Edit, SettingsError, Snapshot};
 use crate::status::TabStatus;
 use crate::statusfmt::Activity;
@@ -66,8 +67,11 @@ pub const PROTOCOL: u32 = 1;
 /// The newest [`Request::level`] this build decodes. A gateway hangs up on a request it cannot
 /// decode, and a new desktop may have to work with the still busy gateway of the previous release,
 /// so every added topic, query or mutation gets the next level. 1: [`Topic::Ci`],
-/// [`Mutation::CiTell`], [`Mutation::RestartIdle`], [`Mutation::ModelLimit`].
-pub const LEVEL: u32 = 1;
+/// [`Mutation::CiTell`], [`Mutation::RestartIdle`], [`Mutation::ModelLimit`]. 2: saved review
+/// comments ([`Topic::Review`], [`Mutation::ReviewEdit`], [`Mutation::ReviewSend`],
+/// [`ReviewReply::Saved`]) and changes of a branch or commit ([`Topic::Compared`],
+/// [`Query::History`], [`Query::ScopedDiff`], [`Query::ScopedPatch`]).
+pub const LEVEL: u32 = 2;
 
 /// Frame kinds.
 pub mod kind {
@@ -251,10 +255,23 @@ impl Request {
     /// The [`LEVEL`] a gateway needs to decode this.
     pub fn level(&self) -> u32 {
         match self {
-            Request::Subscribe(Topic::Ci)
-            | Request::Unsubscribe(Topic::Ci)
-            | Request::Query(Query::Topic(Topic::Ci)) => 1,
+            Request::Subscribe(topic)
+            | Request::Unsubscribe(topic)
+            | Request::Query(Query::Topic(topic)) => match topic {
+                Topic::Compared { .. } | Topic::Review(_) => 2,
+                Topic::Ci => 1,
+                _ => 0,
+            },
+            Request::Query(
+                Query::History { .. } | Query::ScopedDiff { .. } | Query::ScopedPatch { .. },
+            ) => 2,
             Request::Mutate { op, .. } => match **op {
+                Mutation::ReviewEdit { .. }
+                | Mutation::ReviewSend { .. }
+                | Mutation::AgentReviewReply {
+                    reply: ReviewReply::Saved { .. },
+                    ..
+                } => 2,
                 Mutation::CiTell { .. }
                 | Mutation::RestartIdle(_)
                 | Mutation::ModelLimit { .. } => 1,
@@ -350,6 +367,34 @@ pub enum Topic {
     Checkpoints(PathBuf),
     /// GitHub runs of the checkouts live sessions work in.
     Ci,
+    /// The changes of the repository holding `dir`, compared with more than its last commit.
+    Compared {
+        dir: PathBuf,
+        with: CompareWith,
+    },
+    /// The saved review comments of the repository at this root.
+    Review(PathBuf),
+}
+
+/// What [`Topic::Compared`] shows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CompareWith {
+    /// Everything since the branch left its base, uncommitted and untracked files included.
+    Base,
+    /// This commit (its full id) against its first parent.
+    Commit(String),
+}
+
+/// [`Topic::Compared`]'s value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compared {
+    /// Work-tree root, spelled like [`Changes::root`].
+    pub root: PathBuf,
+    /// What its diffs are asked with ([`Query::ScopedDiff`]).
+    pub scope: Scope,
+    /// The branch and its base; `None` for a commit.
+    pub base: Option<BranchBase>,
+    pub files: Vec<ChangedFile>,
 }
 
 impl Topic {
@@ -359,6 +404,7 @@ impl Topic {
             self,
             Topic::Inventory
                 | Topic::Changes(_)
+                | Topic::Compared { .. }
                 | Topic::Tree(_)
                 | Topic::Fleet
                 | Topic::Agents
@@ -397,6 +443,23 @@ pub enum Query {
     },
     Patch {
         root: PathBuf,
+    },
+    /// The newest commits of `dir`'s checkout and what its branch is compared with. `below`:
+    /// only those that touch files below `dir`.
+    History {
+        dir: PathBuf,
+        below: bool,
+    },
+    /// `file`'s diff in `scope`.
+    ScopedDiff {
+        root: PathBuf,
+        file: ChangedFile,
+        scope: Scope,
+    },
+    /// Everything `scope` changed as one diff.
+    ScopedPatch {
+        root: PathBuf,
+        scope: Scope,
     },
     RepoInfo(PathBuf),
     CheckBranch {
@@ -500,8 +563,11 @@ pub enum Answer {
     OmpCheckUpdate(UpdateStatus),
     Models(Vec<ModelInfo>),
     OmpSettings(SettingsCatalog),
+    /// [`Query::Diff`], [`Query::ScopedDiff`].
     Diff(FileDiff),
+    /// [`Query::Patch`], [`Query::ScopedPatch`].
     Patch(String),
+    History(History),
     RepoInfo(RepoInfo),
     CheckBranch,
     WorktreeDestination(DestinationView),
@@ -691,6 +757,9 @@ pub enum TopicValue {
     Backup(BackupView),
     Inventory(Vec<InventoryEntry>),
     Changes(Result<Option<Changes>, String>),
+    /// `None`: not computed yet.
+    Compared(Option<Result<Compared, String>>),
+    Review(Vec<Saved>),
     Tree {
         revision: u64,
         tree: Option<deck_core::tree::SessionTree>,
@@ -1791,6 +1860,20 @@ pub enum Mutation {
         general: Option<String>,
         send: bool,
     },
+    /// Adds, rewords or deletes saved comments of the repository at `root` ([`Topic::Review`]);
+    /// done once they are on disk.
+    ReviewEdit {
+        root: PathBuf,
+        edit: ReviewEdit,
+    },
+    /// The saved comments `ids` of `root` as one prompt, like [`Mutation::Review`]; they leave
+    /// the list once omp has the text.
+    ReviewSend {
+        target: SessionTarget,
+        root: PathBuf,
+        ids: Vec<u64>,
+        send: bool,
+    },
     /// Answers the session's pending dialog `request` ([`LiveSnapshot::pending_ui`]):
     /// [`Done::Answered`] (`false`: it is gone).
     AnswerUi {
@@ -1981,6 +2064,11 @@ pub enum ReviewReply {
     },
     NoComments,
     Dismissed,
+    /// These saved comments of `root` ([`Topic::Review`]); they leave the list with the answer.
+    Saved {
+        root: PathBuf,
+        ids: Vec<u64>,
+    },
 }
 
 impl Mutation {
@@ -2073,7 +2161,8 @@ impl Mutation {
             Mutation::DeviceRevoke { .. } => "device-revoke",
             Mutation::DeviceRename { .. } => "device-rename",
             Mutation::DeviceSetPermissions { .. } => "device-permissions",
-            Mutation::Review { .. } => "review",
+            Mutation::Review { .. } | Mutation::ReviewSend { .. } => "review",
+            Mutation::ReviewEdit { .. } => "review-edit",
             Mutation::AgentToolDone { .. } => "agent-tool-done",
             Mutation::AgentReviewReply { .. } => "agent-review-reply",
             Mutation::AnswerUi { .. } => "answer-ui",
@@ -2115,6 +2204,7 @@ impl Mutation {
             | Mutation::InboxDismiss(t)
             | Mutation::CiTell { target: t, .. }
             | Mutation::Review { target: t, .. }
+            | Mutation::ReviewSend { target: t, .. }
             | Mutation::AnswerUi { target: t, .. }
             | Mutation::WorktreeMoveSession { target: t, .. }
             | Mutation::ResumeHere { target: t, .. } => Some(t),

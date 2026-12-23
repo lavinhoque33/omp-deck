@@ -183,7 +183,7 @@ impl Deck {
     pub(super) fn end_hold(&mut self, w: &Window, cx: &mut Context<Self>) {
         if let Some(mut h) = self.hold.take() {
             if let Some((field, text)) = h.tap.take() {
-                field.update(cx, |c, cx| c.insert_paths(&text, w, cx));
+                field.update(cx, |c, cx| c.insert_text(&text, w, cx));
             }
             if h.started {
                 self.stop_voice(&h);

@@ -80,16 +80,39 @@ fn same_draft(old: &crate::NativeTab, new: &crate::NativeTab) -> bool {
     }
 }
 
-// A drop inserts a path token, not a keystroke. Don't join adjacent words
-// or two consecutive drops into a single path.
-pub(crate) fn separate_paths(draft: &str, selection: std::ops::Range<usize>, paths: &mut String) {
-    let adjacent =
-        |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '\'' | '"');
-    if draft[..selection.start].ends_with(adjacent) {
-        paths.insert(0, ' ');
-    }
-    if draft[selection.end..].starts_with(adjacent) {
-        paths.push(' ');
+/// Text put into a session's message by something other than typing.
+pub(crate) enum Insert {
+    /// Escaped paths.
+    Paths(String),
+    /// Whole lines, the last one ended. Omp reads them as a paste, by its rules for secrets and
+    /// long text.
+    Lines(String),
+}
+
+impl Insert {
+    /// The text that takes the place of `selection` in `draft`.
+    pub(crate) fn fit(&self, draft: &str, selection: std::ops::Range<usize>) -> String {
+        let (before, after) = (&draft[..selection.start], &draft[selection.end..]);
+        let (start, text, end) = match self {
+            // A drop inserts a path token, not a keystroke. Don't join adjacent words
+            // or two consecutive drops into a single path.
+            Self::Paths(paths) => {
+                let adjacent = |c: char| {
+                    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '\'' | '"')
+                };
+                let space = |apart| if apart { " " } else { "" };
+                (
+                    space(before.ends_with(adjacent)),
+                    paths,
+                    space(after.starts_with(adjacent)),
+                )
+            }
+            Self::Lines(lines) => {
+                let joined = !before.is_empty() && !before.ends_with('\n');
+                (if joined { "\n" } else { "" }, lines, "")
+            }
+        };
+        [start, text, end].concat()
     }
 }
 
@@ -416,7 +439,8 @@ impl Deck {
         if let Some(i) = active
             && let Some(handle) = self.desktop.tsp(self.tabs[i].uid)
         {
-            self.live.sync(&handle);
+            self.live
+                .sync(&handle, self.desktop.preferences().fold_work);
             self.sync_handoff(self.tabs[i].uid, cx);
             self.desktop.focus_agent(&self.live.snap);
             let caught = match &self.live.page {
@@ -668,6 +692,7 @@ impl Deck {
             body = body.child(self.live.view_active(
                 tab.uid,
                 self.questions.replacement(&self.live.snap),
+                self.conversation_bar(tab.uid, cx),
                 cx,
             ));
         } else if self.reader.is_some() {
@@ -1325,19 +1350,34 @@ impl Deck {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.was_modal || self.questions.open || self.menu.is_some() || paths.paths().is_empty()
-        {
-            return;
+        if !paths.paths().is_empty() {
+            let paths =
+                deck_term::input::encode_dropped_paths(paths.paths().iter().map(|p| p.as_path()));
+            self.insert(uid, Insert::Paths(paths), window, cx);
+        }
+    }
+
+    /// Puts `what` where the user is writing to tab `uid` and focuses it there; nothing is sent.
+    /// False when the session takes no text now.
+    pub(super) fn insert(
+        &mut self,
+        uid: u64,
+        what: Insert,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.was_modal || self.questions.open || self.menu.is_some() {
+            return false;
         }
         let Some(tab) = self.tabs.iter().find(|tab| tab.uid == uid) else {
-            return;
+            return false;
         };
         if !self.desktop.drop_target(uid, &tab.target) {
-            return;
+            return false;
         }
         let raw = tab.terminal || (!tab.exited && self.desktop.tsp(uid).is_some_and(|t| !t.live()));
-        let mut remote_edit = None;
-        let mut remote = false;
+        // Omp's own editor: an edit of what is selected there, and what is pasted at its caret.
+        let mut remote = None;
         if !raw {
             let reader = if self.active.is_some_and(|i| self.tabs[i].uid == uid) {
                 Some(&self.live)
@@ -1346,51 +1386,65 @@ impl Deck {
             };
             let Some(reader) = reader.filter(|reader| reader.page.is_none() && reader.ready())
             else {
-                return;
+                return false;
             };
             let snap = &reader.snap;
             let Some(editor) = text_draft(snap, true) else {
-                return;
+                return false;
             };
-            if reader.interactive_with(self.questions.replacement(snap)) {
-                remote = true;
-                if snap.can_edit {
-                    let text = deck_term::input::encode_dropped_paths(
-                        paths.paths().iter().map(|p| p.as_path()),
-                    );
-                    remote_edit = Some((
-                        snap.stamp,
-                        crate::omp_screen::drop_edit(
-                            snap,
-                            editor,
-                            reader.field_selection.as_ref(),
-                            text,
-                        ),
-                    ));
-                }
-            }
             if self
                 .drafts
                 .get(&uid)
                 .is_some_and(|field| field.read(cx).handoff.is_some())
             {
-                return;
+                return false;
+            }
+            if reader.interactive_with(self.questions.replacement(snap)) {
+                let local = reader.field_selection.as_ref();
+                let selection = crate::omp_screen::editor_range(editor, local);
+                let selected = !selection.is_empty();
+                let paste = matches!(what, Insert::Lines(_)) || !snap.can_edit;
+                let text = what.fit(editor.text(), selection);
+                let edit = |with: &str| {
+                    let event = crate::omp_screen::replace_selection(snap, editor, local, with);
+                    (snap.stamp, event)
+                };
+                remote = Some(if paste {
+                    ((snap.can_edit && selected).then(|| edit("")), Some(text))
+                } else {
+                    (Some(edit(&text)), None)
+                });
             }
         }
+        let paste = |deck: &mut Self, text: &str| {
+            deck.desktop.terminal_mut(uid).is_some_and(|term| {
+                // Without bracketed paste the line breaks would be typed, and send the message.
+                let bytes = (!term.input_held())
+                    .then(|| term.paste_bytes(text))
+                    .flatten();
+                bytes.is_some_and(|bytes| {
+                    term.write(&bytes);
+                    term.return_to_live();
+                    true
+                })
+            })
+        };
         self.desktop.activate(uid);
-        if let Some((stamp, edit)) = remote_edit {
-            if self.send_editor_edit(uid, stamp, &edit)
-                && self.active.is_some_and(|i| self.tabs[i].uid == uid)
-            {
+        let inserted = if let Some((edit, text)) = remote {
+            let edited = edit.is_none_or(|(stamp, edit)| self.send_editor_edit(uid, stamp, &edit));
+            if edited && self.active.is_some_and(|i| self.tabs[i].uid == uid) {
                 self.live.field_selection = None;
             }
-        } else if raw || remote {
-            if let Some(term) = self.desktop.terminal_mut(uid) {
-                term.paste_dropped(paths.paths().iter().map(|p| p.as_path()));
+            edited && text.is_none_or(|text| paste(self, &text))
+        } else if raw {
+            match what {
+                Insert::Paths(paths) => self
+                    .desktop
+                    .terminal_mut(uid)
+                    .is_some_and(|term| term.paste_dropped(&paths)),
+                Insert::Lines(lines) => paste(self, &lines),
             }
         } else {
-            let text =
-                deck_term::input::encode_dropped_paths(paths.paths().iter().map(|p| p.as_path()));
             let editor = self.drafts.entry(uid).or_insert_with(|| {
                 let key = DraftKey::for_tab(tab);
                 key.as_ref()
@@ -1399,10 +1453,12 @@ impl Deck {
                         Self::new_editor(key, self.desktop.prompt_history_path(), window, cx)
                     })
             });
-            editor.update(cx, |e, cx| e.drop_paths(text, window, cx));
-        }
+            editor.update(cx, |e, cx| e.insert_fitted(&what, window, cx));
+            true
+        };
         self.request_focus = true;
         cx.notify();
+        inserted
     }
 
     fn chat_input(
@@ -1502,6 +1558,24 @@ pub(crate) mod tests {
         let mut snap = Snap::default();
         snap.sync(doc, doc.revision(), 0);
         snap
+    }
+
+    #[test]
+    fn inserted_lines_start_on_a_line_of_their_own() {
+        let lines = Insert::Lines("> a\n".into());
+        for (draft, selection, want) in [
+            ("", 0..0, "> a\n"),
+            ("look at", 7..7, "\n> a\n"),
+            ("look at\n", 8..8, "> a\n"),
+            ("look at that", 8..12, "\n> a\n"),
+            ("all of it", 0..9, "> a\n"),
+        ] {
+            assert_eq!(
+                lines.fit(draft, selection.clone()),
+                want,
+                "{draft} {selection:?}"
+            );
+        }
     }
 
     #[test]

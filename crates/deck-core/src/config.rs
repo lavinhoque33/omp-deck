@@ -101,6 +101,8 @@ pub struct AppConfig {
     pub ui_font: UiFont,
     /// Native chat code and tool output. Auto follows the chosen UI font.
     pub chat_output_font: UiFont,
+    /// An agent's finished steps show as one line in the chat view.
+    pub fold_work: bool,
     /// Scale of the whole app (1.0 = 100 %). The terminal compensates so its own
     /// font size stays absolute.
     pub ui_scale: f32,
@@ -419,6 +421,7 @@ impl Default for AppConfig {
             density: Density::default(),
             ui_font: UiFont::default(),
             chat_output_font: UiFont::JetBrainsMono,
+            fold_work: true,
             ui_scale: 1.0,
             separated_panels: true,
             native_decorations: false,

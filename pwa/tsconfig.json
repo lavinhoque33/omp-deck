@@ -19,6 +19,6 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src/remote", "src/app/**/*.ts", "src/push.ts", "src/env.d.ts", "test", "e2e", "build.ts"],
+  "include": ["src/remote", "src/app/**/*.ts", "src/push.ts", "src/answer-page.ts", "src/env.d.ts", "test", "e2e", "build.ts"],
   "exclude": ["src/sw.ts"]
 }

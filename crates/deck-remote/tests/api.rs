@@ -1911,9 +1911,19 @@ fn unknown_tags_and_enum_values_anywhere_in_an_op_are_unsupported() {
             _ => {}
         }
     }
+    let review = review_vectors();
+    let review = review["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["type"] == "request")
+        .map(|m| {
+            let request = serde_json::from_str(m["json"].as_str().unwrap()).unwrap();
+            (m["case"].as_str().unwrap(), request)
+        });
     let mut unsupported = BTreeSet::new();
-    for (case, request) in requests()
-        .into_iter()
+    for (case, request) in review
+        .chain(requests())
         .chain(s4::requests())
         .chain(form::requests())
         .chain(api_form_cards::requests())
@@ -2004,6 +2014,8 @@ macro_rules! plain {
 plain!(Class: View, Control, Manage);
 plain!(ViewMode: Observe, Input, Control);
 plain!(DiffSide: Staged, Unstaged, Untracked);
+plain!(LineSide: New, Old);
+plain!(LinePlace: Exact, Edited, Gone);
 plain!(CompactMode: Default, Soft, Snapcompact, Focus);
 plain!(LiveKind: Session, Tool);
 plain!(Activity: Unknown, Idle, Busy, Attention);
@@ -2032,6 +2044,15 @@ plain!(TreeNodeKind:
     User, Assistant, ToolResult, Developer, BashExecution, OtherRole, CustomMessage, Compaction,
     BranchSummary, ModelChange, ModelUsage, ThinkingChange, Label, Custom, Setting);
 
+variants!(CompareWith, Some("type"), {
+    CompareWith::Branch {} => CompareWith::Branch {},
+    CompareWith::Commit { .. } => CompareWith::Commit { id: e() },
+});
+variants!(CommentAbout, Some("type"), {
+    CommentAbout::Uncommitted {} => CommentAbout::Uncommitted {},
+    CommentAbout::Branch { .. } => CommentAbout::Branch { base: e() },
+    CommentAbout::Commit { .. } => CommentAbout::Commit { id: e(), short: e(), subject: e() },
+});
 variants!(RestoreTarget, Some("type"), {
     RestoreTarget::Project { .. } => RestoreTarget::Project { project: String::new() },
     RestoreTarget::Dir { .. } => RestoreTarget::Dir { dir: String::new() },
@@ -2439,6 +2460,17 @@ variants!(Op, Some("op"), {
     Op::AttachmentQuota { .. } => Op::AttachmentQuota { gib: 12 },
     Op::BackupDestination { .. } => Op::BackupDestination { target: e() },
     Op::BackupCancel { .. } => Op::BackupCancel { job: e() },
+    Op::AnswerPush { .. } => Op::AnswerPush { token: e() },
+    Op::ReviewHistory { .. } => Op::ReviewHistory { project: e() },
+    Op::ComparedDiff { .. } => Op::ComparedDiff {
+        project: e(),
+        file: e(),
+        with: CompareWith::Branch {},
+    },
+    Op::ReviewAdd { .. } => Op::ReviewAdd { project: e(), at: None, text: e() },
+    Op::ReviewText { .. } => Op::ReviewText { project: e(), comment: 1, text: e() },
+    Op::ReviewRemove { .. } => Op::ReviewRemove { project: e(), comments: vec![1] },
+    Op::ReviewSend { .. } => Op::ReviewSend { live: live(), comments: vec![1], send: false },
 });
 
 fn e() -> String {
@@ -2479,6 +2511,8 @@ variants!(Feed, Some("feed"), {
     Feed::Workspace {} => Feed::Workspace {},
     Feed::Admin {} => Feed::Admin {},
     Feed::SessionIndex { .. } => Feed::SessionIndex { offset: 0 },
+    Feed::Compared { .. } => Feed::Compared { project: e(), with: CompareWith::Branch {} },
+    Feed::Review { .. } => Feed::Review { project: e() },
 });
 
 variants!(FeedValue, Some("feed"), {
@@ -2587,6 +2621,10 @@ variants!(FeedValue, Some("feed"), {
     FeedValue::SessionIndex { .. } => FeedValue::SessionIndex {
         offset: 0, total: 0, revision: e(), entries: vec![],
     },
+    FeedValue::Compared { .. } => FeedValue::Compared {
+        files: vec![], base: None, error: None, truncated: false,
+    },
+    FeedValue::Review { .. } => FeedValue::Review { comments: vec![], truncated: false },
 });
 
 variants!(Status, Some("state"), {
@@ -2696,6 +2734,8 @@ variants!(Resp, Some("type"), {
     },
     Resp::LiveAudio { .. } => Resp::LiveAudio { action:"offer".into(),call:"call-1".into(),data:e() },
     Resp::EditorDraft { .. } => Resp::EditorDraft { text: e(), images: 0 },
+    Resp::PushAnswered { .. } => Resp::PushAnswered { result: PushAnswer::Answered },
+    Resp::History { .. } => Resp::History { base: None, commits: vec![] },
     Resp::Download { .. } => Resp::Download {
         download: e(),
         name: e(),
@@ -2938,6 +2978,11 @@ impl Seen {
             }
             Op::Tree { filter, .. } => self.add(filter),
             Op::Compose { mode, .. } => self.add(mode),
+            Op::ComparedDiff { with, .. } => self.add(with),
+            Op::ReviewAdd { at: Some(at), .. } => {
+                self.add(&at.side);
+                self.add(&at.about);
+            }
             Op::Review { comments, .. } => {
                 for c in comments {
                     self.add(&c.side);
@@ -3076,6 +3121,11 @@ impl Seen {
             FeedValue::Transcript { items, .. } => {
                 for i in items {
                     self.add(i);
+                }
+            }
+            FeedValue::Review { comments, .. } => {
+                for c in comments {
+                    self.add(&c.place);
                 }
             }
             FeedValue::Changes {
@@ -3243,6 +3293,125 @@ fn runs_vectors() -> Value {
     serde_json::from_str(include_str!("vectors/api-runs.json")).unwrap()
 }
 
+fn push_answers_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-push-answers.json")).unwrap()
+}
+
+#[test]
+fn an_answer_from_a_notification_needs_control_and_never_enters_the_journal() {
+    for message in push_answers_vectors()["messages"].as_array().unwrap() {
+        let text = message["json"].as_str().unwrap();
+        if message["type"] == "reply" {
+            assert_eq!(
+                json_text(&serde_json::from_str::<Reply>(text).unwrap()),
+                text
+            );
+            continue;
+        }
+        let mut request: Request = serde_json::from_str(text).unwrap();
+        assert_eq!(json_text(&request), text);
+        assert!(request.check_seq().is_ok() && request.op.check().is_ok());
+        if matches!(request.op, Op::AnswerPush { .. }) {
+            assert_eq!(
+                request.op.allowed(Permissions::default()),
+                Err(Class::Control)
+            );
+            request.seq = Some(1);
+            assert!(request.check_seq().is_err());
+        }
+    }
+    for token in [String::new(), "x".repeat(MAX_PUSH_TOKEN + 1)] {
+        assert!(Op::AnswerPush { token }.check().is_err());
+    }
+}
+
+fn review_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-review.json")).unwrap()
+}
+
+#[test]
+fn saved_review_messages_keep_their_bytes_and_bounds() {
+    for message in review_vectors()["messages"].as_array().unwrap() {
+        let text = message["json"].as_str().unwrap();
+        match message["type"].as_str().unwrap() {
+            "request" => {
+                let request: Request = serde_json::from_str(text).unwrap();
+                assert_eq!(json_text(&request), text);
+                assert_eq!(request.check_seq(), Ok(()), "{text}");
+                assert_eq!(request.op.check(), Ok(()), "{text}");
+            }
+            "reply" => assert_eq!(
+                json_text(&serde_json::from_str::<Reply>(text).unwrap()),
+                text
+            ),
+            "event" => assert_eq!(
+                json_text(&serde_json::from_str::<Event>(text).unwrap()),
+                text
+            ),
+            other => panic!("{other}"),
+        }
+    }
+    let at = CommentAt {
+        file: "src/a.rs".into(),
+        side: LineSide::New,
+        start: 3,
+        end: 4,
+        quote: vec!["a".into(), "b".into()],
+        more: false,
+        about: CommentAbout::Uncommitted {},
+    };
+    let add = |at: CommentAt, text: &str| Op::ReviewAdd {
+        project: e(),
+        at: Some(at),
+        text: text.into(),
+    };
+    assert_eq!(add(at.clone(), "x").check(), Ok(()));
+    let bad = |change: &dyn Fn(&mut CommentAt)| {
+        let mut at = at.clone();
+        change(&mut at);
+        assert!(add(at.clone(), "x").check().is_err(), "{at:?}");
+    };
+    bad(&|a| a.file.clear());
+    bad(&|a| a.start = 0);
+    bad(&|a| a.end = 2);
+    bad(&|a| a.quote = vec![String::new(); MAX_QUOTE_LINES + 1]);
+    bad(&|a| a.quote = vec!["x".repeat(MAX_COMMENT_TEXT + 1)]);
+    bad(&|a| {
+        a.about = CommentAbout::Commit {
+            id: "HEAD~1".into(),
+            short: "a".into(),
+            subject: String::new(),
+        }
+    });
+    for text in [String::from(" \n"), "x".repeat(MAX_COMMENT_TEXT + 1)] {
+        assert!(add(at.clone(), &text).check().is_err());
+    }
+    for comments in [vec![], vec![1; MAX_COMMENTS + 1]] {
+        assert!(
+            Op::ReviewRemove {
+                project: e(),
+                comments
+            }
+            .check()
+            .is_err()
+        );
+    }
+    let with = CompareWith::Commit {
+        id: "--output=x".into(),
+    };
+    let feed = Feed::Compared {
+        project: e(),
+        with: with.clone(),
+    };
+    assert!(feed.check().is_err());
+    let diff = Op::ComparedDiff {
+        project: e(),
+        file: e(),
+        with,
+    };
+    assert!(diff.check().is_err());
+}
+
 fn recovery_vectors() -> Value {
     serde_json::from_str(include_str!("vectors/api-recovery.json")).unwrap()
 }
@@ -3338,6 +3507,8 @@ fn the_vectors_cover_every_variant() {
             .chain(recovery_vectors()["messages"].as_array().unwrap())
             .chain(team_vectors()["messages"].as_array().unwrap())
             .chain(admin_vectors()["messages"].as_array().unwrap())
+            .chain(push_answers_vectors()["messages"].as_array().unwrap())
+            .chain(review_vectors()["messages"].as_array().unwrap())
             .chain(
                 serde_json::from_str::<Value>(include_str!("vectors/api-live-audio.json")).unwrap()
                     ["messages"]
@@ -3364,6 +3535,10 @@ fn the_vectors_cover_every_variant() {
     seen.covered::<Class>();
     assert_eq!(seen.covered::<ViewMode>(), ViewMode::NAMES);
     assert_eq!(seen.covered::<DiffSide>(), DiffSide::NAMES);
+    assert_eq!(seen.covered::<LineSide>(), LineSide::NAMES);
+    seen.covered::<LinePlace>();
+    assert_eq!(seen.covered::<CompareWith>(), CompareWith::NAMES);
+    assert_eq!(seen.covered::<CommentAbout>(), CommentAbout::NAMES);
     assert_eq!(seen.covered::<CompactMode>(), CompactMode::NAMES);
     seen.covered::<LiveKind>();
     seen.covered::<Activity>();

@@ -6239,3 +6239,66 @@ CI pins `OMP_VERSION: '19.8.9'`. Sessions may still run 19.5.x: every item keeps
   session waiting for GitHub runs or opened by another agent is left alone too. No session-end notification.
 - A session without a tab is attached, restarted and released again; no tab opens. Health is read again once the restarted
   sessions' control extensions answer (30 s at most). Sessions without live control keep their own "Restart…".
+
+## Phone answers, lasting reviews, folded work, selections (user, 2026-12-22)
+
+Gateway request level 2: `Topic::{Compared, Review}`, `Query::{History, ScopedDiff, ScopedPatch}`,
+`Mutation::{ReviewEdit, ReviewSend}`, `ReviewReply::Saved`. Device features `push_answers`, `answer_only`,
+`saved_review` (`docs/notes/mobile-pwa.md`).
+
+### Quiet phone (`gateway/presence`, `gateway/engine/phone_push.rs`)
+- `Presence` says Here, Away (since the last input or the lock) or Unknown. Only two facts are read: input still for 60 s, and
+  the lock screen. Sources: `ext_idle_notifier_v1`, else GNOME's idle monitor, else the X server; `GetLastInputInfo` on
+  Windows. It starts with the first phone that wants quiet.
+- An event waits for a phone only while the state is Here **and** the computer can tell the user itself (desktop pop-ups work,
+  or an OmpDeck window has the focus). Unknown never waits.
+- When the user leaves, what waited goes out. News is dropped once it is 10 minutes old or was seen: the session was opened, or
+  it was in view and the computer was still used. A question waits as long as it is asked.
+- `PushPrefs.quiet` is per phone, absent = on. `false` gets every push at once.
+
+### Answers on a notification
+- `push/question.rs` states a pending dialog in at most 400 characters and 8 lines, and offers up to three answers:
+  approvals (Allow, Deny), yes/no, and a single choice whose options all fit a button. Never a grant for the session or for good.
+- **An answer that lets something happen is offered only when the notification shows all of what it is about.** Text that was
+  cut, shortened by omp, or holds characters that do not print leaves only Deny or No. Do not relax this.
+- Needs `PushPrefs.answers` (absent: follows `show_titles`, so off by default), Control permission, a phone app that announced the
+  feature and live control with the dialog hook. Without one of these the push says what it said before.
+- Each button carries a one-time 128-bit token bound to the device, session generation, exact dialog, omp process and conversation
+  file. In memory, at most 256, for 12 h. A repeat gets the first result; an unknown token is `Expired`; a failed delivery
+  leaves the button usable. Turning answers off ends its tokens.
+- The answer travels on a connection of its own (`answer_only`): it neither replaces the app's connection nor can do anything but
+  `answer_push` and `ping`.
+
+### Lasting review comments (`deck_service::review::saved`, `gateway/engine/reviews.rs`)
+- The gateway is the only writer of `<data>/omp-deck/reviews.json` (per repository root, at most 500 comments of 16 KiB). A change
+  is published after it is on disk; a failed save fails the mutation. An unreadable file is put aside, never overwritten.
+  Comments of a folder that is gone are kept for 90 days.
+- A comment keeps its quote and three lines around it. While someone looks at the changes it follows its lines:
+  the quote where the surroundings agree, else the gap between the surroundings. `Place` says `Exact`, `Edited` or `Gone`.
+  Comments on deleted lines or on a commit never move. The user's text is never touched.
+- `ReviewSend` builds the prompt at the lines as they are at that moment. Only `Delivery::Delivered` takes comments off the
+  list. An agent's `ompdeck_request_review` answered with saved comments (`ReviewReply::Saved`) removes them too.
+- The prompt's header says what was reviewed; an item names its commit, and says when its lines changed or are gone.
+
+### Branch and commit scope (`deck_core::changes::scope`, `Topic::Compared`)
+- **Branch** = everything since it left its base, uncommitted and untracked files included. Base: a linked worktree's recorded base,
+  else the main checkout's branch; elsewhere the remote's default branch, else `main`/`master`/`trunk`/`develop`; on the
+  default branch itself its upstream.
+- **Commit** = one commit against its first parent, picked from the newest 100. Read-only: no staging, no discard.
+- Uncommitted and branch reviews share their comments, a commit shows only its own. An agent's show or review request switches
+  back to Uncommitted.
+
+### Folded work (`live/work.rs`, `transcript/cards.rs` `Entry::part`; phone `transcript/work.ts`)
+- Thoughts and tool calls up to the next words of the agent or the user are one run, folded once those words are there:
+  `Worked for 39s · 12 steps · +40 −3 · 1 failed`. A run at the very end stays open, as does a lone thought.
+- Always in sight: questions and their answers, results, embeds, pictures, errors, compaction and advisor notes.
+- It never folds what the reader is looking at, and an opened or closed run stays as the reader left it. Find opens a run.
+- `AppConfig.fold_work` (Appearance → Conversation, default on); the phone has its own switch.
+
+### Selection to message (`omp-deck/src/quote.rs`, `selection_bar.rs`, `live/quote.rs`)
+- Desktop only. A bar over a selection in the conversation or in the Changes diff offers Copy and **Add to message**
+  (also Ctrl+Alt+Shift+L and the context menu).
+- Whole lines go in: code under `path:lines` in a fence, changed lines as a patch with correct `@@` headers, prose as a
+  Markdown quote. It is inserted at the caret of the active tab's composer and never sent.
+- Into omp's own editor or a terminal it is a bracketed paste, refused where the program did not ask for one. The terminal
+  view's own text selection has no path or lines and offers nothing.

@@ -39,6 +39,7 @@ pub(super) struct Interest {
     transcripts: HashMap<PathBuf, TranscriptFollow>,
     fleet: Option<FleetFollow>,
     agents: Option<AgentsFollow>,
+    pub(super) compared: super::compared::Watches,
 }
 
 struct TranscriptFollow {
@@ -89,6 +90,7 @@ impl Engine {
         let mut changed: Vec<Topic> = Vec::new();
         self.step_inventory(wanted.contains(&Topic::Inventory));
         self.step_changes(&wanted, now);
+        self.step_compared(&wanted, now);
         let wake = self.waker.callback();
 
         // Session trees.
@@ -306,8 +308,12 @@ impl Engine {
 
     /// A mutation touched `root`: recompute its changes now (when followed).
     pub(super) fn refresh_changes(&mut self, root: &Path) {
+        let mut any = self.interest.compared.force(root);
         if let Some(w) = self.interest.changes.get_mut(root) {
             w.force = true;
+            any = true;
+        }
+        if any {
             self.waker.now();
         }
     }
@@ -318,9 +324,17 @@ impl Engine {
         };
         w.busy = false;
         w.next = Some(Instant::now() + CHANGES_EVERY);
+        // Saved comments are kept per work tree, wherever in it the listing was asked from.
+        let work_tree = match &result {
+            Ok(Some(c)) => Some(c.root.clone()),
+            _ => None,
+        };
         if w.value.as_ref() != Some(&result) {
             w.value = Some(result);
             self.changed(Topic::Changes(root));
+        }
+        if let Some(root) = work_tree {
+            self.follow_reviews(&root);
         }
     }
 
@@ -354,6 +368,7 @@ impl Engine {
                     .and_then(|w| w.value.clone())
                     .unwrap_or(Ok(None)),
             ),
+            Topic::Compared { dir, with } => TopicValue::Compared(i.compared.value(dir, with)),
             Topic::Tree(path) => match i.trees.get(path) {
                 Some((w, _)) => TopicValue::Tree {
                     revision: w.revision(),
@@ -392,6 +407,7 @@ impl Engine {
             | Topic::Settings
             | Topic::Sessions
             | Topic::Running
+            | Topic::Review(_)
             | Topic::Controllers
             | Topic::Notifications
             | Topic::Status

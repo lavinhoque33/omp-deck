@@ -84,6 +84,7 @@ fn a_real_attention_notification_reaches_the_phone() {
         last_seen_unix_ms: 1,
         push: None,
         android_push: Some(android),
+        push_answers: false,
     };
 
     let mut push = Push::with_key(
@@ -119,6 +120,7 @@ fn a_real_attention_notification_reaches_the_phone() {
             origin: &origin,
             desktop: &desktop,
         },
+        &mut |_, _| None,
     );
     println!("offered one Attention notification; waiting for the phone (sender stays alive)");
 

@@ -6,6 +6,17 @@
     <string name="notification_channel_description">Finished turns and prompts from your desktop sessions.</string>
     <string name="notification_public_text">Session activity</string>
 
+    <string name="answer_service">Sending your answer</string>
+    <string name="answer_sending">Sending “%1$s”…</string>
+    <string name="answer_answered">Answered: %1$s</string>
+    <string name="answer_gone">Already answered.</string>
+    <string name="answer_expired">This question is too old to answer here. Tap to open it.</string>
+    <string name="answer_offline">Your desktop could not be reached. Try again, or tap to open.</string>
+    <string name="answer_unpaired">This phone is no longer paired with that desktop.</string>
+    <string name="answer_refused">This phone may not control sessions on that desktop.</string>
+    <string name="answer_failed">The session did not take the answer. Try again, or tap to open.</string>
+    <string name="answer_locked">Unlock your phone first, then press the button again.</string>
+
     <string name="webview_unsupported_title">Update Android System WebView</string>
     <string name="webview_unsupported_message">OmpDeck needs a newer Android System WebView (or Chrome) to run. Update it in Google Play, then reopen OmpDeck.</string>
 

@@ -26,6 +26,7 @@ mod projects;
 mod questions;
 mod scrollbar;
 mod search;
+mod selection_bar;
 mod sidebar;
 mod split;
 mod terminal;
@@ -91,6 +92,7 @@ struct Deck {
     inventory: inventory::Inventory,
     trails: trails::Trails,
     review: changes::ReviewPanel,
+    selection_bars: selection_bar::Areas,
     destination: destination::Inputs,
     usage: usage::UsageUi,
     tools: Option<context_menu::Popup>,
@@ -229,6 +231,7 @@ impl Deck {
             inventory: Default::default(),
             trails: Default::default(),
             review: Default::default(),
+            selection_bars: Default::default(),
             destination: Default::default(),
             usage: Default::default(),
             tools: None,

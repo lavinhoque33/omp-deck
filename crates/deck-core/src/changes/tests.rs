@@ -755,3 +755,205 @@ fn repository_fsmonitor_hook_never_runs() {
         fs::read_to_string(&marker)
     );
 }
+
+fn head(dir: &Path) -> String {
+    git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn paths(files: &[ChangedFile]) -> Vec<(&str, Option<Change>, bool)> {
+    files
+        .iter()
+        .map(|f| (f.path.as_str(), f.unstaged, f.untracked))
+        .collect()
+}
+
+#[test]
+fn a_branch_shows_its_commits_and_uncommitted_work_but_not_the_bases() {
+    let dir = init();
+    let d = dir.path();
+    let long = "a rename needs enough shared content\nline 2\nline 3\nline 4\n";
+    write(d, "moved.txt", long);
+    write(d, "kept.txt", "one\n");
+    write(d, "gone.txt", "bye\n");
+    commit_all(d);
+    let fork = head(d);
+    git(d, &["checkout", "-q", "-b", "work"]);
+    git(d, &["mv", "moved.txt", "renamed é.txt"]);
+    write(d, "kept.txt", "one\ntwo\n");
+    commit_all(d);
+    // The base moves on: its work is not the branch's.
+    git(d, &["checkout", "-q", "main"]);
+    write(d, "theirs.txt", "x\n");
+    commit_all(d);
+    git(d, &["checkout", "-q", "work"]);
+    // Staged, unstaged and untracked work all count.
+    write(d, "kept.txt", "one\ntwo\nthree\n");
+    git(d, &["add", "kept.txt"]);
+    write(d, "kept.txt", "one\ntwo\nthree\nfour\n");
+    fs::remove_file(d.join("gone.txt")).expect("rm");
+    write(d, "new/a.txt", "a\n");
+
+    let base = branch_base(d, &Default::default())
+        .expect("base")
+        .expect("a base");
+    assert_eq!(
+        base,
+        BranchBase {
+            branch: Some("work".into()),
+            base: "main".into(),
+            from: fork.clone()
+        }
+    );
+    let scope = Scope::Since(base.from);
+    let files = scoped_list(d, &scope).expect("list");
+    assert_eq!(
+        paths(&files),
+        [
+            ("gone.txt", Some(Change::Deleted), false),
+            ("kept.txt", Some(Change::Modified), false),
+            ("new/", None, true),
+            ("renamed é.txt", Some(Change::Renamed), false),
+        ]
+    );
+    assert_eq!(files[3].orig_path.as_deref(), Some("moved.txt"));
+    let kept = scoped_diff(d, &files[1], &scope).expect("diff");
+    assert_eq!((kept.added, kept.removed), (3, 0));
+    let renamed = scoped_diff(d, &files[3], &scope).expect("diff");
+    assert!(
+        renamed.text.contains("rename from moved.txt"),
+        "{renamed:?}"
+    );
+    let new = scoped_diff(d, &files[2], &scope).expect("diff");
+    assert!(new.text.contains("+a\n"), "{new:?}");
+    let patch = scoped_patch(d, &scope).expect("patch");
+    assert!(patch.contains("+four\n") && patch.contains("-bye\n") && !patch.contains("theirs"));
+
+    let h = history(d, &Default::default(), false).expect("history");
+    assert_eq!(
+        h.commits.iter().map(|c| c.own).collect::<Vec<_>>(),
+        [true, false]
+    );
+    assert_eq!(h.commits[1].id, fork);
+    assert!(fork.starts_with(&h.commits[1].short));
+}
+
+#[test]
+fn a_commit_is_compared_with_its_first_parent_and_a_root_with_nothing() {
+    let dir = init();
+    let d = dir.path();
+    write(d, "f.txt", "one\n");
+    commit_all(d);
+    let root = head(d);
+    write(d, "f.txt", "two\n");
+    write(d, "g.txt", "g\n");
+    commit_all(d);
+    let second = head(d);
+    // Later work, committed or not, is not part of it.
+    write(d, "f.txt", "three\n");
+    write(d, "h.txt", "h\n");
+
+    let scope = Scope::Commit(second);
+    let files = scoped_list(d, &scope).expect("list");
+    assert_eq!(
+        paths(&files),
+        [
+            ("f.txt", Some(Change::Modified), false),
+            ("g.txt", Some(Change::Added), false)
+        ]
+    );
+    let diff = scoped_diff(d, &files[0], &scope).expect("diff");
+    assert!(diff.text.contains("-one\n+two\n"), "{}", diff.text);
+
+    let files = scoped_list(d, &Scope::Commit(root)).expect("list");
+    assert_eq!(paths(&files), [("f.txt", Some(Change::Added), false)]);
+
+    for bad in ["--output=x", "HEAD", "abc", ""] {
+        assert!(scoped_list(d, &Scope::Commit(bad.into())).is_err(), "{bad}");
+        assert!(scoped_list(d, &Scope::Since(bad.into())).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_base_is_recorded_else_the_default_branch_else_its_upstream() {
+    let dir = init();
+    let d = dir.path();
+    let none = Default::default();
+    assert_eq!(branch_base(d, &none).expect("unborn"), None);
+    assert_eq!(
+        history(d, &none, false).expect("unborn"),
+        History::default()
+    );
+    write(d, "f.txt", "one\n");
+    commit_all(d);
+    // Alone on the default branch: nothing to compare with.
+    assert_eq!(branch_base(d, &none).expect("base"), None);
+
+    // With a remote, the default branch is compared with it.
+    let remote = tempfile::tempdir().expect("remote");
+    git(remote.path(), &["init", "-q", "--bare"]);
+    let url = remote.path().to_string_lossy().into_owned();
+    git(d, &["remote", "add", "origin", &url]);
+    git(d, &["push", "-q", "-u", "origin", "main"]);
+    let pushed = head(d);
+    write(d, "f.txt", "two\n");
+    commit_all(d);
+    let base = branch_base(d, &none).expect("base").expect("upstream");
+    assert_eq!((base.base.as_str(), &base.from), ("origin/main", &pushed));
+
+    // A linked worktree: its recorded base wins over the main checkout's branch; a base that is
+    // gone falls back.
+    git(d, &["branch", "release", &pushed]);
+    let holder = tempfile::tempdir().expect("worktrees");
+    let wt = holder.path().join("wt");
+    git(
+        d,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "topic",
+            &wt.to_string_lossy(),
+        ],
+    );
+    let base = branch_base(&wt, &none).expect("base").expect("main");
+    assert_eq!((base.base.as_str(), base.from), ("main", head(d)));
+    let key = crate::worktree::resolve(&wt).expect("linked").path;
+    let recorded = |b: &str| [(key.clone(), b.to_owned())].into();
+    let base = branch_base(&wt, &recorded("release")).expect("base");
+    assert_eq!(
+        base.map(|b| (b.base, b.from)),
+        Some(("release".into(), pushed))
+    );
+    let base = branch_base(&wt, &recorded("gone")).expect("base");
+    assert_eq!(base.map(|b| b.base).as_deref(), Some("main"));
+}
+
+/// A local base nobody pulled for a while must not make other people's pushed work look like
+/// the branch's.
+#[test]
+fn a_stale_local_base_counts_from_its_upstream() {
+    let dir = init();
+    let d = dir.path();
+    write(d, "f.txt", "one\n");
+    commit_all(d);
+    let remote = tempfile::tempdir().expect("remote");
+    git(remote.path(), &["init", "-q", "--bare"]);
+    let url = remote.path().to_string_lossy().into_owned();
+    git(d, &["remote", "add", "origin", &url]);
+    git(d, &["push", "-q", "-u", "origin", "main"]);
+    git(d, &["checkout", "-q", "-b", "work"]);
+    write(d, "theirs.txt", "pushed by a colleague\n");
+    commit_all(d);
+    let theirs = head(d);
+    git(d, &["push", "-q", "origin", "work:main"]);
+    git(d, &["fetch", "-q", "origin"]);
+    write(d, "mine.txt", "mine\n");
+    commit_all(d);
+    let base = branch_base(d, &Default::default())
+        .expect("base")
+        .expect("main");
+    assert_eq!((base.base.as_str(), &base.from), ("main", &theirs));
+    let files = scoped_list(d, &Scope::Since(base.from)).expect("list");
+    assert_eq!(paths(&files), [("mine.txt", Some(Change::Added), false)]);
+}

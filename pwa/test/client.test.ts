@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
-import { Client, ClientError, DEVICE_FEATURES, type PairingStore, type ViewSink, composerDraftKey, feedKey, hasSessionIndex } from '../src/app/client.ts';
-import type { StoredPairing } from '../src/app/keystore.ts';
+import { Client, ClientError, DEVICE_FEATURES, type ViewSink, composerDraftKey, feedKey, hasSessionIndex } from '../src/app/client.ts';
+import type { PairingStore, StoredPairing } from '../src/app/keystore.ts';
 import type { Dialer, DialTarget, LinkEvents } from '../src/app/link.ts';
 import { devicePlatform } from '../src/app/native-app.ts';
 import { NativeHost, type RawBridge } from '../src/app/native.ts';
@@ -295,6 +295,22 @@ describe('connection', () => {
     client.reconnectNow();
     await settle();
     expect(dials).toHaveLength(2);
+  });
+
+  test('4003 of a handshake that a newer one of this phone overtook is retried', async () => {
+    await client.start();
+    await settle();
+    // A notification's answer was sent while this handshake was on its way.
+    await store.reserveTimestamp(clock.now());
+    last().events.closed({ code: CLOSE.UNAUTHORIZED, reason: '', stage: 'handshake', error: null });
+    await settle();
+    expect(client.getState().conn).toMatchObject({ phase: 'waiting', stop: null });
+    await clock.advance(5_000);
+    expect(dials).toHaveLength(2);
+    // Refused as the newest one: the phone was removed.
+    last().events.closed({ code: CLOSE.UNAUTHORIZED, reason: '', stage: 'handshake', error: null });
+    await settle();
+    expect(client.getState().conn).toMatchObject({ phase: 'stopped', stop: 'unauthorized' });
   });
 
   test('4029 is retried for about 75 seconds, then stops', async () => {
@@ -816,6 +832,7 @@ describe('slice 4', () => {
 
     test('is announced, keyed per offset, and needs s4 as well', () => {
       expect(DEVICE_FEATURES).toContain('session_index');
+      expect(DEVICE_FEATURES).toContain('saved_review');
       expect(feedKey({ feed: 'session_index', offset: 0 })).toBe('session_index:0');
       expect(feedKey({ feed: 'session_index', offset: 500 })).not.toBe(feedKey({ feed: 'session_index', offset: 0 }));
       expect(hasSessionIndex({ ...WELCOME, features: ['s4', 'session_index'] })).toBe(true);

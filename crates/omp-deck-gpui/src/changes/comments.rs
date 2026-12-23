@@ -1,22 +1,38 @@
 use super::*;
+use desktop::{About, Place};
 
 fn location(loc: Option<&Loc>) -> String {
-    loc.map_or_else(
-        || "General comment".into(),
-        |l| {
-            let side = if l.span.side == Side::Old {
-                "old"
-            } else {
-                "new"
-            };
-            format!(
-                "{} · {} · {side} {}",
-                l.path,
-                l.section.label(),
-                l.span.label()
-            )
-        },
-    )
+    let Some(l) = loc else {
+        return "General comment".into();
+    };
+    let side = if l.span.side == Side::Old {
+        "old"
+    } else {
+        "new"
+    };
+    let mut text = format!("{} · {side} {}", l.path, l.span.label());
+    match l.place {
+        Place::Exact => {}
+        Place::Edited => text.push_str(" · lines changed since"),
+        Place::Gone => text.push_str(" · lines deleted since"),
+    }
+    match &l.about {
+        About::Uncommitted => {}
+        About::Branch { base } => text.push_str(&format!(" · since {base}")),
+        About::Commit { short, subject, .. } => text.push_str(&format!(" · {short} {subject}")),
+    }
+    text
+}
+
+/// A comment being looked for: the sections and comparisons its file may be shown in are gone
+/// through until a diff has its lines.
+pub(super) struct Jump {
+    id: u64,
+    /// What was compared when the search began.
+    from: Compare,
+    compared: Vec<Compare>,
+    /// Sections of the current comparison without the lines.
+    sections: Vec<Section>,
 }
 
 impl Deck {
@@ -65,23 +81,23 @@ impl Deck {
         };
         let Some(root) = &view.root else { return };
         let old = self.review.drafts.get(root);
-        if old.is_some_and(|d| d.id != id || (d.loc.is_none() != row.is_none() && id.is_none())) {
+        if old.is_some_and(|d| {
+            d.saving.is_some() || d.id != id || (d.loc.is_none() != row.is_none() && id.is_none())
+        }) {
             return;
         }
         let (loc, anchor, initial) = if let Some((index, extend, epoch)) = row {
             let DiffPane::Ready(diff) = &view.diff else {
                 return;
             };
-            if !self.review.diff.is_current(epoch, &diff.model) {
+            let Some(about) = view
+                .about()
+                .filter(|_| self.review.diff.is_current(epoch, &diff.model))
+            else {
                 return;
-            }
+            };
             let from = old
-                .filter(|d| {
-                    extend
-                        && d.loc.as_ref().is_some_and(|l| {
-                            l.path == diff.key.path && l.section == diff.key.section
-                        })
-                })
+                .filter(|_| extend && self.review.diff.draft_placed())
                 .and_then(|d| d.anchor)
                 .and_then(|(side, line)| diff.model.find_row(side, line))
                 .unwrap_or(index);
@@ -96,14 +112,15 @@ impl Deck {
             (
                 Some(Loc {
                     path: diff.key.path.clone(),
-                    section: diff.key.section,
                     span,
+                    about,
+                    place: Place::Exact,
                 }),
                 diff.model.commentable(from),
                 "",
             )
         } else if let Some(id) = id {
-            let Some(c) = view.reviews.of(root).and_then(|r| r.get(id)) else {
+            let Some(c) = view.comment(id) else {
                 return;
             };
             (c.loc.clone(), None, c.body.as_str())
@@ -123,6 +140,8 @@ impl Deck {
                 id,
                 loc,
                 anchor,
+                saving: None,
+                error: None,
             },
         );
         self.review.diff.reveal_draft = true;
@@ -133,22 +152,130 @@ impl Deck {
         let Some(root) = self.desktop.changes().and_then(|v| v.root.clone()) else {
             return;
         };
-        if let Some(draft) = self.review.drafts.get(&root)
-            && (!save
-                || self.desktop.review_comment(
-                    &root,
-                    draft.loc.clone(),
-                    draft.id,
-                    draft.edit.read(cx).value(),
-                ))
-        {
-            self.review.drafts.remove(&root);
-            if save {
-                self.review.hide_comments = false;
+        let Some(draft) = self.review.drafts.get_mut(&root) else {
+            return;
+        };
+        if save {
+            let body = draft.edit.read(cx).value().trim().to_owned();
+            if body.is_empty() || draft.saving.is_some() {
+                return;
             }
+            draft.error = None;
+            draft.saving =
+                Some(
+                    self.desktop
+                        .save_comment(&root, draft.loc.clone(), draft.id, body),
+                );
+        } else {
+            self.review.drafts.remove(&root);
             self.review.focus = None;
-            cx.notify();
         }
+        cx.notify();
+    }
+
+    /// Closes the drafts that were saved; one that could not be saved stays, with the reason.
+    pub(super) fn settle_drafts(&mut self) {
+        let mut saved = false;
+        self.review.drafts.retain(|_, draft| {
+            let outcome = draft.saving.as_ref().and_then(|s| s.borrow_mut().take());
+            match outcome {
+                None => return true,
+                Some(Ok(())) => saved = true,
+                Some(Err(why)) => {
+                    draft.saving = None;
+                    draft.error = Some(why);
+                    return true;
+                }
+            }
+            false
+        });
+        if saved {
+            self.review.hide_comments = false;
+            self.review.focus = None;
+        }
+    }
+
+    fn jump_to(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(from) = self.desktop.changes().map(|v| v.compare.clone()) else {
+            return;
+        };
+        if let Some(search) = self.review.tree.search.clone() {
+            search.update(cx, |s, cx| s.clear(cx));
+        }
+        self.review.jump = Some(Jump {
+            id,
+            from,
+            compared: Vec::new(),
+            sections: Vec::new(),
+        });
+        cx.notify();
+    }
+
+    /// The next step towards the comment jumped to; a listing or diff it asks for arrives later.
+    pub(super) fn follow_jump(&mut self) {
+        let Some(mut jump) = self.review.jump.take() else {
+            return;
+        };
+        let Some(v) = self.desktop.changes() else {
+            return;
+        };
+        let Some(loc) = v.comment(jump.id).and_then(|c| c.loc.as_ref()) else {
+            return;
+        };
+        if v.load == ChangesLoad::Loading {
+            self.review.jump = Some(jump);
+            return;
+        }
+        if v.compare.shows(&loc.about) {
+            if let Some(key) = v.selected.as_ref().filter(|k| k.path == loc.path) {
+                match &v.diff {
+                    DiffPane::Loading => {
+                        self.review.jump = Some(jump);
+                        return;
+                    }
+                    DiffPane::Ready(_) if self.review.diff.show_comment(jump.id) => {
+                        self.review.tree.reveal(key);
+                        return;
+                    }
+                    _ => jump.sections.push(key.section),
+                }
+            }
+            let next = v
+                .sections_of(&loc.path)
+                .find(|s| !jump.sections.contains(s));
+            if let Some(section) = next {
+                let key = FileKey {
+                    path: loc.path.clone(),
+                    section,
+                };
+                self.review.tree.reveal(&key);
+                self.review.jump = Some(jump);
+                self.desktop.changes_action(Act::Select(key));
+                return;
+            }
+        }
+        jump.compared.push(v.compare.clone());
+        jump.sections.clear();
+        // Work that was uncommitted when the comment was written may be in the branch by now.
+        let next = [
+            Compare::of(&loc.about),
+            Compare::Uncommitted,
+            Compare::Branch,
+        ]
+        .into_iter()
+        .find(|c| c.shows(&loc.about) && !jump.compared.contains(c));
+        if let Some(compare) = next {
+            self.review.jump = Some(jump);
+            self.desktop.changes_action(Act::Compare(compare));
+            return;
+        }
+        let text = format!(
+            "{} {} is not in any change shown here",
+            loc.path,
+            loc.span.label()
+        );
+        self.desktop.changes_action(Act::Compare(jump.from));
+        self.desktop.note(text);
     }
 
     fn comment_actions(&self, id: u64, deck: &WeakEntity<Deck>) -> Div {
@@ -215,6 +342,7 @@ impl Deck {
             })
         };
         let (save, cancel) = (apply(true), apply(false));
+        let saving = draft.saving.is_some();
         column()
             .gap_1()
             .min_w_0()
@@ -247,6 +375,11 @@ impl Deck {
                     ))
                     .child(draft.edit.clone()),
             )
+            .children(draft.error.as_ref().map(|why| {
+                label(format!("Not saved: {why}"))
+                    .line_clamp(3)
+                    .text_color(rgb(RED))
+            }))
             .child(
                 row()
                     .flex_wrap()
@@ -256,7 +389,8 @@ impl Deck {
                             .py_1()
                             .px_2()
                             .map(crate::chrome::raised)
-                            .child("Save comment")
+                            .when(saving, |b| b.opacity(0.56))
+                            .child(if saving { "Saving…" } else { "Save comment" })
                             .on_click(save),
                     )
                     .child(
@@ -288,7 +422,7 @@ impl Deck {
             .py_2()
             .gap_1()
             .bg(rgb(PANEL));
-        if let Some((ids, review)) = ids.zip(view.reviews.of(root)) {
+        if let Some(ids) = ids {
             let first = *ids.first()?;
             let collapsed = self.review.diff.folded_threads.contains(&first) && !inline;
             let epoch = self.review.diff.epoch();
@@ -325,7 +459,7 @@ impl Deck {
                 );
             if !collapsed {
                 for &id in ids {
-                    let Some(c) = review.get(id) else { continue };
+                    let Some(c) = view.comment(id) else { continue };
                     thread = thread.child(
                         column()
                             .id(("inline-comment", id))
@@ -372,7 +506,7 @@ impl Deck {
         };
         let draft = self.review.drafts.get(root);
         let deck = cx.entity().downgrade();
-        let review = view.reviews.of(root).filter(|r| r.len() > 0);
+        let review = Some(&view.review).filter(|r| !r.is_empty());
         let closed = self.review.hide_comments;
         let mut header = row().flex_wrap().gap_1();
         if let Some(review) = review {
@@ -427,49 +561,24 @@ impl Deck {
                 .map(crate::scrollbar::vertical)
                 .max_h(px(if short || draft.is_some() { 74. } else { 134. }))
                 .pr_1();
-            for c in review.comments() {
+            for c in review {
                 let mut entry = column().min_w_0().flex_1().gap_1();
                 if let Some(l) = &c.loc {
-                    let key = FileKey {
-                        path: l.path.clone(),
-                        section: l.section,
-                    };
-                    let exists = view.groups.iter().any(|g| {
-                        g.section == key.section
-                            && g.files.iter().any(|&i| view.files[i].path == key.path)
-                    });
-                    if exists {
-                        let (uid, root, side, start, end) = (
-                            self.desktop.active(),
-                            root.to_path_buf(),
-                            l.span.side,
-                            l.span.start,
-                            l.span.end,
-                        );
-                        entry = entry.child(
-                            control("comment-target")
-                                .py_0()
-                                .px_1()
-                                .min_w_0()
-                                .flex_shrink_1()
-                                .child(label(location(Some(l))).truncate().text_color(rgb(BLUE)))
-                                .tooltip(crate::inventory::tip("Go to inline comment"))
-                                .on_click(cx.listener(move |d, _, _, cx| {
-                                    if !d.review_context_matches(uid, Some(&root)) {
-                                        return;
-                                    }
-                                    if let Some(search) = d.review.tree.search.clone() {
-                                        search.update(cx, |s, cx| s.clear(cx));
-                                    }
-                                    d.review.tree.reveal(&key);
-                                    d.review.jump = Some((key.clone(), side, start, end));
-                                    d.desktop.changes_action(Act::Select(key.clone()));
-                                    cx.notify();
-                                })),
-                        );
-                    } else {
-                        entry = entry.child(label(location(Some(l))).truncate());
-                    }
+                    let (uid, root, id) = (self.desktop.active(), root.to_path_buf(), c.id);
+                    entry = entry.child(
+                        control("comment-target")
+                            .py_0()
+                            .px_1()
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .child(label(location(Some(l))).truncate().text_color(rgb(BLUE)))
+                            .tooltip(crate::inventory::tip("Go to inline comment"))
+                            .on_click(cx.listener(move |d, _, _, cx| {
+                                if d.review_context_matches(uid, Some(&root)) {
+                                    d.jump_to(id, cx);
+                                }
+                            })),
+                    );
                     if let Some(quote) = l.span.quote.first() {
                         entry = entry.child(
                             label(quote.clone())

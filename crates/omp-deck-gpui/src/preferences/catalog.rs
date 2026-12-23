@@ -83,6 +83,7 @@ pub(super) enum Id {
     TerminalFont,
     UiFont,
     ChatOutputFont,
+    FoldWork,
     Density,
     SeparatedPanels,
     NotifyTurnFinished,
@@ -274,6 +275,14 @@ pub(super) static ITEMS: &[Item] = &[
         "Chat output font",
         "Bash, Grep, Eval, diffs and code blocks. Choose a mono font to keep columns aligned. Does not change the terminal.",
         "typeface family monospace shell command tool output search results"
+    ),
+    item!(
+        Id::FoldWork,
+        Appearance,
+        "Conversation",
+        "Fold finished work",
+        "Once the answer is there, the steps before it become one line with the time taken, steps and changed lines. Click the line to open it.",
+        "collapse chat tools steps worked transcript compact"
     ),
     item!(
         Id::Density,

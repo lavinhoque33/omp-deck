@@ -568,6 +568,7 @@ pub(super) struct Popup {
     selection: Rc<Cell<Selection>>,
     scroll: ScrollHandle,
     submenu_scroll: OnceCell<ScrollHandle>,
+    width: Pixels,
     _blur: Subscription,
 }
 
@@ -768,8 +769,15 @@ impl Popup {
             selection: Rc::new(Cell::new(Selection::Main(None))),
             scroll: ScrollHandle::new(),
             submenu_scroll: OnceCell::new(),
+            width: px(232.),
             _blur: subscription,
         }
+    }
+
+    /// Room for longer labels, such as commit subjects.
+    pub(super) fn wide(mut self) -> Self {
+        self.width = px(400.);
+        self
     }
 
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut App) {
@@ -1038,7 +1046,7 @@ impl Popup {
         let inset = px(8.) + window.client_inset().unwrap_or_default();
         let available_width = (viewport.width - inset * 2.).max(px(0.));
         let list_height = (viewport.height - inset * 2. - px(42.)).max(px(0.));
-        let main_width = px(232.).min(available_width);
+        let main_width = self.width.min(available_width);
         let child_width = px(260.).min(available_width);
         let main_x = self
             .position

@@ -11,8 +11,8 @@
 // pairing is stored.
 
 import { fingerprint, parsePairingInvite } from '../remote/index.ts';
-import type { Client, PairingStore } from './client.ts';
-import { type StoredPairing, pairingId } from './keystore.ts';
+import type { Client } from './client.ts';
+import { type PairingStore, type StoredPairing, pairingId } from './keystore.ts';
 import { writeIds } from './preferences.ts';
 
 /** What the switcher and the settings list show of one paired desktop (no key material). */

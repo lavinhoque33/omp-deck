@@ -5,13 +5,21 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.service.notification.StatusBarNotification
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.firebase.messaging.RemoteMessage
+import io.github.lavinhoque33.ompdeck.push.AnswerResult
 import io.github.lavinhoque33.ompdeck.push.Base64Url
+import io.github.lavinhoque33.ompdeck.push.Notifier
 import io.github.lavinhoque33.ompdeck.push.OmpDeckMessagingService
 import io.github.lavinhoque33.ompdeck.push.Presence
+import io.github.lavinhoque33.ompdeck.push.PushAction
+import io.github.lavinhoque33.ompdeck.push.PushNotification
 import io.github.lavinhoque33.ompdeck.push.PushRuntime
+import io.github.lavinhoque33.ompdeck.push.Shown
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -73,10 +81,27 @@ class PushDeliveryInstrumentedTest {
         Presence.shared.setStarted(false)
     }
 
-    private fun ours(): List<StatusBarNotification> =
-        manager.activeNotifications.filter { it.tag?.startsWith("$desktop:") == true || it.tag?.startsWith("$otherDesktop:") == true }
+    /** Ours on screen. Android posts and cancels in order but later, so a marker posted last tells when it is done. */
+    private fun ours(): List<StatusBarNotification> {
+        runtime.notifier.ensureChannel()
+        val marker = Notification.Builder(context, Notifier.CHANNEL_ID).setSmallIcon(R.drawable.ic_stat_ompdeck).setGroup("test").build()
+        val tag = "test:${hex()}"
+        manager.notify(tag, Notifier.NOTIFICATION_ID, marker)
+        val deadline = System.currentTimeMillis() + 10_000
+        var active = manager.activeNotifications
+        while (active.none { it.tag == tag }) {
+            assertTrue("the marker was not posted", System.currentTimeMillis() < deadline)
+            Thread.sleep(20)
+            active = manager.activeNotifications
+        }
+        manager.cancel(tag, Notifier.NOTIFICATION_ID)
+        return active.filter { it.tag?.startsWith("$desktop:") == true || it.tag?.startsWith("$otherDesktop:") == true }
+    }
 
     private fun cancelOurs() = ours().forEach { manager.cancel(it.tag, it.id) }
+
+    /** Android drops updates of a notification while an app posts more than five a second, as [ours] does. */
+    private fun calmDown() = Thread.sleep(2_000)
 
     private fun payload(expires: Long = System.currentTimeMillis() + 3_600_000, navigate: String = "https://relay.example.com/#s=session-1", tag: String = "turn-1") =
         """{"web_push":8030,"notification":{"title":"OmpDeck","body":"Session finished","navigate":"$navigate","tag":"$tag","silent":false},"expires_unix_ms":$expires}"""
@@ -87,6 +112,19 @@ class PushDeliveryInstrumentedTest {
         cipher.updateAAD("ompdeck-android-push-v1:$forDesktop".toByteArray())
         return Base64Url.encode(cipher.doFinal(plain.toByteArray()))
     }
+
+    /** A question of the desktop with its two answers. */
+    private fun question(tag: String = "ask-1", token: String = "tokenA") = JSONObject(payload(tag = tag)).apply {
+        getJSONObject("notification").put(
+            "actions",
+            JSONArray()
+                .put(JSONObject().put("action", "$token-deny").put("title", "Deny"))
+                .put(JSONObject().put("action", "$token-allow").put("title", "Allow").put("unlock", true)),
+        )
+    }.toString()
+
+    private fun textOf(posted: StatusBarNotification) =
+        posted.notification.extras.getCharSequence(Notification.EXTRA_TEXT).toString()
 
     private fun nonce() = ByteArray(12).also(random::nextBytes)
 
@@ -138,6 +176,67 @@ class PushDeliveryInstrumentedTest {
             RemoteMessage.Builder("ompdeck-test@fcm.googleapis.com").setData(mapOf("title" to "x", "body" to "leak")).build(),
         )
         assertEquals(emptyList<String>(), ours().map { it.tag })
+    }
+
+    @Test
+    fun aQuestionHasItsAnswersAndAllowNeedsAnUnlock() {
+        service.onMessageReceived(message(question()))
+
+        val posted = ours().single().notification
+        assertEquals(listOf("Deny", "Allow"), posted.actions.map { it.title.toString() })
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            assertEquals(listOf(false, true), posted.actions.map { it.isAuthenticationRequired })
+        }
+        // The lock screen's version has no buttons to press.
+        assertNull(posted.publicVersion.actions)
+    }
+
+    /** The whole way of a press: the service, the bundled page without a window, its verdict, the notification. */
+    @Test
+    fun anAnswerForADesktopThisPhoneDoesNotKnowSaysSo() {
+        service.onMessageReceived(message(question()))
+        val press = ours().single().notification.actions.first().actionIntent
+        calmDown()
+        press.send()
+
+        val said = context.getString(R.string.answer_unpaired)
+        val deadline = System.currentTimeMillis() + 25_000
+        while (System.currentTimeMillis() < deadline && manager.activeNotifications.none { textOf(it).startsWith(said) }) Thread.sleep(100)
+        val posted = ours().single()
+        assertEquals("$said\nSession finished", textOf(posted))
+        assertNull("nothing is left to press", posted.notification.actions)
+        // The service and its own notification are gone with the last answer.
+        while (System.currentTimeMillis() < deadline && manager.activeNotifications.any { it.id == Notifier.ANSWERING_ID }) Thread.sleep(100)
+        assertTrue(manager.activeNotifications.none { it.id == Notifier.ANSWERING_ID })
+    }
+
+    @Test
+    fun aVerdictNeverReplacesTheNextQuestion() {
+        val shown = Shown(
+            PushNotification(desktop, "OmpDeck", "First question", "/#d=$desktop", "ask-1", false, listOf(PushAction("tokenA-deny", "Deny", false))),
+            "OmpDeck",
+            Notifier.tagFor(desktop, "ask-1", ""),
+        )
+        val action = shown.notification.actions.single()
+        calmDown()
+        runtime.notifier.showSending(shown, action)
+        assertTrue(textOf(ours().single()).endsWith("First question"))
+        service.onMessageReceived(message(question(token = "tokenB")))
+        runtime.notifier.showResult(shown, action, AnswerResult.ANSWERED)
+        assertEquals("Session finished", textOf(ours().single()))
+        assertEquals(2, ours().single().notification.actions.size)
+
+        // Dismissed while on its way: an answer that arrived stays quiet, trouble comes back with its buttons.
+        runtime.notifier.showSending(shown, action)
+        cancelOurs()
+        assertEquals(0, ours().size)
+        runtime.notifier.showResult(shown, action, AnswerResult.ANSWERED)
+        assertEquals(0, ours().size)
+        runtime.notifier.showSending(shown, action)
+        cancelOurs()
+        assertEquals(0, ours().size)
+        runtime.notifier.showResult(shown, action, AnswerResult.OFFLINE)
+        assertEquals(1, ours().single().notification.actions.size)
     }
 
     @Test

@@ -2,8 +2,6 @@
 //!
 //! A snapshot reuses its buffers and is read without holding the terminal lock.
 
-use std::path::Path;
-
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -1056,12 +1054,14 @@ impl Terminal {
         t.selection = Some(sel);
     }
 
-    /// Pastes the paths of files dropped on the view as escaped, space
-    /// separated, bracketed like any paste, held like keyboard input.
-    pub fn paste_dropped<'p>(&mut self, paths: impl IntoIterator<Item = &'p Path>) {
-        if !self.input_held() {
-            self.paste_text(&input::encode_dropped_paths(paths));
+    /// Pastes the paths of files dropped on the view, already escaped ([`input::encode_dropped_paths`]):
+    /// bracketed like any paste, held like keyboard input. False when nothing was typed.
+    pub fn paste_dropped(&mut self, paths: &str) -> bool {
+        let free = !self.input_held();
+        if free {
+            self.paste_text(paths);
         }
+        free
     }
 }
 

@@ -69,7 +69,7 @@ struct Surface<'a> {
     uid: u64,
 }
 pub(crate) use data::copy_text;
-pub(crate) use editor::{drop_edit, secret, select_field};
+pub(crate) use editor::{editor_range, replace_selection, secret, select_field};
 
 impl Deck {
     pub(super) fn needs_omp_controls(&self) -> bool {

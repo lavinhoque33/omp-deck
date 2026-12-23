@@ -52,6 +52,8 @@ export type TranscriptEntry = EntryBase &
         images: ReadonlyMap<string, readonly ImageRef[]>;
         /** Image lines of a reply, per index into `message.content` (a text block, or a `write out://` call). */
         previews: ReadonlyMap<number, readonly ReplyImage[]>;
+        /** When each text block was started, per index into `message.content`. */
+        times: ReadonlyMap<number, number>;
       }
     /** A result whose call is outside the loaded window. */
     | { kind: 'tool_result'; result: ToolResultMessage; images: readonly ImageRef[] }
@@ -133,6 +135,7 @@ interface Turn {
   calls: Map<string, ToolCallInfo>;
   images: Map<string, readonly ImageRef[]>;
   previews: Map<number, readonly ReplyImage[]>;
+  times: Map<number, number>;
   model: string;
   timestamp: number;
 }
@@ -177,6 +180,7 @@ export function adaptTranscript(items: readonly api.Item[], start: number): Tran
       calls: turn.calls,
       images: turn.images,
       previews: turn.previews,
+      times: turn.times,
     });
     turn = null;
   };
@@ -189,6 +193,7 @@ export function adaptTranscript(items: readonly api.Item[], start: number): Tran
       calls: new Map(),
       images: new Map(),
       previews: new Map(),
+      times: new Map(),
       model: '',
       timestamp: lastAt,
     };
@@ -209,6 +214,7 @@ export function adaptTranscript(items: readonly api.Item[], start: number): Tran
         if (item.text.length > 0) {
           current.content.push({ type: 'text', text: item.text });
           if (item.previews !== undefined && item.previews.length > 0) current.previews.set(current.content.length - 1, item.previews);
+          if (item.at_unix_ms !== null) current.times.set(current.content.length - 1, item.at_unix_ms);
         }
         return;
       }

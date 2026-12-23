@@ -1,29 +1,31 @@
 //! Canonical notifications: the one notification center and inbox (they run with the GUI
 //! closed), the desktop adapter that shows the pop-ups, bells to the GUIs, notification clicks
-//! (routed to one GUI, or opening the app through a private activation ticket) and Web Push to
-//! the paired phones.
+//! (routed to one GUI, or opening the app through a private activation ticket). Pushes to the
+//! paired phones: `phone_push.rs`.
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
 
+use super::phone_push::PhonePush;
 use super::{Engine, Fin};
 use crate::controller::SessionTarget;
 use crate::gateway::desktop::{self, Notifier, Signal};
 use crate::gateway::protocol::{InboxEntry, InboxView, Role, ServerEvent, Topic};
 use crate::gateway::push::{self, Push};
-use crate::notifications::{Effect, MobileKind, NotificationCenter, Observation};
+use crate::notifications::{Effect, NotificationCenter, Observation};
 
 pub(super) struct Notify {
     pub(super) center: NotificationCenter,
     pub(super) notifier: Notifier,
     /// The VAPID key and the push sender.
     pub(super) push: Push,
+    pub(super) phone: PhonePush,
     /// The inbox as last published.
     published: Option<InboxView>,
-    /// "Notifications are unavailable" was logged.
-    unavailable_logged: bool,
+    /// This computer cannot show pop-ups.
+    pub(super) unavailable: bool,
 }
 
 impl Notify {
@@ -33,8 +35,9 @@ impl Notify {
             center: NotificationCenter::new(wake.clone()),
             notifier: Notifier::start(wake.clone()),
             push: Push::open(secrets, wake),
+            phone: PhonePush::default(),
             published: None,
-            unavailable_logged: false,
+            unavailable: false,
         }
     }
 }
@@ -98,6 +101,7 @@ impl Engine {
             self.wake_within(d);
         }
         self.apply_effects(ticked.effects);
+        self.step_phone_pushes(now);
         let view = self.inbox_view();
         if self.notify.published.as_ref() != Some(&view) {
             self.notify.published = Some(view);
@@ -119,53 +123,22 @@ impl Engine {
                     body,
                     sound,
                 }),
-                Effect::Withdraw(t) => self.notify.notifier.close(Some(t)),
-                Effect::WithdrawAll => self.notify.notifier.close_all(),
+                Effect::Withdraw(t) => {
+                    self.notify.phone.withdraw(&t);
+                    self.notify.notifier.close(Some(t));
+                }
+                Effect::WithdrawAll => {
+                    self.notify.phone.withdraw_all();
+                    self.notify.notifier.close_all();
+                }
                 Effect::Bell(t) => self.to_guis(&ServerEvent::Bell(t)),
                 Effect::Mobile {
                     target,
                     kind,
                     title,
-                } => self.push_to_devices(&target, kind, &title),
+                } => self.push_to_devices(target, kind, title),
             }
         }
-    }
-
-    /// Fans a canonical event out to the subscribed devices: each device's prefs decide, and a
-    /// device whose app is visible on a live connection is skipped (it sees the event there).
-    fn push_to_devices(&mut self, target: &SessionTarget, kind: MobileKind, title: &str) {
-        let Some(origin) = self.mobile.pwa_origin() else {
-            return;
-        };
-        let Some(registry) = self.mobile.registry() else {
-            return;
-        };
-        if registry.devices().iter().all(|d| !d.has_push()) {
-            return;
-        }
-        let present: HashSet<String> = registry
-            .devices()
-            .iter()
-            .filter(|d| d.has_push() && self.device_visible(&d.id))
-            .map(|d| d.id.clone())
-            .collect();
-        let opens = self.push_opens(target);
-        let fallback = target.key.to_string();
-        let desktop = self.mobile.desktop_id().unwrap_or_default();
-        let offer = push::Offer {
-            kind,
-            title,
-            opens: opens.as_ref(),
-            fallback: &fallback,
-            origin: &origin,
-            desktop: &desktop,
-        };
-        let Some(registry) = self.mobile.registry() else {
-            return;
-        };
-        self.notify
-            .push
-            .offer(registry.devices(), |id| present.contains(id), &offer);
     }
 
     /// Deletes the subscriptions the push services reported gone: Web Push 404/410, FCM
@@ -213,7 +186,7 @@ impl Engine {
                 Signal::Clicked { tab: None, .. } | Signal::Gone { tab: None } => {}
                 Signal::Gone { tab: Some(t) } => self.notify.center.gone(&t),
                 Signal::Unavailable(why) => {
-                    if !std::mem::replace(&mut self.notify.unavailable_logged, true) {
+                    if !std::mem::replace(&mut self.notify.unavailable, true) {
                         log::warn!("desktop notifications are unavailable: {why}");
                     }
                 }

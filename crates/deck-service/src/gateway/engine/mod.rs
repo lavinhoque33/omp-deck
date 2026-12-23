@@ -13,6 +13,7 @@ mod auth;
 mod bookmarks;
 pub(super) mod checkpoints;
 mod ci;
+mod compared;
 mod deferred;
 mod device;
 mod health;
@@ -22,8 +23,10 @@ mod memory;
 mod model_route;
 mod mutate;
 mod notify;
+mod phone_push;
 mod relay_update;
 mod remote;
+mod reviews;
 mod schedules;
 mod secret_check;
 mod session_ops;
@@ -241,7 +244,13 @@ pub(crate) enum Fin {
         target: SessionTarget,
         send: bool,
         result: Result<String, GatewayError>,
+        /// The saved comments it was built from ([`reviews`]).
+        handed: Option<reviews::Handed>,
     },
+    /// What a branch or commit changed ([`compared`]).
+    Compared(Box<compared::ComparedFin>),
+    /// Saved review comments ([`reviews`]).
+    Reviews(reviews::ReviewsFin),
     /// A desktop sign-in's Google URL: shown by a GUI, else the app opens on it.
     OpenUrl(String),
     /// A device operation's worker result ([`device::DeviceFin`]).
@@ -518,6 +527,7 @@ pub(crate) struct Engine {
     defer: deferred::Deferred,
     /// Bookmarks that follow their tab ([`bookmarks`]).
     bookmarks: bookmarks::Bookmarks,
+    reviews: reviews::Reviews,
 
     barrier: Option<MaintenanceMarker>,
     exit_requested: bool,
@@ -676,6 +686,7 @@ impl Engine {
             worktree: worktree::Worktrees::default(),
             defer: deferred::Deferred::default(),
             bookmarks: bookmarks::Bookmarks::default(),
+            reviews: reviews::Reviews::open(),
             barrier: None,
             exit_requested: false,
             update_retire: None,
@@ -903,7 +914,10 @@ impl Engine {
                 target,
                 send,
                 result,
-            } => self.on_review_built(key, target, send, result),
+                handed,
+            } => self.on_review_built(key, target, send, result, handed),
+            Fin::Compared(f) => self.on_compared(*f),
+            Fin::Reviews(f) => self.on_reviews(f),
             Fin::OpenUrl(url) => self.open_url(url),
             Fin::Device(f) => self.on_device_fin(*f),
             Fin::BookmarkFollow(result) => self.on_bookmark_follow(result),
@@ -1176,6 +1190,17 @@ impl Engine {
             }
             Query::WorktreeVerdict(wt) => self.query_verdict(conn, id, wt.clone()),
             Query::Health => self.query_health(conn, id),
+            Query::History { dir, below } => {
+                let (dir, below) = (dir.clone(), *below);
+                let bases = self.cfg.worktree_bases.clone();
+                self.spawn_worker("history", move || Fin::Query {
+                    conn,
+                    id,
+                    reply: deck_core::changes::history(&dir, &bases, below)
+                        .map(Answer::History)
+                        .map_err(|e| GatewayError::Failed(e.to_string())),
+                });
+            }
             _ => {
                 let ctx = self.job_ctx();
                 self.spawn_worker("query", move || {
@@ -1246,6 +1271,7 @@ impl Engine {
             && self.sess.direct_programs() == 0
             && self.backup_lane.is_free()
             && !self.auth.running()
+            && self.reviews.idle()
             && !self.mode_busy
             && self.mode_queue.is_empty()
     }
@@ -1636,8 +1662,10 @@ impl Engine {
             Topic::Worktrees(dir) => self.worktrees_value(dir),
             Topic::Orchestration => TopicValue::Orchestration(self.orchestration_value()),
             Topic::Checkpoints(session) => TopicValue::Checkpoints(self.checkpoints_value(session)),
+            Topic::Review(root) => TopicValue::Review(self.reviews.of(root).to_vec()),
             Topic::Inventory
             | Topic::Changes(_)
+            | Topic::Compared { .. }
             | Topic::Tree(_)
             | Topic::Fleet
             | Topic::Agents

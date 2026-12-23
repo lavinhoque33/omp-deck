@@ -149,6 +149,29 @@ They are hidden in the landscape layout with an open keyboard.
 `unit` means queued, not delivered. Web Push sends immediately; Android waits ten seconds for
 the user to background the app. Neither payload contains session information.
 
+### Answers on a notification (`push_answers`, `answer_only`)
+
+Desktop rules: contract "Phone answers, lasting reviews, folded work, selections".
+
+- `push_prefs` adds optional `answers` (absent: follows `show_titles`) and `quiet` (absent: on). A push about a question
+  then says what is asked; its `notification.actions` are `{action: <token>, title, unlock?}`, Allow before Deny.
+- `answer_push {token}` (Control, not journaled) → `push_answered {result: answered | gone}`; `expired` for a token the
+  desktop does not know. It is sent on a connection of its own that announces `answer_only` (`src/app/answer.ts`), also
+  while the app is connected. Both retry when a handshake is refused only because the other one just used a
+  newer timestamp. The limit is 20 s.
+- **Browser:** the service worker answers. An answer that arrived closes the notification; otherwise it comes back saying why,
+  with buttons only where trying again makes sense. A browser cannot ask for an unlock first; the setting says so.
+- **Android:** see `docs/android.md` "Answers on a notification".
+- iOS shows no buttons on web notifications; the text of the question still arrives.
+
+### Saved review (`saved_review`)
+
+- Feed `review {project}` = the comments the desktop keeps for that repository; feed `compared {project, with}` = the
+  files changed since the branch's base or in one commit. Ops `review_history`, `compared_diff`, `review_add`, `review_text`,
+  `review_remove`, `review_send`.
+- The comments are the desktop's own list: both show the same ones, and they leave it once omp has them.
+- With an older desktop the phone keeps its comments in the tab (`sessionStorage`) and sends them with `review`.
+
 ### New ops
 
 | Op | Fields | Class | J | Answer |

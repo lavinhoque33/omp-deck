@@ -49,7 +49,12 @@ struct Peer {
     device: Option<String>,
     /// The engine link of its application session (reconnects only).
     conn: Option<u64>,
+    /// That session only answers a notification ([`api::FEATURE_ANSWER_ONLY`]).
+    answering: bool,
 }
+
+/// Sessions of one device that only answer notifications, at most: more than anyone taps at once.
+const MAX_ANSWERING: usize = 4;
 
 pub(super) struct Mobile {
     dir: PathBuf,
@@ -183,6 +188,7 @@ impl Mobile {
                 token,
                 device: None,
                 conn: None,
+                answering: false,
             },
         );
         let known = self
@@ -628,11 +634,18 @@ impl Engine {
                 return;
             }
         };
+        // A notification's answer, sent beside the app: it does not describe the app.
+        let answering = hello
+            .features
+            .iter()
+            .any(|f| f == deck_remote::api::FEATURE_ANSWER_ONLY);
         let seen = crate::gateway::unix_ms();
         if let Err(e) = parts.registry.update(&id, |d| {
             d.last_ts = hello.ts;
             d.last_seen_unix_ms = seen;
-            d.platform.clone_from(&hello.platform);
+            if !answering {
+                d.platform.clone_from(&hello.platform);
+            }
         }) {
             log::error!("mobile access: recording {id}'s handshake failed, refusing it: {e}");
             m.close_peer(peer, close::UNAUTHORIZED);
@@ -643,13 +656,19 @@ impl Engine {
             .get(&id)
             .map(|d| (d.name.clone(), d.permissions));
         // One live session per device: a reconnect replaces the previous one.
-        let previous: Vec<PeerId> = m
+        let mut previous: Vec<(u64, PeerId)> = m
             .peers
             .iter()
-            .filter(|(p, x)| **p != peer && x.conn.is_some() && x.device.as_deref() == Some(&id))
-            .map(|(p, _)| *p)
+            .filter(|(p, x)| {
+                **p != peer && x.answering == answering && x.device.as_deref() == Some(&id)
+            })
+            .filter_map(|(p, x)| Some((x.conn?, *p)))
             .collect();
-        for p in previous {
+        if answering {
+            previous.sort_unstable();
+            previous.truncate((previous.len() + 1).saturating_sub(MAX_ANSWERING));
+        }
+        for (_, p) in previous {
             m.close_peer(p, close::NORMAL);
         }
         let (Some(wake), Some((name, permissions))) = (m.link.as_ref().map(Link::waker), found)
@@ -674,6 +693,7 @@ impl Engine {
         if let Some(p) = m.peers.get_mut(&peer) {
             p.device = Some(id);
             p.conn = Some(conn);
+            p.answering = answering;
         }
     }
 
@@ -817,6 +837,7 @@ impl Engine {
                         last_seen_unix_ms: now,
                         push: None,
                         android_push: None,
+                        push_answers: false,
                     })
                     .map_err(failed)?;
                 w.approve(at, now);
@@ -891,6 +912,7 @@ impl Engine {
                 self.cancel_client_work(&id);
                 // Pushes still queued for it are not sent.
                 self.notify.push.purge(&id);
+                self.notify.phone.forget_answers(&id);
                 // Its attachments go with it (off this thread: a directory removal). Marked
                 // first: a store still in flight removes what it writes after the removal. The
                 // mark lasts until that removal and those stores are done.

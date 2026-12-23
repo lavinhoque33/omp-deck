@@ -1,9 +1,10 @@
 use super::{
+    diff::DiffColumn,
     text::{Preview, Shown, preview_of},
     *,
 };
 use desktop::chat_events::{self, Click};
-use std::{borrow::Cow, ops::Range, rc::Weak};
+use std::{borrow::Cow, collections::BTreeSet, ops::Range, rc::Weak};
 
 // Ordinals change during streaming. Persist ids, and resolve document order against this pass.
 #[derive(PartialEq, Eq)]
@@ -13,16 +14,37 @@ struct Mark {
     index: usize,
 }
 
-type Ends = [(u32, usize, usize); 2];
+pub(super) type Ends = [(u32, usize, usize); 2];
 
 pub(super) struct Selection(Mark, Mark);
 impl Selection {
-    fn bounds(&self, snap: &Snap) -> Option<Ends> {
+    pub(super) fn bounds(&self, snap: &Snap) -> Option<Ends> {
         let key = |mark: &Mark| Some((snap.get(&mark.node)?.ord, mark.piece, mark.index));
         let mut ends = [key(&self.0)?, key(&self.1)?];
         ends.sort_unstable();
         Some(ends)
     }
+}
+
+/// Selected text of one node, in the form the node shows it.
+pub(super) enum Piece<'a> {
+    Text {
+        text: &'a str,
+        range: Range<usize>,
+        form: Form,
+    },
+    /// Both columns of a side-by-side diff, with what is selected in each.
+    Split(&'a [DiffColumn; 2], [Option<Range<usize>>; 2]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Form {
+    /// The node's own text, or the lines of it that a preview shows.
+    Lines,
+    /// All of a Bash block's text, of which its preview shows a part.
+    Bash,
+    /// Markdown as it reads once drawn.
+    Prose,
 }
 
 fn selected(
@@ -117,13 +139,13 @@ impl Conversation {
         }
     }
 
-    pub(super) fn track_selection(&mut self, mut point: Point<Pixels>) -> bool {
+    pub(super) fn track_selection(&mut self, mut point: Point<Pixels>) {
         if !self.dragging {
-            return false;
+            return;
         }
         if let Some(origin) = self.drag_origin {
             if (point.x - origin.x).abs() < px(3.) && (point.y - origin.y).abs() < px(3.) {
-                return false;
+                return;
             }
             self.drag_origin = None;
             if let Some(state) = &self.state {
@@ -131,10 +153,10 @@ impl Conversation {
             }
         }
         let Some(sel) = &mut self.selection else {
-            return false;
+            return;
         };
         let Some(state) = &self.state else {
-            return false;
+            return;
         };
         let bounds = state.viewport_bounds();
         point.y = point.y.max(bounds.top()).min(bounds.bottom());
@@ -156,28 +178,28 @@ impl Conversation {
             }
         }
         let Some((_, hit)) = closest else {
-            return false;
+            return;
         };
         let Some(layout) = hit.layout.upgrade() else {
-            return false;
+            return;
         };
         let index = hit.offset + layout.index_for_position(point).unwrap_or_else(|i| i);
         if sel.1.node == hit.node.as_ref() && sel.1.piece == hit.piece && sel.1.index == index {
-            return false;
+            return;
         }
         sel.1.node.clear();
         sel.1.node.push_str(hit.node.as_ref());
         sel.1.piece = hit.piece;
         sel.1.index = index;
-        true
     }
     pub(crate) fn clear_selection(&mut self) -> bool {
         self.end_drag();
         self.selection.take().is_some()
     }
-    pub(crate) fn end_drag(&mut self) {
-        self.dragging = false;
+    /// True when a selection was being made: its bar can show now.
+    pub(crate) fn end_drag(&mut self) -> bool {
         self.drag_origin = None;
+        std::mem::take(&mut self.dragging)
     }
     /// Whether the text of `n` is on screen: not hidden, not chrome the chat draws itself, and
     /// not inside a fold that is closed.
@@ -220,8 +242,7 @@ impl Conversation {
             let parent = self.snap.parent_of(&node.id)?;
             if parent.id == main.id {
                 let row = self.place_of(node, 0)?.row;
-                return (!self.tool_runs.group(row).is_some_and(|(_, closed)| closed))
-                    .then_some(row);
+                return self.work.shown(row).body.then_some(row);
             }
             if self.hides(parent, node)
                 || (find_source::is_tool(node)
@@ -266,7 +287,30 @@ impl Conversation {
                 && a.get("head").is_none()
                 && self.snap.kids(a).next().is_some_and(|k| k.id == child.id))
     }
-    pub(super) fn has_selection(&self) -> bool {
+    /// Whether the reader is busy inside a run of rows: text selected there, or a card opened.
+    pub(super) fn reader_rows(&self) -> impl Fn(&Range<usize>) -> bool + use<> {
+        let row = |id: &str| Some(self.place_of(self.snap.get(id)?, 0)?.row);
+        let selected = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.bounds(&self.snap))
+            .filter(|[a, b]| a != b)
+            .and_then(|[a, b]| Some((row(self.snap.id_at(a.0)?)?, row(self.snap.id_at(b.0)?)?)));
+        let opened: BTreeSet<usize> = self
+            .folds
+            .iter()
+            .filter(|(_, (closed, _))| !closed)
+            .map(|(id, _)| id)
+            .chain(&self.expanded_blocks)
+            .filter_map(|id| row(id))
+            .collect();
+        move |run| {
+            selected.is_some_and(|(a, b)| a < run.end && run.start <= b)
+                || opened.range(run.clone()).next().is_some()
+        }
+    }
+
+    pub(crate) fn has_selection(&self) -> bool {
         self.selection
             .as_ref()
             .and_then(|selection| selection.bounds(&self.snap))
@@ -307,13 +351,24 @@ impl Conversation {
         }
     }
 
-    fn selection_text(&self) -> Option<String> {
-        let ends @ [(a, _, _), (b, _, _)] = self.selection.as_ref()?.bounds(&self.snap)?;
-        if ends[0] == ends[1] {
-            return None;
-        }
-        let mut out = String::new();
-        let mut previous_row = None;
+    /// The node all of the selection is in.
+    pub(super) fn selected_node(&self) -> Option<&SNode> {
+        let [(a, _, _), (b, _, _)] = self.selection.as_ref()?.bounds(&self.snap)?;
+        (a == b)
+            .then(|| self.snap.get(self.snap.id_at(a)?))
+            .flatten()
+    }
+
+    /// The selected text on screen in reading order: `(node, row, piece)`.
+    pub(super) fn selected_pieces(&self, mut emit: impl FnMut(&SNode, usize, Piece<'_>)) {
+        let Some(ends @ [(a, _, _), (b, _, _)]) = self
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.bounds(&self.snap))
+            .filter(|[a, b]| a != b)
+        else {
+            return;
+        };
         for ord in a..=b {
             let Some(n) = self.snap.id_at(ord).and_then(|id| self.snap.get(id)) else {
                 continue;
@@ -321,6 +376,74 @@ impl Conversation {
             let Some(row) = self.visible_row(n) else {
                 continue;
             };
+            let mut text_piece = |text: &str, range: Range<usize>, form| {
+                emit(n, row, Piece::Text { text, range, form });
+            };
+            if let Some(window) = self.bash_selection_window(n) {
+                if let Some(window) = window {
+                    let text = if n.kind == "shell" {
+                        self.command_text(n).unwrap_or_default().into()
+                    } else {
+                        text::full_text(n)
+                    };
+                    if let Some(visible) = text.get(window.clone())
+                        && let Some(range) = selected(ends, ord, 0, window.start, visible)
+                    {
+                        let range = window.start + range.start..window.start + range.end;
+                        text_piece(&text, range, Form::Bash);
+                    }
+                }
+                continue;
+            }
+            if let Some(prose) = self.prose(n) {
+                if self.prose_uses_raw(n, &prose) {
+                    let (window, _, _) = text::window(&prose.source, self.clamp_of(n));
+                    let visible = &prose.source[window];
+                    if let Some(range) = selected(ends, ord, 0, 0, visible) {
+                        text_piece(visible, range, Form::Lines);
+                    }
+                } else {
+                    let doc = prose.project(&[]);
+                    if let Some(mut visible) = selected(ends, ord, 0, 0, &doc.text) {
+                        for hidden in doc.hidden_ranges(&self.markdown_choices(&n.id)) {
+                            if hidden.end <= visible.start || hidden.start >= visible.end {
+                                continue;
+                            }
+                            if hidden.start > visible.start {
+                                text_piece(&doc.text, visible.start..hidden.start, Form::Prose);
+                            }
+                            visible.start = hidden.end.min(visible.end);
+                        }
+                        text_piece(&doc.text, visible, Form::Prose);
+                    }
+                }
+                continue;
+            }
+            if n.kind == "diff" && self.split_diff(n) {
+                let columns = self.diff_columns(n);
+                let ranges =
+                    [0, 1].map(|piece| selected(ends, ord, piece, 0, &columns[piece].shown.text));
+                emit(n, row, Piece::Split(&columns, ranges));
+            } else {
+                let text = if n.kind == "shell" {
+                    self.command_text(n)
+                        .map_or(Cow::Borrowed(""), Cow::Borrowed)
+                } else if !text::line_kind(&n.kind) || self.clamp_of(n).is_none() {
+                    text::full_text(n)
+                } else {
+                    Cow::Owned(self.shown(n, None).text)
+                };
+                if let Some(range) = selected(ends, ord, 0, 0, &text) {
+                    text_piece(&text, range, Form::Lines);
+                }
+            }
+        }
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        let mut out = String::new();
+        let mut previous_row = None;
+        self.selected_pieces(|_, row, piece| {
             let mut append = |text: &str| {
                 if text.is_empty() {
                     return;
@@ -339,65 +462,17 @@ impl Conversation {
                 out.push_str(text);
                 previous_row = Some(row);
             };
-            if let Some(window) = self.bash_selection_window(n) {
-                if let Some(window) = window {
-                    let text = if n.kind == "shell" {
-                        self.command_text(n).unwrap_or_default().into()
-                    } else {
-                        text::full_text(n)
-                    };
-                    if let Some(visible) = text.get(window.clone())
-                        && let Some(range) = selected(ends, ord, 0, window.start, visible)
-                    {
-                        append(&visible[range]);
-                    }
-                }
-                continue;
-            }
-            if let Some(prose) = self.prose(n) {
-                if self.prose_uses_raw(n, &prose) {
-                    let (window, _, _) = text::window(&prose.source, self.clamp_of(n));
-                    let visible = &prose.source[window];
-                    if let Some(range) = selected(ends, ord, 0, 0, visible) {
-                        append(&visible[range]);
-                    }
-                } else {
-                    let doc = prose.project(&[]);
-                    if let Some(mut visible) = selected(ends, ord, 0, 0, &doc.text) {
-                        for hidden in doc.hidden_ranges(&self.markdown_choices(&n.id)) {
-                            if hidden.end <= visible.start || hidden.start >= visible.end {
-                                continue;
-                            }
-                            if hidden.start > visible.start {
-                                append(&doc.text[visible.start..hidden.start]);
-                            }
-                            visible.start = hidden.end.min(visible.end);
+            match piece {
+                Piece::Text { text, range, .. } => append(&text[range]),
+                Piece::Split(columns, ranges) => {
+                    for (column, range) in columns.iter().zip(ranges) {
+                        if let Some(range) = range {
+                            column.copy(range, &mut append);
                         }
-                        append(&doc.text[visible]);
                     }
                 }
-                continue;
             }
-            if n.kind == "diff" && self.split_diff(n) {
-                for (piece, column) in self.diff_columns(n).into_iter().enumerate() {
-                    if let Some(range) = selected(ends, ord, piece, 0, &column.shown.text) {
-                        column.copy(range, &mut append);
-                    }
-                }
-            } else {
-                let text = if n.kind == "shell" {
-                    self.command_text(n)
-                        .map_or(Cow::Borrowed(""), Cow::Borrowed)
-                } else if !text::line_kind(&n.kind) || self.clamp_of(n).is_none() {
-                    text::full_text(n)
-                } else {
-                    Cow::Owned(self.shown(n, None).text)
-                };
-                if let Some(range) = selected(ends, ord, 0, 0, &text) {
-                    append(&text[range]);
-                }
-            }
-        }
+        });
         (!out.is_empty()).then_some(out)
     }
 
@@ -858,7 +933,7 @@ impl Deck {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{Conversation, Mark, Selection, click_range};
     use deck_tsp::{
         mirror::Mirror,
@@ -867,7 +942,7 @@ mod tests {
     use serde_json::json;
     use std::time::Instant;
 
-    fn reader(ops: serde_json::Value) -> Conversation {
+    pub(in crate::live) fn reader(ops: serde_json::Value) -> Conversation {
         let now = Instant::now();
         let mut mirror = Mirror::new();
         mirror.feed(
@@ -896,6 +971,23 @@ mod tests {
             .rows
             .extend(reader.snap.kids(main).map(|n| (n.id.clone(), n.sub)));
         reader
+    }
+
+    /// Selects the first `picked` in what node `id` shows (a column of a split diff).
+    pub(in crate::live) fn select(live: &mut Conversation, id: &str, piece: usize, picked: &str) {
+        let n = live.snap.get(id).unwrap();
+        let text = if n.kind == "diff" && live.split_diff(n) {
+            live.diff_columns(n)[piece].shown.text.clone()
+        } else {
+            live.shown(n, None).text
+        };
+        let at = text.find(picked).unwrap();
+        let mark = |index| Mark {
+            node: id.to_owned(),
+            piece,
+            index,
+        };
+        live.selection = Some(Selection(mark(at), mark(at + picked.len())));
     }
 
     #[test]

@@ -116,7 +116,7 @@ val buildPwa = tasks.register<Exec>("buildPwaAndroid") {
         pwaDir.file("../crates/omp-deck/assets/fonts/OmpDeckSymbols-Regular.ttf"),
         pwaDir.file("../crates/omp-deck/assets/fonts/NerdFonts-LICENSE.txt"),
         fileTree(pwaDir) {
-            include("src/**", "public/**", "index.html", "build.ts", "package.json", "bun.lock", "tsconfig*.json")
+            include("src/**", "public/**", "index.html", "answer.html", "build.ts", "package.json", "bun.lock", "tsconfig*.json")
             exclude("node_modules/**")
         },
     )

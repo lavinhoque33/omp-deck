@@ -254,6 +254,12 @@ pub fn query(ctx: &JobCtx, q: &Query) -> Option<Result<Answer, GatewayError>> {
             .map(Answer::Diff)
             .map_err(failed),
         Query::Patch { root } => changes::patch(root).map(Answer::Patch).map_err(failed),
+        Query::ScopedDiff { root, file, scope } => changes::scoped_diff(root, file, scope)
+            .map(Answer::Diff)
+            .map_err(failed),
+        Query::ScopedPatch { root, scope } => changes::scoped_patch(root, scope)
+            .map(Answer::Patch)
+            .map_err(failed),
         Query::RepoInfo(dir) => worktree::repo_info(dir)
             .map(Answer::RepoInfo)
             .map_err(failed),
@@ -344,6 +350,7 @@ pub fn query(ctx: &JobCtx, q: &Query) -> Option<Result<Answer, GatewayError>> {
         )),
         Query::Topic(_)
         | Query::Health
+        | Query::History { .. }
         | Query::Screen(_)
         | Query::WorktreeSessions(_)
         | Query::WorktreeVerdict(_) => return None,

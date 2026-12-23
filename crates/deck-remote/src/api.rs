@@ -223,6 +223,16 @@ pub const FEATURE_RECOVERY: &str = "workspace_recovery";
 pub const FEATURE_ADMIN: &str = "mobile_admin";
 /// [`PushPrefs::github_runs`].
 pub const FEATURE_RUNS: &str = "github_runs";
+/// Answers on a push notification: [`PushPrefs::answers`], [`PushPrefs::quiet`] and
+/// [`Op::AnswerPush`]. The gateway puts answers only into pushes of a device that announced it.
+pub const FEATURE_PUSH_ANSWERS: &str = "push_answers";
+/// Announced by a connection that only answers a notification ([`Op::AnswerPush`]) while the app
+/// may be connected too: it neither replaces the device's session nor is replaced by it, and
+/// every op but `answer_push` and `ping` is refused on it.
+pub const FEATURE_ANSWER_ONLY: &str = "answer_only";
+/// Review comments the desktop keeps ([`Feed::Review`], `review_*`) and changes compared with a
+/// branch base or a commit ([`Feed::Compared`], [`Op::ComparedDiff`], [`Op::ReviewHistory`]).
+pub const FEATURE_REVIEW: &str = "saved_review";
 /// Fields of a [`UiFormView`] at most.
 pub const MAX_FORM_FIELDS: usize = 40;
 /// Cards of a [`UiFormView`] at most.
@@ -777,9 +787,22 @@ fn names_unknown(op: &serde_json::Value) -> bool {
     match name.as_str() {
         name if !Op::NAMES.contains(&name) => true,
         "subscribe" | "unsubscribe" => {
-            unknown(op.get("feed").and_then(|f| f.get("feed")), Feed::NAMES)
+            let feed = op.get("feed");
+            let with = feed.and_then(|f| f.get("with"));
+            unknown(feed.and_then(|f| f.get("feed")), Feed::NAMES)
+                || unknown(with.and_then(|w| w.get("type")), CompareWith::NAMES)
         }
         "diff" => unknown(op.get("side"), DiffSide::NAMES),
+        "compared_diff" => unknown(
+            op.get("with").and_then(|w| w.get("type")),
+            CompareWith::NAMES,
+        ),
+        "review_add" => {
+            let at = op.get("at");
+            let about = at.and_then(|a| a.get("about"));
+            unknown(at.and_then(|a| a.get("side")), LineSide::NAMES)
+                || unknown(about.and_then(|a| a.get("type")), CommentAbout::NAMES)
+        }
         "attach" => unknown(op.get("mode"), ViewMode::NAMES),
         "action" => {
             let action = op.get("action");
@@ -923,6 +946,143 @@ pub struct ReviewComment {
     pub start: u32,
     pub end: u32,
     pub text: String,
+}
+
+/// What a project is compared with; its uncommitted changes are [`Feed::Changes`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CompareWith {
+    /// Everything since the branch left its base, uncommitted changes included.
+    Branch {},
+    /// One commit, by its full id.
+    Commit { id: String },
+}
+
+impl CompareWith {
+    /// Every `type` value.
+    pub const NAMES: &'static [&'static str] = &["branch", "commit"];
+
+    fn check(&self) -> Result<(), String> {
+        match self {
+            CompareWith::Commit { id } if !commit_ok(id) => Err("not a commit id".into()),
+            CompareWith::Branch {} | CompareWith::Commit { .. } => Ok(()),
+        }
+    }
+}
+
+fn commit_ok(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The version of a file a comment's line numbers count in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineSide {
+    /// After the change.
+    New,
+    /// Before the change: deleted lines.
+    Old,
+}
+
+impl LineSide {
+    /// Every value.
+    pub const NAMES: &'static [&'static str] = &["new", "old"];
+}
+
+/// What became of the lines a comment was written on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinePlace {
+    Exact,
+    /// Changed; the numbers name what is there now.
+    Edited,
+    /// Deleted; the numbers name where they were.
+    Gone,
+}
+
+/// The changes a comment was written on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CommentAbout {
+    Uncommitted {},
+    /// Everything since the branch left `base`.
+    Branch {
+        base: String,
+    },
+    /// Its lines never move.
+    Commit {
+        id: String,
+        short: String,
+        subject: String,
+    },
+}
+
+impl CommentAbout {
+    /// Every `type` value.
+    pub const NAMES: &'static [&'static str] = &["uncommitted", "branch", "commit"];
+}
+
+/// Lines `start..=end` of a repo-relative file, with the first of them quoted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommentAt {
+    pub file: String,
+    pub side: LineSide,
+    pub start: u32,
+    pub end: u32,
+    /// At most [`MAX_QUOTE_LINES`] lines, without the diff marker.
+    pub quote: Vec<String>,
+    /// The range has more lines than `quote`.
+    pub more: bool,
+    pub about: CommentAbout,
+}
+
+/// Quoted lines of a [`CommentAt`] at most.
+pub const MAX_QUOTE_LINES: usize = 12;
+/// Bytes of a review comment, or of one quoted line, at most.
+pub const MAX_COMMENT_TEXT: usize = 16 * 1024;
+/// Saved comments of one repository at most.
+pub const MAX_COMMENTS: usize = 500;
+
+impl CommentAt {
+    fn check(&self) -> Result<(), String> {
+        let names_ok = match &self.about {
+            CommentAbout::Uncommitted {} => true,
+            CommentAbout::Branch { base } => (1..=1024).contains(&base.len()),
+            CommentAbout::Commit { id, short, subject } => {
+                commit_ok(id) && short.len() <= 64 && subject.len() <= 1024
+            }
+        };
+        if self.file.is_empty() || self.file.len() > 4096 {
+            Err("a comment needs a file".into())
+        } else if self.start == 0 || self.end < self.start {
+            Err("a comment needs a line range starting at 1".into())
+        } else if self.quote.len() > MAX_QUOTE_LINES
+            || self.quote.iter().any(|l| l.len() > MAX_COMMENT_TEXT)
+        {
+            Err("the quoted lines are too long".into())
+        } else if !names_ok {
+            Err("not a branch or commit".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn comment_text(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() || text.len() > MAX_COMMENT_TEXT {
+        Err("a comment is 1 byte to 16 KiB".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn comment_ids(ids: &[u64]) -> Result<(), String> {
+    if (1..=MAX_COMMENTS).contains(&ids.len()) {
+        Ok(())
+    } else {
+        Err(format!("1..={MAX_COMMENTS} comments"))
+    }
 }
 
 /// Which nodes [`Op::Tree`] lists (omp's tree filters).
@@ -1076,6 +1236,13 @@ pub struct PushPrefs {
     /// The GitHub runs of a push from the desktop ended. Absent: off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_runs: Option<bool>,
+    /// A push about a waiting question says what is asked and carries its answers
+    /// ([`FEATURE_PUSH_ANSWERS`]). Absent: follows `show_titles`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<bool>,
+    /// Hold pushes back while the user is at the computer. Absent: on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<bool>,
 }
 
 impl Default for PushPrefs {
@@ -1088,6 +1255,8 @@ impl Default for PushPrefs {
             agent_messages: None,
             agent_titles: None,
             github_runs: None,
+            answers: None,
+            quiet: None,
         }
     }
 }
@@ -1889,6 +2058,44 @@ pub enum Op {
     EditorDraft {
         live: LiveRef,
     },
+    /// The answer behind a notification's button. Control, non-journaled: `token` works once,
+    /// and a repeat gets the first result again. Requires [`FEATURE_PUSH_ANSWERS`] at both ends.
+    AnswerPush {
+        token: String,
+    },
+    // ---- saved review (gated by [`FEATURE_REVIEW`]) ----
+    /// The commits a project can be compared with: [`Resp::History`]. View.
+    ReviewHistory {
+        project: String,
+    },
+    /// The diff of a file listed by [`Feed::Compared`]: [`Resp::Diff`]. View.
+    ComparedDiff {
+        project: String,
+        file: String,
+        with: CompareWith,
+    },
+    /// Keeps a comment (`at: None`: a general one) with the repository of `project`.
+    ReviewAdd {
+        project: String,
+        at: Option<CommentAt>,
+        text: String,
+    },
+    ReviewText {
+        project: String,
+        comment: u64,
+        text: String,
+    },
+    ReviewRemove {
+        project: String,
+        comments: Vec<u64>,
+    },
+    /// Saved comments of the live session's repository as one prompt, inserted (`send: false`)
+    /// or sent. The desktop removes them once omp has them.
+    ReviewSend {
+        live: LiveRef,
+        comments: Vec<u64>,
+        send: bool,
+    },
     AgentChange {
         target: String,
         change: AgentChange,
@@ -2021,6 +2228,13 @@ impl Op {
         "attachment_quota",
         "backup_destination",
         "backup_cancel",
+        "answer_push",
+        "review_history",
+        "compared_diff",
+        "review_add",
+        "review_text",
+        "review_remove",
+        "review_send",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -2131,6 +2345,13 @@ impl Op {
             Op::AttachmentQuota { .. } => "attachment_quota",
             Op::BackupDestination { .. } => "backup_destination",
             Op::BackupCancel { .. } => "backup_cancel",
+            Op::AnswerPush { .. } => "answer_push",
+            Op::ReviewHistory { .. } => "review_history",
+            Op::ComparedDiff { .. } => "compared_diff",
+            Op::ReviewAdd { .. } => "review_add",
+            Op::ReviewText { .. } => "review_text",
+            Op::ReviewRemove { .. } => "review_remove",
+            Op::ReviewSend { .. } => "review_send",
         }
     }
 
@@ -2190,6 +2411,8 @@ impl Op {
             | Op::PushPrefs { .. }
             | Op::PushTest {}
             | Op::DeviceRename { .. }
+            | Op::ReviewHistory { .. }
+            | Op::ComparedDiff { .. }
             | Op::Unpair {} => Class::View,
             Op::UploadBegin { .. }
             | Op::UploadChunk { .. }
@@ -2217,7 +2440,12 @@ impl Op {
             | Op::ModelProvider { .. }
             | Op::SetBookmark { .. }
             | Op::LiveAudio { .. }
-            | Op::EditorDraft { .. } => Class::Control,
+            | Op::EditorDraft { .. }
+            | Op::AnswerPush { .. }
+            | Op::ReviewAdd { .. }
+            | Op::ReviewText { .. }
+            | Op::ReviewRemove { .. }
+            | Op::ReviewSend { .. } => Class::Control,
             Op::DeleteSessions { .. }
             | Op::CopySession { .. }
             | Op::MoveSession { .. }
@@ -2252,7 +2480,7 @@ impl Op {
     }
 
     /// Journaled (needs a `seq`): every Control/Manage op except `attach`/`detach`, the
-    /// uploads, image reads/downloads, `editor_draft` and `update_check`.
+    /// uploads, image reads/downloads, `editor_draft`, `answer_push` and `update_check`.
     pub fn journaled(&self) -> bool {
         match self {
             Op::Attach { .. }
@@ -2262,6 +2490,7 @@ impl Op {
             | Op::UploadCancel { .. }
             | Op::LiveAudio { .. }
             | Op::EditorDraft { .. }
+            | Op::AnswerPush { .. }
             | Op::Blob { .. }
             | Op::Download { .. }
             | Op::UpdateCheck {} => false,
@@ -2272,11 +2501,24 @@ impl Op {
     /// The parameter bounds (answered `bad_request` when broken): [`Feed::check`] of a
     /// subscription, [`Op::Tree`] `limit` `1..=`[`MAX_TREE_LIMIT`], [`Op::UsageActivity`]
     /// `days` `1..=`[`MAX_ACTIVITY_DAYS`], [`Op::UploadChunk`] `data` at most
-    /// [`MAX_TRANSFER_CHUNK_B64`] characters, and the [`Op::ModelFavorite`] selector and
-    /// [`Op::ModelProvider`] provider (when present) `1..=`[`MAX_MODEL_PREF`] bytes.
+    /// [`MAX_TRANSFER_CHUNK_B64`] characters, the [`Op::ModelFavorite`] selector and
+    /// [`Op::ModelProvider`] provider (when present) `1..=`[`MAX_MODEL_PREF`] bytes, and the
+    /// lines, text and number of review comments.
     pub fn check(&self) -> Result<(), String> {
         match self {
             Op::Subscribe { feed } | Op::Unsubscribe { feed } => feed.check(),
+            Op::AnswerPush { token } if !(1..=MAX_PUSH_TOKEN).contains(&token.len()) => {
+                Err("not an answer token".into())
+            }
+            Op::ComparedDiff { with, .. } => with.check(),
+            Op::ReviewAdd { at, text, .. } => {
+                comment_text(text)?;
+                at.as_ref().map_or(Ok(()), CommentAt::check)
+            }
+            Op::ReviewText { text, .. } => comment_text(text),
+            Op::ReviewRemove { comments, .. } | Op::ReviewSend { comments, .. } => {
+                comment_ids(comments)
+            }
             Op::AttachmentQuota { gib } if !(1..=100).contains(gib) => {
                 Err("Attachment quota must be 1–100 GiB".into())
             }
@@ -2398,6 +2640,16 @@ pub enum Feed {
     SessionIndex {
         offset: u32,
     },
+    // ---- saved review (gated by [`FEATURE_REVIEW`]) ----
+    /// The files that differ from a branch base or in a commit.
+    Compared {
+        project: String,
+        with: CompareWith,
+    },
+    /// The review comments kept with the repository of `project`.
+    Review {
+        project: String,
+    },
 }
 
 impl Feed {
@@ -2426,6 +2678,8 @@ impl Feed {
         "workspace",
         "admin",
         "session_index",
+        "compared",
+        "review",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -2453,6 +2707,8 @@ impl Feed {
             Feed::Workspace {} => "workspace",
             Feed::Admin {} => "admin",
             Feed::SessionIndex { .. } => "session_index",
+            Feed::Compared { .. } => "compared",
+            Feed::Review { .. } => "review",
         }
     }
 
@@ -2471,6 +2727,7 @@ impl Feed {
             Feed::Inventory { limit, .. } if !(1..=MAX_INVENTORY_LIMIT).contains(limit) => {
                 Err(format!("inventory limit must be 1..={MAX_INVENTORY_LIMIT}"))
             }
+            Feed::Compared { with, .. } => with.check(),
             _ => Ok(()),
         }
     }
@@ -2641,6 +2898,19 @@ pub enum FeedValue {
         total: u32,
         revision: String,
         entries: Vec<SessionIndexEntry>,
+    },
+    /// The changed files, each as one `unstaged` change. `base`: the branch compared with
+    /// ([`CompareWith::Branch`] only).
+    Compared {
+        files: Vec<ChangedFile>,
+        base: Option<String>,
+        error: Option<String>,
+        truncated: bool,
+    },
+    /// In the order they were written.
+    Review {
+        comments: Vec<SavedComment>,
+        truncated: bool,
     },
 }
 
@@ -3059,6 +3329,29 @@ pub struct ChangedFile {
     pub is_dir: bool,
 }
 
+/// A review comment the desktop keeps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedComment {
+    /// Unique in its repository, never reused.
+    pub id: u64,
+    /// `None`: a general comment.
+    pub at: Option<CommentAt>,
+    pub place: LinePlace,
+    pub text: String,
+}
+
+/// A commit of [`Resp::History`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitView {
+    pub id: String,
+    pub short: String,
+    pub subject: String,
+    pub author: String,
+    pub at_unix_ms: u64,
+    /// Made on this branch (not part of its base).
+    pub own: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diff {
     pub text: String,
@@ -3226,6 +3519,28 @@ pub enum Resp {
     Upload {
         upload: String,
     },
+    /// What became of [`Op::AnswerPush`].
+    PushAnswered {
+        result: PushAnswer,
+    },
+    /// Newest commit first; `base`: what [`CompareWith::Branch`] compares with, if anything.
+    History {
+        base: Option<String>,
+        commits: Vec<CommitView>,
+    },
+}
+
+/// Bytes of an [`Op::AnswerPush`] token at most.
+pub const MAX_PUSH_TOKEN: usize = 64;
+
+/// What an answer given on a notification did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushAnswer {
+    /// omp took it.
+    Answered,
+    /// The question was answered or withdrawn before.
+    Gone,
 }
 
 /// A request's record (tag `state`).

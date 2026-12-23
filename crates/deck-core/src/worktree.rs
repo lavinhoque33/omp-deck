@@ -433,7 +433,7 @@ pub fn repo_info(dir: &Path) -> Result<RepoInfo, WorktreeError> {
 }
 
 /// Checked-out branch of the working tree at `dir` (also on an unborn branch); `None` = detached.
-fn branch_of(dir: &Path) -> Option<String> {
+pub(crate) fn branch_of(dir: &Path) -> Option<String> {
     let out = git_raw(
         dir,
         &["symbolic-ref", "-q", "--short", "HEAD"],
@@ -603,7 +603,7 @@ fn check_base(base: &str) -> Result<(), WorktreeError> {
 }
 
 /// The upstream of `base` as `<remote>/<branch>`, when `base` is a branch that has one.
-fn upstream_of(dir: &Path, base: &str) -> Option<String> {
+pub(crate) fn upstream_of(dir: &Path, base: &str) -> Option<String> {
     let spec = format!("{base}@{{upstream}}");
     let up = git_ok(
         dir,

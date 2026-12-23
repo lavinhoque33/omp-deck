@@ -31,6 +31,9 @@ use super::{App, AppInit};
 use crate::gw::LinkView;
 use crate::tabs::TabRole;
 
+/// The outcome of a comment on its way to the gateway: empty until it is known.
+pub type SaveSlot = std::rc::Rc<std::cell::RefCell<Option<Result<(), String>>>>;
+
 pub enum WindowEffect {
     Title(String),
     Restore,
@@ -760,30 +763,28 @@ impl Desktop {
         }
     }
 
-    pub fn review_comment(
+    /// Saves a new comment at `loc`, or the text of comment `id`, in the review of `root`.
+    pub fn save_comment(
         &mut self,
         root: &std::path::Path,
         loc: Option<crate::review::Loc>,
         id: Option<u64>,
-        body: &str,
-    ) -> bool {
-        let view = &mut self.app.changes.view;
-        if view.root.as_deref() != Some(root) {
-            return false;
-        }
-        let review = view.reviews.of_mut(root);
-        if let Some(id) = id {
-            review.set_body(id, body)
-        } else {
-            review.add(loc, body).is_some()
-        }
+        body: String,
+    ) -> SaveSlot {
+        use deck_service::review::saved::ReviewEdit;
+        let edit = match id {
+            Some(id) => ReviewEdit::Body { id, body },
+            None => ReviewEdit::Add { loc, body },
+        };
+        self.app.save_comment(root, edit)
     }
 
     pub fn remove_comment(&mut self, id: u64) {
-        let view = &mut self.app.changes.view;
-        if let Some(root) = &view.root {
-            view.reviews.of_mut(root).remove(id);
-        }
+        self.app.remove_comments(vec![id]);
+    }
+
+    pub fn note(&mut self, text: impl Into<String>) {
+        self.app.toasts.info(&self.app.ctx, text);
     }
 
     pub fn backup_restore_confirmation(&self) -> Option<&crate::confirm::Confirm> {

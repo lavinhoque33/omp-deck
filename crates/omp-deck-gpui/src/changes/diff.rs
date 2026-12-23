@@ -3,10 +3,44 @@ use super::diff_document::{
     token_color,
 };
 use super::*;
-use std::{collections::BTreeMap, rc::Rc};
+use desktop::{DiffKind, DiffLine, DiffModel, DiffModelRow, Quote, Quoted};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    ops::{Range, RangeInclusive},
+    path::Path,
+    rc::Rc,
+};
 
 const LINE_HEIGHT: Pixels = px(22.);
 const GLYPH: Pixels = px(7.4);
+
+/// The line a row shows, without its marker.
+fn content<'a>(model: &'a DiffModel, row: &DiffModelRow) -> &'a str {
+    let numbered = row.old.is_some() || row.new.is_some();
+    line_content(row.kind, numbered, model.text_of(row))
+}
+
+/// The rows of the shown diff a comment covers, on its side.
+struct Rows {
+    side: Side,
+    rows: RangeInclusive<usize>,
+}
+
+impl Rows {
+    fn covers(&self, side: Side, row: usize) -> bool {
+        self.side == side && self.rows.contains(&row)
+    }
+}
+
+/// Where the review sits in the shown diff.
+#[derive(Default)]
+struct Placed {
+    /// The review and the draft this was worked out for; `None`: not yet for this diff.
+    of: Option<(u64, Option<Loc>)>,
+    comments: HashMap<u64, Rows>,
+    draft: Option<Rows>,
+}
 
 pub(super) struct Diff {
     pub(super) list: ListState,
@@ -15,6 +49,7 @@ pub(super) struct Diff {
     pub(super) editor_row: Option<usize>,
     pub(super) reveal_draft: bool,
     editor_focus: Option<FocusHandle>,
+    placed: Placed,
     model: Option<usize>,
     file: Option<FileKey>,
     epoch: u64,
@@ -23,6 +58,8 @@ pub(super) struct Diff {
     syntax: desktop::SyntaxCache,
     syntax_generation: u64,
     selection: Option<Selection>,
+    /// The selection bar's name for a selection in the document of an epoch.
+    named: RefCell<Option<(u64, Selection, Option<SharedString>)>>,
     dragging: bool,
     autoscroll: bool,
     seeking: bool,
@@ -38,6 +75,7 @@ impl Default for Diff {
             thread_rows: BTreeMap::new(),
             editor_row: None,
             editor_focus: None,
+            placed: Placed::default(),
             reveal_draft: false,
             model: None,
             file: None,
@@ -47,6 +85,7 @@ impl Default for Diff {
             syntax: Default::default(),
             syntax_generation: 0,
             selection: None,
+            named: Default::default(),
             dragging: false,
             autoscroll: false,
             seeking: false,
@@ -66,17 +105,37 @@ impl Diff {
     pub(super) fn clear_selection(&mut self) -> bool {
         self.selection.take().is_some()
     }
-    pub(super) fn end_drag(&mut self) {
-        self.dragging = false;
+    /// True when a selection was being made: its bar can show now.
+    pub(super) fn end_drag(&mut self) -> bool {
         self.seeking = false;
+        std::mem::take(&mut self.dragging)
     }
     pub(super) fn reset_document(&mut self) {
         self.model = None;
         self.file = None;
         self.syntax = Default::default();
         self.doc = Document::default();
+        self.placed = Placed::default();
         self.reset_layout();
         self.folded_threads.clear();
+    }
+    /// Scrolls to comment `id` and unfolds it; false when the shown diff does not have its lines.
+    pub(super) fn show_comment(&mut self, id: u64) -> bool {
+        let Some(rows) = self.placed.comments.get(&id) else {
+            return false;
+        };
+        let slot = self.doc.slot(*rows.rows.end(), self.split);
+        if let Some(first) = self.thread_rows.get(&slot).and_then(|ids| ids.first()) {
+            self.folded_threads.remove(first);
+        }
+        self.list.scroll_to(ListOffset {
+            item_ix: slot.saturating_sub(2),
+            offset_in_item: px(0.),
+        });
+        true
+    }
+    pub(super) fn draft_placed(&self) -> bool {
+        self.placed.draft.is_some()
     }
     fn reset_layout(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -184,14 +243,95 @@ impl Hit {
 }
 
 impl Deck {
+    /// Brings the shown diff's rows, the comments on them and the draft up to date.
+    pub(super) fn sync_diff(&mut self) {
+        let Some(v) = self.desktop.changes() else {
+            return;
+        };
+        let state = &mut self.review.diff;
+        let DiffPane::Ready(shown) = &v.diff else {
+            if state.model.is_some() {
+                state.reset_document();
+            }
+            return;
+        };
+        let new_model = &shown.model as *const _ as usize;
+        let model = &shown.model;
+        if Some(new_model) != state.model {
+            let previous = state.list.logical_scroll_top();
+            let same_file = state.model.is_some() && state.file.as_ref() == Some(&shown.key);
+            state.model = Some(new_model);
+            state.syntax_generation = state.syntax_generation.wrapping_add(1);
+            state.doc = Document::new(
+                model.rows().len(),
+                model.display_columns().1,
+                model
+                    .rows()
+                    .iter()
+                    .map(|r| (r.kind, r.old, r.new, model.text_of(r))),
+            );
+            state.placed = Placed::default();
+            state.reset_layout();
+            if same_file {
+                state.list.scroll_to(previous);
+            } else {
+                state.folded_threads.clear();
+                state.syntax = Default::default();
+            }
+            state.file = Some(shown.key.clone());
+        }
+        let place = |loc: &Loc| {
+            Some(Rows {
+                side: loc.span.side,
+                rows: model.locate(&loc.span, loc.place)?,
+            })
+        };
+        let here = |loc: &&Loc| loc.path == shown.key.path && v.compare.shows(&loc.about);
+        let draft = v
+            .root
+            .as_ref()
+            .and_then(|root| self.review.drafts.get(root));
+        // A comment being edited stays where the comment is now.
+        let draft_loc = draft
+            .and_then(|d| match d.id {
+                Some(id) => v.comment(id)?.loc.as_ref(),
+                None => d.loc.as_ref(),
+            })
+            .filter(here);
+        if state.placed.of.as_ref().is_none_or(|(review, draft)| {
+            *review != v.review_revision || draft.as_ref() != draft_loc
+        }) {
+            state.placed = Placed {
+                of: Some((v.review_revision, draft_loc.cloned())),
+                comments: v
+                    .review
+                    .iter()
+                    .filter_map(|c| Some((c.id, place(c.loc.as_ref().filter(here)?)?)))
+                    .collect(),
+                draft: draft_loc.and_then(place),
+            };
+        }
+        let slot = |rows: &Rows| state.doc.slot(*rows.rows.end(), state.split);
+        let mut threads = BTreeMap::<_, Vec<_>>::new();
+        for c in &v.review {
+            if let Some(rows) = state.placed.comments.get(&c.id) {
+                threads.entry(slot(rows)).or_default().push(c.id);
+            }
+        }
+        let editor = state
+            .placed
+            .draft
+            .as_ref()
+            .zip(draft)
+            .map(|(rows, d)| (slot(rows), d.focus.clone()));
+        state.attach_threads(threads, editor);
+    }
+
     pub(super) fn file_diff(&mut self, compact: bool, width: Pixels, cx: &Context<Self>) -> Div {
         let Some(v) = self.desktop.changes() else {
             return div();
         };
         let DiffPane::Ready(shown) = &v.diff else {
-            if self.review.diff.model.is_some() {
-                self.review.diff.reset_document();
-            }
             let message = match &v.diff {
                 DiffPane::Idle => "Select a file to review its changes.",
                 DiffPane::Loading => "Loading diff…",
@@ -209,74 +349,9 @@ impl Deck {
                 .child(label(message.to_owned()));
         };
         let state = &mut self.review.diff;
-        let new_model = &shown.model as *const _ as usize;
         let model = &shown.model;
-        if Some(new_model) != state.model {
-            let previous = state.list.logical_scroll_top();
-            let same_file = state.model.is_some() && state.file.as_ref() == Some(&shown.key);
-            state.model = Some(new_model);
-            state.syntax_generation = state.syntax_generation.wrapping_add(1);
-            state.doc = Document::new(
-                model.rows().len(),
-                model.display_columns().1,
-                model
-                    .rows()
-                    .iter()
-                    .map(|r| (r.kind, r.old, r.new, model.text_of(r))),
-            );
-            state.reset_layout();
-            if same_file {
-                state.list.scroll_to(previous);
-            } else {
-                state.folded_threads.clear();
-                state.syntax = Default::default();
-            }
-            state.file = Some(shown.key.clone());
-        }
         state.width = width;
         state.offset = state.offset.min(state.max_offset());
-        let slot_for = |loc: &Loc| {
-            if loc.path != shown.key.path || loc.section != shown.key.section {
-                return None;
-            }
-            state
-                .doc
-                .comment_row(loc.span.side, loc.span.end)
-                .or_else(|| state.doc.comment_row(loc.span.side, loc.span.start))
-                .map(|i| state.doc.slot(i, state.split))
-        };
-        let mut threads = BTreeMap::<_, Vec<_>>::new();
-        if let Some(review) = v.root.as_ref().and_then(|root| v.reviews.of(root)) {
-            for c in review.comments() {
-                if let Some(slot) = c.loc.as_ref().and_then(&slot_for) {
-                    threads.entry(slot).or_default().push(c.id);
-                }
-            }
-        }
-        let editor = v
-            .root
-            .as_ref()
-            .and_then(|root| self.review.drafts.get(root))
-            .and_then(|d| slot_for(d.loc.as_ref()?).map(|slot| (slot, d.focus.clone())));
-        state.attach_threads(threads, editor);
-        if let Some((key, side, start, end)) = self.review.jump.take()
-            && key == shown.key
-            && let Some(i) = state
-                .doc
-                .comment_row(side, end)
-                .or_else(|| state.doc.comment_row(side, start))
-        {
-            let slot = state.doc.slot(i, state.split);
-            if let Some(ids) = state.thread_rows.get(&slot)
-                && let Some(id) = ids.first()
-            {
-                state.folded_threads.remove(id);
-            }
-            state.list.scroll_to(ListOffset {
-                item_ix: slot.saturating_sub(2),
-                offset_in_item: px(0.),
-            });
-        }
         let split = state.split;
         let highlight = |side: usize, key: &'static str| {
             self.desktop
@@ -363,7 +438,7 @@ impl Deck {
         }
         let deck = cx.entity().downgrade();
         let epoch = state.epoch;
-        editor = editor.child(crate::scrollbar::scrollable(
+        let rows = crate::scrollbar::scrollable(
             "diff-scroll",
             &state.list,
             list(state.list.clone(), move |slot, _, app| {
@@ -378,7 +453,25 @@ impl Deck {
             .w_full()
             .min_h_0()
             .flex_1(),
-        ));
+        );
+        let bar = self.diff_selection_bar(cx).map(|bar| {
+            column()
+                .absolute()
+                .left(px(10.))
+                .right(px(10.))
+                .bottom(px(10.))
+                .items_center()
+                .child(bar)
+        });
+        editor = editor.child(
+            column()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(rows)
+                .children(bar),
+        );
+        let state = &self.review.diff;
         if state.max_offset() > px(0.) {
             let full = state.width + state.max_offset();
             let ratio = (state.width / full).clamp(0.08, 1.);
@@ -435,16 +528,9 @@ impl Deck {
             return div();
         }
         let model = &shown.model;
-        let editor = view
-            .root
-            .as_ref()
-            .and_then(|root| self.review.drafts.get(root))
-            .and_then(|d| d.loc.as_ref())
-            .filter(|l| l.section == shown.key.section && l.path == shown.key.path);
-        let review = view.root.as_ref().and_then(|root| view.reviews.of(root));
         let cell = |i: usize, lane: Lane, wide: bool| {
             let r = &model.rows()[i];
-            let text = line_content(r.kind, r.old.is_some() || r.new.is_some(), model.text_of(r));
+            let text = content(model, r);
             let source = &highlights[syntax_side(lane, r.kind)];
             let mut spans = Vec::new();
             let (display, offsets) = Offsets::show(text, model.display_columns().1);
@@ -492,17 +578,10 @@ impl Deck {
                 .filter(|(s, _)| wide || (*s == Side::Old) == (lane == Lane::Before));
             let comment_key = commentable.map(|(s, n)| (s, n, i, epoch));
             let marked = commentable
-                .zip(editor)
-                .is_some_and(|((s, n), loc)| loc.span.contains(s, n));
-            let has_thread = commentable.is_some_and(|(side, line)| {
-                review
-                    .zip(state.thread_rows.get(&slot))
-                    .is_some_and(|(review, ids)| {
-                        ids.iter()
-                            .filter_map(|&id| review.get(id)?.loc.as_ref())
-                            .any(|loc| loc.span.contains(side, line))
-                    })
-            });
+                .zip(state.placed.draft.as_ref())
+                .is_some_and(|((side, _), rows)| rows.covers(side, i));
+            let has_thread = commentable
+                .is_some_and(|(side, _)| state.placed.comments.values().any(|c| c.covers(side, i)));
             let color = match r.kind {
                 RowKind::Hunk => BLUE,
                 RowKind::Meta | RowKind::NoNewline => MUTED,
@@ -766,11 +845,7 @@ impl Deck {
         if let Some(focus) = &self.review.focus {
             focus.focus(w, cx);
         }
-        let text = line_content(
-            r.kind,
-            r.old.is_some() || r.new.is_some(),
-            shown.model.text_of(r),
-        );
+        let text = content(&shown.model, r);
         if e.modifiers.shift
             && let Some(sel) = &mut state.selection
             && sel.lane == lane
@@ -936,46 +1011,97 @@ impl Deck {
         }
     }
 
-    pub(super) fn copy_diff_selection(&self, cx: &mut Context<Self>) {
+    /// The selected rows of the shown diff in order: `(row, its content, the part selected)`.
+    fn selected_diff(&self) -> impl Iterator<Item = (usize, &str, Range<usize>)> {
         let state = &self.review.diff;
-        let Some(selection) = state.selection else {
-            return;
-        };
-        let Some(v) = self.desktop.changes() else {
-            return;
-        };
-        let DiffPane::Ready(shown) = &v.diff else {
-            return;
-        };
-        if !state.is_current(state.epoch, &shown.model) {
-            return;
-        }
-        let (a, b) = selection.bounds();
+        let shown = self
+            .desktop
+            .changes()
+            .and_then(|v| match &v.diff {
+                DiffPane::Ready(shown) => Some(shown),
+                _ => None,
+            })
+            .filter(|shown| state.is_current(state.epoch, &shown.model));
+        let selection = state.selection.zip(shown);
+        selection.into_iter().flat_map(move |(selection, shown)| {
+            let (a, b) = selection.bounds();
+            (a.slot..=b.slot).filter_map(move |slot| {
+                let i = state.doc.row(slot, selection.lane)?;
+                let text = content(&shown.model, shown.model.rows().get(i)?);
+                Some((i, text, selection.range(slot, text)?))
+            })
+        })
+    }
+
+    pub(crate) fn copy_diff_selection(&self, cx: &mut Context<Self>) {
         let mut out = String::new();
-        let mut first = true;
-        for slot in a.slot..=b.slot {
-            let Some(row) = state
-                .doc
-                .row(slot, selection.lane)
-                .and_then(|i| shown.model.rows().get(i))
-            else {
-                continue;
-            };
-            let text = line_content(
-                row.kind,
-                row.old.is_some() || row.new.is_some(),
-                shown.model.text_of(row),
-            );
-            if let Some(range) = selection.range(slot, text) {
-                if !first {
-                    out.push('\n');
-                }
-                first = false;
-                out.push_str(&text[range]);
+        for (i, (_, text, range)) in self.selected_diff().enumerate() {
+            if i > 0 {
+                out.push('\n');
             }
+            out.push_str(&text[range]);
         }
         if !out.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(out));
         }
+    }
+
+    /// The selected lines as part of the next message, the file named relative to `cwd`.
+    pub(crate) fn quote_diff(&self, cwd: &Path) -> Option<Quoted> {
+        let selected: HashSet<usize> = self
+            .selected_diff()
+            // An empty line is selected although nothing of it can be.
+            .filter(|(_, text, range)| !range.is_empty() || text.is_empty())
+            .map(|(i, ..)| i)
+            .collect();
+        let v = self.desktop.changes()?;
+        let DiffPane::Ready(shown) = &v.diff else {
+            return None;
+        };
+        let model = &shown.model;
+        let mut quote = Quote::new(cwd);
+        quote.diff(
+            Some(&v.root.as_ref()?.join(&shown.key.path).to_string_lossy()),
+            &v.about()?,
+            model.rows().iter().enumerate().map(|(i, row)| DiffLine {
+                kind: match row.kind {
+                    RowKind::Add => DiffKind::Add,
+                    RowKind::Del => DiffKind::Del,
+                    // A combined diff's rows have no numbers to place them by.
+                    RowKind::Context if row.new.is_some() => DiffKind::Ctx,
+                    RowKind::NoNewline => DiffKind::NoEol,
+                    RowKind::Hunk => DiffKind::Hunk,
+                    RowKind::Context | RowKind::Meta => DiffKind::Meta,
+                },
+                old: row.old,
+                new: row.new,
+                text: content(model, row),
+                selected: selected.contains(&i),
+            }),
+        );
+        quote.finish()
+    }
+
+    /// The bar of the diff's selection, once it is made.
+    fn diff_selection_bar(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let state = &self.review.diff;
+        let selection = state
+            .selection
+            .filter(|selection| !state.dragging && selection.anchor != selection.head)?;
+        let mut named = state.named.borrow_mut();
+        if named
+            .as_ref()
+            .is_none_or(|(epoch, of, _)| *epoch != state.epoch || *of != selection)
+        {
+            let cwd = &self
+                .tabs
+                .iter()
+                .find(|tab| Some(tab.uid) == self.desktop.active())?
+                .cwd;
+            let place = self.quote_diff(cwd).and_then(|quoted| quoted.place);
+            *named = Some((state.epoch, selection, place.map(SharedString::from)));
+        }
+        let place = named.as_ref().and_then(|(.., place)| place.clone());
+        Some(self.selection_bar(crate::selection_bar::Source::Diff, place, cx))
     }
 }

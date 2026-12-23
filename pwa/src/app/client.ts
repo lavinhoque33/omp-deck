@@ -21,7 +21,7 @@ import {
   parsePairingInvite,
 } from '../remote/index.ts';
 import { type EditorDraftCopy, mergeEditorDraft } from './draft.ts';
-import type { StoredPairing } from './keystore.ts';
+import type { PairingStore, StoredPairing } from './keystore.ts';
 import type { Dialer, Link, LinkClose, PairingResult, PairingStage } from './link.ts';
 import { decideRetry, type Stop } from './retry.ts';
 
@@ -43,7 +43,9 @@ export const DEVICE_FEATURES: readonly string[] = [
   api.FEATURE_RECOVERY,
   api.FEATURE_ADMIN,
   api.FEATURE_RUNS,
+  api.FEATURE_PUSH_ANSWERS,
   api.FEATURE_SESSION_INDEX,
+  api.FEATURE_REVIEW,
 ];
 
 /** Feeds of protocol v1; every other feed needs a gateway announcing `s4`. */
@@ -125,6 +127,11 @@ export function hasSessionIndex(welcome: api.Welcome | null): boolean {
   return hasS4(welcome) && welcome?.features.includes(api.FEATURE_SESSION_INDEX) === true;
 }
 
+/** Whether the gateway keeps review comments and shows what a branch or commit changed. */
+export function hasSavedReview(welcome: api.Welcome | null): boolean {
+  return hasS4(welcome) && welcome?.features.includes(api.FEATURE_REVIEW) === true;
+}
+
 /** Whether the gateway answers `editor_draft` (the on-demand copy of omp's unsent desktop editor text). */
 export function hasEditorDraft(welcome: api.Welcome | null): boolean {
   return welcome?.features.includes(api.FEATURE_EDITOR_DRAFT) === true;
@@ -138,6 +145,8 @@ function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
     || ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'admin')
   )) return false;
   if (op.op === 'push_prefs' && op.prefs.github_runs !== undefined && !welcome?.features.includes(api.FEATURE_RUNS)) return false;
+  if ((op.op === 'answer_push' || (op.op === 'push_prefs' && (op.prefs.answers !== undefined || op.prefs.quiet !== undefined)))
+    && !welcome?.features.includes(api.FEATURE_PUSH_ANSWERS)) return false;
   if ((op.op === 'workspace_set' || ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'workspace'))
     && !welcome?.features.includes(api.FEATURE_WORKSPACE)) return false;
   if (!welcome?.features.includes(api.FEATURE_RECOVERY) && (
@@ -149,6 +158,11 @@ function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
     ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'orchestration'))
     && !welcome?.features.includes(api.FEATURE_TEAM)) return false;
   if (((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'session_index') && !hasSessionIndex(welcome)) return false;
+  if (!hasSavedReview(welcome) && (
+    op.op === 'review_history' || op.op === 'compared_diff' || op.op === 'review_add' ||
+    op.op === 'review_text' || op.op === 'review_remove' || op.op === 'review_send' ||
+    ((op.op === 'subscribe' || op.op === 'unsubscribe') && (op.feed.feed === 'compared' || op.feed.feed === 'review'))
+  )) return false;
   if (op.op === 'set_bookmark' && !hasBookmarks(welcome)) return false;
   if (op.op === 'editor_draft' && !hasEditorDraft(welcome)) return false;
   if (op.op === 'live_audio' && !welcome?.features.includes(api.FEATURE_LIVE_AUDIO)) return false;
@@ -177,13 +191,6 @@ const MAX_ORPHAN_RECORDS = 256;
 const MAX_NOTICES = 4;
 
 // ---- dependencies -------------------------------------------------------------------------------
-
-export interface PairingStore {
-  load(): Promise<StoredPairing | null>;
-  save(pairing: StoredPairing): Promise<void>;
-  reserveTimestamp(nowMs: number): Promise<number>;
-  clear(): Promise<void>;
-}
 
 export type Pairer = (
   invite: PairingInvite,
@@ -369,6 +376,10 @@ export function feedKey(feed: api.Feed): string {
       return `transcript:${feed.session}:${feed.agent ?? ''}:${feed.tail}`;
     case 'changes':
       return `changes:${feed.project}`;
+    case 'compared':
+      return `compared:${feed.project}:${feed.with.type === 'commit' ? feed.with.id : 'branch'}`;
+    case 'review':
+      return `review:${feed.project}`;
     case 'inventory':
       return `inventory:${feed.project ?? ''}:${feed.limit}`;
     case 'context':
@@ -528,6 +539,8 @@ export class Client {
   #link: Link | null = null;
   /** Bumped per dial; events of an older link are ignored. */
   #linkId = 0;
+  /** The handshake timestamp of the current link. */
+  #dialed = 0;
   #sessionOpened = false;
   /** Set by `stop`: no link is opened any more (a connect already waiting on the key store gives up). */
   #stopped = false;
@@ -802,6 +815,7 @@ export class Client {
     }
     if (this.#stopped) return;
     const id = ++this.#linkId;
+    this.#dialed = ts;
     this.#sessionOpened = false;
     this.#ack = new AckPolicy();
     this.#acked = 0;
@@ -850,6 +864,20 @@ export class Client {
 
   #onClosed(info: LinkClose): void {
     const opened = this.#teardown();
+    if (info.code === CLOSE.UNAUTHORIZED && info.stage === 'handshake') {
+      const id = this.#linkId;
+      void this.#deps.store.load().catch(() => null).then((stored) => {
+        // Another connection of this phone (a notification's answer) used a newer timestamp first:
+        // this handshake came too late, the pairing is fine.
+        const late = stored !== null && stored.last > this.#dialed;
+        if (id === this.#linkId && !this.#stopped) this.#afterClose(late ? { ...info, code: CLOSE.GOING_AWAY } : info, opened);
+      });
+      return;
+    }
+    this.#afterClose(info, opened);
+  }
+
+  #afterClose(info: LinkClose, opened: boolean): void {
     const now = this.#deps.clock.now();
     const attempt = opened ? 0 : this.#state.conn.attempt;
     if (info.code === CLOSE.RATE_LIMITED) this.#rateLimitedSince ??= now;

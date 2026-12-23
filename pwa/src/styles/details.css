@@ -67,6 +67,8 @@
 .changes .change-tools { margin-top: 7px; gap: 10px; }
 .changes .change-tools:empty { display: none; }
 .change-tools .pill:first-child:not(button) { white-space: normal; overflow-wrap: anywhere; background: none; border: none; color: var(--muted); font: 12px var(--mono); }
+.changes .change-tools { flex-wrap: wrap; }
+.change-tools .scope-pill { min-width: 0; max-width: 100%; & span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
 .change-tools .review-pill { flex: none; margin-left: auto; }
 .screen.changes .body .session {
   gap: 5px; padding: var(--row-gap, 8px) 10px; margin: 0; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; box-shadow: none;

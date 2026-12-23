@@ -129,6 +129,15 @@ impl DiffColumn {
         )
     }
 
+    /// Where the lines that `selected` reaches start in the unified text.
+    pub fn picked(&self, selected: Range<usize>) -> impl Iterator<Item = usize> {
+        self.lines.iter().filter_map(move |line| {
+            let source = line.source.as_ref()?;
+            reaches(&selected, &(line.start..line.start + source.len()))
+                .then(|| source.start - usize::from(line.row.marked()))
+        })
+    }
+
     pub fn copy(&self, selected: Range<usize>, mut append: impl FnMut(&str)) {
         // Group consecutive real rows, preserving their internal newlines, but
         // skip padding rather than putting phantom lines from the other side on the clipboard.
@@ -154,6 +163,12 @@ impl DiffColumn {
     }
 }
 
+/// Whether `selected` holds some of `line`, which is without its line break. An empty line is
+/// selected along with its break.
+pub(super) fn reaches(selected: &Range<usize>, line: &Range<usize>) -> bool {
+    selected.start < line.end.max(line.start + 1) && selected.end > line.start
+}
+
 fn columns(text: &str, rows: impl IntoIterator<Item = DiffRow>, paint: bool) -> [DiffColumn; 2] {
     let (mut old, mut new) = (DiffColumn::new(), DiffColumn::new());
     let mut offset = 0;
@@ -163,10 +178,9 @@ fn columns(text: &str, rows: impl IntoIterator<Item = DiffRow>, paint: bool) -> 
         .map(|(raw, row)| {
             let start = offset;
             offset += raw.len() + 1;
-            let marked = matches!(row.kind, DiffKind::Add | DiffKind::Del | DiffKind::Ctx);
             Line {
                 row,
-                source: start + usize::from(marked)..offset - 1,
+                source: start + usize::from(row.marked())..offset - 1,
             }
         })
         .peekable();

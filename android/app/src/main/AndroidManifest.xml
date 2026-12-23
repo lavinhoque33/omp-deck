@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Android 13+ runtime permission, requested only when the user enables push. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- The few seconds in which a notification's button reaches the desktop, without the app open. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <!-- User-confirmed APK updates, only through Android's per-app install permission and system installer. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
@@ -50,6 +52,12 @@
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
         </service>
+
+        <!-- Sends the answer of a pressed notification button; started only by that button's PendingIntent. -->
+        <service
+            android:name=".push.AnswerService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
 
         <!-- Destination of system-camera photos for the web page's file picker. -->
         <provider

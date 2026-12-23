@@ -131,11 +131,17 @@ describe('android bundle', () => {
       expect(name).not.toBe('sw.js');
     }
     expect(names).toContain('index.html');
+    // A notification's answer has its own small page there; a browser's worker answers itself.
+    expect(names).toContain('answer.html');
+    expect(existsSync(join(outdir, 'answer.html'))).toBe(false);
   });
 
   test('every URL is relative, so the bundle works under any asset path prefix', () => {
-    const html = readFileSync(join(androidDir, 'index.html'), 'utf8');
-    const urls = [...html.matchAll(/(?:src|href)="([^"]+)"/g)].map((match) => match[1] ?? '');
+    const page = (name: string) =>
+      [...readFileSync(join(androidDir, name), 'utf8').matchAll(/(?:src|href)="([^"]+)"/g)].map((match) => match[1] ?? '');
+    const answer = page('answer.html');
+    expect(answer.some((url) => url.endsWith('.js'))).toBe(true);
+    const urls = [...page('index.html'), ...answer];
     expect(urls.some((url) => url.endsWith('.js'))).toBe(true);
     expect(urls.some((url) => url.endsWith('.css'))).toBe(true);
     for (const url of urls) {

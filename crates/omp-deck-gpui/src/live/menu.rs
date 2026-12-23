@@ -45,6 +45,7 @@ pub(crate) struct ChatMenu {
 #[derive(Clone, PartialEq, Eq)]
 enum Pick {
     Copy,
+    Quote,
     SelectAll,
     Cut,
     Paste,
@@ -532,6 +533,11 @@ impl Deck {
                         .enabled(selects),
                 );
                 items.push(
+                    Item::new(Pick::Quote, "Add to message", "quote")
+                        .keys(crate::selection_bar::KEYS)
+                        .enabled(selects),
+                );
+                items.push(
                     Item::new(Pick::SelectAll, "Select all", "list")
                         .keys("Ctrl+A")
                         .enabled(self.live.selection_extent().is_some()),
@@ -688,6 +694,10 @@ impl Deck {
             _ => match pick {
                 Pick::Copy => {
                     self.live.copy(cx);
+                }
+                Pick::Quote => {
+                    let source = crate::selection_bar::Source::Conversation;
+                    self.quote_selection(Some(source), window, cx);
                 }
                 Pick::SelectAll => self.live.select_all(),
                 _ => {

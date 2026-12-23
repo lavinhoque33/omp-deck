@@ -1031,6 +1031,45 @@ textarea.input {
   text-transform: uppercase;
   color: var(--muted);
 }
+/* The line a finished stretch of work folds into. */
+.work-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 36px;
+  margin: 6px 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  text-align: left;
+  white-space: nowrap;
+}
+.work-line svg {
+  flex: none;
+}
+.work-line[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+.work-line strong,
+.work-line .lead {
+  font-weight: 600;
+  color: var(--text);
+}
+.work-steps {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.work-added {
+  color: var(--ok-text);
+}
+.work-removed {
+  color: var(--danger-text);
+}
 .marker {
   display: flex;
   align-items: center;

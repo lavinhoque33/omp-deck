@@ -504,6 +504,36 @@ export function changes(project: string): Extract<api.FeedValue, { feed: 'change
   };
 }
 
+/** The commit whose id is all `a` changed one file; the branch changed three. */
+export function compared(what: api.CompareWith): Extract<api.FeedValue, { feed: 'compared' }> {
+  const file = (path: string, patch: Partial<api.ChangedFile>): api.ChangedFile => ({
+    path, orig_path: null, staged: null, unstaged: null, untracked: false, conflicted: false, is_dir: false, ...patch,
+  });
+  const files = [
+    file('pwa/src/app/client.ts', { unstaged: 'modified' }),
+    file('pwa/src/app/transfer.ts', { unstaged: 'added' }),
+    file('pwa/src/app/push-client.ts', { orig_path: 'pwa/src/app/push.ts', unstaged: 'renamed' }),
+  ];
+  return what.type === 'branch'
+    ? { feed: 'compared', files, base: 'main', error: null, truncated: false }
+    : { feed: 'compared', files: files.slice(0, 1), base: null, error: null, truncated: false };
+}
+
+export function history(now: number): Extract<api.Resp, { type: 'history' }> {
+  const commit = (letter: string, subject: string, hours: number, own: boolean): api.CommitView => ({
+    id: letter.repeat(40), short: letter.repeat(7), subject, author: 'Ada', at_unix_ms: now - hours * 3_600_000, own,
+  });
+  return {
+    type: 'history',
+    base: 'main',
+    commits: [
+      commit('a', 'Announce the slice 4 features', 2, true),
+      commit('b', 'Send presence after a reconnect', 5, true),
+      commit('c', 'Release 0.9.2', 40, false),
+    ],
+  };
+}
+
 export const DIFF_TEXT = `diff --git a/pwa/src/app/client.ts b/pwa/src/app/client.ts
 index 3f2a9c1..8b7d4e0 100644
 --- a/pwa/src/app/client.ts

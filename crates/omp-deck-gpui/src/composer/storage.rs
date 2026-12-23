@@ -508,7 +508,7 @@ impl Composer {
                     let input = std::mem::take(&mut composer.loading_input);
                     let attachments = std::mem::take(&mut composer.loading_attachments);
                     composer.attach_checked(attachments, cx);
-                    composer.insert_paths(&input, window, cx);
+                    composer.insert_text(&input, window, cx);
                     if composer.clipboard_ready() {
                         cx.emit(super::Intent::Paste);
                     }

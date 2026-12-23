@@ -45,6 +45,7 @@ mod audio;
 mod dirs;
 mod previews;
 mod recovery;
+mod review;
 mod s4;
 mod session_index;
 mod team;
@@ -249,6 +250,7 @@ impl DeviceConn {
             prose: self.features.contains(api::FEATURE_PROSE),
             admin: self.features.contains(api::FEATURE_ADMIN) && self.s4(),
             runs: self.features.contains(api::FEATURE_RUNS),
+            push_answers: self.features.contains(api::FEATURE_PUSH_ANSWERS),
         }
     }
 
@@ -276,7 +278,14 @@ impl DeviceConn {
                 }
                 (Feed::Transcript { .. }, Topic::Transcript(p))
                 | (Feed::Checkpoints { .. }, Topic::Checkpoints(p))
-                | (Feed::Changes { .. }, Topic::Changes(p)) => st.path.as_ref() == Some(p),
+                // The listing knows the work tree the comments belong to.
+                | (Feed::Changes { .. } | Feed::Review { .. }, Topic::Changes(p)) => {
+                    st.path.as_ref() == Some(p)
+                }
+                (Feed::Review { .. }, Topic::Review(_)) => true,
+                (Feed::Compared { with, .. }, Topic::Compared { dir, with: w }) => {
+                    st.path.as_ref() == Some(dir) && review::scope(with) == *w
+                }
                 // The rows embed the running state; the scanned entries are reused.
                 (Feed::Inventory { .. }, Topic::Inventory | Topic::Running)
                 | (Feed::Usage {}, Topic::Usage)
@@ -422,6 +431,7 @@ pub(super) struct Gates {
     prose: bool,
     admin: bool,
     runs: bool,
+    push_answers: bool,
 }
 
 impl Gates {
@@ -434,6 +444,7 @@ impl Gates {
         prose: false,
         admin: false,
         runs: false,
+        push_answers: false,
     };
 }
 
@@ -949,12 +960,7 @@ fn below_prefix(path: &str, prefix: &str) -> bool {
 /// a device never sees (or acts on) the rest of an enclosing work tree, such as a home folder
 /// kept in git. `None` until the folder's place in the tree is known.
 fn project_changes(canon: &Canon, cwd: &Path, changes: &Changes) -> Option<Changes> {
-    let rest = canon.below(cwd, &changes.root)?;
-    let prefix = rest
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
+    let prefix = project_prefix(canon, cwd, &changes.root)?;
     Some(Changes {
         root: changes.root.clone(),
         branch: changes.branch.clone(),
@@ -965,6 +971,13 @@ fn project_changes(canon: &Canon, cwd: &Path, changes: &Changes) -> Option<Chang
             .cloned()
             .collect(),
     })
+}
+
+/// Where `cwd` is in the work tree at `root`, as [`below_prefix`] takes it.
+fn project_prefix(canon: &Canon, cwd: &Path, root: &Path) -> Option<String> {
+    let rest = canon.below(cwd, root)?;
+    let parts = rest.components().map(|c| c.as_os_str().to_string_lossy());
+    Some(parts.collect::<Vec<_>>().join("/"))
 }
 
 fn item(t: &TranscriptItem, root: Option<&Path>) -> api::Item {
@@ -1251,7 +1264,17 @@ impl Engine {
             api::FEATURE_RECOVERY.to_owned(),
             api::FEATURE_ADMIN.to_owned(),
             api::FEATURE_RUNS.to_owned(),
+            api::FEATURE_PUSH_ANSWERS.to_owned(),
+            api::FEATURE_REVIEW.to_owned(),
         ];
+        // Kept for the pushes it gets while it is not connected.
+        let answers = features.iter().any(|f| f == api::FEATURE_PUSH_ANSWERS);
+        if let Some(registry) = self.mobile.registry_mut()
+            && registry.get(id).is_some_and(|d| d.push_answers != answers)
+            && let Err(e) = registry.update(id, |d| d.push_answers = answers)
+        {
+            log::warn!("cannot record what the app of {id} supports: {e}");
+        }
         if self.notify.push.android_configured() {
             // Only with a valid FCM service account: a phone must not offer a registration the
             // gateway cannot deliver.
@@ -1337,6 +1360,7 @@ impl Engine {
         let now = Instant::now();
         self.step_s4_sources(now);
         self.expire_audio(now);
+        self.expire_push_answers(now);
         let mut i = 0;
         while i < self.devices.drafts.len() {
             let read = &self.devices.drafts[i];
@@ -1379,11 +1403,12 @@ impl Engine {
         for c in self.conns.values_mut() {
             if let Sink::Device(d) = &mut c.sink {
                 d.topic_changed(&Topic::Sessions);
-                // A changes feed waits for its folder's place in the work tree.
+                // These wait for their folder's place in the work tree.
                 for (feed, st) in &mut d.feeds {
-                    if matches!(feed, Feed::Changes { .. }) {
-                        st.dirty = true;
-                    }
+                    st.dirty |= matches!(
+                        feed,
+                        Feed::Changes { .. } | Feed::Compared { .. } | Feed::Review { .. }
+                    );
                 }
             }
         }
@@ -1552,9 +1577,18 @@ impl Engine {
                         subs.insert(Topic::Transcript(p.clone()));
                     }
                 }
-                Feed::Changes { .. } => {
+                // A review needs the listing's work tree, and its comments move with the files.
+                Feed::Changes { .. } | Feed::Review { .. } => {
                     if let Some(p) = &st.path {
                         subs.insert(Topic::Changes(p.clone()));
+                    }
+                }
+                Feed::Compared { with, .. } => {
+                    if let Some(p) = &st.path {
+                        subs.insert(Topic::Compared {
+                            dir: p.clone(),
+                            with: review::scope(with),
+                        });
                     }
                 }
                 Feed::Live {} => {
@@ -1743,6 +1777,14 @@ impl Engine {
                 };
                 changes_feed(&self.devices.canon, feed, &value)
             }
+            Feed::Compared { .. } | Feed::Review { .. } => match self.review_feed(feed, st) {
+                Some(body) => body,
+                // Computed on a worker; its result marks the feed again.
+                None => {
+                    st.dirty = false;
+                    return;
+                }
+            },
             other => match self.s4_feed_value(device, gates, other, st) {
                 Some(body) => body,
                 None => {
@@ -1876,7 +1918,7 @@ impl Engine {
         }
     }
 
-    fn device_answer(&self, conn: u64, id: u64, result: Result<Resp, ApiError>) {
+    pub(super) fn device_answer(&self, conn: u64, id: u64, result: Result<Resp, ApiError>) {
         if let Some(Sink::Device(d)) = self.conns.get(&conn).map(|c| &c.sink) {
             d.out.reply(
                 id,
@@ -1930,6 +1972,7 @@ impl Engine {
                 }
             ) && !link.features.contains(api::FEATURE_SESSION_INDEX)
             || recovery::requires_feature(&req.op) && !link.features.contains(api::FEATURE_RECOVERY)
+            || review::requires_feature(&req.op) && !link.features.contains(api::FEATURE_REVIEW)
             || matches!(
                 req.op,
                 Op::AgentChange { .. }
@@ -1954,6 +1997,12 @@ impl Engine {
             || admin && !link.features.contains(api::FEATURE_ADMIN)
             || matches!(&req.op, Op::PushPrefs { prefs } if prefs.github_runs.is_some())
                 && !link.features.contains(api::FEATURE_RUNS)
+            || (matches!(req.op, Op::AnswerPush { .. })
+                || matches!(&req.op, Op::PushPrefs { prefs }
+                    if prefs.answers.is_some() || prefs.quiet.is_some()))
+                && !link.features.contains(api::FEATURE_PUSH_ANSWERS)
+            || link.features.contains(api::FEATURE_ANSWER_ONLY)
+                && !matches!(req.op, Op::AnswerPush { .. } | Op::Ping {})
             || matches!(
                 req.op,
                 Op::Navigate {
@@ -2055,6 +2104,7 @@ impl Engine {
                     self.device_answer(conn, id, Err(e));
                 }
             }
+            Op::AnswerPush { token } => self.answer_push(conn, id, &device, &token),
             Op::Diff {
                 project,
                 file,
@@ -2080,6 +2130,29 @@ impl Engine {
                     };
                     self.on_query(conn, id, Query::Diff { root, file, side });
                 }
+                Err(e) => self.device_answer(conn, id, Err(e)),
+            },
+            Op::ReviewHistory { project } => match resolve_project(&self.groups(), &project) {
+                Ok(dir) => {
+                    let dir = dir.to_path_buf();
+                    self.on_query(conn, id, Query::History { dir, below: true });
+                }
+                Err(e) => self.device_answer(conn, id, Err(e)),
+            },
+            Op::ComparedDiff {
+                project,
+                file,
+                with,
+            } => match self.compared_file(&project, &file, &with) {
+                Ok((c, file)) => self.on_query(
+                    conn,
+                    id,
+                    Query::ScopedDiff {
+                        root: c.root,
+                        file,
+                        scope: c.scope,
+                    },
+                ),
                 Err(e) => self.device_answer(conn, id, Err(e)),
             },
             Op::Attach { live, mode } => self.device_attach(conn, id, &live, mode),
@@ -2231,7 +2304,9 @@ impl Engine {
                     }
                 }
             }
-            Feed::Changes { project } => Some(resolve_project(&groups, project)?.to_path_buf()),
+            Feed::Changes { project }
+            | Feed::Compared { project, .. }
+            | Feed::Review { project } => Some(resolve_project(&groups, project)?.to_path_buf()),
             other => self.s4_feed_path(&groups, other)?,
         };
         let Some(d) = self.device_mut(conn) else {
@@ -2595,10 +2670,17 @@ impl Engine {
             | Op::Models {}
             | Op::LiveAudio { .. }
             | Op::EditorDraft { .. }
+            | Op::AnswerPush { .. }
             | Op::Diff { .. }
+            | Op::ReviewHistory { .. }
+            | Op::ComparedDiff { .. }
             | Op::Attach { .. }
             | Op::Detach { .. }
             | Op::Ping {} => return Err(bad("not a journaled operation")),
+            op @ (Op::ReviewAdd { .. }
+            | Op::ReviewText { .. }
+            | Op::ReviewRemove { .. }
+            | Op::ReviewSend { .. }) => return self.review_mutation(key, op),
             other => return self.s4_mutation(conn, key, other),
         })
     }
@@ -2750,6 +2832,7 @@ impl Engine {
             }),
             Ok(Answer::Models(list)) => models_reply(&list, &self.settings.snapshot().config),
             Ok(Answer::Diff(d)) => ReplyResult::Ok(Resp::Diff { diff: diff(&d) }),
+            Ok(Answer::History(h)) => ReplyResult::Ok(review::history(h)),
             Ok(_) => ReplyResult::Ok(Resp::Unit {}),
             Err(e) => ReplyResult::Err(api_error(&self.devices.canon, &e)),
         }

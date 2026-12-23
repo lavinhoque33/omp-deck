@@ -3,7 +3,7 @@
 // Tool output and diffs render as text nodes inside the renderers; only the vendored Markdown's
 // escaped output and highlighter output use innerHTML.
 
-import { type ReactNode, memo, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, memo, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { ToolRenderHost } from '../../vendor/omp-collab/tool-render/index.ts';
 import { ToolView } from '../../vendor/omp-collab/tool-render/index.ts';
 import { Markdown } from '../../vendor/omp-collab/transcript/Markdown.tsx';
@@ -12,6 +12,7 @@ import { highlightReady, loadHighlight, onHighlightReady } from '../highlight.ts
 import { type ReplyImage, type TranscriptEntry, outReply } from '../transcript/adapter.ts';
 import { splitReply, type ReplyPart } from '../transcript/previews.ts';
 import type { ReplySlots } from '../transcript/reply-slots.ts';
+import { type Work, type WorkPart, type WorkRun, findWork, workTime } from '../transcript/work.ts';
 import { age, tokens } from '../ui/format.ts';
 import { type Preferences, usePreferences } from '../preferences.ts';
 import { Prose } from '../ui/Prose.tsx';
@@ -64,12 +65,58 @@ function useHighlightEpoch(): number {
   return epoch;
 }
 
+const NO_WORK: Work = { runs: [], parts: [] };
+
+/** Which runs are folded: finished ones, unless the reader opened them or was in the middle of one. */
+function useFolds(work: Work, following: () => boolean): { closed: ReadonlySet<string>; toggle: (key: string) => void; touch: (key: string) => void } {
+  const [, redraw] = useReducer((count: number) => count + 1, 0);
+  const state = useRef({ chosen: new Map<string, boolean>(), running: new Set<string>(), held: new Set<string>() }).current;
+  // At the end of the conversation folding moves nothing the reader is looking at.
+  const free = following();
+  if (free) state.held.clear();
+  const closed = new Set<string>();
+  for (const run of work.runs) {
+    if (!run.done) state.running.add(run.key);
+    else if (state.running.delete(run.key) && !free) state.held.add(run.key);
+    if (run.done && !(state.chosen.get(run.key) ?? state.held.has(run.key))) closed.add(run.key);
+  }
+  const toggle = useCallback((key: string) => {
+    const open = state.chosen.get(key) ?? state.held.has(key);
+    state.chosen.set(key, !open);
+    redraw();
+  }, [state]);
+  /** Something inside a running run was opened: it stays open when it finishes. */
+  const touch = useCallback((key: string) => {
+    if (state.running.has(key)) state.chosen.set(key, true);
+  }, [state]);
+  return { closed, toggle, touch };
+}
+
+function WorkLine({ run, closed, onToggle }: { run: WorkRun; closed: boolean; onToggle: (key: string) => void }): ReactNode {
+  const steps = run.tools === 1 ? run.name : `${run.tools} steps`;
+  return (
+    <button type="button" className="work-line" aria-expanded={!closed} onClick={() => onToggle(run.key)}>
+      <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="m6 4 4 4-4 4" />
+      </svg>
+      {run.ms !== null && <strong>Worked for {workTime(run.ms)}</strong>}
+      <span className={run.ms === null ? 'work-steps lead' : 'work-steps'}>{steps}</span>
+      {run.edits !== null && run.edits.added + run.edits.removed > 0 && <>
+        <span className="work-added">+{run.edits.added}</span>
+        <span className="work-removed">−{run.edits.removed}</span>
+      </>}
+      {run.failed > 0 && <span className="work-removed">{run.failed} failed</span>}
+    </button>
+  );
+}
+
 export function TranscriptList({
   entries,
   busy,
   host,
   now,
   source,
+  following = () => false,
 }: {
   entries: readonly TranscriptEntry[];
   /** The session is working: the last turn's unanswered calls are still running. */
@@ -78,14 +125,26 @@ export function TranscriptList({
   now: number;
   /** Where the entries' images are fetched from (null: not fetchable). */
   source: ImageSource | null;
+  /** Whether the reader is at the end, following new entries. */
+  following?: () => boolean;
 }): ReactNode {
   const epoch = useHighlightEpoch();
+  const { foldWork } = usePreferences();
+  const work = useMemo(() => (foldWork ? findWork(entries) : NO_WORK), [entries, foldWork]);
+  const { closed, toggle, touch } = useFolds(work, following);
   const lastAssistant = entries.findLastIndex((entry) => entry.kind === 'assistant');
   return (
-    <div className="transcript-list" key={epoch}>
-      {entries.map((entry, index) => (
-        <Entry key={entry.key} entry={entry} running={busy && index === lastAssistant} host={host} now={now} source={source} />
-      ))}
+    <div className="transcript-list" key={epoch} onClickCapture={event => {
+      const run = event.target instanceof Element ? event.target.closest('[data-work]')?.getAttribute('data-work') : null;
+      if (run) touch(run);
+    }}>
+      {entries.map((entry, index) => {
+        const parts = work.parts[index];
+        return (
+          <Entry key={entry.key} entry={entry} running={busy && index === lastAssistant} host={host} now={now} source={source}
+            work={parts} closed={parts?.filter(part => closed.has(part.run.key)).map(part => part.run.key).join(' ') ?? ''} onToggle={toggle} />
+        );
+      })}
     </div>
   );
 }
@@ -122,14 +181,35 @@ const Entry = memo(function Entry({
   host,
   now,
   source,
+  work,
+  closed,
+  onToggle,
 }: {
   entry: TranscriptEntry;
   running: boolean;
   host: ToolRenderHost;
   now: number;
   source: ImageSource | null;
+  /** The runs of work this entry has a part in, and the keys of the folded ones. */
+  work: readonly WorkPart[] | undefined;
+  closed: string;
+  onToggle: (key: string) => void;
 }): ReactNode {
   const prefs = usePreferences();
+  const folded = closed === '' ? [] : closed.split(' ');
+  const lineAt = (part: WorkPart | undefined, block: number) => part?.starts && part.run.done && part.from === block
+    ? <WorkLine key={`work-${part.run.key}`} run={part.run} closed={folded.includes(part.run.key)} onToggle={onToggle} />
+    : null;
+  if (entry.kind !== 'assistant' && work?.[0] !== undefined) {
+    const part = work[0];
+    const hidden = folded.includes(part.run.key);
+    return <>
+      {lineAt(part, 0)}
+      {hidden
+        ? entry.kind === 'tool_result' && <ImageStrip images={entry.images} source={source} />
+        : <Entry entry={entry} running={running} host={host} now={now} source={source} work={undefined} closed="" onToggle={onToggle} />}
+    </>;
+  }
   switch (entry.kind) {
     case 'user': {
       const content = entry.message.content;
@@ -146,6 +226,11 @@ const Entry = memo(function Entry({
     }
     case 'assistant': {
       const model = entry.message.model.length > 0 ? entry.message.model : null;
+      // Work that began in an earlier entry and is folded there leaves only its pictures here.
+      const whole = work?.[0];
+      if (whole !== undefined && !whole.starts && whole.to === entry.message.content.length && whole.from === 0 && folded.includes(whole.run.key)) {
+        return [...entry.images].map(([id, images]) => <ImageStrip key={id} images={images} source={source} />);
+      }
       return (
         <div className="turn">
           <div className="speaker">
@@ -153,6 +238,14 @@ const Entry = memo(function Entry({
             <Timestamp at={entry.message.timestamp} now={now} />
           </div>
           {entry.message.content.map((block, index) => {
+            const part = work?.find(part => part.from <= index && index < part.to);
+            const line = lineAt(part, index);
+            if (part !== undefined && folded.includes(part.run.key)) {
+              const images = block.type === 'toolCall' ? entry.images.get(block.id) : undefined;
+              return line === null && images === undefined ? null
+                : <div key={index}>{line}<ImageStrip images={images ?? []} source={source} /></div>;
+            }
+            const step = part === undefined ? undefined : part.run.key;
             switch (block.type) {
               case 'text':
                 return (
@@ -162,7 +255,10 @@ const Entry = memo(function Entry({
                 );
               case 'thinking':
                 return (
-                  <FoldedProse className="thinking" key={index} label="Thinking" text={block.thinking} />
+                  <div key={index} data-work={step}>
+                    {line}
+                    <FoldedProse className="thinking" label="Thinking" text={block.thinking} />
+                  </div>
                 );
               case 'toolCall': {
                 const result = entry.results.get(block.id);
@@ -176,7 +272,8 @@ const Entry = memo(function Entry({
                   );
                 }
                 return (
-                  <div key={index}>
+                  <div key={index} data-work={step}>
+                    {line}
                     <ToolView
                       name={block.name}
                       key={prefs.collapse && result !== undefined ? 'complete' : 'tool'}

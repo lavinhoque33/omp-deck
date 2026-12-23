@@ -1,0 +1,94 @@
+{
+  "messages": [
+    {
+      "type": "request",
+      "case": "subscribe compared with the branch base",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"compared\",\"project\":\"p-0123456789abcdef\",\"with\":{\"type\":\"branch\"}}}}"
+    },
+    {
+      "type": "request",
+      "case": "subscribe compared with a commit",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"compared\",\"project\":\"p-0123456789abcdef\",\"with\":{\"type\":\"commit\",\"id\":\"75ccb4f275ccb4f275ccb4f275ccb4f275ccb4f2\"}}}}"
+    },
+    {
+      "type": "request",
+      "case": "subscribe review",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"review\",\"project\":\"p-0123456789abcdef\"}}}"
+    },
+    {
+      "type": "request",
+      "case": "review_history",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"review_history\",\"project\":\"p-0123456789abcdef\"}}"
+    },
+    {
+      "type": "request",
+      "case": "compared_diff against the branch base",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"compared_diff\",\"project\":\"p-0123456789abcdef\",\"file\":\"src/a.rs\",\"with\":{\"type\":\"branch\"}}}"
+    },
+    {
+      "type": "request",
+      "case": "compared_diff of a commit",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"compared_diff\",\"project\":\"p-0123456789abcdef\",\"file\":\"src/a.rs\",\"with\":{\"type\":\"commit\",\"id\":\"75ccb4f275ccb4f275ccb4f275ccb4f275ccb4f2\"}}}"
+    },
+    {
+      "type": "request",
+      "case": "review_add on uncommitted lines",
+      "json": "{\"id\":1,\"seq\":9,\"op\":{\"op\":\"review_add\",\"project\":\"p-0123456789abcdef\",\"at\":{\"file\":\"src/a.rs\",\"side\":\"new\",\"start\":3,\"end\":4,\"quote\":[\"let a = 1;\",\"let b = 2;\"],\"more\":false,\"about\":{\"type\":\"uncommitted\"}},\"text\":\"Name this better.\"}}"
+    },
+    {
+      "type": "request",
+      "case": "review_add on lines of the branch",
+      "json": "{\"id\":1,\"seq\":10,\"op\":{\"op\":\"review_add\",\"project\":\"p-0123456789abcdef\",\"at\":{\"file\":\"src/a.rs\",\"side\":\"new\",\"start\":10,\"end\":40,\"quote\":[\"let a = 1;\",\"let b = 2;\"],\"more\":true,\"about\":{\"type\":\"branch\",\"base\":\"main\"}},\"text\":\"Too long.\"}}"
+    },
+    {
+      "type": "request",
+      "case": "review_add on a line a commit removed",
+      "json": "{\"id\":1,\"seq\":11,\"op\":{\"op\":\"review_add\",\"project\":\"p-0123456789abcdef\",\"at\":{\"file\":\"src/a.rs\",\"side\":\"old\",\"start\":7,\"end\":7,\"quote\":[\"old line\"],\"more\":false,\"about\":{\"type\":\"commit\",\"id\":\"75ccb4f275ccb4f275ccb4f275ccb4f275ccb4f2\",\"short\":\"75ccb4f\",\"subject\":\"Fix the “edge” case\"}},\"text\":\"Why was this removed?\"}}"
+    },
+    {
+      "type": "request",
+      "case": "review_add general",
+      "json": "{\"id\":1,\"seq\":12,\"op\":{\"op\":\"review_add\",\"project\":\"p-0123456789abcdef\",\"at\":null,\"text\":\"Please add tests.\"}}"
+    },
+    {
+      "type": "request",
+      "case": "review_text",
+      "json": "{\"id\":1,\"seq\":13,\"op\":{\"op\":\"review_text\",\"project\":\"p-0123456789abcdef\",\"comment\":1766361600000,\"text\":\"Rename it.\"}}"
+    },
+    {
+      "type": "request",
+      "case": "review_remove",
+      "json": "{\"id\":1,\"seq\":14,\"op\":{\"op\":\"review_remove\",\"project\":\"p-0123456789abcdef\",\"comments\":[1766361600000,1766361600001]}}"
+    },
+    {
+      "type": "request",
+      "case": "review_send",
+      "json": "{\"id\":1,\"seq\":15,\"op\":{\"op\":\"review_send\",\"live\":{\"key\":\"tmux:8:omp-deck:omp-1a2b\",\"generation\":7},\"comments\":[1766361600000],\"send\":true}}"
+    },
+    {
+      "type": "reply",
+      "case": "history",
+      "json": "{\"id\":4,\"ok\":{\"type\":\"history\",\"base\":\"main\",\"commits\":[{\"id\":\"75ccb4f275ccb4f275ccb4f275ccb4f275ccb4f2\",\"short\":\"75ccb4f\",\"subject\":\"Fix the “edge” case\",\"author\":\"Ada\",\"at_unix_ms\":1766361600000,\"own\":true}]}}"
+    },
+    {
+      "type": "reply",
+      "case": "history without a base",
+      "json": "{\"id\":5,\"ok\":{\"type\":\"history\",\"base\":null,\"commits\":[]}}"
+    },
+    {
+      "type": "event",
+      "case": "compared with the branch base",
+      "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"compared\",\"project\":\"p-0123456789abcdef\",\"with\":{\"type\":\"branch\"}},\"value\":{\"feed\":\"compared\",\"files\":[{\"path\":\"src/a.rs\",\"orig_path\":null,\"staged\":null,\"unstaged\":\"modified\",\"untracked\":false,\"conflicted\":false,\"is_dir\":false}],\"base\":\"main\",\"error\":null,\"truncated\":false}}"
+    },
+    {
+      "type": "event",
+      "case": "compared with a commit that is gone",
+      "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"compared\",\"project\":\"p-0123456789abcdef\",\"with\":{\"type\":\"commit\",\"id\":\"75ccb4f275ccb4f275ccb4f275ccb4f275ccb4f2\"}},\"value\":{\"feed\":\"compared\",\"files\":[],\"base\":null,\"error\":\"That commit is gone\",\"truncated\":false}}"
+    },
+    {
+      "type": "event",
+      "case": "review comments",
+      "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"review\",\"project\":\"p-0123456789abcdef\"},\"value\":{\"feed\":\"review\",\"comments\":[{\"id\":1766361600000,\"at\":{\"file\":\"src/a.rs\",\"side\":\"new\",\"start\":3,\"end\":4,\"quote\":[\"let a = 1;\",\"let b = 2;\"],\"more\":false,\"about\":{\"type\":\"uncommitted\"}},\"place\":\"exact\",\"text\":\"Name this better.\"},{\"id\":1766361600001,\"at\":{\"file\":\"src/a.rs\",\"side\":\"new\",\"start\":10,\"end\":40,\"quote\":[\"let a = 1;\",\"let b = 2;\"],\"more\":true,\"about\":{\"type\":\"branch\",\"base\":\"main\"}},\"place\":\"edited\",\"text\":\"Too long.\"},{\"id\":1766361600002,\"at\":{\"file\":\"src/a.rs\",\"side\":\"new\",\"start\":12,\"end\":12,\"quote\":[\"gone();\"],\"more\":false,\"about\":{\"type\":\"uncommitted\"}},\"place\":\"gone\",\"text\":\"Is this used?\"},{\"id\":1766361600003,\"at\":null,\"place\":\"exact\",\"text\":\"Please add tests.\"}],\"truncated\":false}}"
+    }
+  ]
+}

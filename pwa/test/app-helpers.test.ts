@@ -47,7 +47,16 @@ describe('push payloads', () => {
       JSON.stringify({ web_push: 8030, notification: { title: 'Fix the parser', body: 'Finished', navigate: '/#s=01HZ', tag: 't1', silent: true } }),
       ORIGIN,
     );
-    expect(payload).toEqual({ title: 'Fix the parser', body: 'Finished', navigate: '/#s=01HZ', tag: 't1', silent: true });
+    expect(payload).toEqual({ title: 'Fix the parser', body: 'Finished', navigate: '/#s=01HZ', tag: 't1', silent: true, actions: [] });
+  });
+
+  test('reads a question’s answers, all of them or none', () => {
+    const at = (actions: unknown) => parsePush(JSON.stringify({ notification: { title: 'x', actions } }), ORIGIN)?.actions;
+    const allow = { action: 'dG9rZW4', title: 'Allow', unlock: true };
+    expect(at([allow, { action: 'YWJj', title: 'Deny' }])).toEqual([{ action: 'dG9rZW4', title: 'Allow' }, { action: 'YWJj', title: 'Deny' }]);
+    expect(at([allow, { action: '', title: 'Deny' }])).toEqual([]);
+    expect(at([allow, 'Deny'])).toEqual([]);
+    expect(at('Deny')).toEqual([]);
   });
 
   test('keeps navigation on this origin', () => {

@@ -52,6 +52,17 @@ pub(super) fn tool_title(n: &SNode) -> String {
         .unwrap_or_else(|| super::cards::title_case(n.str("name").unwrap_or_default()))
 }
 
+/// What one step was about, in a few words.
+pub(super) fn step_name(n: &SNode) -> String {
+    tool_intent(n).map_or_else(
+        || match tool_target(n, false) {
+            Some((_, target)) => format!("{} · {target}", tool_title(n)),
+            None => tool_title(n),
+        },
+        Cow::into_owned,
+    )
+}
+
 pub(super) fn tool_intent(n: &SNode) -> Option<Cow<'_, str>> {
     let intent = n.str("intent")?.trim();
     (!intent.is_empty()
@@ -407,7 +418,7 @@ impl Conversation {
                 self.remeasure(&id);
             }
         }
-        self.tool_runs.open(at.row, &list);
+        self.work.open(at.row, &list);
         self.finder.get_mut().jump(&list, at);
     }
 

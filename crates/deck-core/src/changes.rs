@@ -13,6 +13,13 @@ use std::time::Duration;
 
 use crate::git::{self, GitBytes, native};
 
+mod scope;
+
+pub use scope::{
+    BranchBase, CommitInfo, History, Scope, branch_base, history, scoped_diff, scoped_list,
+    scoped_patch,
+};
+
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -127,8 +134,8 @@ pub struct FileDiff {
 // ---------------------------------------------------------------------------------------------
 // Listing
 
-/// Changes of the work tree containing `cwd`; `None` when `cwd` is not inside a work tree.
-pub fn list(cwd: &Path) -> Result<Option<Changes>, ChangesError> {
+/// The root of the work tree containing `cwd`; `None` when `cwd` is not inside one.
+pub fn root_of(cwd: &Path) -> Result<Option<PathBuf>, ChangesError> {
     let out = git::run_bytes(
         git::command(cwd, &["rev-parse", "--show-toplevel"], true),
         READ_TIMEOUT,
@@ -146,7 +153,14 @@ pub fn list(cwd: &Path) -> Result<Option<Changes>, ChangesError> {
         return Err(failed("git rev-parse", &out));
     }
     let top = String::from_utf8_lossy(&out.stdout);
-    let root = native(top.trim_end_matches(['\n', '\r']));
+    Ok(Some(native(top.trim_end_matches(['\n', '\r']))))
+}
+
+/// Changes of the work tree containing `cwd`; `None` when `cwd` is not inside a work tree.
+pub fn list(cwd: &Path) -> Result<Option<Changes>, ChangesError> {
+    let Some(root) = root_of(cwd)? else {
+        return Ok(None);
+    };
     let status = git::run_bytes(
         git::command(
             &root,
@@ -581,13 +595,17 @@ pub fn patch(root: &Path) -> Result<String, ChangesError> {
         staged.extend(diff_with(&[])?);
         staged
     };
+    Ok(cap_patch(&bytes))
+}
+
+fn cap_patch(bytes: &[u8]) -> String {
     let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_PATCH_BYTES)]).into_owned();
     if bytes.len() > MAX_PATCH_BYTES {
         let keep = text.rfind('\n').map_or(0, |i| i + 1);
         text.truncate(keep);
         text.push_str("# diff truncated at 8 MiB\n");
     }
-    Ok(text)
+    text
 }
 
 // ---------------------------------------------------------------------------------------------

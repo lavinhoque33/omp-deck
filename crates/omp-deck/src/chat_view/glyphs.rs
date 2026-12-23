@@ -17,6 +17,7 @@ pub fn lucide(name: &str) -> &'static str {
     }
     match n {
         "copy" => "\u{e09e}",
+        "quote" => "\u{e572}",
         "rewind" | "undo" => "\u{e147}",
         "history" | "recap" => "\u{e1f5}",
         "lightbulb" | "bulb" | "tip" => "\u{e1c2}",

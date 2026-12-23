@@ -4,7 +4,7 @@ The APK wraps the existing React phone UI in an Android WebView. It bundles the 
 
 ## Requirements
 
-- Android 8.0/API 26 or later; an up-to-date Android System WebView.
+- Android 8.0/API 26 or later; an up-to-date Android System WebView (119 or later: the bundled UI needs `Promise.withResolvers`).
 - Google Play Services for native FCM notifications. Session access itself does not depend on Firebase.
 - A configured HTTPS/WSS relay and an OmpDeck gateway with Android push support.
 
@@ -35,6 +35,17 @@ Never put the service-account JSON in the APK, on the phone, in the repository o
 Native registration replaces only that device's browser/native push transport; event preferences survive registration refreshes. Other paired devices are unchanged. Disabling notifications unregisters that desktop and removes its local native key. Revoking a device on the desktop also removes its registration. Removing the sender's service-account file and restarting the gateway disables Android sends; revoke the key in Google Cloud to invalidate the credential itself.
 
 The desktop encrypts notification content with a separate AES-256-GCM key for each desktop/phone registration. Google receives ciphertext, an opaque desktop id and delivery metadata, not the title, body or session destination. Android validates authentication, expiry and a durable replay cache before showing a private notification. Taps return to the bundled app and select the corresponding desktop/session. The currently visible, connected desktop is suppressed; other desktops are not. Event toggles remain governed by the gateway's canonical notification policy.
+
+### Answers on a notification
+
+With **Show questions and answer them** on (Settings → Notifications, off by default), a question shows its text and, for a phone
+with Control, its answers. Pressing one starts `AnswerService`, a short foreground service (`shortService`, not exported). It
+loads `answer.html` from the APK in a hidden WebView at the app's own origin, which reads the pairing and sends the one-time token over a
+connection of its own. That page has no JavaScript interface into the app beyond reporting its result, and cannot leave its
+origin. The app does not open; the notification says what became of the answer.
+
+**Allow**, **Yes** and choices ask for an unlock first; **Deny** and **No** work on the lock screen. Before Android 12
+the system cannot ask from the notification: a locked phone says to unlock and press again.
 
 Android app settings can disable notifications or impose background/battery restrictions. A Google send acceptance is not proof that a handset received or displayed it. A force-stopped app must be opened again before Android delivers messages to it.
 
@@ -100,7 +111,7 @@ app keeps its existing service-worker update flow; updating the relay alone stil
 
 ## Verification
 
-The checked-in JVM/device tests cover bridge validation/origin restrictions, file writes, Keystore storage, encryption/authentication/expiry/replay, per-desktop suppression and notification routing. Device tests inject messages into the real FCM service; that does **not** exercise Google's transport.
+The checked-in JVM/device tests cover bridge validation/origin restrictions, file writes, Keystore storage, encryption/authentication/expiry/replay, per-desktop suppression and notification routing. Device tests inject messages into the real FCM service; that does **not** exercise Google's transport. They also press answers for a desktop the phone does not know. `cd pwa && bun run live` answers real omp dialogs from the browser's notifications.
 
 The ignored `deck-service` gate `android_push_live` sends through the production FCM sender. Its registration file must contain a real native `{token,key,desktop}` and be mode 0600. Supply `OMP_DECK_FCM_CREDENTIALS`, `OMPDECK_ANDROID_PUSH_REGISTRATION`, `OMPDECK_ANDROID_PUSH_ORIGIN` and a nonexistent `OMPDECK_ANDROID_PUSH_CONFIRMED` marker path. Optionally set `OMPDECK_ANDROID_PUSH_SESSION` to an existing session id for a meaningful, read-only tap destination, then run:
 

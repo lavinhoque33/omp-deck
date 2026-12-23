@@ -83,6 +83,32 @@ class PushPayloadTest {
     }
 
     @Test
+    fun aQuestionBringsItsAnswersAsButtons() {
+        fun withActions(actions: String) =
+            """{"web_push":8030,"notification":{"title":"t","actions":$actions},"expires_unix_ms":${now + ttl}}"""
+        val allow = """{"action":"dG9r_ZW4-","title":"Allow","unlock":true}"""
+        val deny = """{"action":"YWJj","title":"Deny"}"""
+        val read = ok(withActions("[$allow,$deny]")).actions
+        assertEquals(listOf("dG9r_ZW4-", "YWJj"), read.map { it.token })
+        assertEquals(listOf("Allow", "Deny"), read.map { it.title })
+        assertEquals("letting something happen asks for an unlock", listOf(true, false), read.map { it.unlock })
+        assertTrue(ok("""{"web_push":8030,"notification":{"title":"t"},"expires_unix_ms":${now + ttl}}""").actions.isEmpty())
+        for (bad in listOf(
+            """"Deny"""",
+            """["Deny"]""",
+            "[$allow,$deny,$deny,$deny]",
+            """[$deny,{"action":"YWJj"}]""",
+            """[$deny,{"action":"","title":"x"}]""",
+            """[$deny,{"action":"a b","title":"x"}]""",
+            """[$deny,{"action":"${"a".repeat(65)}","title":"x"}]""",
+            """[$deny,{"action":"YWJj","title":" "}]""",
+            """[$deny,{"action":"YWJj","title":"x","unlock":"no"}]""",
+        )) {
+            assertEquals(bad, PayloadError.MALFORMED, error(withActions(bad)))
+        }
+    }
+
+    @Test
     fun navigationKeepsTheHashAndNamesTheRightDesktop() {
         assertEquals("/#d=$DESKTOP_A", PushPayload.navigate("https://relay.example.com/", DESKTOP_A))
         assertEquals("/#s=abc%20d&d=$DESKTOP_A", PushPayload.navigate("https://relay.example.com/#s=abc%20d", DESKTOP_A))

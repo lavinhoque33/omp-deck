@@ -22,12 +22,14 @@ mod interaction;
 mod math;
 mod menu;
 pub(crate) mod prose;
+mod quote;
 pub(crate) mod rich_markdown;
 mod rich_widgets;
 mod side;
 mod table;
 pub(crate) use menu::{ChatMenu, action_glyph, action_label, offered_actions};
 pub(crate) mod text;
+pub(crate) mod work;
 use interaction::Selection;
 pub(crate) use text::{
     ansi, ansi_source, diff_language, diff_rows, highlight_diff, markdown, spans,
@@ -44,7 +46,7 @@ pub(crate) fn tool_style(name: &str) -> (&'static str, u32) {
     match name.trim() {
         "read" | "cat" | "view" => ("\u{e0cc}", FILE_ACCENT),
         "write" | "create" => ("\u{e0c9}", FILE_ACCENT),
-        "edit" | "ast_edit" | "patch" | "apply_patch" | "multiedit" => ("\u{e320}", MUTED),
+        name if edits(name) => ("\u{e320}", MUTED),
         "bash" | "shell" | "eval" | "python" | "js" | "ssh" | "exec" | "notebook" | "debug" => {
             ("\u{e181}", MUTED)
         }
@@ -64,6 +66,14 @@ pub(crate) fn tool_style(name: &str) -> (&'static str, u32) {
         n if n.starts_with("mcp") => ("\u{e129}", MUTED),
         _ => ("\u{e1b1}", MUTED),
     }
+}
+
+/// Tools whose result carries a diff of what they changed.
+pub(crate) fn edits(name: &str) -> bool {
+    matches!(
+        name,
+        "edit" | "ast_edit" | "patch" | "apply_patch" | "multiedit"
+    )
 }
 
 /// Structured tool output carries no `text` field. Use the same representation
@@ -134,7 +144,7 @@ pub(super) fn collapsible(n: &SNode) -> bool {
 struct ColdReader {
     epoch: u64,
     anchor: Option<(String, Pixels)>,
-    closed_groups: Vec<String>,
+    kept_work: Vec<(String, work::Kept)>,
 }
 
 type RemoteCaret = Rc<RefCell<Option<(String, String, Point<Pixels>)>>>;
@@ -163,7 +173,7 @@ pub(super) struct Conversation {
     folded_recaps: HashSet<String>,
     /// Checklist phases flipped against their default, by `(checklist, phase)`.
     phases: HashSet<(String, usize)>,
-    /// The model each assistant block started under, kept when the composer's model changes.
+    /// The model each turn started under (keyed by its prompt), kept when the composer's changes.
     bylines: RefCell<HashMap<String, String>>,
     images: RefCell<HashMap<String, crate::preview::BlobPicture>>,
     pub(super) page: Option<Snap>,
@@ -182,6 +192,7 @@ pub(super) struct Conversation {
     syntax: desktop::SyntaxCache,
     pub(super) zoom: Option<crate::image_viewer::Viewer>,
     selection: Option<Selection>,
+    selected_name: RefCell<Option<quote::Named>>,
     drag_origin: Option<Point<Pixels>>,
     selection_hits: interaction::Hits,
     bash_windows: RefCell<cards::BashWindows>,
@@ -190,7 +201,7 @@ pub(super) struct Conversation {
     wide_diff: Rc<std::cell::Cell<bool>>,
     hovered_cards: HashSet<String>,
     finder: RefCell<explorer::Finder>,
-    tool_runs: explorer::ToolRuns,
+    work: work::WorkRuns,
     nested_tools: HashSet<String>,
     pub(super) dragging: bool,
 }
@@ -239,11 +250,7 @@ impl Conversation {
             cold: self.snap.stamp.map(|(_, epoch)| ColdReader {
                 epoch,
                 anchor,
-                closed_groups: self
-                    .tool_runs
-                    .closed_starts()
-                    .filter_map(|i| self.rows.get(i).map(|(id, _)| id.clone()))
-                    .collect(),
+                kept_work: self.kept_work(0),
             }),
             folds: std::mem::take(&mut self.folds),
             expanded_blocks: std::mem::take(&mut self.expanded_blocks),
@@ -394,9 +401,25 @@ impl Conversation {
         Some(picture)
     }
 
-    pub(super) fn sync(&mut self, handle: &deck_term::TspHandle) {
+    /// The work runs from row `from` on that are not in their default state, by stable row id.
+    fn kept_work(&self, from: usize) -> Vec<(String, work::Kept)> {
+        self.work
+            .kept(from)
+            .filter_map(|(row, kept)| Some((self.rows.get(row)?.0.clone(), kept)))
+            .collect()
+    }
+
+    /// `fold`: finished work folds into one line.
+    pub(super) fn sync(&mut self, handle: &deck_term::TspHandle, fold: bool) {
         self.last_visible = Some(std::time::Instant::now());
         if self.snap.is_current(handle.revision(), handle.epoch()) {
+            if self.work.folds() != fold
+                && let Some(state) = &self.state
+            {
+                let held = self.reader_rows();
+                self.work
+                    .rebuild(fold, self.rows.len(), Vec::new(), state, held);
+            }
             return;
         }
         let reset = self.snap.resets;
@@ -464,7 +487,7 @@ impl Conversation {
         let Some(main) = self.snap.region("main") else {
             if !self.rows.is_empty() {
                 self.finder.get_mut().replace();
-                self.tool_runs = Default::default();
+                self.work = Default::default();
                 self.nested_tools.clear();
             }
             self.rows.clear();
@@ -472,11 +495,14 @@ impl Conversation {
             self.side_active = false;
             return;
         };
-        let state = self.state.get_or_insert_with(|| {
-            let list = ListState::new(0, ListAlignment::Bottom, px(240.));
-            list.set_follow_mode(FollowMode::Tail);
-            list
-        });
+        let state = self
+            .state
+            .get_or_insert_with(|| {
+                let list = ListState::new(0, ListAlignment::Bottom, px(240.));
+                list.set_follow_mode(FollowMode::Tail);
+                list
+            })
+            .clone();
         let resume = self.cold.take().filter(|cold| {
             self.snap
                 .stamp
@@ -485,7 +511,7 @@ impl Conversation {
         if reset != self.snap.resets {
             self.rows.clear();
             self.finder.get_mut().replace();
-            self.tool_runs = Default::default();
+            self.work = Default::default();
             self.side_bounds.get_mut().clear();
             if resume.is_none() {
                 self.folds.clear();
@@ -505,6 +531,10 @@ impl Conversation {
         }
         let mut count = 0;
         let mut stable = self.rows.len();
+        // Rows that moved keep what the reader chose for their run.
+        let (anchor, mut moved) =
+            resume.map_or_else(Default::default, |cold| (cold.anchor, cold.kept_work));
+        let mut reworked = false;
         self.side_active = false;
         for n in self.snap.kids(main).filter(|n| !blank(&self.snap, n)) {
             self.side_active |= side::outside(n).is_some()
@@ -516,48 +546,48 @@ impl Conversation {
                     *stamp = n.sub;
                     self.finder.get_mut().invalidate(count..count + 1);
                     state.remeasure_items(count..count + 1);
+                    reworked |= self.work.set(count, work::part_of(&self.snap, n));
                 }
             } else {
                 stable = stable.min(count);
-                self.rows.truncate(count);
+                if count < self.rows.len() {
+                    moved = self.kept_work(count);
+                    self.rows.truncate(count);
+                    self.work.truncate(count);
+                }
                 self.rows.push((n.id.clone(), n.sub));
+                self.work.set(count, work::part_of(&self.snap, n));
             }
             count += 1;
         }
         self.rows.truncate(count);
+        self.work.truncate(count);
         let old = state.item_count();
         stable = stable.min(count);
         if stable != old || stable != count {
             state.splice(stable..old, count - stable);
             self.finder.get_mut().reshaped(stable, count);
-            let changed_group = self.tool_runs.rebuild(count, stable, |i| {
-                let tool = self
-                    .snap
-                    .get(&self.rows[i].0)
-                    .is_some_and(find_source::is_tool);
-                (tool, tool)
-            });
-            if let Some(from) = changed_group.filter(|&from| from < stable) {
-                state.remeasure_items(from..stable);
-            }
+            reworked = true;
         }
-        if let Some(cold) = resume {
-            if !cold.closed_groups.is_empty() {
-                let closed: HashSet<_> = cold.closed_groups.iter().map(String::as_str).collect();
-                for (i, (id, _)) in self.rows.iter().enumerate() {
-                    if closed.contains(id.as_str()) {
-                        self.tool_runs.restore_closed(i);
-                    }
-                }
-            }
-            if let Some((anchor, offset_in_item)) = cold.anchor
-                && let Some(item_ix) = self.rows.iter().position(|(id, _)| *id == anchor)
-            {
-                state.scroll_to(ListOffset {
-                    item_ix,
-                    offset_in_item,
-                });
-            }
+        if reworked || self.work.folds() != fold {
+            let held = self.reader_rows();
+            let moved: HashMap<_, _> = moved.into_iter().collect();
+            let carry = self
+                .rows
+                .iter()
+                .enumerate()
+                .skip(stable)
+                .take(if moved.is_empty() { 0 } else { count })
+                .filter_map(|(i, (id, _))| Some((i, *moved.get(id)?)));
+            self.work.rebuild(fold, stable, carry, &state, held);
+        }
+        if let Some((anchor, offset_in_item)) = anchor
+            && let Some(item_ix) = self.rows.iter().position(|(id, _)| *id == anchor)
+        {
+            state.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item,
+            });
         }
         let snap = &self.snap;
         self.folds.retain(|id, (choice, base)| {
@@ -583,10 +613,17 @@ impl Conversation {
         self.nested_tools.retain(|id| snap.get(id).is_some());
     }
     pub(super) fn view(&self, other: Option<u64>, cx: &Context<Deck>) -> Div {
-        self.view_inner(other, None, cx)
+        self.view_inner(other, None, None, cx)
     }
 
-    pub(super) fn view_active(&self, uid: u64, replaced: Option<&str>, cx: &Context<Deck>) -> Div {
+    /// The active tab's conversation, `bar` over what is selected in it.
+    pub(super) fn view_active(
+        &self,
+        uid: u64,
+        replaced: Option<&str>,
+        bar: Option<Stateful<Div>>,
+        cx: &Context<Deck>,
+    ) -> Div {
         {
             let mut current = self.replaced_ask.borrow_mut();
             if current.as_deref() != replaced {
@@ -599,10 +636,16 @@ impl Conversation {
                 *current = replaced.map(str::to_owned);
             }
         }
-        self.view_inner(None, Some(uid), cx)
+        self.view_inner(None, Some(uid), bar, cx)
     }
 
-    fn view_inner(&self, other: Option<u64>, active: Option<u64>, cx: &Context<Deck>) -> Div {
+    fn view_inner(
+        &self,
+        other: Option<u64>,
+        active: Option<u64>,
+        bar: Option<Stateful<Div>>,
+        cx: &Context<Deck>,
+    ) -> Div {
         self.layouts.borrow_mut().clear();
         self.layout_bytes.set(0);
         self.selection_hits.borrow_mut().clear();
@@ -643,42 +686,49 @@ impl Conversation {
             if live.replaced_ask.borrow().as_deref() == Some(n.id.as_str()) {
                 return div().h(px(0.)).into_any();
             }
-            let body = |live: &Conversation| live.row(n, i, uid, &deck, cx);
-            if let Some((range, closed)) = live.tool_runs.group(i) {
-                if i != range.start && closed {
-                    return div().h(px(0.)).into_any();
-                }
-                if i == range.start {
-                    let id = n.id.clone();
-                    let reset = live.snap.resets;
-                    let control = explorer::tool_group(
-                        ("live-tool-run", i),
-                        range.len(),
-                        closed,
-                        weak.clone(),
-                        move |d, cx| {
-                            if uid.is_some()
-                                && d.desktop.active() == uid
-                                && d.live.snap.resets == reset
-                                && d.live.rows.get(i).is_some_and(|(row, _)| *row == id)
-                                && let Some(list) = &d.live.state
-                                && d.live.tool_runs.toggle(i, list)
-                            {
-                                cx.notify();
-                            }
-                        },
-                    );
-                    return crate::workspace::chat_row(
-                        column()
-                            .gap_1()
-                            .py_1()
-                            .child(control)
-                            .when(!closed, |r| r.child(body(live))),
-                    )
-                    .into_any();
-                }
+            let shown = live.work.shown(i);
+            let body = shown.body.then(|| live.row(n, i, uid, &deck, cx));
+            if let Some((sum, closed)) = shown.line {
+                let id = n.id.clone();
+                let reset = live.snap.resets;
+                let name = live
+                    .rows
+                    .get(sum.first)
+                    .and_then(|(id, _)| live.snap.get(id))
+                    .map(find_source::step_name)
+                    .unwrap_or_default();
+                let control = work::line(
+                    ("live-work", i),
+                    sum,
+                    name,
+                    closed,
+                    weak.clone(),
+                    move |d, cx| {
+                        if uid.is_some()
+                            && d.desktop.active() == uid
+                            && d.live.snap.resets == reset
+                            && d.live.rows.get(i).is_some_and(|(row, _)| *row == id)
+                            && let Some(list) = &d.live.state
+                            && d.live.work.toggle(i, list)
+                        {
+                            cx.notify();
+                        }
+                    },
+                );
+                return crate::workspace::chat_row(
+                    column()
+                        .gap(px(8.))
+                        .py_1()
+                        .children(live.byline(i))
+                        .child(control)
+                        .children(body),
+                )
+                .into_any();
             }
-            crate::workspace::chat_row(body(live)).into_any()
+            match body {
+                Some(body) => crate::workspace::chat_row(body).into_any(),
+                None => div().h(px(0.)).into_any(),
+            }
         })
         .flex_1()
         .min_h_0();
@@ -716,9 +766,8 @@ impl Conversation {
                                    _: &mut Window,
                                    cx: &mut Context<Deck>| {
                     if d.desktop.active() == Some(uid) {
-                        let changed = d.live.track_selection(e.position);
-                        d.live.end_drag();
-                        if changed {
+                        d.live.track_selection(e.position);
+                        if d.live.end_drag() {
                             cx.notify();
                         }
                     }
@@ -751,12 +800,9 @@ impl Conversation {
                     }),
                 )
             })
-            .when(other.is_none() && !state.is_following_tail(), |d| {
-                d.child(
+            .child({
+                let jump = (other.is_none() && !state.is_following_tail()).then(|| {
                     button("jump-end")
-                        .absolute()
-                        .self_center()
-                        .bottom(px(10.))
                         .occlude()
                         .rounded_full()
                         .bg(rgb(PANEL))
@@ -775,8 +821,17 @@ impl Conversation {
                                 state.set_follow_mode(FollowMode::Tail);
                                 cx.notify();
                             }
-                        })),
-                )
+                        }))
+                });
+                column()
+                    .absolute()
+                    .left(px(10.))
+                    .right(px(10.))
+                    .bottom(px(10.))
+                    .items_center()
+                    .gap(px(8.))
+                    .children(bar)
+                    .children(jump)
             })
     }
     /// The model chip of omp's composer, the byline of the answers started under it.

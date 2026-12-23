@@ -87,6 +87,18 @@ export const FEATURE_RECOVERY = 'workspace_recovery';
 export const FEATURE_ADMIN = 'mobile_admin';
 /** `github_runs` in {@link PushPrefs}. */
 export const FEATURE_RUNS = 'github_runs';
+/** Answers on a notification: `answers` and `quiet` in {@link PushPrefs}, and the `answer_push` op. */
+export const FEATURE_PUSH_ANSWERS = 'push_answers';
+/**
+ * Announced by a connection that only answers a notification while the app may be connected too: it
+ * neither replaces the phone's session nor is replaced by it (`app/answer.ts`).
+ */
+export const FEATURE_ANSWER_ONLY = 'answer_only';
+/**
+ * Review comments the desktop keeps (`review` feed, `review_*` ops) and changes compared with a branch base
+ * or a commit (`compared` feed, `compared_diff`, `review_history`).
+ */
+export const FEATURE_REVIEW = 'saved_review';
 /**
  * The whole session index (every project's sessions, ordered by project id then session id) in
  * pages of up to {@link MAX_SESSION_INDEX_PAGE} entries (`session_index` feed). Requires `s4`.
@@ -217,6 +229,63 @@ export interface ReviewComment {
   text: string;
 }
 
+/** What a project is compared with (tag `type`); its uncommitted changes are the `changes` feed. */
+export type CompareWith =
+  /** Everything since the branch left its base, uncommitted changes included. */
+  | { type: 'branch' }
+  /** One commit, by its full id. */
+  | { type: 'commit'; id: string };
+
+/** The version of a file a comment's line numbers count in: after the change, or before it (deleted lines). */
+export type LineSide = 'new' | 'old';
+/** What became of a comment's lines: `edited` numbers name what is there now, `gone` ones where they were. */
+export type LinePlace = 'exact' | 'edited' | 'gone';
+
+/** The changes a comment was written on (tag `type`). */
+export type CommentAbout =
+  | { type: 'uncommitted' }
+  | { type: 'branch'; base: string }
+  | { type: 'commit'; id: string; short: string; subject: string };
+
+/** Quoted lines of a {@link CommentAt} at most. */
+export const MAX_QUOTE_LINES = 12;
+/** UTF-8 bytes of a review comment at most. */
+export const MAX_COMMENT_TEXT = 16 * 1024;
+
+/** Lines `start..=end` of a repo-relative file, with the first {@link MAX_QUOTE_LINES} of them quoted. */
+export interface CommentAt {
+  file: string;
+  side: LineSide;
+  start: number;
+  end: number;
+  /** Without the diff marker. */
+  quote: string[];
+  /** The range has more lines than `quote`. */
+  more: boolean;
+  about: CommentAbout;
+}
+
+/** A review comment the desktop keeps. */
+export interface SavedComment {
+  /** Unique in its repository, never reused. */
+  id: number;
+  /** `null`: a general comment. */
+  at: CommentAt | null;
+  place: LinePlace;
+  text: string;
+}
+
+/** A commit of the `history` reply. */
+export interface CommitView {
+  id: string;
+  short: string;
+  subject: string;
+  author: string;
+  at_unix_ms: number;
+  /** Made on this branch (not part of its base). */
+  own: boolean;
+}
+
 export interface SyncParts {
   omp: boolean;
   sessions: boolean;
@@ -240,6 +309,10 @@ export interface PushPrefs {
   agent_titles?: boolean;
   /** The GitHub runs of a push from the desktop ended. Absent: off. */
   github_runs?: boolean;
+  /** A push about a waiting question says what is asked and carries its answers. Absent: follows `show_titles`. */
+  answers?: boolean;
+  /** Hold pushes back while the user is at the computer. Absent: on. */
+  quiet?: boolean;
 }
 
 /** A tool-approval decision (tag `type`). */
@@ -326,7 +399,10 @@ export type Feed =
   | { feed: 'workspace' }
   | { feed: 'admin' }
   /** Feature `session_index`: the page of the session index starting at `offset` (an index over the whole list). */
-  | { feed: 'session_index'; offset: number };
+  | { feed: 'session_index'; offset: number }
+  // feature `saved_review`
+  | { feed: 'compared'; project: string; with: CompareWith }
+  | { feed: 'review'; project: string };
 
 export interface BackupJobView {
   id: string;
@@ -506,7 +582,16 @@ export type Op =
   | { op: 'push_test' }
   | { op: 'attachment_quota'; gib: number }
   | { op: 'backup_destination'; target: string }
-  | { op: 'backup_cancel'; job: string };
+  | { op: 'backup_cancel'; job: string }
+  // feature `push_answers`: a notification's one-time answer; Control, not journaled
+  | { op: 'answer_push'; token: string }
+  // feature `saved_review`
+  | { op: 'review_history'; project: string }
+  | { op: 'compared_diff'; project: string; file: string; with: CompareWith }
+  | { op: 'review_add'; project: string; at: CommentAt | null; text: string }
+  | { op: 'review_text'; project: string; comment: number; text: string }
+  | { op: 'review_remove'; project: string; comments: number[] }
+  | { op: 'review_send'; live: LiveRef; comments: number[]; send: boolean };
 
 export type OpName = Op['op'];
 
@@ -625,6 +710,13 @@ const OP_CLASS: { readonly [K in OpName]: Class } = {
   attachment_quota: 'manage',
   backup_destination: 'manage',
   backup_cancel: 'manage',
+  answer_push: 'control',
+  review_history: 'view',
+  compared_diff: 'view',
+  review_add: 'control',
+  review_text: 'control',
+  review_remove: 'control',
+  review_send: 'control',
 };
 
 /** Every op tag, in Rust `Op::NAMES` order. */
@@ -650,6 +742,7 @@ const UNJOURNALED: Partial<Record<OpName, true>> = {
   update_check: true,
   editor_draft: true,
   live_audio: true,
+  answer_push: true,
 };
 
 /** Whether a Control or Manage op needs a `seq` (transfers and other direct requests do not). */
@@ -1277,6 +1370,10 @@ export type FeedValue =
       revision: string;
       entries: SessionIndexEntry[];
     }
+  /** The changed files, each as one `unstaged` change; `base`: the branch compared with (`branch` only). */
+  | { feed: 'compared'; files: ChangedFile[]; base: string | null; error: string | null; truncated: boolean }
+  /** In the order they were written. */
+  | { feed: 'review'; comments: SavedComment[]; truncated: boolean }
   | {
       feed: 'device';
       name: string;
@@ -1775,7 +1872,13 @@ export type Resp =
    * images sit in that editor. Images stay on the desktop; only their count is sent.
    */
   | { type: 'editor_draft'; text: string; images: number }
-  | { type: 'live_audio'; action: 'offer' | 'answer' | 'mute' | 'close'; call: string; data: string };
+  | { type: 'live_audio'; action: 'offer' | 'answer' | 'mute' | 'close'; call: string; data: string }
+  | { type: 'push_answered'; result: PushAnswer }
+  /** Newest commit first; `base`: what `branch` compares with, if anything. */
+  | { type: 'history'; base: string | null; commits: CommitView[] };
+
+/** What an answer given on a notification did: omp took it, or the question was gone already. */
+export type PushAnswer = 'answered' | 'gone';
 
 /** A refused request (tag `code`). */
 export type ApiError =
@@ -2019,6 +2122,27 @@ const welcome = struct<Welcome>({
 const classV = oneOf<Class>(['view', 'control', 'manage']);
 const viewMode = oneOf<ViewMode>(['observe', 'input', 'control']);
 
+const compareWith = tagged<CompareWith, 'type'>('type', { branch: {}, commit: { id: str } });
+const commentAt = struct<CommentAt>({
+  file: str,
+  side: oneOf<LineSide>(['new', 'old']),
+  start: u32,
+  end: u32,
+  quote: list(str),
+  more: bool,
+  about: tagged<CommentAbout, 'type'>('type', {
+    uncommitted: {},
+    branch: { base: str },
+    commit: { id: str, short: str, subject: str },
+  }),
+});
+const savedComment = struct<SavedComment>({
+  id: u64, at: nullable(commentAt), place: oneOf<LinePlace>(['exact', 'edited', 'gone']), text: str,
+});
+const commitView = struct<CommitView>({
+  id: str, short: str, subject: str, author: str, at_unix_ms: u64, own: bool,
+});
+
 /** A subscription: in requests, and echoed by the gateway in `Event.feed`. */
 const feed = tagged<Feed, 'feed'>('feed', {
   projects: {},
@@ -2044,6 +2168,8 @@ const feed = tagged<Feed, 'feed'>('feed', {
   workspace: {},
   admin: {},
   session_index: { offset: u32 },
+  compared: { project: str, with: compareWith },
+  review: { project: str },
 });
 
 // Slice-4 shapes of both directions, ahead of their users.
@@ -2052,6 +2178,7 @@ const syncParts = struct<SyncParts>({ omp: bool, sessions: bool, memory: bool })
 const pushPrefs = struct<PushPrefs>({
   turn_finished: bool, attention: bool, ended: bool, show_titles: bool,
   agent_messages: optional(bool), agent_titles: optional(bool), github_runs: optional(bool),
+  answers: optional(bool), quiet: optional(bool),
 });
 const treeFilter = oneOf<TreeFilter>(['conversation', 'default', 'all', 'labeled']);
 const imageRef = struct<ImageRef>({ blob: str, mime: str, bytes: u64 });
@@ -2671,6 +2798,8 @@ const feedValue = tagged<FeedValue, 'feed'>('feed', {
   orchestration: { rows: list(teamRow), truncated: bool },
   workspace: { enabled: list(workspaceSwitch), profile: memoryProfile, custom: memoryLimits, effective: memoryLimits, under_pressure: bool },
   session_index: { offset: u32, total: u32, revision: str, entries: list(sessionIndexEntry) },
+  compared: { files: list(changedFile), base: nullable(str), error: nullable(str), truncated: bool },
+  review: { comments: list(savedComment), truncated: bool },
   admin: {
     quota_gib: int(1, 100), omp_found: bool, live_control: bool, gui_clients: u32, jobs: u32, low_memory: bool,
     using_server: bool, drive_available: bool, drive_signed_in: bool, server: nullable(str), alternative: nullable(str),
@@ -2764,6 +2893,8 @@ const resp = tagged<Resp, 'type'>('type', {
   upload: { upload: str },
   editor_draft: { text: str, images: u32 },
   live_audio: { action: oneOf(['offer', 'answer', 'mute', 'close']), call: str, data: str },
+  push_answered: { result: oneOf<PushAnswer>(['answered', 'gone']) },
+  history: { base: nullable(str), commits: list(commitView) },
 });
 const apiError = tagged<ApiError, 'code'>('code', {
   unsupported: {},
@@ -2944,6 +3075,13 @@ const opV = tagged<Op, 'op'>('op', {
   attachment_quota: { gib: u32 },
   backup_destination: { target: str },
   backup_cancel: { job: str },
+  answer_push: { token: str },
+  review_history: { project: str },
+  compared_diff: { project: str, file: str, with: compareWith },
+  review_add: { project: str, at: nullable(commentAt), text: str },
+  review_text: { project: str, comment: u64, text: str },
+  review_remove: { project: str, comments: list(u64) },
+  review_send: { live: liveRef, comments: list(u64), send: bool },
   device_rename: { name: str },
   unpair: {},
   upload_begin: { name: str, mime: str, size: u64 },
@@ -3020,6 +3158,11 @@ export function decodeWelcome(body: Uint8Array): Welcome {
     throw new ApiDecodeError('welcome.protocol', `unsupported protocol ${value.protocol}`);
   }
   return value;
+}
+
+/** A comment this phone stored itself, checked like one from the gateway. */
+export function readSavedComment(value: unknown): SavedComment {
+  return savedComment(value, 'comment');
 }
 
 export function decodeReply(body: Uint8Array): Reply {

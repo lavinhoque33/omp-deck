@@ -27,7 +27,7 @@ export const choices = {
   quickAccess: ['Command palette', 'Left drawer'],
 } as const;
 const switches = {
-  wrap: false, markdown: true, thinking: false, tasks: false, collapse: false, labels: true, tabs: true,
+  wrap: false, markdown: true, thinking: false, tasks: false, foldWork: true, collapse: false, labels: true, tabs: true,
   enter: false, drafts: true, confirmInterrupt: false, keyboard: false, picker: true,
   fit: true, blink: false, resume: false, rememberGroups: false, rememberRecent: true,
 };

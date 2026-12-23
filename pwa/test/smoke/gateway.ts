@@ -63,12 +63,19 @@ export class SmokeGateway {
   }
 
   nextSeq = 100;
+  nextComment = 1_000;
   readonly outcomes = new Map<number, api.OutcomeView>();
   /** Shared model-picker preferences (the desktop's favorites, in starring order, and provider filter). */
   modelFavorites: string[] = [];
   modelProvider: string | null = null;
   /** Bookmarked (omp-pinned) session ids. */
   readonly bookmarks = new Set<string>();
+  /** Whether the gateway lists `saved_review` (a desktop without it only takes the `review` op). */
+  reviewSupported = true;
+  /** Saved review comments (of the one project that has any). */
+  comments: api.SavedComment[] = [];
+  /** Compared diffs asked for, as `<file> <with>`. */
+  readonly comparedDiffs: string[] = [];
   /** Whether the gateway lists `session_index` (a desktop without it rejects the feed). */
   sessionIndexSupported = true;
   /** The whole session index served in pages; null derives it from the fixtures (bookmarks and deletions applied). */
@@ -193,12 +200,13 @@ export class SmokeGateway {
             ...(this.workspaceSupported ? [api.FEATURE_WORKSPACE] : []),
             ...(this.teamSupported ? [api.FEATURE_TEAM] : []),
             ...(this.recoverySupported ? [api.FEATURE_RECOVERY] : []),
-            ...(this.adminSupported ? [api.FEATURE_ADMIN, api.FEATURE_RUNS] : []),
+            ...(this.adminSupported ? [api.FEATURE_ADMIN, api.FEATURE_RUNS, api.FEATURE_PUSH_ANSWERS] : []),
             ...(this.sessionIndexSupported ? [api.FEATURE_SESSION_INDEX] : []),
             ...(this.editorDraft ? [api.FEATURE_EDITOR_DRAFT] : []),
             ...(this.audio ? [api.FEATURE_LIVE_AUDIO] : []),
             ...(this.treeNav ? [api.FEATURE_TREE_NAV] : []),
             ...(this.prose ? [api.FEATURE_PROSE] : []),
+            ...(this.reviewSupported ? [api.FEATURE_REVIEW] : []),
           ]
         : [],
     };
@@ -217,6 +225,14 @@ export class SmokeGateway {
 
   handle(prefix: string): string {
     return `${prefix}-${(++this.#handles).toString(16).padStart(6, '0')}`;
+  }
+
+  /** Appends `items` to `session`'s transcript; every connection following it gets the continuation. */
+  append(session: string, items: api.Item[]): void {
+    const start = this.items(session, null).length;
+    this.extraItems.set(session, [...(this.extraItems.get(session) ?? []), ...items]);
+    this.changed('live');
+    for (const conn of this.#conns) conn.appended(session, start, items);
   }
 
   /** Re-sends every subscribed feed of `kind` to every connection. */
@@ -303,6 +319,10 @@ export class SmokeGateway {
         }
         return value;
       }
+      case 'compared':
+        return fx.compared(feed.with);
+      case 'review':
+        return { feed: 'review', comments: this.comments, truncated: false };
       case 'running': {
         if (this.holdRunning) return null;
         const value = fx.running(now);
@@ -435,13 +455,8 @@ export class SmokeConnection {
     for (const feed of this.#subs.values()) if (kinds.includes(feed.feed)) this.#sendFeed(feed);
   }
 
-  /** Appends `items` to `session`'s transcript and tells its subscribers. */
-  appendItems(session: string, items: api.Item[]): void {
-    const extra = this.#gw.extraItems.get(session) ?? [];
-    const start = this.#gw.items(session, null).length;
-    this.#gw.extraItems.set(session, [...extra, ...items]);
-    this.#gw.changed('live');
-    // Every connection following that transcript gets the continuation.
+  /** `session`'s transcript went on from item `start`. */
+  appended(session: string, start: number, items: api.Item[]): void {
     for (const feed of this.#subs.values()) {
       if (feed.feed === 'transcript' && feed.session === session && (feed.agent ?? null) === null) {
         this.#emit([this.#event({ type: 'feed', feed, value: { feed: 'transcript', start, items, reset: false } })]);
@@ -530,6 +545,11 @@ export class SmokeConnection {
         return { ok: { type: 'models', models: fx.models(), truncated: false, favorites: gw.modelFavorites, provider: gw.modelProvider } };
       case 'diff':
         return { ok: { type: 'diff', diff: fx.diff() } };
+      case 'compared_diff':
+        gw.comparedDiffs.push(`${op.file} ${op.with.type === 'commit' ? op.with.id : 'branch'}`);
+        return { ok: { type: 'diff', diff: fx.diff() } };
+      case 'review_history':
+        return { ok: fx.history(gw.now()) };
       case 'attach': {
         const spec = gw.specByLive(op.live);
         if (spec === undefined) return { err: { code: 'stale', current: null } };
@@ -747,22 +767,42 @@ export class SmokeConnection {
       }
       case 'worktree_create':
         return op.open ? ok(someLive('s-exited')) : unit;
+      case 'review_add':
+        gw.comments = [...gw.comments, { id: ++gw.nextComment, at: op.at, place: 'exact', text: op.text }];
+        gw.changed('review');
+        return unit;
+      case 'review_text':
+        gw.comments = gw.comments.map((c) => (c.id === op.comment ? { ...c, text: op.text } : c));
+        gw.changed('review');
+        return unit;
+      case 'review_remove':
+        gw.comments = gw.comments.filter((c) => !op.comments.includes(c.id));
+        gw.changed('review');
+        return unit;
       case 'prompt':
       case 'compose':
+      case 'review_send':
       case 'review': {
         const spec = gw.specByLive(op.live);
         if (spec === undefined) return { state: 'rejected', reason: { code: 'stale', current: null } };
-        const text =
-          op.op === 'review'
-            ? `Review comments:\n${op.comments.map((c) => `- ${c.file}:${c.start}-${c.end}: ${c.text}`).join('\n')}${op.general ? `\n\n${op.general}` : ''}`
-            : op.text;
+        let text: string;
+        if (op.op === 'review') {
+          text = `Review comments:\n${op.comments.map((c) => `- ${c.file}:${c.start}-${c.end}: ${c.text}`).join('\n')}${op.general ? `\n\n${op.general}` : ''}`;
+        } else if (op.op === 'review_send') {
+          const sent = gw.comments.filter((c) => op.comments.includes(c.id));
+          text = `Review comments:\n${sent.map((c) => `- ${c.at === null ? '' : `${c.at.file}:${c.at.start}-${c.at.end}: `}${c.text}`).join('\n')}`;
+          gw.comments = gw.comments.filter((c) => !op.comments.includes(c.id));
+          gw.changed('review');
+        } else {
+          text = op.text;
+        }
         const attachments = op.op === 'compose' ? op.attachments.map((a) => gw.finishedUploads.get(a) ?? a) : [];
         const shown = attachments.length === 0 ? text : `${attachments.map((a) => `"~/.local/share/omp-deck/attachments/${a}"`).join(' ')} ${text}`;
-        this.appendItems(spec.session, [{ type: 'user', text: shown, from_agent: false, at_unix_ms: gw.now() }]);
+        gw.append(spec.session, [{ type: 'user', text: shown, from_agent: false, at_unix_ms: gw.now() }]);
         gw.activity.set(spec.session, 'busy');
         gw.changed('live');
         setTimeout(() => {
-          this.appendItems(spec.session, [
+          gw.append(spec.session, [
             {
               type: 'assistant',
               text: `On it. ${attachments.length > 0 ? `I can see ${attachments.join(', ')}. ` : ''}Starting with the files you mentioned.`,
@@ -773,7 +813,7 @@ export class SmokeConnection {
           gw.activity.set(spec.session, spec.state === 'busy' ? 'busy' : 'idle');
           gw.changed('live');
         }, 1_500);
-        return ok({ type: 'submitted', request: 1, label: op.op === 'review' ? 'Review' : 'Prompt', delivery: { state: 'delivered' } });
+        return ok({ type: 'submitted', request: 1, label: op.op === 'review' || op.op === 'review_send' ? 'Review' : 'Prompt', delivery: { state: 'delivered' } });
       }
       case 'answer_ui': {
         const spec = gw.specByLive(op.live);

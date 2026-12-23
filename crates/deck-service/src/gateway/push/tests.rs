@@ -160,6 +160,7 @@ fn device(id: &str, key: u8) -> Device {
         last_seen_unix_ms: 1,
         push: None,
         android_push: None,
+        push_answers: false,
     }
 }
 
@@ -325,6 +326,7 @@ fn a_private_endpoint_is_skipped_at_send_time() {
         reg.devices(),
         |_| false,
         &offer(MobileKind::TurnFinished, &Opens::Session("s".to_owned())),
+        &mut |_, _| None,
     );
     rx.quiet(Duration::from_millis(500));
 }
@@ -423,7 +425,7 @@ fn payloads_are_declarative_generic_by_default_and_bounded() {
         format!("{} ended", "é".repeat(TITLE_CHARS))
     );
     // A title that cannot fit falls back to the generic text.
-    let huge_origin = format!("https://{}", "a".repeat(800));
+    let huge_origin = format!("https://{}", "a".repeat(MAX_PAYLOAD - 200));
     let p = json(
         &payload(
             MobileKind::TurnFinished,
@@ -435,6 +437,55 @@ fn payloads_are_declarative_generic_by_default_and_bounded() {
         .unwrap(),
     );
     assert_eq!(p["notification"]["body"], "A session finished");
+}
+
+#[test]
+fn a_question_states_itself_with_its_answers_or_goes_out_plain() {
+    let rx = Receiver::start(&[201]);
+    let ua = Ua::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = registry(dir.path(), &["d-1"]);
+    subscribe_ua(&mut reg, "d-1", &rx.endpoint("a"), &ua);
+    let mut push = push();
+    let opens = Opens::Session("s".to_owned());
+    let mut ask = |body: String| {
+        push.offer(
+            reg.devices(),
+            |_| false,
+            &offer(MobileKind::Attention, &opens),
+            &mut |_, _| {
+                Some(Asked {
+                    body: body.clone(),
+                    actions: vec![
+                        Action {
+                            action: "yes".to_owned(),
+                            title: "Allow".to_owned(),
+                            unlock: true,
+                        },
+                        Action {
+                            action: "no".to_owned(),
+                            title: "Deny".to_owned(),
+                            unlock: false,
+                        },
+                    ],
+                })
+            },
+        );
+        json(&ua.decrypt(rx.next().body))["notification"].take()
+    };
+    let sent = ask("A session wants to run:\nls".to_owned());
+    assert_eq!(sent["body"], "A session wants to run:\nls");
+    assert_eq!(
+        sent["actions"],
+        serde_json::json!([
+            {"action": "yes", "title": "Allow", "unlock": true},
+            {"action": "no", "title": "Deny"},
+        ])
+    );
+    // Never the buttons without the text they decide on.
+    let sent = ask("x".repeat(MAX_PAYLOAD));
+    assert_eq!(sent["body"], "A session needs your attention");
+    assert_eq!(sent.get("actions"), None);
 }
 
 /// A session the center watches turns busy, then idle: one canonical "turn finished".
@@ -493,6 +544,7 @@ fn apply(push: &mut Push, reg: &Registry, present: &[&str], effects: Vec<Effect>
                     origin: ORIGIN,
                     desktop: DESKTOP,
                 },
+                &mut |_, _| None,
             );
         }
     }
@@ -587,6 +639,7 @@ fn prefs_and_presence_decide_per_device() {
         reg.devices(),
         |id| id == "d-here",
         &offer(MobileKind::Attention, &Opens::Session("sess-9".to_owned())),
+        &mut |_, _| None,
     );
     let mut got: Vec<Received> = vec![rx.next(), rx.next()];
     rx.quiet(Duration::from_millis(500));
@@ -611,6 +664,7 @@ fn prefs_and_presence_decide_per_device() {
         reg.devices(),
         |_| false,
         &offer(MobileKind::Ended, &Opens::Session("sess-9".to_owned())),
+        &mut |_, _| None,
     );
     let mut paths: Vec<String> = (0..4).map(|_| rx.next().path).collect();
     paths.sort();
@@ -638,6 +692,7 @@ fn a_gone_subscription_is_deleted() {
         reg.devices(),
         |_| false,
         &offer(MobileKind::TurnFinished, &Opens::Session("s".to_owned())),
+        &mut |_, _| None,
     );
     rx.next();
     let gone = (0..250)
@@ -964,6 +1019,7 @@ fn android_push_follows_the_same_gates_as_web_push_and_is_sealed() {
         reg.devices(),
         |id| id == "d-here",
         &offer(MobileKind::Attention, &Opens::Session("sess-9".to_owned())),
+        &mut |_, _| None,
     );
     // d-off turned attention off, d-here is looking at the app, d-none has no subscription.
     let mut got: Vec<google::Request> = (0..2).map(|_| server.next_message()).collect();
@@ -1007,6 +1063,7 @@ fn android_push_follows_the_same_gates_as_web_push_and_is_sealed() {
         reg.devices(),
         |_| false,
         &offer(MobileKind::Ended, &Opens::Session("sess-9".to_owned())),
+        &mut |_, _| None,
     );
     let mut tokens: Vec<String> = (0..4)
         .map(|_| {
@@ -1071,6 +1128,7 @@ fn an_unregistered_token_is_deleted_exactly_and_never_a_newer_one() {
         reg.devices(),
         |_| false,
         &offer(MobileKind::TurnFinished, &Opens::Session("s".to_owned())),
+        &mut |_, _| None,
     );
     server.next_message();
     let gone = (0..250)
@@ -1306,6 +1364,7 @@ fn independent_agent_flags_survive_legacy_prefs_and_hide_agent_titles() {
         reg.devices(),
         |_| false,
         &offer(MobileKind::AgentMessage, &Opens::Session("a".into())),
+        &mut |_, _| None,
     );
     assert_eq!(
         json(&ua.decrypt(rx.next().body))["notification"]["body"],
@@ -1352,6 +1411,7 @@ fn agent_messages_use_attention_preferences_high_urgency_and_private_text() {
             title: "fix the parser: Choose a path",
             ..offer(MobileKind::AgentMessage, &opens)
         },
+        &mut |_, _| None,
     );
     let mut got = vec![rx.next(), rx.next()];
     rx.quiet(Duration::from_millis(500));

@@ -31,6 +31,8 @@ function NotificationsBody(): ReactNode {
   const client = useClient();
   const admin = useAdminSupport();
   const runs = useClientState(s => s.welcome?.features.includes(api.FEATURE_RUNS) === true);
+  const answers = useClientState(s => s.welcome?.features.includes(api.FEATURE_PUSH_ANSWERS) === true);
+  const mayAnswer = useClientState(s => s.welcome?.permissions.control === true);
   const [testing, setTesting] = useState(false);
   const testDelivery = async () => {
     setTesting(true);
@@ -173,6 +175,10 @@ function NotificationsBody(): ReactNode {
         {runs && <ToggleRow title="GitHub runs end" hint="The runs of something pushed from the desktop passed or failed."
           on={prefs.github_runs === true} disabled={!online || !on || push.busy}
           onChange={value => setPref('github_runs', value)} />}
+        {answers && <ToggleRow title="Quiet while I am at the computer"
+          hint="Held back while you use the desktop and it can tell you itself. Sent once you step away, unless you saw it there."
+          on={prefs.quiet !== false} disabled={!online || !on || push.busy}
+          onChange={value => setPref('quiet', value)} />}
       </Card>
 
       <Card title="Lock screen">
@@ -191,6 +197,16 @@ function NotificationsBody(): ReactNode {
           disabled={!online || !on || push.busy}
           onChange={(value) => setPref('show_titles', value)}
         />
+        {answers && <ToggleRow title="Show questions and answer them"
+          hint={<>
+            A question shows its text, such as the command to run{mayAnswer ? ', with its answers as buttons' : ''}.{' '}
+            {!mayAnswer ? 'This phone may only view sessions, so it gets no buttons. '
+              : push.native ? 'Allowing something asks to unlock the phone first. '
+              : 'A browser does not ask to unlock the phone first: whoever holds it can answer. '}
+            Off: “A session needs your attention”.
+          </>}
+          on={prefs.answers ?? prefs.show_titles} disabled={!online || !on || push.busy}
+          onChange={value => setPref('answers', value)} />}
         {admin && <ToggleRow title="Show agent message titles"
           hint="Show the session and message titles, never the message body. Off: “An agent sent you a message”."
           on={prefs.agent_titles ?? prefs.show_titles} disabled={!online || !on || push.busy}

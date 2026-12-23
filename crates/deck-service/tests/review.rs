@@ -2,8 +2,8 @@
 //! line-number comments become.
 
 use deck_service::review::{
-    Comment, HEADER, Loc, MAX_PROMPT_BYTES, MAX_QUOTE_LINES, PromptError, Side, Span, build_prompt,
-    span_from_diff, span_on_side,
+    About, Comment, HEADER, Loc, MAX_PROMPT_BYTES, MAX_QUOTE_LINES, Place, PromptError, Side, Span,
+    build_prompt, span_from_diff, span_on_side,
 };
 
 fn span(side: Side, start: u32, end: u32, quote: &[&str], more: bool) -> Span {
@@ -21,6 +21,8 @@ fn at(path: &str, span: Span, body: &str) -> Comment {
         loc: Some(Loc {
             path: path.to_owned(),
             span,
+            about: About::Uncommitted,
+            place: Place::Exact,
         }),
         body: body.to_owned(),
     }
@@ -167,4 +169,63 @@ fn spans_fall_back_to_deleted_lines_and_cap_the_quote() {
     let text = build_prompt(&[at("big", s, "split this")]).unwrap();
     assert!(text.contains("big:1-30\n> l0\n"));
     assert!(text.contains("> l11\n> …\nsplit this"));
+}
+
+#[test]
+fn a_review_of_a_branch_or_commit_says_what_its_lines_refer_to() {
+    let with = |mut c: Comment, about: About, place: Place| {
+        let l = c.loc.as_mut().unwrap();
+        (l.about, l.place) = (about, place);
+        c
+    };
+    let line = |side| at("src/a.rs", span(side, 3, 4, &["let x = 1;"], false), "why?");
+    let branch = || About::Branch {
+        base: "main".into(),
+    };
+    let commit = || About::Commit {
+        id: "abc1234def".into(),
+        short: "abc1234".into(),
+        subject: "Speed up".into(),
+    };
+
+    let text = build_prompt(&[
+        with(line(Side::New), branch(), Place::Edited),
+        with(line(Side::Old), branch(), Place::Exact),
+        general("Fine otherwise."),
+    ])
+    .unwrap();
+    assert!(
+        text.starts_with(
+            "Review comments on everything this branch changed since it left main, uncommitted changes included. "
+        ),
+        "{text}"
+    );
+    assert!(text.contains(
+        "1. src/a.rs:3-4 (these lines changed since the comment)\n> let x = 1;\nwhy?\n\n2. src/a.rs:3-4 (removed)\n"
+    ), "{text}");
+
+    // One commit only, and mixed with work since: its lines are never mistaken for today's.
+    let text = build_prompt(&[with(line(Side::New), commit(), Place::Exact)]).unwrap();
+    assert!(
+        text.starts_with("Review comments on commit abc1234. "),
+        "{text}"
+    );
+    assert!(text.contains("as that commit left them"), "{text}");
+    let text = build_prompt(&[
+        with(line(Side::Old), commit(), Place::Exact),
+        with(line(Side::New), About::Uncommitted, Place::Gone),
+    ])
+    .unwrap();
+    assert!(
+        text.starts_with("Review comments on my changes. "),
+        "{text}"
+    );
+    assert!(
+        text.contains("1. src/a.rs:3-4 (removed in commit abc1234 “Speed up”)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("2. src/a.rs:3-4 (these lines were deleted since the comment)\n"),
+        "{text}"
+    );
 }

@@ -14,7 +14,7 @@ import * as fixtures from '../test/smoke/fixtures.ts';
 
 const OUT = process.env['E2E_OUT'] ?? '/tmp/pwa-smoke/e2e';
 const TIMEOUT = 15_000;
-const group = ['tree', 'draft', 'images', 'agents', 'team', 'recovery', 'inbox', 'quick', 'rich', 'speakers', 'attachments', 'pairing', 'audio', 'focus', 'settings', 'admin', 'push', 'backup', 'sync', 'terminal'].find((name) => process.argv.includes(`--${name}`));
+const group = ['work', 'review', 'tree', 'draft', 'images', 'agents', 'team', 'recovery', 'inbox', 'quick', 'rich', 'speakers', 'attachments', 'pairing', 'audio', 'focus', 'settings', 'admin', 'push', 'backup', 'sync', 'terminal'].find((name) => process.argv.includes(`--${name}`));
 const only = group ? `${group}:` : null;
 mkdirSync(OUT, { recursive: true });
 
@@ -505,6 +505,111 @@ try {
     teamGateway.definitions = originalDefinitions;
   }
 
+  const changesRoute = 'route=changes&project=p-ompdeck&display=~%2FPersProject%2FOmpDeck';
+  const reviewGateway = smoke.gateway;
+  await scenario('review: comment on a commit and on uncommitted lines, reload, send', changesRoute, async page => {
+    const dialog = page.getByRole('dialog');
+    const comment = async (line: string, text: string, second?: string) => {
+      await dialog.locator('.drow', { hasText: line }).first().tap();
+      if (second !== undefined) await dialog.locator('.drow', { hasText: second }).first().tap();
+      await dialog.getByRole('button', { name: '✎ Comment' }).tap();
+      await dialog.getByLabel('Comment', { exact: true }).fill(text);
+      await dialog.getByRole('button', { name: 'Add comment' }).tap();
+      await dialog.locator('.inline-comment', { hasText: text }).waitFor();
+    };
+    const close = () => dialog.getByRole('button', { name: 'Close', exact: true }).tap();
+    // The commit's diff, with a range and a deleted line.
+    await page.locator('.scope-pill').tap();
+    await dialog.getByText('Commits on this branch').waitFor();
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: join(OUT, 'review-scope.png'), scale: 'css' });
+    await dialog.getByText('Announce the slice 4 features').tap();
+    await page.locator('.scope-pill', { hasText: 'aaaaaaa Announce' }).waitFor();
+    await page.locator('.session.compared').getByText('pwa/src/app/client.ts', { exact: true }).tap();
+    await comment('+/** Whether the gateway', 'Say which one', '+  return welcome !== null');
+    await comment('-export const DEVICE_FEATURES', 'Was this used?');
+    await page.screenshot({ path: join(OUT, 'review-commit.png'), scale: 'css' });
+    const about = reviewGateway.comments.map(c => c.at);
+    if (about[0]?.about.type !== 'commit' || about[0].end - about[0].start !== 2 || about[0].quote.length !== 3) throw new Error(`wrong range: ${JSON.stringify(about[0])}`);
+    if (about[1]?.side !== 'old' || about[1].quote[0] !== 'export const DEVICE_FEATURES: readonly string[] = [];') throw new Error(`wrong deleted line: ${JSON.stringify(about[1])}`);
+    if (reviewGateway.comparedDiffs[0] !== `pwa/src/app/client.ts ${'a'.repeat(40)}`) throw new Error('wrong diff asked for');
+    await close();
+    // Everything since main: the commit's comments stay with the commit.
+    await page.locator('.scope-pill').tap();
+    await dialog.getByText('Everything since main').tap();
+    await page.locator('.scope-pill', { hasText: 'Since main' }).waitFor();
+    if ((await page.locator('.session.compared').count()) !== 3) throw new Error('wrong branch listing');
+    await page.locator('.session.compared').getByText('pwa/src/app/client.ts', { exact: true }).tap();
+    await dialog.locator('.drow').first().waitFor();
+    if (await dialog.locator('.inline-comment').count()) throw new Error('a commit comment in the branch diff');
+    await comment('+    this.#sendPresence();', 'Only once?');
+    await close();
+    // Kept by the desktop: there after a reload, in the uncommitted diff, which reads it too.
+    await page.reload();
+    await page.locator('.review-pill', { hasText: 'Review · 3' }).waitFor();
+    await page.locator('.changes .session').getByText('pwa/src/app/client.ts', { exact: true }).tap();
+    await dialog.locator('.inline-comment', { hasText: 'Only once?' }).tap();
+    await dialog.getByLabel('Comment', { exact: true }).fill('Only once per link?');
+    await dialog.getByRole('button', { name: 'Save' }).tap();
+    await dialog.locator('.inline-comment', { hasText: 'Only once per link?' }).waitFor();
+    await close();
+    // The desktop followed the lines.
+    reviewGateway.comments = reviewGateway.comments.map((c, i) => (i === 2 ? { ...c, place: 'gone' as const } : c));
+    reviewGateway.changed('review');
+    await page.locator('.review-pill').tap();
+    await dialog.getByText('lines deleted since').waitFor();
+    await dialog.getByText('aaaaaaa Announce the slice 4 features').first().waitFor();
+    await dialog.getByLabel('General comment').fill('Nice work');
+    if (!(await dialog.getByRole('button', { name: '⇥ Insert into omp' }).isDisabled())) throw new Error('an unsaved general comment would be left out');
+    await dialog.getByRole('button', { name: 'Add general comment' }).tap();
+    await dialog.locator('.review-item', { hasText: 'Nice work' }).waitFor();
+    await dialog.locator('.review-item', { hasText: 'Was this used?' }).getByRole('button', { name: 'Delete comment' }).tap();
+    await dialog.getByText('Review · 3 comments').waitFor();
+    await page.screenshot({ path: join(OUT, 'review-sheet.png'), scale: 'css' });
+    await dialog.getByRole('button', { name: '⇥ Insert into omp' }).tap();
+    await dialog.waitFor({ state: 'detached' });
+    await page.locator('.review-pill', { hasText: /^Review$/ }).waitFor();
+  });
+
+  reviewGateway.comments = [];
+  await scenario('review: a view-only phone reads comments', changesRoute, async page => {
+    const dialog = page.getByRole('dialog');
+    const before = reviewGateway.permissions;
+    reviewGateway.permissions = { control: false, manage: false };
+    try {
+      reviewGateway.comments = [{ id: 7, at: null, place: 'exact', text: 'From the desktop' }];
+      await page.reload();
+      await page.locator('.review-pill', { hasText: 'Review · 1' }).tap();
+      await dialog.getByText('From the desktop').waitFor();
+      if (await dialog.getByRole('button', { name: /Delete comment|Discard all|Add general/ }).count()) throw new Error('a view-only phone can change comments');
+      await dialog.getByRole('button', { name: 'Close', exact: true }).tap();
+      await page.locator('.changes .session').getByText('pwa/src/app/client.ts', { exact: true }).tap();
+      await dialog.locator('.drow').first().waitFor();
+      if (await dialog.locator('button.drow').count()) throw new Error('a view-only phone can pick lines');
+    } finally {
+      reviewGateway.permissions = before;
+      reviewGateway.comments = [];
+    }
+  });
+
+  reviewGateway.reviewSupported = false;
+  await scenario('review: an older desktop still takes comments, kept on the phone', changesRoute, async page => {
+    const dialog = page.getByRole('dialog');
+    await page.locator('.changes .session').getByText('pwa/src/app/client.ts', { exact: true }).tap();
+    if (await page.locator('.scope-pill').count()) throw new Error('offers what the desktop cannot do');
+    await dialog.locator('.drow', { hasText: '+    this.#sendPresence();' }).tap();
+    await dialog.getByRole('button', { name: '✎ Comment' }).tap();
+    await dialog.getByLabel('Comment', { exact: true }).fill('Only once?');
+    await dialog.getByRole('button', { name: 'Add comment' }).tap();
+    await dialog.locator('.inline-comment', { hasText: 'Only once?' }).waitFor();
+    if (reviewGateway.comments.length) throw new Error('sent to a desktop that keeps none');
+    await dialog.getByRole('button', { name: 'Review · 1' }).tap();
+    await dialog.getByRole('button', { name: '⇥ Insert into omp' }).tap();
+    await dialog.waitFor({ state: 'detached' });
+    await page.locator('.review-pill', { hasText: /^Review$/ }).waitFor();
+  });
+  reviewGateway.reviewSupported = true;
+
   await scenario('quick: search projects, open changes and return to Inbox', 'route=inbox', async page => {
     await page.getByRole('button', { name: 'Find', exact: true }).tap();
     const dialog = page.getByRole('dialog');
@@ -778,6 +883,7 @@ try {
     await source.waitFor();
     if (await source.evaluate(node => getComputedStyle(node).fontSize) !== '20px') throw new Error('message size ignored');
     if (await page.locator('.session-tabs, .compose-model').count()) throw new Error('hidden controls still present');
+    await page.locator('.work-line').first().tap();
     await page.locator('.tv-head[aria-expanded="true"]').first().waitFor();
   });
 
@@ -2806,6 +2912,77 @@ try {
     await card.getByRole('button', { name: '✓ Yes' }).click();
     await card.first().waitFor({ state: 'detached' });
   });
+
+  if (!group || group === 'work') {
+    const session = 's-convo';
+    const conversation = `route=conversation&session=${session}&title=Ship%20mobile%20relay`;
+    const at = Date.now();
+    const says = (text: string, seconds: number): api.Item => ({ type: 'assistant', text, model: null, at_unix_ms: at + seconds * 1000 });
+    const step = (id: string, output: string): api.Item[] => [
+      { type: 'tool_call', call_id: id, name: 'bash', intent: `Check ${id}`, summary: `run ${id}`, args: '{}', args_value: { command: `run ${id}` } },
+      { type: 'tool_result', call_id: id, name: 'bash', text: output, is_error: false, truncated: false },
+    ];
+    const lines = (page: Page) => page.locator('.work-line');
+    const settled = async (condition: () => Promise<boolean>, what: string) => {
+      const until = Date.now() + TIMEOUT;
+      while (!await condition()) {
+        if (Date.now() > until) throw new Error(what);
+        await Bun.sleep(50);
+      }
+    };
+    const previous = gw.extraItems.get(session);
+    const restore = () => {
+      if (previous) gw.extraItems.set(session, previous);
+      else gw.extraItems.delete(session);
+    };
+    try {
+      await scenario('work: finished steps fold, open again and keep their pictures', conversation, async page => {
+        const line = lines(page).first();
+        await line.getByText('4 steps').waitFor();
+        await line.getByText('+1').waitFor();
+        await line.getByText('1 failed').waitFor();
+        const tools = page.locator('.turn .tv-head');
+        await settled(async () => await tools.count() === 0, 'folded steps are still drawn');
+        await page.locator('button.img-thumb img').nth(1).waitFor();
+        await page.screenshot({ path: join(OUT, 'work-folded.png'), scale: 'css' });
+        await line.tap();
+        await settled(async () => await tools.count() === 4, 'the steps did not open');
+        if (await line.getAttribute('aria-expanded') !== 'true') throw new Error('the open line does not say so');
+        await line.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: join(OUT, 'work-open.png'), scale: 'css' });
+        await line.tap();
+        await settled(async () => await tools.count() === 0, 'the steps did not fold again');
+      });
+      await scenario('work: a running stretch folds when the answer arrives, but not under the reader', conversation, async page => {
+        await lines(page).first().waitFor();
+        const count = await lines(page).count();
+        gw.append(session, [{ type: 'user', text: 'Check both parts', from_agent: false, at_unix_ms: at }, ...step('one', 'first output'), ...step('two', 'second output')]);
+        const running = page.locator('[data-work] .tv-head');
+        await running.nth(1).waitFor();
+        if (await lines(page).count() !== count) throw new Error('unfinished work has a line');
+        gw.append(session, [says('Both parts are fine.', 39.2)]);
+        await page.getByText('Worked for 39.2s').waitFor();
+        await settled(async () => await running.count() === 0, 'the finished steps did not fold');
+
+        // The reader scrolls up into the next stretch: it finishes, and stays open.
+        gw.append(session, [{ type: 'user', text: 'And the others', from_agent: false, at_unix_ms: at + 50_000 }, ...step('three', 'x\n'.repeat(60)), ...step('four', 'y\n'.repeat(60))]);
+        await running.nth(1).waitFor();
+        await page.locator('.chat-content').evaluate(el => { el.scrollTop = el.scrollHeight - el.clientHeight - 200; el.dispatchEvent(new Event('scroll')); });
+        await page.waitForTimeout(200);
+        gw.append(session, [says('The others too.\n\n'.repeat(20), 60)]);
+        await page.getByText('Worked for 10.0s').waitFor();
+        if (await running.count() !== 2) throw new Error('work folded under the reader');
+      });
+      await scenario('work: the setting shows every step', 'route=settings&section=conversation', async page => {
+        await page.getByRole('switch', { name: 'Fold finished work' }).or(page.getByLabel('Fold finished work')).first().tap();
+        await page.goto(smoke.url(conversation));
+        await page.locator('.turn .tv-head').first().waitFor();
+        if (await lines(page).count() !== 0) throw new Error('work is folded although the setting is off');
+      });
+    } finally {
+      restore();
+    }
+  }
 
   await scenario('download: transcript image and HTML export', 'route=conversation&session=s-convo&title=Ship%20mobile%20relay', async (page) => {
     // The transcript image is pulled chunk by chunk and shown as a thumbnail.

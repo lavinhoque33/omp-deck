@@ -1,5 +1,6 @@
 // Builds the PWA into dist/ (the relay serves it, see docs/notes/mobile-pwa.md):
 // - the app from index.html, with content-hashed names under dist/assets/ (served `immutable`);
+// - answer.html, in the Android bundle only (answers a notification without the app);
 // - src/sw.ts → dist/sw.js, unhashed, with the precache list and a version injected;
 // - public/ (manifest, icons) copied to the root;
 // - `.gz`/`.br` siblings for compressible files; never a source map.
@@ -83,7 +84,7 @@ export async function build({
   mkdirSync(outdir, { recursive: true });
 
   const app = await Bun.build({
-    entrypoints: [join(ROOT, 'index.html')],
+    entrypoints: ['index.html', ...(android ? ['answer.html'] : [])].map((page) => join(ROOT, page)),
     outdir,
     target: 'browser',
     minify,

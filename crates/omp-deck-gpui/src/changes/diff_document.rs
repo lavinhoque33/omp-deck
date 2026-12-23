@@ -23,7 +23,7 @@ pub(super) struct Mark {
     pub byte: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Selection {
     pub lane: Lane,
     pub anchor: Mark,
@@ -58,8 +58,6 @@ pub(super) struct Document {
     split: Vec<SplitRow>,
     slots: Vec<usize>,
     syntax: Vec<[u16; 2]>,
-    old_comments: Vec<(u32, usize)>,
-    new_comments: Vec<(u32, usize)>,
     pub widest: usize,
     pub digits: u32,
 }
@@ -88,12 +86,6 @@ impl Document {
                     if syntax[side] < SYNTAX_LIMIT {
                         indices[side] = syntax[side] as u16;
                         syntax[side] += 1;
-                    }
-                    // Old context can display syntax but isn't a commentable line in desktop policy.
-                    if side == 1 {
-                        doc.new_comments.push((no, i));
-                    } else if kind == RowKind::Del {
-                        doc.old_comments.push((no, i));
                     }
                 }
             }
@@ -124,9 +116,6 @@ impl Document {
             previous = kind;
         }
         doc.flush(&mut old, &mut new);
-        // Usually already ordered; a multi-file/combined patch can restart numbering.
-        doc.old_comments.sort_unstable();
-        doc.new_comments.sort_unstable();
         doc.digits = biggest.max(1).ilog10() + 1;
         doc
     }
@@ -174,16 +163,6 @@ impl Document {
                 }
             },
         }
-    }
-    pub fn comment_row(&self, side: Side, no: u32) -> Option<usize> {
-        let rows = if side == Side::Old {
-            &self.old_comments
-        } else {
-            &self.new_comments
-        };
-        rows.get(rows.partition_point(|&(line, _)| line < no))
-            .filter(|&&(line, _)| line == no)
-            .map(|&(_, i)| i)
     }
     pub fn syntax_index(&self, row: usize, lane: Lane, kind: RowKind) -> usize {
         self.syntax[row][syntax_side(lane, kind)] as usize
@@ -319,7 +298,7 @@ impl Offsets {
 
 #[cfg(test)]
 mod tests {
-    use super::{Document, Lane, Offsets, RowKind, Side};
+    use super::{Document, Lane, Offsets, RowKind};
 
     #[test]
     fn adjacent_replacements_pair_without_losing_before_and_after_rows() {
@@ -340,10 +319,9 @@ mod tests {
         let doc = Document::new(rows.len(), 100, rows.into_iter());
         assert_eq!(doc.row(1, Lane::Before), Some(1));
         assert_eq!(doc.row(1, Lane::After), Some(3));
-        assert_eq!(doc.slot(doc.comment_row(Side::New, 13).unwrap(), true), 2);
+        assert_eq!(doc.slot(4, true), 2);
         assert_eq!(doc.row(2, Lane::Before), Some(2));
         assert_eq!(doc.row(3, Lane::After), Some(5));
-        assert_eq!(doc.comment_row(Side::Old, 33), None);
         assert_eq!(doc.row(4, Lane::Before), Some(6));
         assert_eq!(doc.row(4, Lane::After), Some(6));
     }

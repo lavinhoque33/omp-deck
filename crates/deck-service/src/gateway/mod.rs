@@ -27,6 +27,7 @@ pub mod jobs;
 pub mod journal;
 pub mod lifetime;
 pub mod login_env;
+mod presence;
 pub mod protocol;
 pub mod push;
 pub mod remote;

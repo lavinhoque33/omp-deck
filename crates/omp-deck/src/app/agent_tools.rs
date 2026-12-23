@@ -366,7 +366,7 @@ impl App {
         if new && activate {
             self.agent_tools.focus = Some(request);
             self.show_session_tab(&target);
-            self.open_changes_panel();
+            self.open_changes_for_agent();
             self.raise_window(None);
         }
         self.ctx.request_repaint();
@@ -401,7 +401,7 @@ impl App {
         };
         self.agent_tools.focus = Some(request);
         self.show_session_tab(&target);
-        self.open_changes_panel();
+        self.open_changes_for_agent();
         self.raise_window(None);
     }
 
@@ -435,14 +435,14 @@ impl App {
             w.started = Some(Instant::now());
             w.on_tab = tab.is_some();
             self.show_session_tab(&target);
-            self.open_changes_panel();
+            self.open_changes_for_agent();
             return;
         };
         if let (Some(i), false) = (tab, on_tab) {
             // The view this window opened for the session is here: the panel follows it.
             self.agent_tools.shows[0].on_tab = true;
             self.activate(i);
-            self.open_changes_panel();
+            self.open_changes_for_agent();
             return;
         }
         let waited = started.elapsed();

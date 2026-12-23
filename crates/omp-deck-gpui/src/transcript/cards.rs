@@ -1,8 +1,15 @@
 //! Agent reader coordinates are card ordinals. Keep only indices into the gateway snapshot,
 //! including for parallel calls whose results arrive out of order.
 use super::{Entry, Item, agent::parsed, document::Document};
+use crate::live::work::{Part, Step};
+use deck_core::agents::ImageRef;
 use serde_json::Value;
-use std::{collections::HashMap, fmt::Write, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Default)]
 pub(super) struct Cards {
@@ -69,6 +76,92 @@ impl Cards {
 }
 
 impl<'a> Entry<'a> {
+    /// What the card is to the work around it. Only replies and prompts are timed, so a run
+    /// lasts from the one before it to the one after it.
+    pub(super) fn part(&self) -> Part {
+        let row = |at: &Option<SystemTime>, reply| Part::Break {
+            settled: true,
+            at: at
+                .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+                .map(|at| at.as_secs_f64() * 1000.),
+            reply,
+        };
+        let pictures = |images: &[ImageRef]| !images.is_empty();
+        match self.item {
+            Item::User { at, .. } => row(at, false),
+            Item::Assistant { at, .. } => row(at, true),
+            Item::Thinking { .. } => Part::Step(Step {
+                edits: Some((0, 0)),
+                ..Step::default()
+            }),
+            // What the agent says to its reader: a question, its final report, a mid-turn reply.
+            Item::ToolCall { name, .. } if matches!(name.as_str(), "ask" | "yield") => {
+                row(&None, false)
+            }
+            Item::ToolCall {
+                name, args_value, ..
+            } if name == "write"
+                && args_value
+                    .as_ref()
+                    .and_then(|args| args.get("path")?.as_str())
+                    .is_some_and(|path| path.starts_with("out://")) =>
+            {
+                row(&None, false)
+            }
+            // A call without its result is only still running at the end, where work stays open.
+            Item::ToolCall { name, .. } => {
+                let mut step = Step {
+                    tool: true,
+                    edits: Some((0, 0)),
+                    ..Step::default()
+                };
+                if let Some(Item::ToolResult {
+                    is_error,
+                    details,
+                    images,
+                    ..
+                }) = self.result
+                {
+                    step.failed = *is_error;
+                    step.picture = pictures(images);
+                    if crate::live::edits(name) {
+                        let diff = details.as_ref().and_then(|d| d.get("diff")?.as_str());
+                        let lines = |diff: &str, sign: char| {
+                            diff.lines().filter(|l| l.starts_with(sign)).count() as u32
+                        };
+                        step.edits = match diff {
+                            Some(diff) => Some((lines(diff, '+'), lines(diff, '-'))),
+                            None => is_error.then_some((0, 0)),
+                        };
+                    }
+                }
+                Part::Step(step)
+            }
+            Item::ToolResult { images, .. } => Part::Step(Step {
+                picture: pictures(images),
+                edits: Some((0, 0)),
+                ..Step::default()
+            }),
+            Item::ModelChange { .. } | Item::Irc { .. } => Part::Carried,
+            Item::Notice { kind, .. }
+                if matches!(
+                    kind.as_str(),
+                    "async-result"
+                        | "async-notify"
+                        | "launch-completion"
+                        | "lsp-late-diagnostic"
+                        | "fleet-receipt"
+                        | "fleet-sent"
+                ) =>
+            {
+                Part::Carried
+            }
+            Item::Notice { .. }
+            | Item::Compaction { .. }
+            | Item::Error { .. }
+            | Item::Exit { .. } => row(&None, false),
+        }
+    }
     pub(super) fn arguments(&self) -> Option<&'a serde_json::Map<String, Value>> {
         let Item::ToolCall {
             args_value: Some(Value::Object(args)),
@@ -217,6 +310,71 @@ mod tests {
         assert_eq!(cards.entry(1).unwrap().result_text(), Some("ok"));
         assert_eq!(cards.entry(2).unwrap().body, "duplicate");
         assert_eq!(cards.entry(4).unwrap().body, "missing id");
+    }
+
+    #[test]
+    fn work_lasts_from_the_prompt_to_the_answer_and_counts_diff_lines() {
+        let at = |s| Some(UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let edit = |id: &str, details: Option<Value>| {
+            let (mut c, mut r) = (call(id), result(id, "ok"));
+            if let Item::ToolCall { name, .. } = &mut c {
+                *name = "edit".into();
+            }
+            if let Item::ToolResult {
+                name, details: d, ..
+            } = &mut r
+            {
+                *name = "edit".into();
+                *d = details;
+            }
+            [c, r]
+        };
+        let mut items = vec![Item::User {
+            text: "go".into(),
+            from_agent: true,
+            at: at(100),
+            images: vec![],
+        }];
+        items.extend(edit(
+            "a",
+            Some(json!({"diff": "+1|new\n-1|old\n 2|same\n+3|more"})),
+        ));
+        items.push(call("b"));
+        let parts = |items: &[Item]| {
+            let cards = Cards::new(Arc::new(items.to_vec()));
+            (0..cards.len())
+                .map(|i| cards.entry(i).unwrap().part())
+                .collect::<Vec<_>>()
+        };
+        let read = parts(&items);
+        assert!(matches!(&read[1], Part::Step(s) if s.edits == Some((2, 1))));
+        assert!(matches!(&read[2], Part::Step(s) if s.tool));
+        assert!(matches!(read[0], Part::Break { at: Some(at), .. } if at == 100_000.));
+
+        // A diff too large for the transcript leaves the change unsaid, not zero.
+        let read = parts(&edit("c", None));
+        assert!(matches!(&read[0], Part::Step(s) if s.edits.is_none()));
+
+        // The final report and a mid-turn reply are the agent's words, not steps.
+        for (name, args) in [
+            ("yield", json!({"data": "done"})),
+            ("write", json!({"path": "out://reply", "content": "hi"})),
+        ] {
+            let mut words = call("r");
+            if let Item::ToolCall {
+                name: n,
+                args_value,
+                ..
+            } = &mut words
+            {
+                *n = name.into();
+                *args_value = Some(args);
+            }
+            assert!(matches!(
+                parts(&[words])[0],
+                Part::Break { settled: true, .. }
+            ));
+        }
     }
 
     #[test]

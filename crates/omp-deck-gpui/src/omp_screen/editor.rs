@@ -45,18 +45,22 @@ fn ime_edit(snap: &Snap, n: &SNode, range: Range<usize>, text: &str) -> deck_tsp
     .replace(&snap.sf, text)
 }
 
-pub(crate) fn drop_edit(
+/// What is selected in `n`, or its caret, as bytes of its text.
+pub(crate) fn editor_range(n: &SNode, local: Option<&ComposerSel>) -> Range<usize> {
+    let selection = editor_selection(n, local).range;
+    let text = n.text();
+    let at = |utf16| byte(text, desktop::utf16_to_char(text, utf16));
+    at(selection.start)..at(selection.end)
+}
+
+/// Puts `with` in place of what is selected in `n`.
+pub(crate) fn replace_selection(
     snap: &Snap,
     n: &SNode,
     local: Option<&ComposerSel>,
-    mut paths: String,
+    with: &str,
 ) -> deck_tsp::wire::Event {
-    let selection = editor_selection(n, local).range;
-    let text = n.text();
-    let start = desktop::utf16_to_char(text, selection.start);
-    let end = desktop::utf16_to_char(text, selection.end);
-    crate::workspace::separate_paths(text, byte(text, start)..byte(text, end), &mut paths);
-    ComposerSel::new(&n.id, text, start, end).replace(&snap.sf, &paths)
+    ime_edit(snap, n, editor_selection(n, local).range, with)
 }
 
 /// Keep the highlight local and move omp's caret to the same end as a drag.
@@ -589,7 +593,7 @@ impl InputHandler for RemoteIme {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::tests::editor_fixture;
+    use crate::workspace::{Insert, tests::editor_fixture};
     use deck_tsp::wire::Event;
     use serde_json::json;
     use std::prelude::v1::test;
@@ -603,7 +607,8 @@ mod tests {
         let editor = snap.composer().unwrap();
         let remote = editor_selection(editor, None);
         assert!(remote.reversed);
-        assert!(matches!(drop_edit(&snap, editor, None, "/file".into()),
+        let dropped = Insert::Paths("/file".into()).fit(editor.text(), editor_range(editor, None));
+        assert!(matches!(replace_selection(&snap, editor, None, &dropped),
             Event::Edit { from: 1, to: 4, len: 5, cursor: 8, text, .. } if text == " /file "));
         assert!(matches!(ime_edit(&snap, editor, remote.range, "🦊"),
             Event::Edit { from: 1, to: 4, len: 5, cursor: 3, text, .. } if text == "🦊"));

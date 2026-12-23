@@ -74,9 +74,22 @@ export function titleWithLabel(title: string, label: string | null): string {
   return name.length === 0 ? title : `${title} — ${name}`;
 }
 
-/** The notification a push shows for desktop `desktop` (null: the root registration) and its label. */
-export function notificationFor(shown: PushPayload, desktop: string | null, label: string | null): { title: string; options: NotificationOptions } {
-  const options: NotificationOptions = {
+/** What a notification may carry beyond the DOM library's type. */
+export interface ShownOptions extends NotificationOptions {
+  actions?: { action: string; title: string }[];
+}
+
+/**
+ * The notification a push shows for desktop `desktop` (null: the root registration) and its label.
+ * Its answers are shown when the browser has room for all of them (`maxActions`), else none are.
+ */
+export function notificationFor(
+  shown: PushPayload,
+  desktop: string | null,
+  label: string | null,
+  maxActions = 0,
+): { title: string; options: ShownOptions } {
+  const options: ShownOptions = {
     body: shown.body,
     icon: '/icon-192.png',
     // Android draws the status-bar badge from the alpha channel only: a white silhouette.
@@ -86,6 +99,7 @@ export function notificationFor(shown: PushPayload, desktop: string | null, labe
     silent: shown.silent,
   };
   if (shown.tag !== null) options.tag = desktopTag(desktop, shown.tag);
+  if (desktop !== null && shown.actions.length > 0 && shown.actions.length <= maxActions) options.actions = shown.actions;
   return { title: titleWithLabel(shown.title, desktop === null ? null : label), options };
 }
 
@@ -112,6 +126,8 @@ export interface PushPayload {
   navigate: string;
   tag: string | null;
   silent: boolean;
+  /** The question's answers as buttons: `action` is the one-time token behind `title`. */
+  actions: { action: string; title: string }[];
 }
 
 /** Shown when a push carries no readable payload: every push must show something. */
@@ -121,6 +137,7 @@ export const GENERIC_PUSH: PushPayload = {
   navigate: '/',
   tag: null,
   silent: false,
+  actions: [],
 };
 
 /**
@@ -161,5 +178,19 @@ export function parsePush(text: string, origin: string): PushPayload | null {
     navigate: safeNavigate(navigate, origin),
     tag: typeof tag === 'string' ? tag : null,
     silent: silent === true,
+    actions: parseActions('actions' in notification ? notification.actions : undefined),
   };
+}
+
+/** A payload's answers; none unless every one is readable. */
+function parseActions(value: unknown): PushPayload['actions'] {
+  if (!Array.isArray(value)) return [];
+  const actions: PushPayload['actions'] = [];
+  for (const item of value as unknown[]) {
+    if (typeof item !== 'object' || item === null || !('action' in item) || !('title' in item)) return [];
+    const { action, title } = item;
+    if (typeof action !== 'string' || action === '' || typeof title !== 'string' || title === '') return [];
+    actions.push({ action, title });
+  }
+  return actions;
 }

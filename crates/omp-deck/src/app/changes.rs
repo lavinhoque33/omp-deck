@@ -3,20 +3,24 @@
 //! confirmations. The listing, the diffs and the writes run in the gateway; this module only asks
 //! and shows.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use deck_core::changes::{ChangedFile, Changes, FileDiff};
+use deck_core::changes::{ChangedFile, FileDiff};
 use deck_service::controller::Delivery;
 use deck_service::gateway::protocol::{
-    Answer, Done, Mutation, Query, ReviewItem, ReviewReply, Topic, TopicValue,
+    Answer, CompareWith, Done, Mutation, Query, ReviewReply, Topic, TopicValue,
 };
+use deck_service::review::saved::ReviewEdit;
 
+use super::native_host::SaveSlot;
 use super::{App, PendingConfirm};
 use crate::changes_view::{
-    ChangesAction, DiffModel, DiffPane, FileKey, LoadState, ShownDiff, ViewState,
+    ChangesAction, Commits, Compare, DiffModel, DiffPane, FileKey, LoadState, ShownDiff, ViewState,
 };
 use crate::confirm::Confirm;
-use crate::review;
+use crate::gw::Gw;
 use crate::tabs::TabRole;
 
 /// Paths listed in a confirmation before "and N more".
@@ -38,6 +42,46 @@ pub(super) struct PendingWrite {
     files: Vec<ChangedFile>,
 }
 
+/// A gateway topic this window is subscribed to, and the revision of it last taken.
+#[derive(Default)]
+struct Follow {
+    topic: Option<Topic>,
+    seen: u64,
+}
+
+impl Follow {
+    /// Subscribes to `topic` instead of the one followed so far; `None` only stops.
+    fn point(&mut self, gw: &Gw, topic: Option<Topic>) {
+        if self.topic == topic {
+            return;
+        }
+        if let Some(old) = &self.topic {
+            gw.unsubscribe(old);
+        }
+        if let Some(new) = &topic {
+            gw.subscribe(new.clone());
+        }
+        *self = Follow { topic, seen: 0 };
+    }
+
+    /// The topic's value when it is newer than the one taken before.
+    fn news(&mut self, gw: &Gw) -> Option<TopicValue> {
+        let topic = self.topic.as_ref()?;
+        let revision = gw.revision(topic);
+        if revision == 0 || revision == self.seen {
+            return None;
+        }
+        let value = gw.topic(topic)?;
+        self.seen = revision;
+        Some(value)
+    }
+
+    /// The value is taken again on the next frame.
+    fn reread(&mut self) {
+        self.seen = 0;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ChangesUi {
     pub(super) open: bool,
@@ -46,17 +90,18 @@ pub(super) struct ChangesUi {
     uid: Option<u64>,
     /// Folder the panel follows.
     cwd: Option<PathBuf>,
-    /// The folder whose gateway topic this window is subscribed to.
-    followed: Option<PathBuf>,
-    /// Revision of the cached listing last shown.
-    seen_rev: u64,
+    /// What the folders looked at in this run are compared with, unless their uncommitted
+    /// changes are shown.
+    compares: HashMap<PathBuf, Compare>,
+    /// The folder's listing, for the comparison shown.
+    listing: Follow,
+    /// The saved comments of the listed repository.
+    comments: Follow,
+    /// The checkpoints of the tab's session.
+    checkpoints: Follow,
     diff_generation: u64,
     /// The offline notice is the one shown in the panel.
     offline_shown: bool,
-    /// The session file whose `Topic::Checkpoints` this window is subscribed to.
-    cp_followed: Option<PathBuf>,
-    /// Revision of the checkpoint list last shown.
-    cp_seen_rev: u64,
 }
 
 impl ChangesUi {
@@ -73,13 +118,87 @@ impl ChangesUi {
         self.uid = Some(uid);
         self.cwd = Some(cwd);
         self.view.clear_listing();
+        self.view.compare = self
+            .cwd
+            .as_ref()
+            .and_then(|cwd| self.compares.get(cwd))
+            .cloned()
+            .unwrap_or_default();
+        self.view.commits = Commits::default();
         self.view.notice = None;
         self.offline_shown = false;
         self.view.busy = None;
         self.view.load = LoadState::Loading;
-        self.seen_rev = 0;
+        self.listing.reread();
         self.diff_generation += 1;
         true
+    }
+
+    /// Shows other changes of the same folder.
+    fn compare(&mut self, compare: Compare) {
+        let Some(cwd) = self.cwd.clone().filter(|_| self.view.compare != compare) else {
+            return;
+        };
+        if compare == Compare::Uncommitted {
+            self.compares.remove(&cwd);
+        } else {
+            self.compares.insert(cwd, compare.clone());
+        }
+        self.view.relist(compare);
+        self.diff_generation += 1;
+    }
+
+    /// The topic that lists what is shown.
+    fn listing_topic(&self) -> Option<Topic> {
+        let dir = self.cwd.clone()?;
+        Some(match &self.view.compare {
+            Compare::Uncommitted => Topic::Changes(dir),
+            Compare::Branch => Topic::Compared {
+                dir,
+                with: CompareWith::Base,
+            },
+            Compare::Commit { id, .. } => Topic::Compared {
+                dir,
+                with: CompareWith::Commit(id.clone()),
+            },
+        })
+    }
+
+    /// Shows a listing the gateway published; whether the shown diff has to be asked for again.
+    fn take_listing(&mut self, value: TopicValue) -> bool {
+        let before = self.view.root.clone();
+        let failure = match value {
+            TopicValue::Changes(Ok(listing)) => {
+                self.leave_root(&before, listing.as_ref().map(|c| &c.root));
+                self.view.apply_listing(listing);
+                return true;
+            }
+            TopicValue::Compared(Some(Ok(listing))) => {
+                self.leave_root(&before, Some(&listing.root));
+                self.view.apply_compared(listing);
+                return true;
+            }
+            TopicValue::Changes(Err(e)) | TopicValue::Compared(Some(Err(e))) => e,
+            _ => return false,
+        };
+        if self.view.compare == Compare::Uncommitted {
+            self.view.clear_listing();
+        } else {
+            // The repository is still there; another comparison may work.
+            self.view.relist(self.view.compare.clone());
+            self.view.diff = DiffPane::Idle;
+        }
+        self.view.load = LoadState::Failed(failure);
+        false
+    }
+
+    /// The listing moved to another repository: nothing of the old one stays.
+    fn leave_root(&mut self, old: &Option<PathBuf>, new: Option<&PathBuf>) {
+        if old.as_ref() != new {
+            self.view.selected = None;
+            self.view.diff = DiffPane::Idle;
+            self.view.set_review(Vec::new());
+        }
     }
 }
 
@@ -169,11 +288,19 @@ impl App {
     pub(super) fn open_changes_panel(&mut self) {
         if !self.changes.open {
             self.changes.open = true;
-            // The next frame subscribes and reads the cache at once.
-            self.changes.seen_rev = 0;
         }
         self.close_dashboard();
         self.ctx.request_repaint();
+    }
+
+    /// Shows the panel for an agent's request, which is about the uncommitted changes of the
+    /// session on screen.
+    pub(super) fn open_changes_for_agent(&mut self) {
+        self.open_changes_panel();
+        if let Some((uid, cwd)) = target_of(self) {
+            self.changes.retarget(uid, cwd);
+            self.changes.compare(Compare::Uncommitted);
+        }
     }
 
     /// The panel's listing state while it is open on tab `uid`.
@@ -201,17 +328,11 @@ impl App {
         self.tabs.get(self.active).is_some()
     }
 
-    /// Stops following the folder's gateway topic (the gateway then stops watching it).
+    /// Stops following the panel's gateway topics (the gateway then stops watching them).
     fn unfollow_changes(&mut self) {
-        if let Some(path) = self.changes.followed.take() {
-            self.gw.unsubscribe(&Topic::Changes(path));
-        }
-        self.unfollow_checkpoints();
-    }
-
-    fn unfollow_checkpoints(&mut self) {
-        if let Some(path) = self.changes.cp_followed.take() {
-            self.gw.unsubscribe(&Topic::Checkpoints(path));
+        let ch = &mut self.changes;
+        for followed in [&mut ch.listing, &mut ch.comments, &mut ch.checkpoints] {
+            followed.point(&self.gw, None);
         }
     }
 
@@ -236,25 +357,9 @@ impl App {
         cp.blocked = blocked;
         cp.disabled = disabled;
         cp.retarget(session.clone());
-        if self.changes.cp_followed != session {
-            self.unfollow_checkpoints();
-            if let Some(s) = &session {
-                self.gw.subscribe(Topic::Checkpoints(s.clone()));
-            }
-            self.changes.cp_followed = session.clone();
-            self.changes.cp_seen_rev = 0;
-        }
-        let Some(session) = session else {
-            return;
-        };
-        let topic = Topic::Checkpoints(session);
-        let rev = self.gw.revision(&topic);
-        if rev == 0 || rev == self.changes.cp_seen_rev {
-            return;
-        }
-        self.changes.cp_seen_rev = rev;
-        if let Some(TopicValue::Checkpoints(view)) = self.gw.topic(&topic) {
-            let cp = &mut self.changes.view.checkpoints;
+        let followed = &mut self.changes.checkpoints;
+        followed.point(&self.gw, session.map(Topic::Checkpoints));
+        if let Some(TopicValue::Checkpoints(view)) = followed.news(&self.gw) {
             // A checkpoint gone from the list takes its preview along.
             if let Some(seq) = cp.preview.seq()
                 && !view.items.iter().any(|c| c.seq == seq)
@@ -408,7 +513,7 @@ impl App {
                         app.toasts
                             .success(&app.ctx, format!("Rolled back: {files} changed{safety}"));
                         // The listing and the preview are stale now.
-                        app.changes.seen_rev = 0;
+                        app.changes.listing.reread();
                         app.changes.view.checkpoints.preview =
                             crate::checkpoints_view::Preview::Idle;
                     }
@@ -421,16 +526,26 @@ impl App {
         );
     }
 
-    /// Follows the gateway's listing of `cwd`; the gateway re-reads the repository on its own
-    /// schedule and right after every write.
-    fn follow_changes(&mut self, cwd: &Path) {
-        if self.changes.followed.as_deref() == Some(cwd) {
-            return;
+    /// Follows the listing of what is shown and the repository's saved comments, and takes what
+    /// is new. The gateway re-reads the repository on its own schedule and right after every
+    /// write.
+    fn follow_changes(&mut self) {
+        let ch = &mut self.changes;
+        ch.listing.point(&self.gw, ch.listing_topic());
+        let mut diff = false;
+        if let Some(value) = ch.listing.news(&self.gw) {
+            diff = ch.take_listing(value);
         }
-        self.unfollow_changes();
-        self.gw.subscribe(Topic::Changes(cwd.to_path_buf()));
-        self.changes.followed = Some(cwd.to_path_buf());
-        self.changes.seen_rev = 0;
+        ch.comments
+            .point(&self.gw, ch.view.root.clone().map(Topic::Review));
+        if let Some(TopicValue::Review(comments)) = ch.comments.news(&self.gw) {
+            // Comments move when their file changes, which the listing may not show.
+            diff |= !ch.view.review.is_empty() && ch.view.review != comments;
+            ch.view.set_review(comments);
+        }
+        if diff {
+            self.changes_request_diff();
+        }
     }
 
     /// Per frame while the panel is open: follow the active tab's folder and show the newest
@@ -451,15 +566,14 @@ impl App {
             ch.view.load = LoadState::NoTab;
             return;
         };
-        self.changes.retarget(uid, cwd.clone());
-        self.follow_changes(&cwd);
-        self.take_listing(&cwd);
+        self.changes.retarget(uid, cwd);
+        self.follow_changes();
         self.show_offline_notice();
         // Only while the section is on screen: the dashboard covers the panel.
         if self.changes.view.show_checkpoints && !self.dash.open && self.changes_available() {
             self.drive_checkpoints(uid);
         } else {
-            self.unfollow_checkpoints();
+            self.changes.checkpoints.point(&self.gw, None);
         }
         // The banner and answer buttons of the tab's pending agent review request, if any.
         let ask = self
@@ -488,34 +602,6 @@ impl App {
         }
     }
 
-    /// Applies the cached listing of `cwd` when it is newer than the one shown.
-    fn take_listing(&mut self, cwd: &Path) {
-        let topic = Topic::Changes(cwd.to_path_buf());
-        let rev = self.gw.revision(&topic);
-        if rev == 0 || rev == self.changes.seen_rev {
-            return;
-        }
-        let Some(TopicValue::Changes(result)) = self.gw.topic(&topic) else {
-            return;
-        };
-        self.changes.seen_rev = rev;
-        match result {
-            Ok(listing) => {
-                let ch = &mut self.changes;
-                if listing.as_ref().map(|c: &Changes| &c.root) != ch.view.root.as_ref() {
-                    ch.view.selected = None;
-                    ch.view.diff = DiffPane::Idle;
-                }
-                ch.view.apply_listing(listing);
-                self.changes_request_diff();
-            }
-            Err(e) => {
-                self.changes.view.clear_listing();
-                self.changes.view.load = LoadState::Failed(e);
-            }
-        }
-    }
-
     fn changes_request_diff(&mut self) {
         let ch = &mut self.changes;
         let (Some(file), Some(key), Some(root)) = (
@@ -531,16 +617,44 @@ impl App {
         if !same {
             ch.view.diff = DiffPane::Loading;
         }
-        let side = key.section.side();
-        self.gw
-            .query(Query::Diff { root, file, side }, move |app, r| {
-                let result = match r {
-                    Ok(Answer::Diff(d)) => Ok(d),
-                    Ok(_) => Err("the gateway answered with something else".to_owned()),
-                    Err(e) => Err(e),
-                };
-                app.on_changes_diff(generation, key, result);
-            });
+        let query = match ch.view.scope.clone() {
+            Some(scope) => Query::ScopedDiff { root, file, scope },
+            None => Query::Diff {
+                root,
+                file,
+                side: key.section.side(),
+            },
+        };
+        self.gw.query(query, move |app, r| {
+            let result = match r {
+                Ok(Answer::Diff(d)) => Ok(d),
+                Ok(_) => Err("the gateway answered with something else".to_owned()),
+                Err(e) => Err(e),
+            };
+            app.on_changes_diff(generation, key, result);
+        });
+    }
+
+    /// Reads the commits the panel's folder can be compared with; the ones known stay on screen.
+    fn load_commits(&mut self) {
+        let Some(dir) = self.changes.cwd.clone() else {
+            return;
+        };
+        if matches!(self.changes.view.commits, Commits::Failed(_)) {
+            self.changes.view.commits = Commits::Loading;
+        }
+        let asked = dir.clone();
+        let history = Query::History { dir, below: false };
+        self.gw.query(history, move |app, r| {
+            if app.changes.cwd.as_ref() != Some(&asked) {
+                return;
+            }
+            app.changes.view.commits = match r {
+                Ok(Answer::History(h)) => Commits::Ready(h),
+                Ok(_) => Commits::Failed("the gateway answered with something else".to_owned()),
+                Err(e) => Commits::Failed(e),
+            };
+        });
     }
 
     fn on_changes_diff(&mut self, generation: u64, key: FileKey, result: Result<FileDiff, String>) {
@@ -576,8 +690,7 @@ impl App {
     fn on_changes_patch(&mut self, result: Result<String, String>) {
         match result {
             Ok(patch) if patch.trim().is_empty() => {
-                self.toasts
-                    .info(&self.ctx, "No staged or unstaged changes to copy");
+                self.toasts.info(&self.ctx, "No changes to copy");
             }
             Ok(patch) => self.copy_text(&patch, "diff"),
             Err(e) => {
@@ -621,7 +734,7 @@ impl App {
                 }
             }
             // The gateway re-lists after a write; read what it already has.
-            app.changes.seen_rev = 0;
+            app.changes.listing.reread();
         });
     }
 
@@ -715,8 +828,13 @@ impl App {
                 }
             }
             ChangesAction::CopyDiff => {
-                if let Some(root) = self.changes.view.root.clone() {
-                    self.gw.query(Query::Patch { root }, |app, r| {
+                let v = &self.changes.view;
+                if let Some(root) = v.root.clone() {
+                    let query = match v.scope.clone() {
+                        Some(scope) => Query::ScopedPatch { root, scope },
+                        None => Query::Patch { root },
+                    };
+                    self.gw.query(query, |app, r| {
                         let result = match r {
                             Ok(Answer::Patch(p)) => Ok(p),
                             Ok(_) => Err("the gateway answered with something else".to_owned()),
@@ -727,9 +845,11 @@ impl App {
                 }
             }
             ChangesAction::Refresh => {
-                self.changes.seen_rev = 0;
+                self.changes.listing.reread();
                 self.changes_request_diff();
             }
+            ChangesAction::Compare(compare) => self.changes.compare(compare),
+            ChangesAction::LoadCommits => self.load_commits(),
             ChangesAction::InsertReview => self.hand_review(false),
             ChangesAction::SendReview => self.hand_review(true),
             ChangesAction::ReturnReview => self.answer_review(None),
@@ -747,21 +867,54 @@ impl App {
         }
     }
 
-    /// **Insert into omp** / **Send**: the gateway builds the prompt from the current diff and
-    /// queues it on the panel's tab. The review is cleared only when the controller reports the
-    /// request delivered; every refusal (omp busy, a dialog open, draft declined, no bracketed
-    /// paste) keeps it.
+    /// Saves a comment of `root`'s review: a new one at `loc`, or the text of comment `id`. The
+    /// outcome arrives in the returned slot; the gateway publishes the list itself.
+    pub(super) fn save_comment(&mut self, root: &Path, edit: ReviewEdit) -> SaveSlot {
+        let slot = SaveSlot::default();
+        let done = Rc::clone(&slot);
+        self.gw.mutate(
+            Mutation::ReviewEdit {
+                root: root.to_path_buf(),
+                edit,
+            },
+            move |_, r| {
+                *done.borrow_mut() = Some(r.map(|_| ()));
+            },
+        );
+        slot
+    }
+
+    pub(super) fn remove_comments(&mut self, ids: Vec<u64>) {
+        let Some(root) = self.changes.view.root.clone() else {
+            return;
+        };
+        self.gw.mutate(
+            Mutation::ReviewEdit {
+                root,
+                edit: ReviewEdit::Remove(ids),
+            },
+            |app, r| {
+                if let Err(e) = r {
+                    app.toasts
+                        .error(&app.ctx, format!("The comment is still there: {e}"));
+                }
+            },
+        );
+    }
+
+    fn review_ids(&self) -> Vec<u64> {
+        self.changes.view.review.iter().map(|c| c.id).collect()
+    }
+
+    /// **Insert into omp** / **Send**: the gateway builds the prompt from the saved comments and
+    /// queues it on the panel's tab. It removes them only when the controller reports the request
+    /// delivered; every refusal (omp busy, a dialog open, draft declined, no bracketed paste)
+    /// keeps them.
     fn hand_review(&mut self, send: bool) {
         let (Some(uid), Some(root)) = (self.changes.uid, self.changes.view.root.clone()) else {
             return;
         };
-        let comments = self
-            .changes
-            .view
-            .reviews
-            .of(&root)
-            .map(|r| r.comments().to_vec())
-            .unwrap_or_default();
+        let ids = self.review_ids();
         let Some(target) = self
             .tabs
             .iter()
@@ -772,25 +925,17 @@ impl App {
                 .error(&self.ctx, "The session tab was closed; nothing was sent");
             return;
         };
-        let (items, general) = match self.review_items(&comments) {
-            Ok(v) => v,
-            Err(e) => {
-                self.toasts.error(&self.ctx, e);
-                return;
-            }
-        };
-        let ids: Vec<u64> = comments.iter().map(|c| c.id).collect();
+        let n = ids.len();
         self.gw.mutate(
-            Mutation::Review {
+            Mutation::ReviewSend {
                 target,
-                root: root.clone(),
-                comments: items,
-                general,
+                root,
+                ids,
                 send,
             },
             move |app, result| match result {
                 Ok(Done::Submitted(r)) if matches!(r.delivery, Delivery::Delivered) => {
-                    app.review_delivered(&root, &ids, send);
+                    app.review_delivered(n, send);
                 }
                 // Any other end (refused, declined, cancelled): the controller's own report says
                 // why, and the comments stay in the review.
@@ -817,44 +962,22 @@ impl App {
         let Some(target) = self.agent_tools.asker(request).cloned() else {
             return;
         };
-        let mut handed: Option<(PathBuf, Vec<u64>)> = None;
         let reply = if let Some(r) = plain {
             r
         } else {
-            let Some(root) = self.changes.view.root.clone() else {
+            let (Some(root), ids) = (self.changes.view.root.clone(), self.review_ids()) else {
                 return;
             };
-            let list = self
-                .changes
-                .view
-                .reviews
-                .of(&root)
-                .map(|r| r.comments().to_vec())
-                .unwrap_or_default();
-            if list.is_empty() {
+            if ids.is_empty() {
                 return;
             }
-            let (items, general) = match self.review_items(&list) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.toasts.error(&self.ctx, e);
-                    return;
-                }
-            };
-            handed = Some((root, list.iter().map(|c| c.id).collect()));
-            ReviewReply::Comments {
-                comments: items,
-                general,
-            }
+            ReviewReply::Saved { root, ids }
         };
-        let done = match (&reply, &handed) {
-            (ReviewReply::Comments { .. }, Some((_, ids))) if ids.len() == 1 => {
-                "Returned 1 review comment to the agent".to_owned()
+        let done = match &reply {
+            ReviewReply::Saved { ids, .. } => {
+                format!("Returned {} to the agent", comments_text(ids.len()))
             }
-            (ReviewReply::Comments { .. }, Some((_, ids))) => {
-                format!("Returned {} review comments to the agent", ids.len())
-            }
-            (ReviewReply::Dismissed, _) => "Dismissed the agent's review request".to_owned(),
+            ReviewReply::Dismissed => "Dismissed the agent's review request".to_owned(),
             _ => "Told the agent you had no comments".to_owned(),
         };
         self.agent_tools.set_sending(request, true);
@@ -869,9 +992,6 @@ impl App {
             },
             move |app, result| match result {
                 Ok(_) => {
-                    if let Some((root, ids)) = handed {
-                        app.changes.view.reviews.of_mut(&root).remove_all(&ids);
-                    }
                     app.review_answered(request);
                     app.toasts.success(&app.ctx, done);
                 }
@@ -884,54 +1004,10 @@ impl App {
         );
     }
 
-    /// The gateway's view of `comments`: line comments as items on the listed files, general
-    /// comments joined into the one general text.
-    fn review_items(
-        &self,
-        comments: &[review::Comment],
-    ) -> Result<(Vec<ReviewItem>, Option<String>), String> {
-        let mut items = Vec::new();
-        let mut general: Vec<&str> = Vec::new();
-        for c in comments {
-            let Some(loc) = &c.loc else {
-                general.push(&c.body);
-                continue;
-            };
-            let file = self
-                .changes
-                .view
-                .files
-                .iter()
-                .find(|f| f.path == loc.path)
-                .ok_or_else(|| {
-                    format!(
-                        "{} has no changes any more — delete its comment to continue",
-                        loc.path
-                    )
-                })?;
-            items.push(ReviewItem {
-                file: file.clone(),
-                side: loc.section.side(),
-                start: loc.span.start,
-                end: loc.span.end,
-                line_side: Some(loc.span.side),
-                text: c.body.clone(),
-            });
-        }
-        let general = (!general.is_empty()).then(|| general.join("\n\n"));
-        Ok((items, general))
-    }
-
-    /// The controller delivered a review: those comments are in omp's hands now (delivered
+    /// The controller delivered a review of `n` comments: they are in omp's hands now (delivered
     /// bytes, not proof that omp acted on them).
-    fn review_delivered(&mut self, root: &Path, ids: &[u64], send: bool) {
-        let n = ids.len();
-        self.changes.view.reviews.of_mut(root).remove_all(ids);
-        let what = if n == 1 {
-            "1 review comment".to_owned()
-        } else {
-            format!("{n} review comments")
-        };
+    fn review_delivered(&mut self, n: usize, send: bool) {
+        let what = comments_text(n);
         let msg = if send {
             format!("Sent {what} to omp")
         } else {
@@ -954,10 +1030,18 @@ impl App {
     }
 }
 
+fn comments_text(n: usize) -> String {
+    if n == 1 {
+        "1 review comment".to_owned()
+    } else {
+        format!("{n} review comments")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_core::changes::Change;
+    use deck_core::changes::{Change, Changes};
     use std::ffi::OsString;
 
     fn loaded(root: &str) -> ChangesUi {
@@ -984,7 +1068,7 @@ mod tests {
     fn a_cwd_move_drops_the_old_repository_and_invalidates_requests() {
         let mut ch = loaded("/repo-a");
         assert_eq!(ch.view.load, LoadState::Ready);
-        ch.seen_rev = 7;
+        ch.listing.seen = 7;
         let diff = ch.diff_generation;
 
         assert!(
@@ -994,18 +1078,50 @@ mod tests {
         assert_eq!(ch.view.load, LoadState::Loading);
         assert!(ch.view.root.is_none() && ch.view.files.is_empty());
         assert!(ch.view.selected.is_none());
-        assert_eq!(ch.seen_rev, 0, "the new folder's listing is read afresh");
+        assert_eq!(
+            ch.listing.seen, 0,
+            "the new folder's listing is read afresh"
+        );
         assert!(ch.diff_generation > diff);
     }
 
     #[test]
     fn the_same_target_changes_nothing() {
         let mut ch = loaded("/repo-a");
-        ch.seen_rev = 4;
+        ch.listing.seen = 4;
         assert!(!ch.retarget(1, PathBuf::from("/repo-a")));
         assert_eq!(ch.view.load, LoadState::Ready);
-        assert_eq!(ch.seen_rev, 4);
+        assert_eq!(ch.listing.seen, 4);
         assert_eq!(ch.view.files.len(), 1);
+    }
+
+    #[test]
+    fn a_folder_keeps_what_it_is_compared_with_while_another_tab_is_shown() {
+        let mut ch = loaded("/repo-a");
+        ch.view.select_path("a.txt");
+        ch.compare(Compare::Branch);
+        assert_eq!(ch.view.load, LoadState::Loading);
+        assert!(ch.view.files.is_empty() && ch.view.root.is_some());
+        assert!(ch.view.selected.is_some(), "the file is looked for again");
+        assert!(matches!(
+            ch.listing_topic(),
+            Some(Topic::Compared {
+                with: CompareWith::Base,
+                ..
+            })
+        ));
+        assert!(ch.retarget(2, PathBuf::from("/repo-b")));
+        assert_eq!(ch.view.compare, Compare::Uncommitted);
+        assert!(matches!(ch.listing_topic(), Some(Topic::Changes(_))));
+        assert!(ch.retarget(1, PathBuf::from("/repo-a")));
+        assert_eq!(ch.view.compare, Compare::Branch);
+        // No base to compare with: the repository stays, another comparison can be picked.
+        ch.view.root = Some("/repo-a".into());
+        ch.take_listing(TopicValue::Compared(Some(Err("no base".into()))));
+        assert_eq!(ch.view.load, LoadState::Failed("no base".into()));
+        assert!(ch.view.root.is_some());
+        ch.compare(Compare::Uncommitted);
+        assert!(ch.compares.is_empty());
     }
 
     #[test]

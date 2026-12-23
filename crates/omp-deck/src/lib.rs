@@ -18,15 +18,15 @@ mod chat_view;
 pub use crate::{
     app::native_host::{inventory, trails},
     changes_view::{
-        ChangesAction, DiffPane, FileKey, LoadState as ChangesLoad, RowKind, Section,
-        letter as change_letter,
+        ChangesAction, Commits, Compare, DiffModel, DiffPane, FileKey, LoadState as ChangesLoad,
+        Row as DiffModelRow, RowKind, Section, ViewState as ChangesView, letter as change_letter,
     },
     checkpoints_view::Preview as CheckpointPreview,
-    review::Loc,
+    review::{About, Loc, Place, Saved},
 };
-pub use app::native_host::DestinationField;
 pub use app::native_host::fleet;
 pub use app::native_host::usage;
+pub use app::native_host::{DestinationField, SaveSlot};
 pub use app::native_host::{advanced, backups, extensions};
 pub use app::phone;
 pub use app_update::{Phase as UpdatePhase, SettingsCard as UpdateCard, UpdateAction};
@@ -47,6 +47,7 @@ pub use chat_view::{
 };
 pub use chat_view::{PickerEntry, PickerItems, ordered, prop, prop_value, refresh_items};
 pub use panes::Dir;
+pub use quote::{DiffLine, Quote, Quoted};
 pub use sidebar::resume_command;
 pub use toast::{Notice, ToastKind};
 pub use worktree_ui::layout as project_families;
@@ -80,6 +81,7 @@ mod palette;
 mod panes;
 mod plugins_page;
 mod progress_view;
+mod quote;
 mod resume_model;
 mod review;
 mod running_model;

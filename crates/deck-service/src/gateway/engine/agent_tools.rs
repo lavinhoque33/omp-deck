@@ -263,6 +263,11 @@ impl Engine {
         }
     }
 
+    /// The agent still waits for its call `request`.
+    pub(super) fn agent_tool_waits(&self, request: u64) -> bool {
+        self.agent_tools.pending.contains_key(&request)
+    }
+
     pub(super) fn finish_agent_tool(
         &mut self,
         request: u64,
@@ -676,6 +681,9 @@ impl Engine {
                 "The user dismissed the review request".to_owned(),
                 None,
             ),
+            ReviewReply::Saved { root, ids } => {
+                self.review_return(request, super::reviews::Handed { root, ids });
+            }
             ReviewReply::Comments { comments, general } => {
                 let target = p.target.clone();
                 let Some(i) = self.sess.find(&target.key) else {

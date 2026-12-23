@@ -934,6 +934,7 @@ impl Engine {
                     Err(e) => return Err(push_error(&e)),
                 }
                 self.notify.push.purge(device);
+                self.notify.phone.forget_answers(device);
                 self.dirty.mobile = true;
                 Ok(Some(Resp::Unit {}))
             }
@@ -960,6 +961,13 @@ impl Engine {
                     .registry_mut()
                     .ok_or_else(|| bad("mobile access is off"))?;
                 push::set_prefs(reg, device, prefs).map_err(|e| push_error(&e))?;
+                let answers = reg
+                    .get(device)
+                    .and_then(push::prefs)
+                    .is_some_and(|p| p.answers.unwrap_or(p.show_titles));
+                if !answers {
+                    self.notify.phone.forget_answers(device);
+                }
                 // A queued notification may still contain a now-private title.
                 self.notify.push.purge(device);
                 self.dirty.mobile = true;
@@ -1892,6 +1900,10 @@ impl Engine {
                 if !gates.runs {
                     push.prefs.github_runs = None;
                 }
+                if !gates.push_answers {
+                    push.prefs.answers = None;
+                    push.prefs.quiet = None;
+                }
                 serde_json::to_vec(&api::Event::Feed {
                     feed: feed.clone(),
                     value: FeedValue::Device {
@@ -2113,12 +2125,7 @@ impl Engine {
                 send,
             } => {
                 let target = self.live_target(&live)?;
-                let project = self
-                    .live_sessions(&key.client, super::Gates::NONE)
-                    .into_iter()
-                    .find(|s| s.live.key == live.key)
-                    .and_then(|s| s.project)
-                    .ok_or_else(|| not_found("live session"))?;
+                let project = self.live_project(&key.client, &live)?;
                 let (root, comments) = if comments.is_empty() {
                     if general.as_deref().is_none_or(|g| g.trim().is_empty()) {
                         return Err(bad("nothing to review"));

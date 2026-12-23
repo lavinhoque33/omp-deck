@@ -96,6 +96,14 @@ fn script(notes: PathBuf) -> impl FnMut(&Value) -> Reply + Send + 'static {
                 )}),
             );
         }
+        if tools.is_empty()
+            && let Some(run) = ["deny-run", "allow-run", "late-run"]
+                .into_iter()
+                .find(|run| user.contains(&format!("{}-MARK", run.to_uppercase())))
+        {
+            // Needs an approval (`tools.approvalMode` below).
+            return Reply::tool_call("bash", &json!({ "command": format!("echo {run}") }));
+        }
         if tools.is_empty() && user.contains("STEER-MARK") {
             return Reply::slow_tool_call(
                 "read",
@@ -551,7 +559,10 @@ fn pwa_live_stack() {
         );
     }
 
-    let config = format!("{OMP_CONFIG}modelRoles:\n  default: {}\n", fm::MODEL);
+    let config = format!(
+        "{OMP_CONFIG}modelRoles:\n  default: {}\ntools:\n  approvalMode: always-ask\n",
+        fm::MODEL
+    );
     let sb = Sandbox::new("pwa", &config);
     // SAFETY: still single-threaded (no server, relay or client started yet).
     unsafe {

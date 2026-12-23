@@ -1,18 +1,26 @@
-// A project's git changes: the file list, diffs with review comments (line, range, general →
-// insert or send to omp), and stage/unstage/discard/delete untracked with confirmation sheets
-// for the destructive ones.
+// A project's git changes: the uncommitted ones, everything since the branch left its base, or one
+// commit; diffs with review comments (line, range, general → insert or send to omp), and
+// stage/unstage/discard/delete untracked with confirmation sheets for the destructive ones.
 
-import { type ReactNode, useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useState } from 'react';
 import type { api } from '../../remote/index.ts';
 import { ClientError } from '../client.ts';
 import { DetailHeader } from '../ui/DetailHeader.tsx';
+import type { DiffView } from './conversation/review.ts';
 import { SettingIcon } from './settings/common.tsx';
-import { perform, succeeded } from '../ui/format.ts';
-import { useCan, useClient, useFeed, useProjectDisplay } from '../ui/hooks.ts';
-import { ConfirmSheet, Empty, Sheet, StaleBanner, useS4 } from '../ui/kit.tsx';
+import { age, perform, succeeded } from '../ui/format.ts';
+import { useCan, useClient, useFeed, useNow, useProjectDisplay } from '../ui/hooks.ts';
+import { ConfirmSheet, Empty, Sheet, StaleBanner, useS4, useSavedReview } from '../ui/kit.tsx';
 import '../../styles/convo.css';
-import { ReviewDiff, ReviewSheet, useReview } from './conversation/Review.tsx';
-import { reviewCount } from './conversation/review.ts';
+import { type Review, ReviewDiff, ReviewSheet, useReview } from './conversation/Review.tsx';
+
+/** Which changes the screen shows. */
+type Shown = { type: 'uncommitted' } | { type: 'branch' } | { type: 'commit'; commit: api.CommitView };
+const UNCOMMITTED: Shown = { type: 'uncommitted' };
+
+function comparedWith(shown: Shown): api.CompareWith | null {
+  return shown.type === 'uncommitted' ? null : shown.type === 'branch' ? { type: 'branch' } : { type: 'commit', id: shown.commit.id };
+}
 
 const KIND_LETTER: Record<api.ChangeKind, string> = {
   modified: 'M',
@@ -43,7 +51,13 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
   const [reviewOpen, setReviewOpen] = useState(false);
   const s4 = useS4();
   const review = useReview(project);
-  const comments = reviewCount(review);
+  const comments = review.comments.length;
+  const saved = useSavedReview();
+  const [picked, setPicked] = useState<{ project: string; shown: Shown } | null>(null);
+  const [picking, setPicking] = useState(false);
+  const shown = saved && picked?.project === project ? picked.shown : UNCOMMITTED;
+  const wanted = comparedWith(shown);
+  const compared = useFeed(wanted === null ? null : { feed: 'compared', project, with: wanted }, 'compared');
   const files = feed?.changes?.files ?? [];
   const chosen = files.filter((file) => selected.has(file.path));
   const tracked = chosen.filter((file) => !file.untracked);
@@ -70,12 +84,25 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
   };
   const paths = (list: readonly api.ChangedFile[]) => list.map((file) => file.path);
   const permitted = can({ op: 'stage', project, files: [] });
+  const listing = wanted === null ? feed && { error: feed.error, files, truncated: feed.truncated } : compared;
 
   return (
     <div className="screen pushed changes">
       <DetailHeader section="Changes" title={<h2 className={resolved ? undefined : 'muted'}>{display}</h2>}>
         <div className="line spread change-tools">
           {feed?.changes?.branch != null && <span className="pill"><SettingIcon name="branch" size={16} />{feed.changes.branch}</span>}
+          {saved && (
+            <button type="button" className="pill scope-pill" aria-haspopup="dialog" onClick={() => setPicking(true)}>
+              <SettingIcon name="layers" size={16} />
+              <span>
+                {shown.type === 'uncommitted'
+                  ? 'Uncommitted'
+                  : shown.type === 'branch'
+                    ? `Since ${compared?.base ?? 'base'}`
+                    : `${shown.commit.short} ${shown.commit.subject}`}
+              </span>
+            </button>
+          )}
           {s4 && (
             <button type="button" className={`pill review-pill${comments > 0 ? ' has' : ''}`} onClick={() => setReviewOpen(true)}>
               <SettingIcon name="edit" size={16} />Review{comments > 0 ? ` · ${comments}` : ''}
@@ -85,12 +112,31 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
       </DetailHeader>
       <div className="body">
         <StaleBanner />
-        {feed === undefined ? (
+        {listing === undefined ? (
           <Empty title="Loading changes…" />
-        ) : feed.error !== null ? (
-          <Empty title="No changes available">{feed.error}</Empty>
-        ) : files.length === 0 ? (
-          <Empty title="Working tree clean">Nothing to stage or discard.</Empty>
+        ) : listing.error !== null ? (
+          <Empty title="No changes available">{listing.error}</Empty>
+        ) : listing.files.length === 0 ? (
+          wanted === null ? (
+            <Empty title="Working tree clean">Nothing to stage or discard.</Empty>
+          ) : (
+            <Empty title="No changes">
+              {shown.type === 'branch' ? `Nothing changed since ${compared?.base ?? 'the base'}.` : 'This commit changed no files here.'}
+            </Empty>
+          )
+        ) : wanted !== null ? (
+          listing.files.map((file) => (
+            <div key={file.path} className="session compared">
+              <button type="button" className="copy" style={{ textAlign: 'left' }} disabled={file.is_dir} onClick={() => setDiffOf(file)}>
+                <b className="mono">{file.path}</b>
+                {file.orig_path !== null && <small>from {file.orig_path}</small>}
+              </button>
+              <span className="line">
+                {file.unstaged !== null && <span className="chip warn">{KIND_LETTER[file.unstaged]}</span>}
+                {file.untracked && <span className="chip accent">new</span>}
+              </span>
+            </div>
+          ))
         ) : (
           files.map((file) => {
             const isSelected = selected.has(file.path);
@@ -113,9 +159,9 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
             );
           })
         )}
-        {feed?.truncated === true && <p className="muted small">The list was cut; only the first files are shown.</p>}
+        {listing?.truncated === true && <p className="muted small">The list was cut; only the first files are shown.</p>}
       </div>
-      {chosen.length > 0 && <div className="fab bulk-bar" role="toolbar" aria-label="Selected files">
+      {wanted === null && chosen.length > 0 && <div className="fab bulk-bar" role="toolbar" aria-label="Selected files">
         <span>{chosen.length} selected</span>
         <button
           type="button"
@@ -179,6 +225,9 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
         <DiffSheet
           project={project}
           file={diffOf}
+          shown={shown}
+          base={compared?.base ?? null}
+          review={review}
           onClose={() => setDiffOf(null)}
           onReview={() => {
             setDiffOf(null);
@@ -186,34 +235,154 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
           }}
         />
       )}
-      {reviewOpen && <ReviewSheet project={project} display={resolved ? display : 'this folder'} onClose={() => setReviewOpen(false)} />}
+      {reviewOpen && (
+        <ReviewSheet review={review} project={project} display={resolved ? display : 'this folder'} onClose={() => setReviewOpen(false)} />
+      )}
+      {picking && (
+        <ScopeSheet
+          project={project}
+          shown={shown}
+          onPick={(next) => {
+            setPicked({ project, shown: next });
+            setPicking(false);
+          }}
+          onClose={() => setPicking(false)}
+        />
+      )}
     </div>
+  );
+}
+
+/** Picks what the screen shows: uncommitted changes, everything since the base, or a commit. */
+function ScopeSheet({
+  project,
+  shown,
+  onPick,
+  onClose,
+}: {
+  project: string;
+  shown: Shown;
+  onPick: (shown: Shown) => void;
+  onClose: () => void;
+}): ReactNode {
+  const client = useClient();
+  const now = useNow(60_000);
+  const [history, setHistory] = useState<Extract<api.Resp, { type: 'history' }> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    client.request({ op: 'review_history', project }).then(
+      (resp) => {
+        if (live && resp.type === 'history') setHistory(resp);
+      },
+      (reason: unknown) => {
+        if (live) setError(reason instanceof Error ? reason.message : String(reason));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, project]);
+  const commits = (title: string, list: readonly api.CommitView[]) =>
+    list.length > 0 && (
+      <>
+        <p className="eyebrow">{title}</p>
+        {list.map((commit) => (
+          <button
+            key={commit.id}
+            type="button"
+            className="option"
+            aria-pressed={shown.type === 'commit' && shown.commit.id === commit.id}
+            onClick={() => onPick({ type: 'commit', commit })}
+          >
+            <span className="grow">
+              {commit.subject}
+              <small>
+                <span className="mono">{commit.short}</span> · {commit.author} · {age(commit.at_unix_ms, now)}
+              </small>
+            </span>
+          </button>
+        ))}
+      </>
+    );
+  return (
+    <Sheet title="Show changes" icon={<SettingIcon name="layers" />} onClose={onClose}>
+      <div className="option-list scope-list">
+        <button type="button" className="option" aria-pressed={shown.type === 'uncommitted'} onClick={() => onPick(UNCOMMITTED)}>
+          <span className="grow">
+            Uncommitted
+            <small>Stage, unstage or discard them</small>
+          </span>
+        </button>
+        {(history === null || history.base !== null) && (
+          <button
+            type="button"
+            className="option"
+            disabled={history === null}
+            aria-pressed={shown.type === 'branch'}
+            onClick={() => onPick({ type: 'branch' })}
+          >
+            <span className="grow">
+              Everything since {history?.base ?? 'the base branch'}
+              <small>Commits of this branch and uncommitted work together</small>
+            </span>
+          </button>
+        )}
+        {error !== null ? (
+          <p>{error}</p>
+        ) : history === null ? (
+          <p className="muted small">Loading commits…</p>
+        ) : (
+          <>
+            {commits('Commits on this branch', history.commits.filter((commit) => commit.own))}
+            {commits(history.commits.some((commit) => commit.own) ? 'Earlier commits' : 'Commits', history.commits.filter((commit) => !commit.own))}
+          </>
+        )}
+      </div>
+    </Sheet>
   );
 }
 
 function DiffSheet({
   project,
   file,
+  shown,
+  base,
+  review,
   onClose,
   onReview,
 }: {
   project: string;
   file: api.ChangedFile;
+  shown: Shown;
+  /** The branch {@link Shown} `branch` is compared with. */
+  base: string | null;
+  review: Review;
   onClose: () => void;
   onReview: () => void;
 }): ReactNode {
   const s4 = useS4();
-  const comments = reviewCount(useReview(project));
+  const comments = review.comments.length;
   const client = useClient();
-  const available = sides(file);
+  const commit = shown.type === 'commit' ? shown.commit : null;
+  const available = shown.type === 'uncommitted' ? sides(file) : [];
   const [side, setSide] = useState<api.DiffSide>(available[0] ?? 'unstaged');
   const [diff, setDiff] = useState<api.Diff | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const view = useMemo<DiffView>(() => {
+    if (shown.type === 'uncommitted') return { file: file.path, about: { type: 'uncommitted' }, listed: side };
+    const about: api.CommentAbout =
+      shown.type === 'branch'
+        ? { type: 'branch', base: base ?? '' }
+        : { type: 'commit', id: shown.commit.id, short: shown.commit.short, subject: shown.commit.subject };
+    return { file: file.path, about, listed: null };
+  }, [file.path, shown, base, side]);
   useEffect(() => {
     let live = true;
     setDiff(null);
     setError(null);
-    client.request({ op: 'diff', project, file: file.path, side }).then(
+    const wanted = comparedWith(shown);
+    client.request(wanted === null ? { op: 'diff', project, file: file.path, side } : { op: 'compared_diff', project, file: file.path, with: wanted }).then(
       (resp) => {
         if (live && resp.type === 'diff') setDiff(resp.diff);
       },
@@ -224,9 +393,12 @@ function DiffSheet({
     return () => {
       live = false;
     };
-  }, [client, project, file.path, side]);
+  }, [client, project, file.path, side, shown]);
   return (
     <Sheet title={file.path} icon={<SettingIcon name="branch" />} onClose={onClose}>
+      {shown.type !== 'uncommitted' && (
+        <p className="muted small">{commit !== null ? `In ${commit.short} ${commit.subject}` : `Everything since ${base ?? 'the base'}`}</p>
+      )}
       {available.length > 1 && (
         <div className="segmented" style={{ marginBottom: 10 }}>
           {available.map((entry) => (
@@ -255,7 +427,7 @@ function DiffSheet({
               </button>
             )}
           </div>
-          <ReviewDiff project={project} file={file.path} side={side} text={diff.text} />
+          <ReviewDiff review={review} view={view} text={diff.text} />
         </>
       )}
     </Sheet>

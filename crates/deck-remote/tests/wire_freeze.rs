@@ -55,8 +55,16 @@ const PINNED: &[(&str, &str)] = &[
         "a1fabde364a0b5230c642bb0e5fe2f0f398575ac53c56e0c15c87f76a04af50a",
     ),
     (
+        "api-push-answers.json",
+        "00152b9f415c709ba9d23df29d4fffb6d79f2bf9bc8a3e84094c24994a89591a",
+    ),
+    (
         "api-recovery.json",
         "3ba002359355d3c4dd8ac3af0eaaf6c21803a769dbd03d9ec72e42deae8c64ef",
+    ),
+    (
+        "api-review.json",
+        "4eb89794b72c7b72a10de0e5e8544247b7067378ec22e272a80188574c8733ed",
     ),
     (
         "api-runs.json",

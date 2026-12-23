@@ -50,10 +50,20 @@ libc.workspace = true
 # ActionInvoked), the same channel the desktop client used.
 zbus.workspace = true
 futures-lite = "2"
+# Whether the user is at the computer (`gateway/presence`): the compositor's idle notifier, else
+# the X server's idle time.
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+x11rb = { version = "0.13", default-features = false, features = ["screensaver"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["UI_Notifications", "Data_Xml_Dom", "Foundation"] }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Shell"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+] }
 
 [dev-dependencies]
 deck-service = { path = ".", features = ["test-push-loopback"] }

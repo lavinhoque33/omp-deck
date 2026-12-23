@@ -115,7 +115,7 @@ fn tone_token(tone: Option<&str>) -> u32 {
     }
 }
 
-fn fmt_ms(ms: f64) -> String {
+pub(super) fn fmt_ms(ms: f64) -> String {
     let s = ms / 1000.0;
     if ms < 1000.0 {
         format!("{}ms", ms.round() as i64)
@@ -450,21 +450,14 @@ impl Conversation {
             uid,
             in_action: false,
         };
-        // The first answer of a turn carries the byline; later segments after tools do not.
-        let first_answer = || {
-            self.rows[..i]
-                .iter()
-                .rev()
-                .filter_map(|(id, _)| self.snap.get(id))
-                .find(|r| r.role() == "omp.user" || r.role() == "omp.assistant")
-                .is_none_or(|r| r.role() == "omp.user")
-        };
         let user = n.kind == "card" && n.role() == "omp.user";
         let assistant = n.kind == "col" && n.role() == "omp.assistant";
         let body = if user {
             self.user(n, &p)
         } else if assistant {
-            self.assistant(n, &p, first_answer())
+            // The line above a run of work already says who is speaking.
+            let byline = self.work.shown(i).line.is_none().then(|| self.byline(i));
+            self.assistant(n, &p, byline.flatten())
         } else {
             self.node(n, &p, Flow::default())
                 .unwrap_or_else(|| div().into_any_element())
@@ -558,17 +551,32 @@ impl Conversation {
             .into_any_element()
     }
 
-    fn assistant(&self, n: &SNode, p: &Pass, byline: bool) -> AnyElement {
-        let mut col = column().w_full().gap(px(8.));
-        if byline {
-            let model = self
-                .bylines
-                .borrow_mut()
-                .entry(n.id.clone())
-                .or_insert_with(|| self.model_name().unwrap_or_default())
-                .clone();
-            let teal = tint(TEAL);
-            col = col
+    /// Who is speaking, above the first thing omp says or does in a turn; `None` for later rows.
+    pub(super) fn byline(&self, i: usize) -> Option<Div> {
+        let mut prompt = "";
+        for (j, (id, _)) in self.rows[..i].iter().enumerate().rev() {
+            if self.work.lined(j) {
+                return None;
+            }
+            match self.snap.get(id).map(|n| n.role()) {
+                Some("omp.user") => {
+                    prompt = id;
+                    break;
+                }
+                Some("omp.assistant") => return None,
+                _ => {}
+            }
+        }
+        let model = self
+            .bylines
+            .borrow_mut()
+            .entry(prompt.to_owned())
+            .or_insert_with(|| self.model_name().unwrap_or_default())
+            .clone();
+        let teal = tint(TEAL);
+        Some(
+            column()
+                .gap(px(8.))
                 .child(
                     row()
                         .gap(px(7.))
@@ -608,9 +616,16 @@ impl Conversation {
                             )
                         }),
                 )
-                .child(turn_rule(tint(TEAL), 0.7));
-        }
-        col.children(self.grouped_children(n, p, Flow::default()))
+                .child(turn_rule(teal, 0.7)),
+        )
+    }
+
+    fn assistant(&self, n: &SNode, p: &Pass, byline: Option<Div>) -> AnyElement {
+        column()
+            .w_full()
+            .gap(px(8.))
+            .children(byline)
+            .children(self.grouped_children(n, p, Flow::default()))
             .into_any_element()
     }
 
@@ -641,7 +656,7 @@ impl Conversation {
                 let uid = p.uid;
                 let reset = self.snap.resets;
                 let closed = self.nested_tools.contains(&key);
-                let head = explorer::tool_group(
+                let head = work::nested_line(
                     ("nested-tool-run", first.ord as usize),
                     run.len(),
                     closed,
@@ -3103,7 +3118,7 @@ impl Conversation {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use deck_tsp::{
         mirror::Mirror,
@@ -3113,7 +3128,7 @@ mod tests {
     use std::prelude::v1::test;
     use std::time::Instant;
 
-    pub(super) fn conversation(ops: Value) -> Conversation {
+    pub(in crate::live) fn conversation(ops: Value) -> Conversation {
         let now = Instant::now();
         let mut mirror = Mirror::new();
         mirror.feed(

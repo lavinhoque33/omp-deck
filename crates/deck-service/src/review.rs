@@ -1,7 +1,10 @@
-//! Review comments on a repository's uncommitted changes and the one prompt they become, shared by
-//! every client: the desktop's review panel and the phone's `review` both hand omp exactly this
-//! text (through `Command::Review`). Line numbers refer to the file after the change; comments on
-//! deleted lines are marked `(removed)`.
+//! Review comments on a repository's changes and the one prompt they become, shared by every
+//! client: the desktop's review panel and the phone's `review` both hand omp exactly this text
+//! (through `Command::Review`). Line numbers refer to the file after the change; comments on
+//! deleted lines are marked `(removed)`. [`saved`] keeps comments between runs and moves them
+//! along with their lines.
+
+pub mod saved;
 
 /// The prompt must stay below this many bytes.
 pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
@@ -44,12 +47,43 @@ impl Span {
     }
 }
 
+/// Which changes a comment is about.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum About {
+    #[default]
+    Uncommitted,
+    /// Everything the branch changed since it left `base`, uncommitted work included.
+    Branch { base: String },
+    /// One commit; its lines never move.
+    Commit {
+        id: String,
+        short: String,
+        subject: String,
+    },
+}
+
+/// What became of the lines a comment was written on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Place {
+    /// They are there, at the comment's line numbers.
+    #[default]
+    Exact,
+    /// They were changed; the line numbers name what is there now.
+    Edited,
+    /// They were deleted; the line numbers name where they were.
+    Gone,
+}
+
 /// Where a line comment sits.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Loc {
     /// Repository-relative path, `/`-separated.
     pub path: String,
     pub span: Span,
+    #[serde(default)]
+    pub about: About,
+    #[serde(default)]
+    pub place: Place,
 }
 
 /// One comment of a review.
@@ -72,14 +106,74 @@ pub enum PromptError {
     TooLarge { bytes: usize },
 }
 
-/// The first paragraph of every review prompt.
+/// The first paragraph of a review of uncommitted changes.
 pub const HEADER: &str = "Review comments on my uncommitted changes. Paths are relative to the repository root. Line numbers refer to the file after the change; items marked (removed) refer to lines the change deleted.";
+/// Longest commit subject quoted next to a comment, in characters.
+const SUBJECT: usize = 72;
+
+/// The first paragraph of the prompt of `comments`: what the review is about.
+fn header(comments: &[Comment]) -> String {
+    let mut about = comments
+        .iter()
+        .filter(|c| !c.body.trim().is_empty())
+        .filter_map(|c| c.loc.as_ref())
+        .map(|l| &l.about);
+    let first = about.next().unwrap_or(&About::Uncommitted);
+    let one = about.all(|a| a == first);
+    let subject = match first {
+        About::Uncommitted if one => return HEADER.to_owned(),
+        About::Branch { base } if one => {
+            format!(
+                "everything this branch changed since it left {base}, uncommitted changes included"
+            )
+        }
+        About::Commit { short, .. } if one => {
+            return format!(
+                "Review comments on commit {short}. Paths are relative to the repository root. Line numbers refer to the files as that commit left them; items marked (removed) refer to lines it deleted."
+            );
+        }
+        _ => "my changes".to_owned(),
+    };
+    format!(
+        "Review comments on {subject}. Paths are relative to the repository root. Line numbers refer to the files as they are now, unless a commit is named: then to the file as that commit left it. Items marked (removed) refer to deleted lines."
+    )
+}
+
+/// What follows the line numbers of changed lines: ` (removed)`, their commit, or what became of
+/// them since.
+pub fn note(about: &About, side: Side, place: Place) -> String {
+    let removed = side == Side::Old;
+    let mut notes: Vec<String> = Vec::new();
+    match about {
+        About::Commit { short, subject, .. } => {
+            let mut subject: String = subject.chars().take(SUBJECT + 1).collect();
+            if subject.chars().count() > SUBJECT {
+                subject.pop();
+                subject.push('…');
+            }
+            let what = if removed { "removed in" } else { "in" };
+            notes.push(format!("{what} commit {short} “{subject}”"));
+        }
+        About::Uncommitted | About::Branch { .. } if removed => notes.push("removed".to_owned()),
+        About::Uncommitted | About::Branch { .. } => {}
+    }
+    match place {
+        Place::Exact => {}
+        Place::Edited => notes.push("these lines changed since the comment".to_owned()),
+        Place::Gone => notes.push("these lines were deleted since the comment".to_owned()),
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join("; "))
+    }
+}
 
 /// The review text: a header, then one numbered item per comment in the given order — `path:start[-end]`
 /// (or `General`), the quoted lines with `> `, then the comment. Comments with a blank body are
 /// skipped; nothing left is [`PromptError::Empty`].
 pub fn build_prompt(comments: &[Comment]) -> Result<String, PromptError> {
-    let mut out = String::from(HEADER);
+    let mut out = header(comments);
     let mut n = 0usize;
     for c in comments {
         let body = c.body.trim();
@@ -96,9 +190,7 @@ pub fn build_prompt(comments: &[Comment]) -> Result<String, PromptError> {
                 out.push_str(&l.path);
                 out.push(':');
                 out.push_str(&l.span.label());
-                if l.span.side == Side::Old {
-                    out.push_str(" (removed)");
-                }
+                out.push_str(&note(&l.about, l.span.side, l.place));
                 for q in l.span.quote.iter().take(MAX_QUOTE_LINES) {
                     out.push_str("\n> ");
                     out.push_str(q);

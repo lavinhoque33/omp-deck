@@ -282,6 +282,7 @@ settings! {
     Density(density: Density) = Shared,
     UiFont(ui_font: UiFont) = Shared,
     ChatOutputFont(chat_output_font: UiFont) = Shared,
+    FoldWork(fold_work: bool) = Shared,
     UiScale(ui_scale: f32) = Shared,
     SeparatedPanels(separated_panels: bool) = Shared,
     NativeDecorations(native_decorations: bool) = Device,

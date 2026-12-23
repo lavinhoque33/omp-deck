@@ -32,15 +32,15 @@ import {
   trackPending,
 } from '../src/app/screens/conversation/pending.ts';
 import {
-  EMPTY_REVIEW,
+  type DraftComment,
   ReviewStore,
+  commentNotes,
   diffRows,
-  quoteOf,
-  reviewCount,
+  isIn,
+  locate,
   reviewPayload,
   reviewReducer,
-  rowsOf,
-  selectionRange,
+  selectLines,
 } from '../src/app/screens/conversation/review.ts';
 
 const request = (patch: Partial<api.UiRequestView>): api.UiRequestView => ({
@@ -404,28 +404,71 @@ describe('review comments', () => {
     ]);
   });
 
-  test('selection ranges skip removed lines and stop at hunk borders', () => {
+  test('a range stays on one side, skips the other one and stops where the diff leaves lines out', () => {
     const rows = diffRows(diff);
-    expect(selectionRange(rows, 7, 4)).toEqual({ start: 10, end: 12 });
-    expect(selectionRange(rows, 5, 5)).toBeNull();
-    expect(selectionRange(rows, 8, 10)).toBeNull();
-    expect([...rowsOf(rows, { start: 11, end: 12 })]).toEqual([6, 7]);
-    expect(quoteOf(rows, 11, 13, 2)).toEqual(['let b = 3;', 'let c = 4;']);
+    expect(selectLines(rows, 7, 4)).toEqual({ side: 'new', start: 10, end: 12, quote: ['let a = 1;', 'let b = 3;', 'let c = 4;'], more: false });
+    // A deleted line is the old file's.
+    expect(selectLines(rows, 5, 5)).toEqual({ side: 'old', start: 11, end: 11, quote: ['let b = 2;'], more: false });
+    expect(selectLines(rows, 5, 6)).toBeNull();
+    expect(selectLines(rows, 8, 10)).toBeNull();
+    expect(selectLines(rows, 3, 3)).toBeNull();
+    const long = diffRows(`@@ -0,0 +1,14 @@\n${Array.from({ length: 14 }, (_, i) => `+line ${i}`).join('\n')}\n`);
+    const lines = selectLines(long, 1, 14);
+    expect([lines?.end, lines?.quote.length, lines?.more]).toEqual([14, 12, true]);
   });
 
-  test('reducer sorts, edits and deletes; payload drops blanks', () => {
-    let draft = reviewReducer(EMPTY_REVIEW, {
-      type: 'add',
-      comment: { file: 'b.rs', side: 'unstaged', start: 3, end: 3, text: 'x', quote: [] },
+  test('a comment finds its text in a diff that numbers lines differently', () => {
+    // rows: 0 hunk, 1 same(1), 2 -old(2), 3 +x(2), 4 +twin(3), 5 mid(4), 6 +twin(5), 7 hunk, 8 tail(41), 9 end(42)
+    const rows = diffRows('@@ -1,4 +1,5 @@\n same\n-old\n+x\n+twin\n mid\n+twin\n@@ -40,1 +41,2 @@\n tail\n+end\n');
+    const at = (start: number, end: number, quote: string[], side: api.LineSide = 'new', place: api.LinePlace = 'exact') => {
+      const found = locate(rows, { side, start, end, quote, more: false }, place);
+      return found === null ? null : [found.from, found.to];
+    };
+    expect(at(9, 9, ['mid'])).toEqual([5, 5]);
+    expect(at(3, 3, ['twin'])).toEqual([4, 4]);
+    expect(at(5, 5, ['twin'])).toEqual([6, 6]);
+    expect(at(7, 7, ['old'], 'old')).toEqual([2, 2]);
+    expect(at(7, 7, ['old'])).toBeNull();
+    expect(at(5, 6, ['twin', 'tail'])).toBeNull();
+    // A longer range than its quote ends where its last line is.
+    expect(at(2, 4, ['x'])).toEqual([3, 5]);
+    // Edited or deleted text: the lines' numbers.
+    expect(at(4, 4, ['was here'])).toBeNull();
+    expect(at(4, 4, ['was here'], 'new', 'edited')).toEqual([5, 5]);
+    expect(at(20, 21, ['z'], 'new', 'gone')).toBeNull();
+  });
+
+  const lineAt = (file: string, about: api.CommentAbout = { type: 'uncommitted' }): api.CommentAt => ({
+    file, side: 'new', start: 9, end: 12, quote: ['x'], more: true, about,
+  });
+
+  test('a commit’s comments show in that commit only', () => {
+    const commit = (letter: string): api.CommentAbout => ({ type: 'commit', id: letter.repeat(40), short: letter.repeat(7), subject: 'Fix it' });
+    const branch: api.CommentAbout = { type: 'branch', base: 'main' };
+    const comment = (about: api.CommentAbout, place: api.LinePlace = 'exact'): api.SavedComment => ({ id: 1, at: lineAt('a.rs', about), place, text: 'why' });
+    const view = (about: api.CommentAbout, file = 'a.rs') => ({ file, about, listed: null });
+    expect(isIn(comment(branch), view({ type: 'uncommitted' }))).toBe(true);
+    expect(isIn(comment({ type: 'uncommitted' }), view(branch))).toBe(true);
+    expect(isIn(comment(branch), view(branch, 'b.rs'))).toBe(false);
+    expect(isIn(comment(commit('a')), view(commit('a')))).toBe(true);
+    expect(isIn(comment(commit('a')), view(commit('b')))).toBe(false);
+    expect(isIn(comment(commit('a')), view(branch))).toBe(false);
+    expect(isIn(comment(branch), view(commit('a')))).toBe(false);
+    expect(commentNotes(comment(commit('a'), 'gone'))).toEqual({ about: 'aaaaaaa Fix it', moved: 'lines deleted since' });
+    expect(commentNotes(comment(branch, 'edited'))).toEqual({ about: 'since main', moved: 'lines changed since' });
+  });
+
+  test('comments for an older desktop become its review request', () => {
+    let draft: readonly DraftComment[] = [];
+    draft = reviewReducer(draft, { type: 'add', at: lineAt('b.rs'), listed: 'staged', text: 'x' });
+    draft = reviewReducer(draft, { type: 'add', at: null, listed: null, text: 'Overall fine' });
+    draft = reviewReducer(draft, { type: 'add', at: null, listed: null, text: 'Ship it' });
+    draft = reviewReducer(draft, { type: 'edit', id: 1, text: 'y' });
+    expect(reviewPayload(draft)).toEqual({
+      comments: [{ file: 'b.rs', side: 'staged', start: 9, end: 12, text: 'y' }],
+      general: 'Overall fine\n\nShip it',
     });
-    draft = reviewReducer(draft, { type: 'add', comment: { file: 'a.rs', side: 'staged', start: 9, end: 12, text: ' y ', quote: [] } });
-    expect(draft.comments.map((entry) => entry.file)).toEqual(['a.rs', 'b.rs']);
-    draft = reviewReducer(draft, { type: 'edit', id: 1, text: '   ' });
-    expect(reviewPayload(draft)).toEqual({ comments: [{ file: 'a.rs', side: 'staged', start: 9, end: 12, text: 'y' }], general: null });
-    draft = reviewReducer(draft, { type: 'general', text: 'Overall fine' });
-    expect(reviewCount(draft)).toBe(2);
-    draft = reviewReducer(reviewReducer(draft, { type: 'delete', id: 2 }), { type: 'general', text: '' });
-    expect(reviewPayload(draft)).toBeNull();
+    expect(reviewPayload(reviewReducer(draft, { type: 'remove', ids: [2, 3] })).general).toBeNull();
   });
 
   test('store keeps drafts per project and survives a reload through storage', () => {
@@ -438,14 +481,14 @@ describe('review comments', () => {
     const store = new ReviewStore(storage);
     let calls = 0;
     store.subscribe(() => (calls += 1));
-    store.dispatch('p1', { type: 'general', text: 'hello' });
+    store.dispatch('p1', { type: 'add', at: lineAt('a.rs'), listed: 'untracked', text: 'hello' });
     expect(calls).toBe(1);
-    expect(store.get('p2')).toBe(EMPTY_REVIEW);
+    expect(store.get('p2')).toEqual([]);
     const reloaded = new ReviewStore(storage);
-    expect(reloaded.get('p1').general).toBe('hello');
-    reloaded.dispatch('p1', { type: 'clear' });
+    expect(reloaded.get('p1')).toEqual(store.get('p1'));
+    reloaded.dispatch('p1', { type: 'remove', ids: [1] });
     expect(backing.size).toBe(0);
-    backing.set('ompdeck.review.bad', '{"comments":[{"id":"x"}],"general":""}');
-    expect(new ReviewStore(storage).get('bad')).toBe(EMPTY_REVIEW);
+    backing.set('ompdeck.review.bad', '[{"id":"x"}]');
+    expect(new ReviewStore(storage).get('bad')).toEqual([]);
   });
 });

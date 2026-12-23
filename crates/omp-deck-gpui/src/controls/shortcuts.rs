@@ -8,6 +8,8 @@ pub(super) enum Shortcut {
     MovePane(Dir),
     ResizeFont(i8),
     Reopen,
+    /// Put the selected text into the message.
+    Quote,
 }
 
 /// Exact chords: AltGr and IME text do not become workspace commands. XKB can
@@ -31,6 +33,7 @@ pub(super) fn workspace(event: &KeyDownEvent) -> Option<Shortcut> {
         (true, _, false, "_") | (true, true, false, "-") => ResizeFont(-1),
         (true, _, false, ")") | (true, true, false, "0") => ResizeFont(0),
         (true, false, false, ",") => Open(Settings),
+        (true, true, true, "l") => Quote,
         (true, true, false, "t") => Reopen,
         (true, true, false, "k") => Open(Palette),
         (true, true, false, "e") => Open(Switcher),
@@ -79,6 +82,18 @@ mod tests {
         }
         assert!(workspace(&key("ctrl-=")).is_none());
         assert!(workspace(&key("ctrl-alt-shift-right")).is_none());
+    }
+
+    #[test]
+    fn only_the_whole_chord_quotes_the_selection() {
+        assert!(matches!(
+            workspace(&key("ctrl-alt-shift-l")),
+            Some(Shortcut::Quote)
+        ));
+        // Omp's own keys.
+        for other in ["ctrl-l", "alt-l", "ctrl-alt-l", "alt-shift-l"] {
+            assert!(!matches!(workspace(&key(other)), Some(Shortcut::Quote)));
+        }
     }
 
     #[test]

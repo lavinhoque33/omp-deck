@@ -1257,6 +1257,15 @@ impl Deck {
             self.inventory_key(ev, window, cx);
             return;
         }
+        if matches!(chord, Some(Shortcut::Quote))
+            && self.picker.is_none()
+            && !self.desktop.detail_open()
+            && self.desktop.dashboard().is_none()
+            && (ev.is_held || self.quote_selection(None, window, cx))
+        {
+            cx.stop_propagation();
+            return;
+        }
         if self.desktop.changes().is_some() && self.picker.is_none() && !self.desktop.detail_open()
         {
             if matches!(chord, Some(Shortcut::Open(NativeAction::Changes))) {

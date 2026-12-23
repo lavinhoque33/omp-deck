@@ -56,6 +56,7 @@ function Conversation() {
       <Select name="follow" title="Follow new messages" />
     </Card>
     <Card title="Activity">
+      <Toggle name="foldWork" title="Fold finished work" hint="Steps before an answer become one line. Tap it to open them." />
       <Toggle name="thinking" title="Expand thinking" />
       <Select name="tools" title="Tool calls" />
       <Toggle name="tasks" title="Expand subagent tasks" />

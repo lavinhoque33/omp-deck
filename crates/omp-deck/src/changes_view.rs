@@ -5,11 +5,13 @@
 //! refresh rules, confirmations) lives in `app/changes.rs`.
 
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
-use deck_core::changes::{Change, ChangedFile, Changes, DiffSide};
+use deck_core::changes::{BranchBase, Change, ChangedFile, Changes, DiffSide, History, Scope};
+use deck_service::gateway::protocol::Compared;
 
-use crate::review::{Loc, MAX_QUOTE_LINES, Reviews, Side, Span};
+use crate::review::{About, MAX_QUOTE_LINES, Place, Saved, Side, Span};
 
 /// Columns of a diff line that are laid out; the rest is cut with an ellipsis (minified files).
 const MAX_COLS: usize = 1000;
@@ -38,6 +40,56 @@ impl ReviewAsk {
     }
 }
 
+// ------------------------------------------------------------------ what is compared
+
+/// Which changes the panel shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Compare {
+    #[default]
+    Uncommitted,
+    /// Everything since the branch left its base.
+    Branch,
+    Commit {
+        id: String,
+        short: String,
+        subject: String,
+    },
+}
+
+impl Compare {
+    /// Where a comment about `about` is shown first.
+    pub fn of(about: &About) -> Compare {
+        match about {
+            About::Uncommitted => Compare::Uncommitted,
+            About::Branch { .. } => Compare::Branch,
+            About::Commit { id, short, subject } => Compare::Commit {
+                id: id.clone(),
+                short: short.clone(),
+                subject: subject.clone(),
+            },
+        }
+    }
+
+    /// Whether comments about `about` can sit in these diffs: a commit's lines are the
+    /// commit's, everything else is the file as it is now.
+    pub fn shows(&self, about: &About) -> bool {
+        match (self, about) {
+            (Compare::Commit { id, .. }, About::Commit { id: other, .. }) => id == other,
+            (Compare::Commit { .. }, _) | (_, About::Commit { .. }) => false,
+            _ => true,
+        }
+    }
+}
+
+/// The commits offered to compare with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Commits {
+    #[default]
+    Loading,
+    Ready(History),
+    Failed(String),
+}
+
 // ------------------------------------------------------------------ sections
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,6 +98,8 @@ pub enum Section {
     Staged,
     Changes,
     Untracked,
+    /// A branch's or commit's files: read-only, nothing to stage or discard.
+    Compared,
 }
 
 impl Section {
@@ -62,14 +116,15 @@ impl Section {
             Section::Staged => "Staged",
             Section::Changes => "Changes",
             Section::Untracked => "Untracked",
+            Section::Compared => "Changed",
         }
     }
 
-    /// Which diff shows this section's files.
+    /// Which diff of the uncommitted changes shows this section's files.
     pub fn side(self) -> DiffSide {
         match self {
             Section::Staged => DiffSide::Staged,
-            Section::Conflicted | Section::Changes => DiffSide::Unstaged,
+            Section::Conflicted | Section::Changes | Section::Compared => DiffSide::Unstaged,
             Section::Untracked => DiffSide::Untracked,
         }
     }
@@ -78,7 +133,7 @@ impl Section {
         match self {
             Section::Conflicted => 0,
             Section::Staged => 1,
-            Section::Changes => 2,
+            Section::Changes | Section::Compared => 2,
             Section::Untracked => 3,
         }
     }
@@ -128,6 +183,19 @@ pub fn group(files: &[ChangedFile]) -> Vec<Group> {
     out
 }
 
+/// The files of a branch or commit: one section, sorted by path.
+fn group_compared(files: &[ChangedFile]) -> Vec<Group> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by(|&a, &b| files[a].path.cmp(&files[b].path));
+    vec![Group {
+        section: Section::Compared,
+        files: order,
+    }]
+}
+
 /// Index of the file `key` names, when the listing still has it in that section.
 pub fn find(groups: &[Group], files: &[ChangedFile], key: &FileKey) -> Option<usize> {
     groups
@@ -164,8 +232,9 @@ pub fn letter(file: &ChangedFile, section: Section) -> char {
     let change = match section {
         Section::Conflicted => return '!',
         Section::Untracked => return '?',
+        Section::Compared if file.untracked => return '?',
         Section::Staged => file.staged,
-        Section::Changes => file.unstaged,
+        Section::Changes | Section::Compared => file.unstaged,
     };
     match change {
         Some(Change::Modified) | None => 'M',
@@ -354,9 +423,55 @@ impl DiffModel {
         (0..self.rows.len()).find(|&i| self.is_row(i, side, line))
     }
 
+    /// The rows a comment on `span` sits on: the quoted text nearest its line numbers (another
+    /// section's diff numbers the same lines differently). Text that is no longer in the file
+    /// falls back to the numbers.
+    pub fn locate(&self, span: &Span, place: Place) -> Option<RangeInclusive<usize>> {
+        let side: Vec<(usize, u32)> = (0..self.rows.len())
+            .filter_map(|i| match self.commentable(i)? {
+                (s, line) if s == span.side => Some((i, line)),
+                _ => None,
+            })
+            .collect();
+        let n = span.quote.len();
+        let text = |&(row, _): &(usize, u32)| {
+            let text = self.text_of(&self.rows[row]);
+            text.get(1..).unwrap_or("")
+        };
+        // The row of line `end`, or the last one before it this diff shows.
+        let last = |from: usize, end: u32| {
+            side[from..]
+                .iter()
+                .take_while(|(_, l)| *l <= end)
+                .last()
+                .map_or(side[from].0, |(row, _)| *row)
+        };
+        if n > 0
+            && let Some(j) = side
+                .windows(n)
+                .enumerate()
+                .filter(|(_, w)| {
+                    w[n - 1].1 - w[0].1 == n as u32 - 1
+                        && w.iter().zip(&span.quote).all(|(r, q)| text(r) == q)
+                })
+                .map(|(j, _)| j)
+                .min_by_key(|&j| side[j].1.abs_diff(span.start))
+        {
+            return Some(side[j].0..=last(j, side[j].1 + (span.end - span.start)));
+        }
+        if n > 0 && place == Place::Exact {
+            return None;
+        }
+        let from = side
+            .iter()
+            .position(|(_, l)| (span.start..=span.end).contains(l))?;
+        Some(side[from].0..=last(from, span.end))
+    }
+
     /// The lines between rows `a` and `b` (either order) on their common side, with their quoted
-    /// text. `None` when a row cannot be commented or the rows are on different sides. Rows of the
-    /// other side in between (a deleted line inside a new-side range) are not part of it.
+    /// text. `None` when a row cannot be commented, the rows are on different sides, or the diff
+    /// leaves lines out between them. Rows of the other side in between (a deleted line inside a
+    /// new-side range) are not part of it.
     pub fn select(&self, a: usize, b: usize) -> Option<Span> {
         let (side, _) = self.commentable(a)?;
         if self.commentable(b)?.0 != side {
@@ -370,6 +485,9 @@ impl DiffModel {
             };
             if s != side {
                 continue;
+            }
+            if count > 0 && line != end + 1 {
+                return None;
             }
             start.get_or_insert(line);
             end = line;
@@ -424,42 +542,15 @@ pub enum DiffPane {
     Failed(String),
 }
 
-/// A comment being written (or an existing one being edited).
-pub struct Editor {
-    pub kind: EditKind,
-    pub draft: String,
-
-    /// The text edit takes (or is about to take) keyboard input this frame.
-    pub active: bool,
-}
-
-impl Editor {
-    pub fn new(kind: EditKind) -> Editor {
-        Editor {
-            kind,
-            draft: String::new(),
-            active: true,
-        }
-    }
-}
-
-pub enum EditKind {
-    /// A new comment under a diff row; `at_row` is the row of the range's last line, `anchor_row`
-    /// the row the range started at.
-    Line {
-        loc: Loc,
-        at_row: usize,
-        anchor_row: usize,
-    },
-    /// A new general comment (edited in the Review section).
-    General,
-    /// The body of comment `id` (edited in the Review section).
-    Existing(u64),
-}
-
 pub struct ViewState {
     pub listing_revision: u64,
     pub load: LoadState,
+    pub compare: Compare,
+    /// What a branch or commit is compared with, for its diffs; `None` until listed.
+    pub scope: Option<Scope>,
+    /// The base of [`Compare::Branch`], once listed.
+    pub base: Option<BranchBase>,
+    pub commits: Commits,
     pub root: Option<PathBuf>,
     pub branch: Option<String>,
     pub files: Vec<ChangedFile>,
@@ -471,14 +562,9 @@ pub struct ViewState {
     pub busy: Option<String>,
     /// The last write's failure.
     pub notice: Option<String>,
-    /// Review comments per repository root; they outlive refreshes, file and tab switches.
-    pub reviews: Reviews,
-    /// The comment being written or edited (one at a time).
-    pub editor: Option<Editor>,
-    /// Row of the last plain click in the shown diff: where a Shift+click range starts.
-    pub anchor: Option<usize>,
-    /// The "Review (N)" list is expanded.
-    pub review_open: bool,
+    /// The saved review comments of `root`, and a number that changes with them.
+    pub review: Vec<Saved>,
+    pub review_revision: u64,
     /// An agent's pending review request on this session: the banner and the answer buttons.
     pub ask: Option<ReviewAsk>,
     /// The Checkpoints section replaces the file list and diff.
@@ -491,6 +577,10 @@ impl Default for ViewState {
         ViewState {
             listing_revision: 0,
             load: LoadState::NoTab,
+            compare: Compare::default(),
+            scope: None,
+            base: None,
+            commits: Commits::default(),
             root: None,
             branch: None,
             files: Vec::new(),
@@ -500,10 +590,8 @@ impl Default for ViewState {
             collapsed: HashSet::new(),
             busy: None,
             notice: None,
-            reviews: Reviews::default(),
-            editor: None,
-            anchor: None,
-            review_open: true,
+            review: Vec::new(),
+            review_revision: 0,
             ask: None,
             show_checkpoints: false,
             checkpoints: crate::checkpoints_view::State::default(),
@@ -514,40 +602,101 @@ impl Default for ViewState {
 impl ViewState {
     /// Takes a finished listing; the selection follows its file when it moved sections.
     pub fn apply_listing(&mut self, listing: Option<Changes>) {
-        {
-            self.listing_revision = self.listing_revision.wrapping_add(1);
-        }
         match listing {
             None => {
                 self.load = LoadState::NotRepo;
                 self.clear_listing();
             }
             Some(c) => {
-                self.load = LoadState::Ready;
-                self.root = Some(c.root);
-                self.branch = c.branch;
-                self.files = c.files;
-                self.groups = group(&self.files);
-                self.selected = follow_selection(&self.groups, &self.files, self.selected.as_ref());
-                if self.selected.is_none() {
-                    self.diff = DiffPane::Idle;
-                }
+                (self.root, self.branch) = (Some(c.root), c.branch);
+                (self.scope, self.base) = (None, None);
+                self.groups = group(&c.files);
+                self.listed(c.files);
             }
         }
     }
 
-    pub fn clear_listing(&mut self) {
-        {
-            self.listing_revision = self.listing_revision.wrapping_add(1);
+    /// Takes the files of a branch or commit.
+    pub fn apply_compared(&mut self, c: Compared) {
+        self.root = Some(c.root);
+        if let Some(base) = &c.base {
+            self.branch.clone_from(&base.branch);
         }
+        (self.scope, self.base) = (Some(c.scope), c.base);
+        self.groups = group_compared(&c.files);
+        self.listed(c.files);
+    }
+
+    fn listed(&mut self, files: Vec<ChangedFile>) {
+        self.listing_revision = self.listing_revision.wrapping_add(1);
+        self.load = LoadState::Ready;
+        self.files = files;
+        self.selected = follow_selection(&self.groups, &self.files, self.selected.as_ref());
+        if self.selected.is_none() {
+            self.diff = DiffPane::Idle;
+        }
+    }
+
+    pub fn clear_listing(&mut self) {
         self.root = None;
         self.branch = None;
-        self.files.clear();
-        self.groups.clear();
+        self.set_review(Vec::new());
+        self.clear_files();
         self.selected = None;
         self.diff = DiffPane::Idle;
-        self.editor = None;
-        self.anchor = None;
+    }
+
+    fn clear_files(&mut self) {
+        self.listing_revision = self.listing_revision.wrapping_add(1);
+        (self.scope, self.base) = (None, None);
+        self.files.clear();
+        self.groups.clear();
+    }
+
+    /// The same repository is about to be listed differently: the selected file stays.
+    pub fn relist(&mut self, compare: Compare) {
+        self.compare = compare;
+        self.clear_files();
+        self.load = LoadState::Loading;
+        self.diff = if self.selected.is_some() {
+            DiffPane::Loading
+        } else {
+            DiffPane::Idle
+        };
+    }
+
+    pub fn set_review(&mut self, comments: Vec<Saved>) {
+        if self.review != comments {
+            self.review = comments;
+            self.review_revision = self.review_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn comment(&self, id: u64) -> Option<&Saved> {
+        self.review.iter().find(|c| c.id == id)
+    }
+
+    /// What a comment made in the shown diff is about; `None` while nothing is listed.
+    pub fn about(&self) -> Option<About> {
+        Some(match &self.compare {
+            Compare::Uncommitted => About::Uncommitted,
+            Compare::Branch => About::Branch {
+                base: self.base.as_ref()?.base.clone(),
+            },
+            Compare::Commit { id, short, subject } => About::Commit {
+                id: id.clone(),
+                short: short.clone(),
+                subject: subject.clone(),
+            },
+        })
+    }
+
+    /// The sections listing `path`.
+    pub fn sections_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = Section> + 'a {
+        self.groups
+            .iter()
+            .filter(move |g| g.files.iter().any(|&i| self.files[i].path == path))
+            .map(|g| g.section)
     }
 
     pub fn selected_file(&self) -> Option<&ChangedFile> {
@@ -593,6 +742,10 @@ pub enum ChangesAction {
     CopyPath(usize),
     CopyDiff,
     Refresh,
+    /// Show other changes: a branch's, a commit's, the uncommitted ones.
+    Compare(Compare),
+    /// Read the commits to choose from.
+    LoadCommits,
     /// Paste the review into omp's composer (keeps a draft, never submits).
     InsertReview,
     /// Clear the composer, paste the review and submit it.
@@ -614,7 +767,6 @@ pub enum ChangesAction {
 
 #[cfg(test)]
 mod tests {
-    use crate::review::Review;
     use std::ffi::OsString;
 
     use super::*;
@@ -905,6 +1057,10 @@ mod tests {
         assert_eq!(m.select(3, 4), None);
         assert_eq!(m.select(2, 1), None);
         assert_eq!(m.select(0, 2), None);
+        // Neither do lines the diff leaves out become part of one.
+        let gap = DiffModel::parse("@@ -1,1 +1,2 @@\n a\n+b\n@@ -9,1 +10,1 @@\n c\n".to_owned());
+        assert!(gap.select(1, 2).is_some());
+        assert_eq!(gap.select(2, 4), None);
     }
 
     #[test]
@@ -929,22 +1085,104 @@ mod tests {
         assert!((0..m.rows().len()).all(|i| m.commentable(i).is_none()));
     }
 
+    fn quoted(start: u32, end: u32, quote: &[&str], side: Side) -> Span {
+        Span {
+            side,
+            start,
+            end,
+            quote: quote.iter().map(|s| (*s).to_owned()).collect(),
+            more: false,
+        }
+    }
+
     #[test]
-    fn comments_survive_refreshes_and_file_switches_but_the_open_editor_does_not() {
+    fn a_comment_finds_its_text_in_a_diff_that_numbers_lines_differently() {
+        let m = DiffModel::parse(
+            "@@ -1,4 +1,5 @@\n same\n-old\n+x\n+twin\n mid\n+twin\n@@ -40,1 +41,2 @@\n tail\n+end\n"
+                .to_owned(),
+        );
+        // rows: 0 hunk, 1 same(1), 2 -old(2), 3 +x(2), 4 +twin(3), 5 mid(4), 6 +twin(5), 7 hunk,
+        // 8 tail(41), 9 end(42)
+        let at = |s: &Span, place| m.locate(s, place).map(|r| (*r.start(), *r.end()));
+        let exact = |s: &Span| at(s, Place::Exact);
+        assert_eq!(exact(&quoted(9, 9, &["mid"], Side::New)), Some((5, 5)));
+        assert_eq!(exact(&quoted(3, 3, &["twin"], Side::New)), Some((4, 4)));
+        assert_eq!(exact(&quoted(5, 5, &["twin"], Side::New)), Some((6, 6)));
+        assert_eq!(exact(&quoted(7, 7, &["old"], Side::Old)), Some((2, 2)));
+        assert_eq!(exact(&quoted(7, 7, &["old"], Side::New)), None);
+        // Lines the diff skips between are not one range.
+        assert_eq!(exact(&quoted(5, 6, &["twin", "tail"], Side::New)), None);
+        // A longer range than its quote ends where its last line is.
+        assert_eq!(exact(&quoted(2, 4, &["x"], Side::New)), Some((3, 5)));
+        // Edited or deleted text: the lines' numbers.
+        let gone = quoted(4, 4, &["was here"], Side::New);
+        assert_eq!(exact(&gone), None);
+        assert_eq!(at(&gone, Place::Edited), Some((5, 5)));
+        assert_eq!(at(&quoted(20, 21, &["z"], Side::New), Place::Gone), None);
+    }
+
+    #[test]
+    fn commit_comments_and_current_ones_never_mix() {
+        let commit = |id: &str| About::Commit {
+            id: id.into(),
+            short: id.into(),
+            subject: String::new(),
+        };
+        let branch = About::Branch {
+            base: "main".into(),
+        };
+        for shown in [Compare::Uncommitted, Compare::Branch] {
+            assert!(shown.shows(&About::Uncommitted) && shown.shows(&branch));
+            assert!(!shown.shows(&commit("a")));
+        }
+        let shown = Compare::of(&commit("a"));
+        assert!(shown.shows(&commit("a")));
+        assert!(!shown.shows(&commit("b")) && !shown.shows(&branch));
+    }
+
+    #[test]
+    fn a_compared_listing_is_one_read_only_section_and_keeps_the_selected_file() {
         let mut st = ViewState::default();
-        st.apply_listing(Some(listing(vec![file("a", None, None, true, false)])));
-        let root = st.root.clone().unwrap();
-        st.reviews.of_mut(&root).add(None, "keep me").unwrap();
-        st.editor = Some(Editor::new(EditKind::General));
-        st.apply_listing(Some(listing(vec![file("a", None, None, true, false)])));
-        st.selected = Some(FileKey {
-            path: "a".into(),
-            section: Section::Untracked,
+        st.apply_listing(Some(listing(vec![file(
+            "b.rs",
+            Some(Change::Modified),
+            None,
+            false,
+            false,
+        )])));
+        assert!(st.select_path("b.rs"));
+        st.compare = Compare::Branch;
+        assert_eq!(st.about(), None, "nothing listed yet");
+        st.apply_compared(Compared {
+            root: "/repo".into(),
+            scope: Scope::Since("abc".into()),
+            base: Some(BranchBase {
+                branch: Some("topic".into()),
+                base: "main".into(),
+                from: "abc".into(),
+            }),
+            files: vec![
+                file("b.rs", None, Some(Change::Modified), false, false),
+                file("a.rs", None, None, true, false),
+            ],
         });
-        assert_eq!(st.reviews.of(&root).map(Review::len), Some(1));
-        assert!(st.editor.is_some());
-        st.clear_listing();
-        assert!(st.editor.is_none());
-        assert_eq!(st.reviews.of(&root).map(Review::len), Some(1));
+        assert_eq!(st.groups.len(), 1);
+        assert_eq!(st.groups[0].files, [1, 0]);
+        assert_eq!(letter(&st.files[1], Section::Compared), '?');
+        assert_eq!(
+            st.selected.as_ref().map(|k| (&*k.path, k.section)),
+            Some(("b.rs", Section::Compared))
+        );
+        assert_eq!(st.branch.as_deref(), Some("topic"));
+        assert_eq!(
+            st.about(),
+            Some(About::Branch {
+                base: "main".into()
+            })
+        );
+        // Back to the uncommitted changes.
+        st.compare = Compare::Uncommitted;
+        st.apply_listing(Some(listing(Vec::new())));
+        assert!(st.scope.is_none() && st.base.is_none() && st.selected.is_none());
     }
 }

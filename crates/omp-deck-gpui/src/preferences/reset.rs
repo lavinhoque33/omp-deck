@@ -64,6 +64,7 @@ pub(super) fn change(id: Id, env: &Env<'_>) -> Option<Change> {
             d.chat_output_font,
             Change::ChatOutputFont
         ),
+        Id::FoldWork => changed!(c.fold_work, d.fold_work, Change::FoldWork),
         Id::Density => changed!(c.density, d.density, Change::Density),
         Id::SeparatedPanels => changed!(
             c.separated_panels,

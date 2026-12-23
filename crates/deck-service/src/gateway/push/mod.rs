@@ -18,6 +18,7 @@
 
 mod android_config;
 pub mod fcm;
+pub mod question;
 pub mod queue;
 pub mod sender;
 pub mod ssrf;
@@ -51,8 +52,8 @@ pub const TEST_LOOPBACK_ENV: &str = "OMP_DECK_PUSH_TEST_LOOPBACK";
 pub const CONTACT_ENV: &str = "OMP_DECK_PUSH_CONTACT";
 /// Public Android Firebase client file override, retained by supervised gateway restarts.
 pub(super) const ANDROID_CONFIG_ENV: &str = android_config::ENV;
-/// Largest payload sent (the protocol's limit is 3993 bytes of plaintext).
-pub const MAX_PAYLOAD: usize = 1024;
+/// Largest payload sent. Web Push takes 3993 bytes of plaintext; FCM 4096 of sealed base64.
+pub const MAX_PAYLOAD: usize = 2560;
 /// A session title in a push is cut to this many characters.
 pub const TITLE_CHARS: usize = 80;
 /// How long a push service keeps an undelivered message (`TTL`).
@@ -256,6 +257,11 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Device `d`'s push prefs, whichever transport it has. `None`: no subscription.
+pub(crate) fn prefs(d: &Device) -> Option<PushPrefs> {
+    current(d).map(|(prefs, _)| prefs)
+}
+
 /// A device's push prefs and `since`, whichever transport it has.
 fn current(device: &Device) -> Option<(PushPrefs, u64)> {
     match (&device.push, &device.android_push) {
@@ -395,6 +401,8 @@ pub fn set_prefs(registry: &mut Registry, id: &str, mut prefs: PushPrefs) -> Res
         prefs.agent_messages = prefs.agent_messages.or(previous.agent_messages);
         prefs.agent_titles = prefs.agent_titles.or(previous.agent_titles);
         prefs.github_runs = prefs.github_runs.or(previous.github_runs);
+        prefs.answers = prefs.answers.or(previous.answers);
+        prefs.quiet = prefs.quiet.or(previous.quiet);
     }
     match current(device) {
         None => Err(PushError::NotSubscribed),
@@ -468,7 +476,7 @@ pub fn topic(seed: &str) -> String {
     t
 }
 
-fn wants(prefs: &PushPrefs, kind: MobileKind) -> bool {
+pub(crate) fn wants(prefs: &PushPrefs, kind: MobileKind) -> bool {
     match kind {
         MobileKind::TurnFinished => prefs.turn_finished,
         MobileKind::Attention => prefs.attention,
@@ -543,8 +551,14 @@ pub fn payload(
     opens: Option<&Opens>,
     tag: &str,
 ) -> Option<Vec<u8>> {
+    let navigate = navigate(origin, opens);
+    encode_notification(&navigate, tag, &body(kind, title), &[])
+        .or_else(|| encode_notification(&navigate, tag, &body(kind, None), &[]))
+}
+
+fn navigate(origin: &str, opens: Option<&Opens>) -> String {
     let origin = origin.trim_end_matches('/');
-    let navigate = match opens {
+    match opens {
         Some(Opens::Session(id)) => format!("{origin}/#s={}", encode_component(id)),
         Some(Opens::Live(key)) => {
             format!(
@@ -553,21 +567,47 @@ pub fn payload(
             )
         }
         None => format!("{origin}/"),
-    };
-    encode_notification(&navigate, tag, &body(kind, title))
-        .or_else(|| encode_notification(&navigate, tag, &body(kind, None)))
+    }
 }
 
-fn encode_notification(navigate: &str, tag: &str, body: &str) -> Option<Vec<u8>> {
+/// A button of a notification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Action {
+    /// What the phone sends back (`answer_push`).
+    pub action: String,
+    pub title: String,
+    /// The phone asks for an unlock first.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unlock: bool,
+}
+
+/// A waiting question as one device's notification states it. The body and the buttons belong
+/// together: when they do not fit, the plain "needs your attention" goes out instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub body: String,
+    pub actions: Vec<Action>,
+}
+
+fn encode_notification(
+    navigate: &str,
+    tag: &str,
+    body: &str,
+    actions: &[Action],
+) -> Option<Vec<u8>> {
+    let mut notification = serde_json::json!({
+        "title": "OmpDeck",
+        "body": body,
+        "navigate": navigate,
+        "tag": tag,
+        "silent": false,
+    });
+    if !actions.is_empty() {
+        notification["actions"] = serde_json::to_value(actions).ok()?;
+    }
     serde_json::to_vec(&serde_json::json!({
         "web_push": 8030,
-        "notification": {
-            "title": "OmpDeck",
-            "body": body,
-            "navigate": navigate,
-            "tag": tag,
-            "silent": false,
-        }
+        "notification": notification,
     }))
     .ok()
     .filter(|p| p.len() <= MAX_PAYLOAD)
@@ -693,8 +733,15 @@ impl Push {
     }
 
     /// Queues the push of `offer` to every subscribed device that wants its kind and is not
-    /// `present` (a live connection reports the app visible).
-    pub fn offer(&mut self, devices: &[Device], present: impl Fn(&str) -> bool, offer: &Offer<'_>) {
+    /// `present` (a live connection reports the app visible). `ask` states a waiting question
+    /// for a device (`None`: the plain text goes out).
+    pub fn offer(
+        &mut self,
+        devices: &[Device],
+        present: impl Fn(&str) -> bool,
+        offer: &Offer<'_>,
+        ask: &mut dyn FnMut(&Device, &PushPrefs) -> Option<Asked>,
+    ) {
         let topic = topic(offer.opens.map_or(offer.fallback, Opens::seed));
         for d in devices {
             let (prefs, android) = match (&d.push, &d.android_push) {
@@ -710,8 +757,13 @@ impl Push {
                 _ => prefs.show_titles,
             };
             let title = allow_title.then_some(offer.title);
-            let Some(payload) = payload(offer.kind, title, offer.origin, offer.opens, &topic)
-            else {
+            let asked = ask(d, &prefs).and_then(|a| {
+                let navigate = navigate(offer.origin, offer.opens);
+                encode_notification(&navigate, &topic, &a.body, &a.actions)
+            });
+            let payload =
+                asked.or_else(|| payload(offer.kind, title, offer.origin, offer.opens, &topic));
+            let Some(payload) = payload else {
                 log::warn!("push to {}: the payload does not fit", d.id);
                 continue;
             };
@@ -748,6 +800,7 @@ impl Push {
             &format!("{}/", origin.trim_end_matches('/')),
             tag,
             "Test notification from your desktop",
+            &[],
         )
         .ok_or("Test notification does not fit")?;
         let queued = if let Some(sub) = &d.push {

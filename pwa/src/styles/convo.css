@@ -1013,12 +1013,8 @@
 }
 .drow.meta {
   color: var(--muted);
-  cursor: default;
 }
-.drow.minus {
-  cursor: default;
-}
-.drow.hunk {
+div.drow {
   cursor: default;
 }
 .drow.commented {
@@ -1031,8 +1027,9 @@
 }
 .inline-comment {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
-  align-items: flex-start;
+  align-items: center;
   width: calc(100% - 16px);
   margin: 5px 8px 7px;
   padding: 7px 9px;
@@ -1051,7 +1048,18 @@
   outline: none;
 }
 .inline-comment .grow {
-  flex: 1;
+  flex: 1 1 60%;
+}
+.review-item .actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+.chip.where {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--muted);
 }
 .review-diff .comment-editor {
   margin: 6px 8px 9px;

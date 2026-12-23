@@ -436,7 +436,7 @@ impl Deck {
                         &mut self.live
                     } else {
                         let reader = self.panes.others.entry(uid).or_default();
-                        reader.sync(&handle);
+                        reader.sync(&handle, self.desktop.preferences().fold_work);
                         reader
                     };
                     if live

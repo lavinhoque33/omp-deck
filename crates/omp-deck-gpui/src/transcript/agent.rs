@@ -10,7 +10,10 @@ use crate::{
     chrome::{ink as rgb, *},
     composer::Edit,
     inventory::tip,
-    live::explorer::{self, Action, Finder, Indexed, Place, Scope, ToolRuns},
+    live::{
+        explorer::{self, Action, Finder, Indexed, Place, Scope},
+        work::{self, WorkRuns},
+    },
 };
 use deck_core::{
     agents::{AgentStatus, AgentSummary, ImageRef},
@@ -161,7 +164,7 @@ pub(crate) struct Detail {
     selection: SelectionState,
     transcript_find: RefCell<Finder>,
     output_find: RefCell<Finder>,
-    tool_runs: ToolRuns,
+    work: WorkRuns,
 }
 
 impl Detail {
@@ -201,7 +204,7 @@ impl Detail {
             selection: SelectionState::default(),
             transcript_find: RefCell::new(Finder::new()),
             output_find: RefCell::new(Finder::new()),
-            tool_runs: ToolRuns::default(),
+            work: WorkRuns::default(),
         }
     }
 
@@ -286,7 +289,7 @@ impl Detail {
             let Some(entry) = self.items.entry(at.row) else {
                 return;
             };
-            self.tool_runs.open(at.row, &list);
+            self.work.open(at.row, &list);
             let expanded = self.folds.reveal(at.row, &entry);
             let preview = at.block != 0 && self.rich.is_raw(at.row as u64);
             if preview {
@@ -361,7 +364,9 @@ impl Detail {
         }
     }
 
-    fn sync_items(&mut self, items: &Arc<Vec<Item>>, anchor: Option<Anchor>) {
+    /// `fold`: finished work folds into one line (never while everything is expanded).
+    fn sync_items(&mut self, items: &Arc<Vec<Item>>, anchor: Option<Anchor>, fold: bool) {
+        let fold = fold && self.folds.layout != Layout::Expanded;
         let changed = !Arc::ptr_eq(&self.items.source, items);
         if changed {
             let items = Cards::new(Arc::clone(items));
@@ -397,17 +402,16 @@ impl Detail {
                 }
             }
             self.transcript_find.get_mut().reshaped(common, items.len());
-            let changed_group =
-                self.tool_runs
-                    .rebuild(items.len(), common, |i| match items.get(i) {
-                        Some(Item::ToolCall { .. }) => (true, true),
-                        Some(Item::ToolResult { .. }) => (true, false),
-                        _ => (false, false),
-                    });
-            if let Some(from) = changed_group.filter(|&from| from < common) {
-                self.list.remeasure_items(from..common);
+            self.work.truncate(common);
+            for i in common..items.len() {
+                if let Some(entry) = items.entry(i) {
+                    self.work.set(i, entry.part());
+                }
             }
+            self.regroup(fold, common);
             self.items = Arc::new(items);
+        } else if self.work.folds() != fold {
+            self.regroup(fold, self.items.len());
         }
         let requested = anchor.is_some();
         if requested {
@@ -424,7 +428,7 @@ impl Detail {
             })
         {
             self.anchor_row = Some(row);
-            self.tool_runs.open(row, &self.list);
+            self.work.open(row, &self.list);
             if let Some(entry) = self.items.entry(row)
                 && self.folds.reveal(row, &entry)
             {
@@ -435,6 +439,21 @@ impl Detail {
                 offset_in_item: px(0.),
             });
         }
+    }
+
+    /// Finds the runs of work again, leaving one open that the reader is busy in.
+    fn regroup(&mut self, fold: bool, stable: usize) {
+        let selected = self
+            .selection
+            .range
+            .filter(|_| self.tab == PopupTab::Transcript)
+            .map(|s| s.sorted())
+            .filter(|[a, b]| a != b);
+        let folds = &self.folds;
+        self.work.rebuild(fold, stable, None, &self.list, |run| {
+            selected.is_some_and(|[a, b]| a.row < run.end && run.start <= b.row)
+                || folds.flipped.iter().any(|row| run.contains(row))
+        });
     }
 
     fn cached(&self, index: usize) -> Option<Rc<Document>> {
@@ -469,7 +488,7 @@ impl Detail {
                 let Some(entry) = self.items.entry(row) else {
                     break;
                 };
-                if self.tool_runs.group(row).is_some_and(|(_, closed)| closed)
+                if !self.work.shown(row).body
                     || entry.foldable() && !self.folds.expanded(row, &entry)
                 {
                     continue;
@@ -1045,6 +1064,7 @@ impl Deck {
             .dashboard()
             .filter(|dash| dash.tab == DashTab::Agents)
             .map(|dash| dash.tree);
+        let fold = self.desktop.preferences().fold_work;
         let Some(mut view) = self.desktop.detail() else {
             self.close_detail(w, cx);
             return div().into_any();
@@ -1074,7 +1094,7 @@ impl Deck {
             state.tab = view.tab;
             state.selection.clear();
         }
-        state.sync_items(view.items, view.anchor.take());
+        state.sync_items(view.items, view.anchor.take(), fold);
         if let Some((text, truncated, generation)) = view.output {
             state.output_truncated = truncated;
             if generation != state.output_generation {
@@ -1199,7 +1219,7 @@ impl Deck {
                                 if let Some(detail) = &mut d.fleet.detail {
                                     detail.folds.layout = layout;
                                     detail.folds.flipped.clear();
-                                    detail.tool_runs.open_all();
+                                    detail.work.forget();
                                     detail.selection.clear();
                                     detail.list.remeasure_items(0..detail.items.len());
                                     cx.notify();
@@ -1490,60 +1510,53 @@ impl Deck {
             let Some(entry) = state.items.entry(index) else {
                 return div().into_any();
             };
-            let group = state.tool_runs.group(index);
-            if group
-                .as_ref()
-                .is_some_and(|(range, closed)| *closed && range.start != index)
-            {
+            let shown = state.work.shown(index);
+            if !shown.body && shown.line.is_none() {
                 return div().h(px(0.)).into_any();
             }
             let expanded = entry.foldable() && state.folds.expanded(index, &entry);
             let mut pending = Vec::new();
-            let row = if group.as_ref().is_some_and(|(_, closed)| *closed) {
-                None
-            } else {
-                Some(render_entry(
-                    &entry,
-                    state,
-                    expanded,
-                    &draw,
-                    at,
-                    &mut pending,
-                ))
-            };
+            let row = shown
+                .body
+                .then(|| render_entry(&entry, state, expanded, &draw, at, &mut pending));
             let request = (!pending.is_empty()).then(|| images::Request {
                 path: state.path.to_path_buf(),
                 cache: state.images.clone(),
                 pending,
             });
-            let result =
-                if let Some((range, closed)) = group.filter(|(range, _)| range.start == index) {
-                    let stamp = state.transcript_find.borrow().ui();
-                    let generation = state.generation;
-                    let control = explorer::tool_group(
-                        ("agent-tool-run", index),
-                        range.len(),
-                        closed,
-                        view.clone(),
-                        move |d, cx| {
-                            if let Some(detail) = &mut d.fleet.detail
-                                && detail.tab == PopupTab::Transcript
-                                && detail.generation == generation
-                                && detail.transcript_find.get_mut().ui() == stamp
-                                && detail.tool_runs.toggle(index, &detail.list)
-                            {
-                                cx.notify();
-                            }
-                        },
-                    );
-                    column()
-                        .w_full()
-                        .child(paper(control).pt_2())
-                        .children(row)
-                        .into_any()
-                } else {
-                    row.map_or_else(|| div().into_any(), |row| row.into_any())
-                };
+            let result = if let Some((sum, closed)) = shown.line {
+                let stamp = state.transcript_find.borrow().ui();
+                let generation = state.generation;
+                let name = state
+                    .items
+                    .entry(sum.first)
+                    .map(|entry| entry.title)
+                    .unwrap_or_default();
+                let control = work::line(
+                    ("agent-work", index),
+                    sum,
+                    name,
+                    closed,
+                    view.clone(),
+                    move |d, cx| {
+                        if let Some(detail) = &mut d.fleet.detail
+                            && detail.tab == PopupTab::Transcript
+                            && detail.generation == generation
+                            && detail.transcript_find.get_mut().ui() == stamp
+                            && detail.work.toggle(index, &detail.list)
+                        {
+                            cx.notify();
+                        }
+                    },
+                );
+                column()
+                    .w_full()
+                    .child(paper(control).pt_2())
+                    .children(row)
+                    .into_any()
+            } else {
+                row.map_or_else(|| div().into_any(), |row| row.into_any())
+            };
             drop(finder);
             if let Some(request) = request {
                 request.load(view.clone(), window, cx);

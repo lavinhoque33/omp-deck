@@ -45,6 +45,7 @@ pub enum PreferenceChange {
     SeparatedPanels(bool),
     UiFont(UiFont),
     ChatOutputFont(UiFont),
+    FoldWork(bool),
     /// Takes effect after restarting OmpDeck (the app says so).
     NativeDecorations(bool),
     SessionView(SessionView),
@@ -305,6 +306,11 @@ impl Desktop {
             PreferenceChange::UiFont(v) => A::UiFont(v),
             PreferenceChange::ChatOutputFont(v) => {
                 self.app.cfg.chat_output_font = v;
+                self.app.dirty = true;
+                return;
+            }
+            PreferenceChange::FoldWork(v) => {
+                self.app.cfg.fold_work = v;
                 self.app.dirty = true;
                 return;
             }

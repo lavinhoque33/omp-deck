@@ -376,6 +376,10 @@ impl DiffRow {
 }
 
 impl DiffRow {
+    /// Whether its text starts with a marker: ` `, `+` or `-`.
+    pub(super) fn marked(self) -> bool {
+        matches!(self.kind, DiffKind::Add | DiffKind::Del | DiffKind::Ctx)
+    }
     pub(crate) fn accent(self) -> Option<u32> {
         match self.kind {
             DiffKind::Add => Some(TEAL),

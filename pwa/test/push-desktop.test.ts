@@ -99,7 +99,16 @@ describe('notification tags and links', () => {
 });
 
 describe('desktop labels on notifications', () => {
-  const payload = { title: 'OmpDeck', body: 'A session finished', navigate: '/#s=sess-1', tag: 'sess-1', silent: false };
+  const payload = { title: 'OmpDeck', body: 'A session finished', navigate: '/#s=sess-1', tag: 'sess-1', silent: false, actions: [] };
+
+  test('answers are shown only when the browser shows all of them, on a desktop’s own registration', () => {
+    const actions = [{ action: 'a', title: 'Allow' }, { action: 'b', title: 'Deny' }];
+    const shown = (desktop: string | null, room?: number) => notificationFor({ ...payload, actions }, desktop, null, room).options.actions;
+    expect(shown(A, 2)).toEqual(actions);
+    expect(shown(A, 1)).toBeUndefined();
+    expect(shown(A)).toBeUndefined();
+    expect(shown(null, 2)).toBeUndefined();
+  });
 
   test('the label sits in its own entry per registration scope, apart from the key', () => {
     const a = pushLabelUrl(`${ORIGIN}${desktopScope(A)}`);

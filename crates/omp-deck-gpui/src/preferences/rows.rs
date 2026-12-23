@@ -260,6 +260,9 @@ impl Deck {
                 }
                 groups.into_any_element()
             }
+            Id::FoldWork => self
+                .toggle(i, cfg.fold_work, true, Change::FoldWork(!cfg.fold_work), cx)
+                .into_any_element(),
             Id::Density => {
                 use deck_core::config::Density;
                 self.chips(

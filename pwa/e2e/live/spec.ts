@@ -56,7 +56,10 @@ interface DeviceRow {
 
 interface Pushed {
   path: string;
-  payload?: { web_push?: number; notification?: { title?: string; body?: string; navigate?: string } };
+  payload?: {
+    web_push?: number;
+    notification?: { title?: string; body?: string; navigate?: string; tag?: string; actions?: { action: string; title: string }[] };
+  };
   error?: string;
 }
 
@@ -282,6 +285,167 @@ async function stubPush(page: Page, subscription: Subscription): Promise<void> {
       return current;
     };
   }, subscription);
+}
+
+/** The parts of the push worker's global scope the spec uses (its types and the page's exclude each other). */
+interface WorkerScope {
+  registration: {
+    scope: string;
+    getNotifications(): Promise<ShownNotification[]>;
+    showNotification?: (title: string, options?: NotificationOptions) => Promise<void>;
+  };
+  /** Set by `deliver`: settles once the worker has shown the push. */
+  pushShown?: Promise<void>;
+  dispatchEvent(event: Event): boolean;
+  NotificationEvent: new (type: string, init: { notification: ShownNotification; action: string }) => Event;
+}
+
+type ShownNotification = Notification & { actions?: { action: string; title: string }[] };
+
+/** The worker that shows this desktop's pushes (scope `/d/<id>/`), and how to hand it one. */
+interface PushWorker {
+  /** Delivers `payload` as the browser's push service would; returns once the worker has shown it. */
+  deliver(payload: unknown): Promise<void>;
+  /** What it shows now. */
+  shown(): Promise<{ body: string; actions: string[] }[]>;
+  /** Presses the button `title` of the one notification shown; returns once the worker is done with it. */
+  press(title: string): Promise<void>;
+}
+
+async function pushWorker(context: BrowserContext, page: Page, origin: string): Promise<PushWorker> {
+  const cdp = await context.newCDPSession(page);
+  const registrations = new Map<string, string>();
+  cdp.on('ServiceWorker.workerRegistrationUpdated', (event) => {
+    for (const { scopeURL, registrationId, isDeleted } of event.registrations) {
+      if (isDeleted) registrations.delete(scopeURL);
+      else registrations.set(scopeURL, registrationId);
+    }
+  });
+  await cdp.send('ServiceWorker.enable');
+  let scope: string | undefined;
+  for (const end = Date.now() + STEP; scope === undefined; await Bun.sleep(50)) {
+    scope = [...registrations.keys()].find((url) => new URL(url).pathname.startsWith('/d/'));
+    assert(Date.now() < end, `no push registration: ${[...registrations.keys()].join(', ')}`);
+  }
+  const at = scope;
+  const worker = async () => {
+    await cdp.send('ServiceWorker.startWorker', { scopeURL: at });
+    for (const end = Date.now() + STEP; ; await Bun.sleep(50)) {
+      for (const candidate of context.serviceWorkers()) {
+        const own = await candidate.evaluate(() => (self as unknown as WorkerScope).registration.scope).catch(() => null);
+        if (own === at) return candidate;
+      }
+      assert(Date.now() < end, 'the push worker did not start');
+    }
+  };
+  return {
+    // Chromium drops a notification for good when `getNotifications` runs while it is being shown, so
+    // nothing may ask before the worker is done showing it.
+    deliver: async (payload) => {
+      const own = await worker();
+      await own.evaluate(() => {
+        const scope = self as unknown as WorkerScope;
+        const { registration } = scope;
+        scope.pushShown = new Promise((resolve, reject) => {
+          registration.showNotification = (title, options) => {
+            delete registration.showNotification;
+            const shown = registration.showNotification!(title, options);
+            shown.then(resolve, reject);
+            return shown;
+          };
+        });
+      });
+      await cdp.send('ServiceWorker.deliverPushMessage', { origin, registrationId: registrations.get(at) ?? '', data: JSON.stringify(payload) });
+      await own.evaluate(() => (self as unknown as WorkerScope).pushShown);
+    },
+    shown: async () =>
+      (await worker()).evaluate(async () => {
+        const notifications = await (self as unknown as WorkerScope).registration.getNotifications();
+        return notifications.map((n) => ({ body: n.body, actions: (n.actions ?? []).map((action) => action.title) }));
+      }),
+    // Nothing presses a notification in headless Chromium, so the worker's own handler gets the click
+    // (a scripted event cannot carry `waitUntil`; this one hands it over).
+    press: async (title) =>
+      (await worker()).evaluate(async (wanted) => {
+        const scope = self as unknown as WorkerScope;
+        const [notification] = await scope.registration.getNotifications();
+        const action = notification?.actions?.find((a) => a.title === wanted);
+        if (notification === undefined || action === undefined) throw new Error(`no button ${wanted}`);
+        const event = new scope.NotificationEvent('notificationclick', { notification, action: action.action });
+        const jobs: Promise<unknown>[] = [];
+        Object.defineProperty(event, 'waitUntil', { value: (job: Promise<unknown>) => jobs.push(job) });
+        scope.dispatchEvent(event);
+        await Promise.all(jobs);
+      }, title),
+  };
+}
+
+/** Questions of a real session answered from their notifications, with the app open in the background. */
+async function answerFromNotifications(live: LiveRun, stack: Stack, context: BrowserContext): Promise<void> {
+  const worker = await pushWorker(context, live.page, stack.origin);
+  const until = async <T>(what: string, f: () => Promise<T | undefined>): Promise<T> => {
+    for (const end = Date.now() + SLOW; ; await Bun.sleep(100)) {
+      const value = await f();
+      if (value !== undefined) return value;
+      assert(Date.now() < end, `timed out: ${what}`);
+    }
+  };
+  /** Sends `prompt` and returns the notification its approval becomes on the phone. */
+  const ask = async (prompt: string, command: string) => {
+    const before = (await live.ctl<Pushed[]>('/pushes')).length;
+    await live.send(prompt);
+    const payload = await until(`the push for ${prompt}`, async () => {
+      const pushes = (await live.ctl<Pushed[]>('/pushes')).slice(before);
+      return pushes.find((push) => push.payload?.notification?.body?.includes(command) === true)?.payload;
+    });
+    await worker.deliver(payload);
+    const shown = await until('the notification', async () => (await worker.shown())[0]);
+    assert(shown.body.includes(`echo ${command}`), `the notification: ${JSON.stringify(shown)}`);
+    assert(JSON.stringify(shown.actions) === JSON.stringify(['Allow', 'Deny']), `its buttons: ${JSON.stringify(shown.actions)}`);
+    return shown;
+  };
+  const result = async (after: number, marker: string) => {
+    const request = await live.modelRequest(after, `the result of ${marker}`, (r) => r.last_user.includes(marker) && r.messages.at(-1)?.role === 'tool');
+    return request.messages.at(-1)?.text ?? '';
+  };
+  const card = live.page.locator('.ui-card');
+
+  await live.setHidden(true);
+  const sockets = live.sockets.length;
+  const own = live.sockets.filter((socket) => !socket.closed);
+  let seen = (await live.requests(0)).count;
+  const asked = await ask('DENY-RUN-MARK', 'deny-run');
+  await worker.press('Deny');
+  const denied = await result(seen, 'DENY-RUN-MARK');
+  assert(/denied/i.test(denied) && !denied.split('\n').includes('deny-run'), `the denied result: ${denied}`);
+  assert((await worker.shown()).length === 0, 'an answer that arrived says nothing more');
+  await card.waitFor({ state: 'detached' });
+  await live.idle();
+
+  seen = (await live.requests(0)).count;
+  await ask('ALLOW-RUN-MARK', 'allow-run');
+  await worker.press('Allow');
+  const allowed = await result(seen, 'ALLOW-RUN-MARK');
+  assert(allowed.includes('allow-run') && !/denied/i.test(allowed), `the allowed result: ${allowed}`);
+  assert((await worker.shown()).length === 0, 'an answer that arrived says nothing more');
+  await card.waitFor({ state: 'detached' });
+  await live.idle();
+
+  // Answered in the app first: the button says so and changes nothing.
+  seen = (await live.requests(0)).count;
+  await ask('LATE-RUN-MARK', 'late-run');
+  await card.getByRole('button', { name: /Deny/ }).click();
+  assert(/denied/i.test(await result(seen, 'LATE-RUN-MARK')), 'the app denied it');
+  await worker.press('Allow');
+  const [late] = await worker.shown();
+  assert(late?.body.startsWith('Already answered.') === true && late.actions.length === 0, `a late answer: ${JSON.stringify(late)}`);
+  await live.idle();
+  await live.setHidden(false);
+  assert(own.length === 1 && own.every((socket) => !socket.closed) && live.sockets.length === sockets, `the app's own connection was replaced: ${JSON.stringify(live.sockets)}`);
+  live.note(
+    'push (answers)',
+    `“${asked.body.replaceAll('\n', ' ')}” → Deny reached real omp (“${denied.split('\n')[0]?.slice(0, 80)}”), Allow ran the command, an answered question says so; the app's own connection stayed`,
+  );
 }
 
 async function notificationsScreen(page: Page): Promise<void> {
@@ -561,6 +725,12 @@ async function steps(live: LiveRun, stack: Stack, page: Page): Promise<void> {
     await live.devicePush(phoneFingerprint, true);
     await live.shot('04-push-on');
     live.note('push (subscribe)', `stubbed subscription to ${subscription.endpoint} sent; the desktop reports the device subscribed`);
+    // Off until asked for: a question's text shows on the lock screen.
+    const answers = page.getByRole('switch', { name: 'Show questions and answer them' });
+    assert((await answers.getAttribute('aria-checked')) === 'false', 'answers in notifications start off');
+    await answers.click();
+    await page.locator('.switch[aria-label="Show questions and answer them"][aria-checked="true"]').waitFor({ timeout: STEP });
+    await live.shot('04-push-answers');
 
     await page.getByRole('button', { name: 'Back', exact: true }).click();
     await page.getByRole('navigation', { name: 'Main' }).getByRole('button', { name: /Sessions/ }).click();
@@ -797,6 +967,10 @@ async function steps(live: LiveRun, stack: Stack, page: Page): Promise<void> {
   assert(notification?.title === 'OmpDeck' && typeof notification.navigate === 'string', `the push payload: ${JSON.stringify(pushed.payload)}`);
   live.note('push (delivery)', `one encrypted push to ${pushed.path}, decrypted: ${JSON.stringify(pushed.payload)}`);
 
+  // -- answers from the notification itself --
+  await answerFromNotifications(live, stack, page.context());
+  const pushCount = (await live.ctl<Pushed[]>('/pushes')).length;
+
   // -- download --
   await page.getByRole('button', { name: 'Session actions' }).click();
   const [download] = await Promise.all([page.waitForEvent('download', { timeout: SLOW }), page.getByText('Export as HTML').click()]);
@@ -838,7 +1012,7 @@ async function steps(live: LiveRun, stack: Stack, page: Page): Promise<void> {
 
   // -- console, page errors, CSP --
   const finalPushes = await live.ctl<Pushed[]>('/pushes');
-  assert(finalPushes.length === 1, `pushes over the whole run: ${finalPushes.length}`);
+  assert(finalPushes.length === pushCount, `pushes while the app was visible again: ${finalPushes.length - pushCount}`);
   assert(live.csp.length === 0, `CSP violations: ${live.csp.join(' | ')}`);
   assert(live.errors.length === 0, `console/page errors: ${live.errors.join(' | ')}`);
   live.note('csp/console', `0 CSP violations, 0 console errors; ${live.sockets.length} WebSocket(s) opened`);

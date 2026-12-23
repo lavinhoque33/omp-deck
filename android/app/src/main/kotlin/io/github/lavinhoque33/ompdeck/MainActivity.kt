@@ -1,7 +1,6 @@
 package io.github.lavinhoque33.ompdeck
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -25,7 +24,6 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -58,6 +56,7 @@ import io.github.lavinhoque33.ompdeck.push.PushRuntime
 import io.github.lavinhoque33.ompdeck.update.NativeUpdateState
 import io.github.lavinhoque33.ompdeck.update.NativeUpdater
 import io.github.lavinhoque33.ompdeck.web.AppAssets
+import io.github.lavinhoque33.ompdeck.web.LockedDown
 import io.github.lavinhoque33.ompdeck.web.UrlPolicy
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -312,28 +311,13 @@ class MainActivity : ComponentActivity() {
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         val view = WebView(this)
         view.setBackgroundColor(getColor(R.color.ompdeck_background))
-        applyLockedDownSettings(view.settings)
+        LockedDown.apply(view.settings)
         CookieManager.getInstance().setAcceptCookie(false)
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
         WebViewCompat.addWebMessageListener(view, BRIDGE_NAME, setOf(UrlPolicy.ORIGIN), BridgeListener())
         view.webViewClient = AppClient()
         view.webChromeClient = AppChrome()
         return view
-    }
-
-    @SuppressLint("SetJavaScriptEnabled") // The bundled page is the app; only it ever loads here (see UrlPolicy).
-    private fun applyLockedDownSettings(settings: WebSettings) {
-        settings.javaScriptEnabled = true
-        settings.domStorageEnabled = true
-        settings.allowFileAccess = false
-        settings.allowContentAccess = false
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-        settings.javaScriptCanOpenWindowsAutomatically = false
-        settings.setSupportMultipleWindows(true)
-        settings.setGeolocationEnabled(false)
-        settings.setSupportZoom(false)
-        settings.builtInZoomControls = false
-        settings.mediaPlaybackRequiresUserGesture = true
     }
 
     private inner class AppClient : WebViewClient() {

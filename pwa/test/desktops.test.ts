@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { IDBFactory } from 'fake-indexeddb';
 import { setImmediate } from 'node:timers/promises';
-import { Client, type PairingStore } from '../src/app/client.ts';
+import { Client } from '../src/app/client.ts';
 import { Desktops, inspectInvite, nextActive, resolveActive, summaries } from '../src/app/desktops.ts';
-import { KeyStore, type StoredPairing, pairingId } from '../src/app/keystore.ts';
+import { KeyStore, type PairingStore, type StoredPairing, pairingId } from '../src/app/keystore.ts';
 import type { Dialer, DialTarget, PairingResult } from '../src/app/link.ts';
 import { pushLabels } from '../src/push.ts';
 import { CLOSE, encodePairingInvite } from '../src/remote/index.ts';

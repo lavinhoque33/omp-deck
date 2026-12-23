@@ -1346,6 +1346,7 @@ impl Engine {
             }
             self.worktree_request_ended(&record);
             self.deferred_request_ended(&record);
+            self.review_ended(&record.key, Some(&record.delivery));
             if self.sess.submits.remove(&record.key).is_some() {
                 let mut record = record;
                 let key = self.journaled_key(record.key.clone());
@@ -1739,7 +1740,9 @@ impl Engine {
             .collect();
         for key in pending {
             self.sess.submits.remove(&key);
-            let mut outcome = match m.ctl.request_by_key(&key) {
+            let last = m.ctl.request_by_key(&key);
+            self.review_ended(&key, last.map(|r| &r.delivery));
+            let mut outcome = match last {
                 Some(r) if r.delivery.is_final() => {
                     Outcome::Done(Box::new(Done::Submitted(r.clone())))
                 }
@@ -2108,6 +2111,7 @@ impl Engine {
         let mut changed: Vec<(SessionKey, bool)> = Vec::new();
         let mut replies = Vec::new();
         let mut drafts = Vec::new();
+        let mut push_answers = Vec::new();
         let mut resolved = false;
         for i in 0..self.sess.managed.len() {
             let key = self.sess.managed[i].ctl.target().key.clone();
@@ -2248,6 +2252,10 @@ impl Engine {
                     drafts.push((self.devices.drafts.swap_remove(at), reply));
                     continue;
                 }
+                if self.notify.phone.awaits(m.ctl.target(), rid) {
+                    push_answers.push((m.ctl.target().clone(), rid, reply));
+                    continue;
+                }
                 if let Some(at) = link.editor.iter().position(|(id, _)| *id == rid) {
                     let (_, sent) = link.editor.swap_remove(at);
                     m.ctl.editor_answered(sent, reply.editor_empty());
@@ -2380,6 +2388,9 @@ impl Engine {
         }
         for (read, reply) in drafts {
             self.device_draft_reply(read, reply);
+        }
+        for (target, rid, reply) in push_answers {
+            self.push_answer_reply(&target, rid, &reply);
         }
         for (key, rid, ok, root_mismatch, error) in replies {
             self.agent_tool_reply_done(&key, rid, ok, root_mismatch, error);
