@@ -1,0 +1,14 @@
+{
+  "messages": [
+    {
+      "type": "request",
+      "case": "push_prefs with GitHub runs",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"push_prefs\",\"prefs\":{\"turn_finished\":true,\"attention\":true,\"ended\":false,\"show_titles\":false,\"github_runs\":true}}}"
+    },
+    {
+      "type": "request",
+      "case": "push_prefs for a gateway with every feature",
+      "json": "{\"id\":2,\"seq\":null,\"op\":{\"op\":\"push_prefs\",\"prefs\":{\"turn_finished\":true,\"attention\":true,\"ended\":true,\"show_titles\":true,\"agent_messages\":true,\"agent_titles\":false,\"github_runs\":false}}}"
+    }
+  ]
+}

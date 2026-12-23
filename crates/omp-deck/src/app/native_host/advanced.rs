@@ -37,6 +37,18 @@ pub struct Diagnostics {
     pub pending: bool,
     pub can_refresh: bool,
     pub check_relay: bool,
+    pub restart: RestartIdle,
+}
+
+/// "Restart all idle" of the outdated sessions.
+#[derive(Default)]
+pub struct RestartIdle {
+    /// Sessions it would ask now.
+    pub idle: usize,
+    /// What the run in progress is doing.
+    pub progress: Option<String>,
+    /// Sessions the last run left alone, with the reason.
+    pub skipped: Vec<(String, String)>,
 }
 
 pub use crate::omp_settings::{
@@ -81,6 +93,11 @@ impl Desktop {
     pub fn health_review(&mut self, index: usize) -> bool {
         self.app.settings_action(A::ReviewSession(index));
         !self.app.settings_open
+    }
+
+    /// Asks before restarting the idle outdated sessions.
+    pub fn restart_outdated(&mut self) {
+        self.app.request_restart_idle();
     }
 
     pub fn install_omp_from_settings(&mut self) {
@@ -224,12 +241,19 @@ impl Desktop {
                     && gw.omp_found
                     && s.path.is_some()
                     && matches!(s.backend, BackendRef::Mux { .. })
+                    && !a.restart_idle.running
                 {
                     row.review = Some(i);
                 }
                 out.sessions.push(row);
             }
         }
+        let run = &a.restart_idle;
+        out.restart = RestartIdle {
+            idle: a.idle_outdated().len(),
+            progress: run.progress(),
+            skipped: run.skipped.clone(),
+        };
         let (mobile, off, _, now) = self.mobile_state();
         let Some(m) = mobile else {
             out.mobile.push(Diagnostic::new(

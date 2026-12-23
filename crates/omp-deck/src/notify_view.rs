@@ -7,6 +7,7 @@ pub enum NotifyAction {
     Attention(bool),
     Exited(bool),
     AgentMessages(bool),
+    GithubRuns(bool),
     OnlyWhenUnfocused(bool),
     WhileViewing(bool),
     Sound(bool),

@@ -401,6 +401,54 @@
   overscroll-behavior: contain;
 }
 .compose-extras:empty { display: none; }
+.quick-replies {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.quick-options {
+  display: flex;
+  min-height: 0;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: min(132px, calc(20dvh / var(--phone-scale, 1)));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.quick-reply {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  max-width: 100%;
+  padding: 5px 11px;
+  text-align: left;
+  font-size: 12.5px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--raised);
+  box-shadow: 0 2px 0 #0007, inset 0 1px #ffffff10;
+}
+.quick-reply b { color: var(--accent); }
+.quick-reply small { color: var(--warn); }
+.quick-reply[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 16%, var(--raised));
+}
+.quick-reply:active:not(:disabled) { transform: translateY(1px); }
+.quick-reply:disabled { opacity: 0.45; }
+.quick-more {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+.quick-more .quick-reply { color: var(--muted); }
+.quick-more .attach-x { display: grid; place-items: center; margin-left: auto; padding: 0; min-width: 36px; min-height: 36px; }
 .compose-modes {
   width: 100%;
   margin-bottom: 6px;

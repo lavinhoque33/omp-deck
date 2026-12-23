@@ -12,8 +12,8 @@ use deck_core::status::SessionStatus;
 
 use crate::controller::SessionTarget;
 use crate::gateway::protocol::{
-    AppUpdateView, BackupView, ControllerInfo, GatewayStatus, InboxView, MobileView, OmpUpdateView,
-    SessionsView, Topic, TopicValue, UsageView,
+    AppUpdateView, BackupView, CiState, ControllerInfo, GatewayStatus, InboxView, MobileView,
+    OmpUpdateView, SessionsView, Topic, TopicValue, UsageView,
 };
 use crate::gateway::running::RunningSnapshot;
 use crate::settings::Snapshot;
@@ -36,6 +36,7 @@ pub const ALWAYS_ON: &[Topic] = &[
     Topic::Backup,
     Topic::OmpUpdate,
     Topic::Mobile,
+    Topic::Ci,
 ];
 
 /// The latest value of one topic and its client-side revision.
@@ -85,6 +86,8 @@ pub struct StateCache {
     pub omp_update: Slot<OmpUpdateView>,
     /// [`Topic::Mobile`]: relay link, devices, pairing window.
     pub mobile: Slot<MobileView>,
+    /// [`Topic::Ci`]: GitHub runs of the live sessions' checkouts.
+    pub ci: Slot<CiState>,
     /// [`Topic::Fleet`] (interest-driven).
     pub fleet: Slot<Option<FleetSnapshot>>,
     /// [`Topic::Agents`] (interest-driven).
@@ -114,6 +117,7 @@ impl StateCache {
             Topic::Backup => arc(&self.backup).map(TopicValue::Backup),
             Topic::OmpUpdate => arc(&self.omp_update).map(TopicValue::OmpUpdate),
             Topic::Mobile => arc(&self.mobile).map(TopicValue::Mobile),
+            Topic::Ci => arc(&self.ci).map(TopicValue::Ci),
             Topic::Fleet => arc(&self.fleet).map(TopicValue::Fleet),
             Topic::Agents => arc(&self.agents).map(TopicValue::Agents),
             other => lock(&self.other).get(other).map(|(_, v)| v.clone()),
@@ -135,6 +139,7 @@ impl StateCache {
             Topic::Backup => self.backup.revision(),
             Topic::OmpUpdate => self.omp_update.revision(),
             Topic::Mobile => self.mobile.revision(),
+            Topic::Ci => self.ci.revision(),
             Topic::Fleet => self.fleet.revision(),
             Topic::Agents => self.agents.revision(),
             other => lock(&self.other).get(other).map_or(0, |(r, _)| *r),
@@ -161,6 +166,7 @@ impl StateCache {
             TopicValue::Backup(v) => self.backup.set(rev, v),
             TopicValue::OmpUpdate(v) => self.omp_update.set(rev, v),
             TopicValue::Mobile(v) => self.mobile.set(rev, v),
+            TopicValue::Ci(v) => self.ci.set(rev, v),
             TopicValue::Fleet(v) => self.fleet.set(rev, v),
             TopicValue::Agents(v) => self.agents.set(rev, v),
             other => {

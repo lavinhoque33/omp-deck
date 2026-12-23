@@ -26,6 +26,7 @@ use crate::gateway::protocol::{
 use crate::settings::{Field, SettingsError, Snapshot};
 use deck_core::backup::Destination;
 use deck_core::config::SessionView;
+use deck_core::ctl::CtlCommand;
 
 /// Progress events of one job are sent at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
@@ -47,6 +48,8 @@ pub(super) enum Post {
     /// Reload the destinations' records (sign-in, server, backups).
     Accounts,
     OmpAccounts(String),
+    /// A model's limits may have changed: running sessions re-read them.
+    Limits,
     /// The result is the app-update state after the job.
     AppView,
     /// A plugin change succeeded: reload this session's plugins once it is idle.
@@ -296,7 +299,7 @@ impl Engine {
             .and_then(managed)
             .is_some_and(|m| m.parking_in_flight())
         {
-            return refused("the detached session is parking; reopen it after omp exits");
+            return refused("omp is ending this session; try again once it did");
         }
         if uses_lane(op)
             && let Some(busy) = self.backup_lane.job()
@@ -663,6 +666,11 @@ impl Engine {
                         self.omp_auth_changed(&store);
                     }
                 }
+                Post::Limits => {
+                    if result.is_ok() {
+                        self.broadcast_ctl(CtlCommand::RefreshLimits);
+                    }
+                }
                 Post::AppView => {
                     if let Ok(done) = &mut result {
                         **done = Done::AppUpdate(self.sched.app_view());
@@ -938,6 +946,14 @@ impl Engine {
                 self.track(&key, "restart", Post::Refresh);
                 self.accepted(conn, id, &key);
                 self.begin_restart(i, key, view);
+            }
+            Mutation::RestartIdle(_) => {
+                let Some(i) = index else {
+                    return self.vanished(conn, id, key);
+                };
+                self.track(&key, "restart-idle", Post::Refresh);
+                self.accepted(conn, id, &key);
+                self.begin_restart_idle(i, key);
             }
             Mutation::Stop(_) => {
                 let Some(i) = index else {
@@ -1219,6 +1235,21 @@ impl Engine {
                     false,
                     Post::None,
                     move |ctx, _, _| jobs::omp_reset(ctx, &setting),
+                );
+            }
+            Mutation::ModelLimit {
+                provider,
+                id: model,
+                change,
+            } => {
+                self.accepted(conn, id, &key);
+                self.job(
+                    key,
+                    "model-limit",
+                    None,
+                    false,
+                    Post::Limits,
+                    move |ctx, _, _| jobs::model_limit(ctx, &provider, &model, &change),
                 );
             }
             Mutation::AccountPolicies { provider, policies } => {
@@ -1716,6 +1747,14 @@ impl Engine {
                     sound: self.cfg.notify.sound.then_some(desktop::Sound::Test),
                 });
                 self.finish_journal(&key, Outcome::Done(Box::new(Done::Unit)));
+            }
+            Mutation::CiTell { target, on } => {
+                self.accepted(conn, id, &key);
+                let outcome = match self.set_ci_tell(&target, on) {
+                    Ok(()) => Outcome::Done(Box::new(Done::Unit)),
+                    Err(error) => Outcome::Failed(error.to_string()),
+                };
+                self.finish_journal(&key, outcome);
             }
             Mutation::StopWatch { id: watch } => {
                 self.accepted(conn, id, &key);

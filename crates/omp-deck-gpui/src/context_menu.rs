@@ -19,6 +19,7 @@ pub(super) enum Menu {
     Orch(crate::fleet::orch::menu::Actions),
     Chat(crate::live::ChatMenu),
     Activity(crate::fleet::ActivityMenu),
+    Runs(crate::controls::RunsMenu),
 }
 
 pub(super) type TabIdentity = (u64, deck_service::controller::SessionTarget);
@@ -442,6 +443,7 @@ impl Deck {
             Menu::Orch(m) => m.render(window, cx),
             Menu::Chat(m) => div().child(self.chat_context_menu(m, window, cx)),
             Menu::Activity(m) => m.render(window, cx),
+            Menu::Runs(m) => m.render(window, cx),
         }
     }
 

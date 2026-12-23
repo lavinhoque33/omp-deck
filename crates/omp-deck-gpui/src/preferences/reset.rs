@@ -74,6 +74,7 @@ pub(super) fn change(id: Id, env: &Env<'_>) -> Option<Change> {
         Id::NotifyAttention => notify!(Attention, attention),
         Id::NotifyExited => notify!(Exited, exited),
         Id::NotifyAgentMessages => notify!(AgentMessages, agent_messages),
+        Id::NotifyGithubRuns => notify!(GithubRuns, github_runs),
         Id::NotifyWhileViewing => notify!(WhileViewing, while_viewing),
         Id::NotifyDesktop => notify!(Desktop, desktop),
         Id::NotifyOnlyUnfocused => notify!(OnlyWhenUnfocused, only_when_unfocused),

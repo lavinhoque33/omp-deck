@@ -248,6 +248,7 @@ impl DeviceConn {
             bookmarks: self.bookmarks(),
             prose: self.features.contains(api::FEATURE_PROSE),
             admin: self.features.contains(api::FEATURE_ADMIN) && self.s4(),
+            runs: self.features.contains(api::FEATURE_RUNS),
         }
     }
 
@@ -420,6 +421,7 @@ pub(super) struct Gates {
     bookmarks: bool,
     prose: bool,
     admin: bool,
+    runs: bool,
 }
 
 impl Gates {
@@ -431,6 +433,7 @@ impl Gates {
         bookmarks: false,
         prose: false,
         admin: false,
+        runs: false,
     };
 }
 
@@ -1247,6 +1250,7 @@ impl Engine {
             api::FEATURE_TEAM.to_owned(),
             api::FEATURE_RECOVERY.to_owned(),
             api::FEATURE_ADMIN.to_owned(),
+            api::FEATURE_RUNS.to_owned(),
         ];
         if self.notify.push.android_configured() {
             // Only with a valid FCM service account: a phone must not offer a registration the
@@ -1664,6 +1668,11 @@ impl Engine {
                             InboxKind::Attention => api::InboxKind::Attention {},
                             // Agent messages reuse the frozen phone attention representation.
                             InboxKind::AgentMessage { .. } => api::InboxKind::Attention {},
+                            // So do GitHub runs; the body names them.
+                            InboxKind::Runs { ok: true, .. } => api::InboxKind::Finished {},
+                            InboxKind::Runs { ok: false, .. } => {
+                                api::InboxKind::Error { message: None }
+                            }
                             InboxKind::Exited { code } => api::InboxKind::Exited { code: *code },
                         },
                         title: e.title.clone(),
@@ -1943,6 +1952,8 @@ impl Engine {
                     }
             ) && !link.features.contains(api::FEATURE_WORKSPACE)
             || admin && !link.features.contains(api::FEATURE_ADMIN)
+            || matches!(&req.op, Op::PushPrefs { prefs } if prefs.github_runs.is_some())
+                && !link.features.contains(api::FEATURE_RUNS)
             || matches!(
                 req.op,
                 Op::Navigate {

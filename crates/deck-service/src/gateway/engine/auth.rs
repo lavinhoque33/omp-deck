@@ -8,6 +8,7 @@ use crate::gateway::protocol::{
     GatewayError, LoginAuth, LoginOutcome, LoginPrompt, LoginView, OmpAccountsView, SecretText,
     Topic,
 };
+use deck_core::ctl::CtlCommand;
 use deck_core::omp::auth::{LoginEvent, LoginProvider, LoginRun};
 
 const POLL: Duration = Duration::from_millis(100);
@@ -360,7 +361,9 @@ impl Engine {
                 Sched::Usage(super::mutate::fetch_usage(&ctx)).into()
             });
         }
-        self.refresh_live_provider(store);
+        self.broadcast_ctl(CtlCommand::RefreshProvider {
+            provider: store.to_owned(),
+        });
     }
 }
 

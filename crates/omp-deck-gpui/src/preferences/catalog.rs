@@ -89,6 +89,7 @@ pub(super) enum Id {
     NotifyAttention,
     NotifyExited,
     NotifyAgentMessages,
+    NotifyGithubRuns,
     NotifyWhileViewing,
     NotifyDesktop,
     NotifyOnlyUnfocused,
@@ -321,6 +322,14 @@ pub(super) static ITEMS: &[Item] = &[
         "Agent messages",
         "A session's agent tells you something with its OmpDeck notify tool.",
         "ompdeck_notify"
+    ),
+    item!(
+        Id::NotifyGithubRuns,
+        Notifications,
+        "Notify me about",
+        "GitHub runs",
+        "The GitHub Actions runs of something pushed from this computer passed or failed. Needs a logged-in gh.",
+        "ci release workflow actions build"
     ),
     item!(
         Id::NotifyWhileViewing,

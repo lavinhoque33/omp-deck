@@ -85,6 +85,8 @@ export const FEATURE_WORKSPACE = 'workspace_settings';
 export const FEATURE_TEAM = 'agent_team';
 export const FEATURE_RECOVERY = 'workspace_recovery';
 export const FEATURE_ADMIN = 'mobile_admin';
+/** `github_runs` in {@link PushPrefs}. */
+export const FEATURE_RUNS = 'github_runs';
 /**
  * The whole session index (every project's sessions, ordered by project id then session id) in
  * pages of up to {@link MAX_SESSION_INDEX_PAGE} entries (`session_index` feed). Requires `s4`.
@@ -236,6 +238,8 @@ export interface PushPrefs {
   show_titles: boolean;
   agent_messages?: boolean;
   agent_titles?: boolean;
+  /** The GitHub runs of a push from the desktop ended. Absent: off. */
+  github_runs?: boolean;
 }
 
 /** A tool-approval decision (tag `type`). */
@@ -2047,7 +2051,7 @@ const diffSide = oneOf<DiffSide>(['staged', 'unstaged', 'untracked']);
 const syncParts = struct<SyncParts>({ omp: bool, sessions: bool, memory: bool });
 const pushPrefs = struct<PushPrefs>({
   turn_finished: bool, attention: bool, ended: bool, show_titles: bool,
-  agent_messages: optional(bool), agent_titles: optional(bool),
+  agent_messages: optional(bool), agent_titles: optional(bool), github_runs: optional(bool),
 });
 const treeFilter = oneOf<TreeFilter>(['conversation', 'default', 'all', 'labeled']);
 const imageRef = struct<ImageRef>({ blob: str, mime: str, bytes: u64 });

@@ -114,6 +114,8 @@ struct Snapshot {
 
 enum Inflight {
     Delivery(Snapshot),
+    /// A quick reply: the draft is not part of it.
+    Answer,
     Stop,
 }
 
@@ -599,6 +601,31 @@ impl Composer {
             }
         };
         self.deliver(command, cx);
+    }
+
+    /// omp is idle and nothing of this composer is on its way: a quick reply can be sent.
+    pub(super) fn can_answer(&self) -> bool {
+        !self.busy && self.available_for_delivery() && self.marked.is_none()
+    }
+
+    /// The last delivery was refused; its error is shown.
+    pub(super) fn delivery_failed(&self) -> bool {
+        self.inflight.is_none() && self.error.is_some()
+    }
+
+    /// Sends `text` as a message of its own; the draft stays.
+    pub(super) fn answer(&mut self, text: String, cx: &mut Context<Self>) {
+        if !self.can_answer() {
+            return;
+        }
+        self.inflight = Some(Inflight::Answer);
+        self.error = None;
+        cx.emit(Intent::Submit(Command::Compose {
+            attachments: Vec::new(),
+            text,
+            mode: ComposeMode::Send,
+        }));
+        cx.notify();
     }
 
     fn can_insert(&self) -> bool {

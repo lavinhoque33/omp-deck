@@ -67,7 +67,8 @@ mod login_view;
 mod mobile_view;
 mod model_picker;
 pub use model_picker::{
-    LoadState, PickerAction, Row as ModelRow, build_rows_with_roles, level_options, model_facts,
+    Limit, LimitState, LoadState, PickerAction, Row as ModelRow, build_rows_with_roles,
+    compaction_text, level_options, limit_text, model_facts, parse_tokens,
 };
 mod needs_you;
 pub mod needs_you_model;
@@ -110,7 +111,7 @@ use deck_core::config::{AppConfig, config_dir};
 pub use crate::app::AppInit;
 pub use crate::app::native_host::{
     Desktop, DockSession, InboxGroup, InboxId, InboxRow, InboxTone, NativeAction, NativePalette,
-    NativeTab, PalettePreview, PaletteRow, PaletteRun, WindowEffect,
+    NativeTab, PalettePreview, PaletteRow, PaletteRun, SessionRuns, WindowEffect,
 };
 pub use crate::app::native_host::{
     NotifyToggle, PreferenceChange, PreferencePage, PreferenceStatus,

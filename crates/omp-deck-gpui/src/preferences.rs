@@ -176,6 +176,19 @@ impl Deck {
         cx.notify();
     }
 
+    /// Answers the open confirmation. Settings behind it take the keyboard back.
+    pub(super) fn answer_confirmation(
+        &mut self,
+        yes: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.desktop.confirm(yes);
+        self.request_focus = true;
+        self.focus_configuration(w, cx);
+        cx.notify();
+    }
+
     pub(super) fn focus_configuration(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = &self.preferences {
             p.focus.focus(w, cx);

@@ -69,6 +69,7 @@ impl Engine {
             .managed
             .iter()
             .zip(&labels)
+            .filter(|(m, _)| !(m.restarting() && m.exited()))
             .map(|(m, (title, project))| {
                 let target = m.ctl.target();
                 Observation {

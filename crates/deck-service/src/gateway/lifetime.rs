@@ -1220,6 +1220,7 @@ const WATCH_TOPICS: &[Topic] = &[
     Topic::Backup,
     Topic::OmpUpdate,
     Topic::Mobile,
+    Topic::Ci,
 ];
 
 /// `watch`: prints every event as one JSON line until the owner closes the link (0), or 3 when
@@ -1683,6 +1684,7 @@ mod tests {
                         profile: served,
                         mode: GatewayMode::Off,
                         maintenance: None,
+                        level: 0,
                     };
                     let bytes = serde_json::to_vec(&welcome).unwrap();
                     wire::write_frame(&mut s, kind::WELCOME, &bytes).unwrap();

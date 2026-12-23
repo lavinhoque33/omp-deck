@@ -41,6 +41,7 @@ pub(super) struct Search {
     dragging: bool,
     layout: Option<Line>,
     masked: bool,
+    glyph: &'static str,
 }
 
 impl EventEmitter<Changed> for Search {}
@@ -57,6 +58,19 @@ impl Search {
             dragging: false,
             layout: None,
             masked: false,
+            glyph: "\u{e151}",
+        }
+    }
+
+    /// A one-line value field led by `glyph` instead of the magnifier.
+    pub(super) fn with_glyph(
+        placeholder: &'static str,
+        glyph: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            glyph,
+            ..Self::new(placeholder, cx)
         }
     }
 
@@ -561,7 +575,7 @@ impl Render for Search {
                 }
             }))
             .child(
-                icon("\u{e151}")
+                icon(self.glyph)
                     .flex_shrink_0()
                     .text_size(FONT_SIZE)
                     .text_color(rgb(MUTED)),

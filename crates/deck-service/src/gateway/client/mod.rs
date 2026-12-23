@@ -810,13 +810,24 @@ impl Shared {
         out
     }
 
-    /// Sends a request; `responder` gets its reply, or `Disconnected` when there is no link or
-    /// it drops first.
+    /// Sends a request; `responder` gets its reply, `Disconnected` when there is no link or it
+    /// drops first, or `Refused` when the gateway is too old to decode it.
     fn request(self: &Arc<Self>, body: Request, responder: Responder) {
         let mut inner = lock(&self.inner);
         if inner.conn.is_none() {
             drop(inner);
             responder(self, Err(GatewayError::Disconnected));
+            return;
+        }
+        if let Some(w) = inner.conn.as_ref().map(|c| &c.welcome)
+            && w.level < body.level()
+        {
+            let e = GatewayError::Refused(format!(
+                "OmpDeck {} is still running in the background and cannot do this yet. Once no session is working, close and open OmpDeck.",
+                w.version
+            ));
+            drop(inner);
+            responder(self, Err(e));
             return;
         }
         let id = inner.next_id;

@@ -1259,9 +1259,8 @@ impl Render for Deck {
             && !self.questions.open
             && self.desktop.action_prompt().is_none()
             && !self.desktop.login_open()
-            && !p.provider_filter.read(cx).focused(window)
         {
-            p.search.update(cx, |s, cx| s.focus(window, cx));
+            p.hold_focus(window, cx);
         }
         let surface = column()
             .size_full()
@@ -1530,10 +1529,8 @@ impl Render for Deck {
                                                 } else {
                                                     "Cancel"
                                                 })
-                                                .on_click(cx.listener(|d, _, _, cx| {
-                                                    d.desktop.confirm(false);
-                                                    d.request_focus = true;
-                                                    cx.notify();
+                                                .on_click(cx.listener(|d, _, w, cx| {
+                                                    d.answer_confirmation(false, w, cx);
                                                 })),
                                         )
                                         .child(
@@ -1546,10 +1543,8 @@ impl Render for Deck {
                                             .px_3()
                                             .py_2()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .on_click(cx.listener(|d, _, _, cx| {
-                                                d.desktop.confirm(true);
-                                                d.request_focus = true;
-                                                cx.notify();
+                                            .on_click(cx.listener(|d, _, w, cx| {
+                                                d.answer_confirmation(true, w, cx);
                                             })),
                                         ),
                                 ),

@@ -496,7 +496,11 @@ impl Engine {
             })
     }
 
-    pub(super) fn deliver_child_message(&mut self, index: usize, command: CtlCommand) {
+    pub(in crate::gateway::engine) fn deliver_child_message(
+        &mut self,
+        index: usize,
+        command: CtlCommand,
+    ) {
         let target = self.sess.managed[index].ctl.target().clone();
         let restoring = self.checkpoint_restore_busy(&target);
         let Some((target, command)) = self.agent_tools.admit_delivery(target, command, restoring)

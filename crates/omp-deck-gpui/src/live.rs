@@ -265,6 +265,28 @@ impl Conversation {
         self.interactive_with(None)
     }
 
+    /// The Markdown the conversation ends with, as `(node, revision, text)`; `None` when the user
+    /// spoke last or the last reply does not close with text.
+    pub(super) fn closing_reply(&self) -> Option<(&str, u64, &str)> {
+        let (reply, stamp) = self.rows.iter().rev().find_map(|(id, stamp)| {
+            let n = self.snap.get(id)?;
+            matches!(n.role(), "omp.user" | "omp.assistant").then_some((n, *stamp))
+        })?;
+        if reply.role() != "omp.assistant" {
+            return None;
+        }
+        let last = self
+            .snap
+            .kids(reply)
+            // omp's own notes and the turn's totals follow the answer.
+            .filter(|n| {
+                !(blank(&self.snap, n) || n.role_under("omp.marker") || n.role_under("omp.turn"))
+            })
+            .last()?;
+        (last.kind == "md" && !last.role_under("omp.thinking"))
+            .then(|| (last.id.as_str(), stamp, last.text()))
+    }
+
     pub(super) fn interactive_with(&self, replaced: Option<&str>) -> bool {
         self.hosted_page().is_some()
             || ["main", "dock", "layer"].into_iter().any(|region| {
@@ -772,6 +794,40 @@ impl Conversation {
 mod idle {
     use super::Conversation;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_reply_ends_with_its_text_whatever_omp_notes_below_it() {
+        use serde_json::json;
+
+        let note = json!({"id":"n","k":"row","p":{"role":"omp.marker.request"},"c":[
+            {"id":"nt","k":"text","p":{"text":"first token after 1m10s"}}
+        ]});
+        let totals = json!({"id":"u","k":"row","p":{"role":"omp.turn.usage"},"c":[
+            {"id":"ut","k":"text","p":{"text":"12s"}}
+        ]});
+        let text = json!({"id":"t","k":"md","p":{"text":"Which one?"}});
+        let tool = json!({"id":"r","k":"tool","p":{"name":"bash"}});
+        let closing = |parts: serde_json::Value, last: &str| {
+            let mut c = Conversation {
+                snap: crate::workspace::tests::editor_fixture(
+                    json!({}),
+                    json!([
+                        ["add","a","main",null,{"id":"a","k":"col","p":{"role":"omp.assistant"},"c":parts}],
+                        ["add","b","main",null,{"id":"b","k":"col","p":{"role":last}}]
+                    ]),
+                ),
+                ..Default::default()
+            };
+            c.rows = vec![("a".into(), 1), ("b".into(), 2)];
+            c.closing_reply()
+                .map(|(id, _, text)| (id.to_owned(), text.to_owned()))
+        };
+        let answer = Some(("t".to_owned(), "Which one?".to_owned()));
+        let settled = json!([text, note, totals]);
+        assert_eq!(closing(settled.clone(), "omp.notice"), answer);
+        assert_eq!(closing(settled, "omp.user"), None);
+        assert_eq!(closing(json!([text, tool, totals]), "omp.notice"), None);
+    }
 
     #[test]
     fn pressure_shortens_the_original_deadline_without_losing_fold_choices() {

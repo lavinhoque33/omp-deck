@@ -42,6 +42,7 @@ export const DEVICE_FEATURES: readonly string[] = [
   api.FEATURE_TEAM,
   api.FEATURE_RECOVERY,
   api.FEATURE_ADMIN,
+  api.FEATURE_RUNS,
   api.FEATURE_SESSION_INDEX,
 ];
 
@@ -136,6 +137,7 @@ function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
     || (op.op === 'push_prefs' && (op.prefs.agent_messages !== undefined || op.prefs.agent_titles !== undefined))
     || ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'admin')
   )) return false;
+  if (op.op === 'push_prefs' && op.prefs.github_runs !== undefined && !welcome?.features.includes(api.FEATURE_RUNS)) return false;
   if ((op.op === 'workspace_set' || ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'workspace'))
     && !welcome?.features.includes(api.FEATURE_WORKSPACE)) return false;
   if (!welcome?.features.includes(api.FEATURE_RECOVERY) && (

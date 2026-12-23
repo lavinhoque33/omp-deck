@@ -354,6 +354,8 @@ pub struct NotifyConfig {
     pub exited: bool,
     /// An agent posted a message with `ompdeck_notify`.
     pub agent_messages: bool,
+    /// The GitHub runs of a push from this machine ended.
+    pub github_runs: bool,
     /// `false` also notifies for background tabs while the window has focus.
     pub only_when_unfocused: bool,
     /// The in-app inbox (title-bar bell) also records events for the tab being looked at.
@@ -370,6 +372,7 @@ impl Default for NotifyConfig {
             attention: true,
             exited: true,
             agent_messages: true,
+            github_runs: true,
             only_when_unfocused: true,
             while_viewing: true,
             sound: true,

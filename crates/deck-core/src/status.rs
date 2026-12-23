@@ -1028,7 +1028,7 @@ fn read_tail(path: &Path) -> io::Result<Vec<u8>> {
 /// Runs `cmd` (stdin/stderr null) and returns stdout when it exits successfully. The child is
 /// killed on timeout or when `cancel` becomes true; stdout is drained on its own thread so a
 /// large output can never block the child.
-fn run_capture(
+pub(crate) fn run_capture(
     mut cmd: Command,
     timeout: Duration,
     cancel: Option<&AtomicBool>,

@@ -104,7 +104,11 @@ impl Desktop {
             PickerAction::ToggleFavorite(s) => AgentsAction::ToggleFavorite(s),
             PickerAction::SetProvider(p) => AgentsAction::ModelProvider(p),
             PickerAction::Login(p) => AgentsAction::Login(p),
-            PickerAction::Switch { .. } | PickerAction::Effort(_) => return,
+            PickerAction::Switch { .. }
+            | PickerAction::Effort(_)
+            | PickerAction::SetLimit { .. }
+            | PickerAction::ConfirmLimit
+            | PickerAction::ForgetLimit => return,
         };
         self.app.settings_action(SettingsAction::Agents(a));
     }

@@ -718,7 +718,12 @@ impl Deck {
         if self.live.remote_focus.take().is_some() {
             self.request_focus = true;
         }
+        let idle = !tab.busy && !self.was_modal && !self.questions.open;
         body = body.child(self.omp_dock(cx).w_full().max_w(CHAT_WIDTH).self_center());
+        if let Some(replies) = self.quick_replies(uid, idle, cx) {
+            body = body.child(replies.w_full().max_w(CHAT_WIDTH).self_center());
+        }
+        let tab = &self.tabs[i];
         let actions = self.session_actions(false, self.was_modal, cx);
         let editor = self.drafts.entry(uid).or_insert_with(|| {
             let key = DraftKey::for_tab(tab);

@@ -11,6 +11,7 @@ import { UNOBSERVED_TEXT, describeDelivery, perform, succeeded } from '../../ui/
 import { useCan, useClient, useClientState } from '../../ui/hooks.ts';
 import { DraftRecoveryBar, useEditorDraft } from '../../ui/draft.tsx';
 import { LiveAudio } from './LiveAudio.tsx';
+import { QuickReplies } from './QuickReplies.tsx';
 import { ConfirmSheet, useS4 } from '../../ui/kit.tsx';
 import { usePreferences } from '../../preferences.ts';
 import {
@@ -55,12 +56,15 @@ export function Composer({
   live,
   busy,
   share,
+  reply,
   onMeter,
   onUploads,
 }: {
   live: api.LiveSession;
   busy: boolean;
   share: number | null;
+  /** The text the conversation ends with, when omp spoke last. */
+  reply: string | null;
   onMeter: () => void;
   onUploads: (present: boolean) => void;
 }): ReactNode {
@@ -280,6 +284,7 @@ export function Composer({
 
   return (
     <div className={`composer mode-${effective}`}>
+      {phase === 'idle' && reply !== null && <QuickReplies key={`${liveIdentity}:${reply}`} live={live} reply={reply} />}
       <div className="compose-extras">
         {s4 && modes.length > 1 && (
           <div className="segmented compose-modes" role="radiogroup" aria-label="Send mode">

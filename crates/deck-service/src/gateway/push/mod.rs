@@ -394,6 +394,7 @@ pub fn set_prefs(registry: &mut Registry, id: &str, mut prefs: PushPrefs) -> Res
     if let Some((previous, _)) = current(device) {
         prefs.agent_messages = prefs.agent_messages.or(previous.agent_messages);
         prefs.agent_titles = prefs.agent_titles.or(previous.agent_titles);
+        prefs.github_runs = prefs.github_runs.or(previous.github_runs);
     }
     match current(device) {
         None => Err(PushError::NotSubscribed),
@@ -473,6 +474,7 @@ fn wants(prefs: &PushPrefs, kind: MobileKind) -> bool {
         MobileKind::Attention => prefs.attention,
         MobileKind::AgentMessage => prefs.agent_messages.unwrap_or(prefs.attention),
         MobileKind::Ended => prefs.ended,
+        MobileKind::Runs { .. } => prefs.github_runs == Some(true),
     }
 }
 
@@ -487,12 +489,16 @@ fn body(kind: MobileKind, title: Option<&str>) -> String {
         (MobileKind::Attention, None) => "A session needs your attention".to_owned(),
         (MobileKind::Ended, None) => "A session ended".to_owned(),
         (MobileKind::AgentMessage, None) => "An agent sent you a message".to_owned(),
+        (MobileKind::Runs { ok: true }, None) => "GitHub runs passed".to_owned(),
+        (MobileKind::Runs { ok: false }, None) => "GitHub runs failed".to_owned(),
         (MobileKind::TurnFinished, Some(t)) => format!("{} finished", cut(t, TITLE_CHARS)),
         (MobileKind::Attention, Some(t)) => {
             format!("{} needs your attention", cut(t, TITLE_CHARS))
         }
         (MobileKind::Ended, Some(t)) => format!("{} ended", cut(t, TITLE_CHARS)),
-        (MobileKind::AgentMessage, Some(t)) => cut(t, TITLE_CHARS).to_owned(),
+        (MobileKind::AgentMessage | MobileKind::Runs { .. }, Some(t)) => {
+            cut(t, TITLE_CHARS).to_owned()
+        }
     }
 }
 

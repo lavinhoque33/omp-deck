@@ -118,6 +118,9 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   Check the editor before sending again. Once output has started, Stop interrupts the turn instead.
   With omp 19.8.4, the model picker follows the session's role presets and can switch to a smaller context
   window without clearing your draft. omp handles any necessary compaction on your next prompt.
+  After a push, a chip beside the git chip shows the branch's GitHub runs. Click it to open a run, or to have
+  OmpDeck tell the session once when they end, so its agent can go on. That request is forgotten when the
+  session or the OmpDeck gateway restarts. It needs the GitHub CLI (`gh`), logged in.
   When dictation is enabled in omp, hold its configured key in chat to speak and release it to stop.
   For a `/live` call using your phone instead, tap **Voice** and allow one call before sending `/live`.
   The phone sends audio directly to the voice provider. Leaving the chat disconnects it.
@@ -145,6 +148,9 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   The model picker shows IQ, output tokens/sec, context size and token rates where available.
   Hover a model for output limits, cache-read pricing, input modalities, reasoning support and
   speed measurement details. Locally measured speed takes precedence over catalog estimates (`~`).
+  Press **Ctrl+L** on a model, or **Edit limits**, to set where it compacts (`600k` or `80%`) and how large its
+  context window is, each with a reset. The picker shows the point omp really uses. Running sessions follow at once.
+  The window is written to omp's `models.yml`: only that value changes, and the old file is kept as a backup.
   Hover the session cost for recorded input/output/cache costs and token counts, split between
   assistant replies and side-model calls; older records without itemized costs are marked partial.
 
@@ -253,6 +259,8 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   OmpDeck (omp's Tern Surface Protocol), which draws it natively: your messages as bubbles, replies as formatted
   text, tool calls as cards with output, thinking, todos, approvals, questions, the model picker and slash
   commands, in the colors of the active style. Replies show LaTeX math, colored text and Mermaid diagrams.
+  When a reply ends with numbered options, buttons above the composer answer it, one or several at once
+  (**Pick several**), here and on the phone. Your draft stays as it is.
   Chat uses a local draft until you send or insert it into omp. Links in a question and its answers open on click.
   In an omp question, choose **Note** beside an answer to add a multiline note without selecting that answer.
   Choose **Save note** to return to the form. "Switch to chat / terminal
@@ -411,6 +419,8 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   Settings → OmpDeck → Notifications. On Linux the desktop notification also asks the notification server for a
   sound from your sound theme (a finished turn, attention, an error and a session end each have their own);
   switch it off with "Play a sound".
+  **GitHub runs** also tells you when the CI or release runs of something you pushed from this computer end, or
+  as soon as one fails. It needs the GitHub CLI (`gh`), logged in. On the phone it is off until you turn it on.
 
   </details>
 
@@ -508,6 +518,10 @@ A different version is not by itself a protocol failure. The host installed for 
 differ from a host already running. A **Legacy** control extension predates revision reporting;
 **Different build** means the session loaded a different extension from the gateway’s. Save drafts
 before choosing **Restart…**: the conversation survives but unsent input and eval variables do not.
+
+After an update, **Restart all idle** moves every idle session that still runs an older control
+extension to the new one, without opening tabs. omp checks each session first: one that is working,
+waits for you, has running jobs or holds an unsent draft is left alone, with the reason.
 
 The mobile section shows the relay’s last contact with this gateway separately from its HTTP
 version check. Reconnect a failed link or change the relay here. Paired Android apps report their

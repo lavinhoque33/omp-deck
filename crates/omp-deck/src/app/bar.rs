@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deck_core::ctl::CtlCommand;
+use deck_core::omp::LimitSaved;
 use deck_core::platform;
 use deck_core::sessions::{SessionEntry, abbreviate_home};
 use deck_core::status::SessionStats;
@@ -22,7 +23,7 @@ use deck_service::controller::{
     SessionTarget,
 };
 use deck_service::gateway::protocol::{
-    Answer, Done, GatewayError, ModelFactsView, Mutation, Query, Topic,
+    Answer, Done, GatewayError, LimitChange, ModelFactsView, Mutation, Query, Topic,
 };
 use deck_service::inject::Requires;
 use deck_service::session_actions::{self, Action, ActionCtx, CompactMode};
@@ -30,7 +31,7 @@ use deck_service::session_actions::{self, Action, ActionCtx, CompactMode};
 use super::{App, PendingConfirm};
 
 use crate::confirm::Confirm;
-use crate::model_picker::PickerAction;
+use crate::model_picker::{Limit, LimitState, LimitWork, PickerAction, limit_change, limit_saved};
 use crate::statusbar;
 use crate::tabs::{Tab, TabRole};
 
@@ -351,7 +352,90 @@ impl App {
             PickerAction::Effort(level) => self.queue_effort(level),
 
             PickerAction::Login(provider) => self.open_login(provider),
+            PickerAction::SetLimit {
+                selector,
+                limit,
+                text,
+            } => self.save_limit(selector, limit, text, false),
+            PickerAction::ConfirmLimit => {
+                if let Some((selector, limit, text)) = self.picker.warned_limit() {
+                    self.save_limit(selector, limit, text, true);
+                }
+            }
+            PickerAction::ForgetLimit => {
+                if !self.picker.limit_saving() {
+                    self.picker.set_limit_work(None);
+                }
+            }
         }
+    }
+
+    /// Saves a model's own compaction point or context window; one at a time.
+    fn save_limit(&mut self, selector: String, limit: Limit, text: String, confirmed: bool) {
+        if self.picker.limit_saving() {
+            return;
+        }
+        let Some((provider, id)) = self
+            .models
+            .get(&selector)
+            .map(|m| (m.provider.clone(), m.id.clone()))
+        else {
+            return;
+        };
+        let work = |state| {
+            Some(LimitWork {
+                selector: selector.clone(),
+                limit,
+                state,
+            })
+        };
+        let change = match limit_change(limit, &text) {
+            Ok(LimitChange::Compact { input, .. }) => LimitChange::Compact { input, confirmed },
+            Ok(change) => change,
+            Err(e) => {
+                self.picker
+                    .set_limit_work(work(LimitState::Failed(e.to_owned())));
+                return;
+            }
+        };
+        self.picker.set_limit_work(work(LimitState::Saving));
+        self.gw.mutate(
+            Mutation::ModelLimit {
+                provider,
+                id,
+                change,
+            },
+            move |app, result| {
+                let state = match result {
+                    Ok(Done::ModelLimit(LimitSaved::Saved { limits, backup })) => {
+                        let name = app
+                            .models
+                            .get(&selector)
+                            .map_or(selector.as_str(), |m| m.name.as_str());
+                        let said = limit_saved(name, limit, &limits);
+                        if let Some(backup) = backup {
+                            log::info!("models.yml before this change: {}", backup.display());
+                        }
+                        app.toasts.success(&app.ctx, said);
+                        app.models.apply_limits(&selector, limits);
+                        None
+                    }
+                    Ok(Done::ModelLimit(LimitSaved::Confirm(warning))) => {
+                        Some(LimitState::Confirm { warning, text })
+                    }
+                    Ok(other) => Some(LimitState::Failed(format!("unexpected answer {other:?}"))),
+                    Err(e) => Some(LimitState::Failed(
+                        crate::summary::strip_context(&e).to_owned(),
+                    )),
+                };
+                app.picker.set_limit_work(state.map(|state| LimitWork {
+                    selector,
+                    limit,
+                    state,
+                }));
+                app.ctx.request_repaint();
+            },
+        );
     }
 
     /// Asks the gateway for omp's model catalog and, beside it, its settings (the picker's roles).

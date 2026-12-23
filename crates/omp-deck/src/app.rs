@@ -79,6 +79,7 @@ mod orchestration;
 mod palette;
 mod project_sync;
 mod redirect;
+mod restart_idle;
 mod settings_ext;
 mod spawn;
 mod split;
@@ -161,6 +162,8 @@ enum PendingConfirm {
     },
     /// Restart a running session from the sidebar (with or without a tab).
     RestartSession(RestartTarget),
+    /// Restart the idle sessions Health lists as outdated.
+    RestartIdle(Vec<restart_idle::Item>),
     SwitchView {
         uid: u64,
         session: PathBuf,
@@ -500,6 +503,8 @@ pub struct App {
     changes: changes::ChangesUi,
     /// Agent → OmpDeck tools: pending review requests and `show_changes` answers.
     agent_tools: agent_tools::AgentToolsUi,
+    /// Health → "Restart all idle": its queue and result.
+    restart_idle: restart_idle::RestartIdle,
     /// OmpDeck self-update.
     app_update: app_update::AppUpdateUi,
     /// Window raise and what this window last told the gateway about itself.
@@ -674,6 +679,7 @@ impl App {
             mobile: mobile::MobileUi::new(),
             changes: changes::ChangesUi::default(),
             agent_tools: agent_tools::AgentToolsUi::default(),
+            restart_idle: restart_idle::RestartIdle::default(),
             app_update: app_update::AppUpdateUi::new(),
             deliveries: Vec::new(),
         };
@@ -1766,21 +1772,10 @@ impl App {
     fn settings_action(&mut self, a: SettingsAction) {
         match a {
             SettingsAction::RefreshHealth => {
-                if let Some(epoch) = self.settings.health.begin(self.gw.gateway().as_deref()) {
-                    self.gw.query(Query::Health, move |app, answer| {
-                        let result = match answer {
-                            Ok(Answer::Health(report)) => Ok(report),
-                            Ok(_) => Err("Unexpected gateway response".to_owned()),
-                            Err(e) => Err(e),
-                        };
-                        let groups = app.groups();
-                        app.settings.health.finish(
-                            epoch,
-                            result,
-                            groups.as_deref().map(Vec::as_slice).unwrap_or_default(),
-                        );
-                    });
+                if !self.restart_idle.running {
+                    self.restart_idle.skipped.clear();
                 }
+                self.query_health();
             }
             SettingsAction::ReviewSession(index) => self.review_session_health(index),
             SettingsAction::FontSize(s) => self.set_font_size(s),
@@ -1843,6 +1838,25 @@ impl App {
             SettingsAction::Plugins(a) => self.apply_plugins_action(a),
             SettingsAction::Advisor(a) => self.apply_advisor_action(a),
         }
+    }
+
+    fn query_health(&mut self) {
+        let Some(epoch) = self.settings.health.begin(self.gw.gateway().as_deref()) else {
+            return;
+        };
+        self.gw.query(Query::Health, move |app, answer| {
+            let result = match answer {
+                Ok(Answer::Health(report)) => Ok(report),
+                Ok(_) => Err("Unexpected gateway response".to_owned()),
+                Err(e) => Err(e),
+            };
+            let groups = app.groups();
+            app.settings.health.finish(
+                epoch,
+                result,
+                groups.as_deref().map(Vec::as_slice).unwrap_or_default(),
+            );
+        });
     }
 
     fn review_session_health(&mut self, index: usize) {
@@ -1961,6 +1975,7 @@ impl App {
                 self.execute_restart_live(uid, &session);
             }
             PendingConfirm::RestartSession(target) => self.execute_restart_session(target),
+            PendingConfirm::RestartIdle(items) => self.execute_restart_idle(items),
             PendingConfirm::SwitchView { uid, session, view } => {
                 self.execute_switch_view(uid, &session, view)
             }
@@ -2889,6 +2904,7 @@ impl App {
         }
         self.tick_omp();
         self.tick_omp_update();
+        self.tick_restart_idle();
         self.backup_tick(ctx);
 
         // Panes follow the tab list; then only the tabs on screen repaint promptly on output

@@ -193,7 +193,7 @@ export class SmokeGateway {
             ...(this.workspaceSupported ? [api.FEATURE_WORKSPACE] : []),
             ...(this.teamSupported ? [api.FEATURE_TEAM] : []),
             ...(this.recoverySupported ? [api.FEATURE_RECOVERY] : []),
-            ...(this.adminSupported ? [api.FEATURE_ADMIN] : []),
+            ...(this.adminSupported ? [api.FEATURE_ADMIN, api.FEATURE_RUNS] : []),
             ...(this.sessionIndexSupported ? [api.FEATURE_SESSION_INDEX] : []),
             ...(this.editorDraft ? [api.FEATURE_EDITOR_DRAFT] : []),
             ...(this.audio ? [api.FEATURE_LIVE_AUDIO] : []),

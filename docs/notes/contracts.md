@@ -6185,3 +6185,57 @@ CI pins `OMP_VERSION: '19.8.9'`. Sessions may still run 19.5.x: every item keeps
 ### Not drawn (cosmetic)
 - `expansion`, meter `parts`/`hatch`, `typeahead`, effort `levels`, tray `switchModel`/`batch` (its menu entry works), and
   special styling for spoken messages, audio files and delegations. The phone has no Mermaid or colored text.
+
+## Context limits, quick replies, GitHub runs, restart all idle (user, 2026-12-22)
+
+### Gateway request level
+- A gateway hangs up on a request it cannot decode, and a desktop that finds a busy gateway of the previous release
+  keeps it. So `Welcome.level` (absent: 0) says what a gateway decodes, `Request::level()` what a request needs, and
+  `GatewayClient` refuses a newer request locally with the reason. **Every added topic, query or mutation raises
+  `protocol::LEVEL` and is listed in `Request::level`.** Level 1: `Topic::Ci`, `CiTell`, `RestartIdle`, `ModelLimit`.
+  `PROTOCOL` stays 1.
+
+### Context limits (model picker, Ctrl+L or "Edit limits")
+- **Compact at** = the model's entry in omp's `compaction.modelThresholds`, set through omp's own setter by the headless
+  helper `ompdeck-limits.ts` (`deck_core::omp::limits`). omp also answers with the point that really applies and what
+  decides it; Rust computes nothing. Input is omp's: `600k`, `f600000`, `80%`. When omp asks first (a larger window opens
+  and can cost more), nothing is written until the user confirms (`LimitSaved::Confirm`).
+- **Context window** = one `contextWindow` value in omp's `models.yml`. omp has no command for it. **The user approved this
+  direct write on 2026-12-22**: only that value, edited as text so comments and layout stay. The old file goes to
+  `<data>/omp-deck/models-backups/` first (0600, newest 10). The file is replaced only when omp's parser reads the result as
+  the old document plus this change and its schema accepts it; otherwise the user is told to edit it by hand. Reset removes
+  what it added.
+- Afterwards every running session gets ctl `refresh_limits`: settings and registry are re-read and only the window of
+  the bound model moves. No provider session is reset, so it is safe during a turn. Older extensions follow on restart.
+
+### Quick replies
+- `deck_core::choices` finds the numbered options a reply ends with (2–8, at most 500 characters after the last one).
+  `pwa/src/app/transcript/choices.ts` mirrors it line by line; both must answer
+  `crates/deck-core/tests/vectors/choices.json` alike, so patterns stay within what both regex engines read the same way.
+- Shown while the session is idle and the reply is the last thing said (omp's own `omp.turn.*` / `omp.marker.*` rows below it
+  do not count). Hidden for a reply until the next one with ✕.
+- One option sends `Do 1: <label>`. "Pick several" sends `Do 1, 2 and 3`, or `Do 3, then 1` when picked in another order.
+  It goes out as its own prompt and **never touches the draft**.
+
+### GitHub runs
+- `deck_core::ci::CiWatcher` (gateway, one thread) reads the runs of the commit the branch's **remote-tracking ref**
+  points at, through the user's own `gh run list --commit`. That covers Release runs of a tag on the same commit. Git is
+  looked at every 10 s without network; GitHub every 30 s while runs are active, seldom otherwise. Without `gh`, a login
+  or a GitHub remote there is nothing to see. `Topic::Ci` carries the repositories and which sessions work in them.
+- Desktop: a chip of its own beside the git chip, with a hover card and a menu (open a run, tell this session); the git
+  chip's hover card names the runs too.
+- **News** (`ci::finished`) = a failure at once, or the end of the last active run. It notifies only for a push made from
+  this machine (`CiRepo.pushed_here`, git's reflog), about the session that was working when the push showed.
+- `NotifyConfig.github_runs` (default on) silences inbox, desktop pop-up and phone. On the phone it is opt-in: device
+  feature `github_runs`, `PushPrefs.github_runs` absent = off (`docs/notes/mobile-pwa.md`).
+- **Tell this session** (`Mutation::CiTell`): one waking ctl `deliver` when the runs of its branch end, whoever pushed.
+  One-shot and in memory: a gateway or session restart forgets it. No agent tool was added.
+
+### Restart all idle (Settings → Health)
+- Restarts, one after another, the sessions Health marks for review (another control extension or host revision; the omp
+  version does not count) that have live control and are not known to be working.
+- `Mutation::RestartIdle` asks omp itself to end (`park_idle`), so omp's own check decides: working, a draft, a question,
+  queued input, jobs, live subagents or an unsaved file keep it running, and the reason is listed under "Left alone". A
+  session waiting for GitHub runs or opened by another agent is left alone too. No session-end notification.
+- A session without a tab is attached, restarted and released again; no tab opens. Health is read again once the restarted
+  sessions' control extensions answer (30 s at most). Sessions without live control keep their own "Restart…".

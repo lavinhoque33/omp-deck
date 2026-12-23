@@ -64,6 +64,7 @@ html[data-density]:not([data-density='Comfortable']) {
       padding: 3px 10px calc(3px + env(safe-area-inset-bottom));
     }
     & .composer > * { grid-column: 1 / -1; }
+    & .quick-replies { display: none; }
     & .compose-extras { grid-row: 1; max-height: none; }
     & .compose-text { grid-area: 2 / 1; min-width: 0; max-height: 48px; font-size: 16px; }
     & .compose-tools { grid-area: 2 / 2; gap: 3px; }

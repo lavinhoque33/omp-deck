@@ -6,10 +6,11 @@
 use std::collections::HashMap;
 
 use deck_core::omp::presets::{PRESET_KEY, PRESETS_KEY, StartPreset};
-use deck_core::omp::{ModelInfo, Pricing, SettingsCatalog};
+use deck_core::omp::{ModelInfo, ModelLimits, Pricing, SettingsCatalog};
 use serde_json::Value;
 
 use crate::agent_ctl::Link;
+use deck_service::gateway::protocol::LimitChange;
 use deck_service::statusfmt::{fmt_price, fmt_tokens};
 
 // ------------------------------------------------------------------ catalog
@@ -98,6 +99,15 @@ impl ModelsCache {
 
     pub fn all(&self) -> &[ModelInfo] {
         &self.list
+    }
+
+    /// The limits omp reported after one was saved.
+    pub(crate) fn apply_limits(&mut self, selector: &str, limits: ModelLimits) {
+        if let Some(m) = self.index.get(selector).and_then(|&i| self.list.get_mut(i)) {
+            m.context_window = limits.window.or(m.context_window);
+            m.limits = Some(limits);
+            self.generation += 1;
+        }
     }
 
     /// Context window in tokens per `provider/id`, for the models that report one.
@@ -516,6 +526,9 @@ pub fn model_facts(m: &ModelInfo) -> Vec<(&'static str, String)> {
     if let Some(w) = m.context_window {
         facts.push(("Context", format!("{} tokens", fmt_tokens(w))));
     }
+    if let Some(l) = &m.limits {
+        facts.push(("Compacts at", compaction_text(m, l)));
+    }
     if let Some(t) = m.max_tokens {
         facts.push(("Max output", format!("{} tokens", fmt_tokens(t))));
     }
@@ -570,10 +583,151 @@ pub fn model_facts(m: &ModelInfo) -> Vec<(&'static str, String)> {
     facts
 }
 
+// ------------------------------------------------------------------ limits
+
+/// The two limits a model can have of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// Where omp compacts (`compaction.modelThresholds`).
+    Compact,
+    /// The context window (`modelOverrides` in omp's `models.yml`).
+    Window,
+}
+
+/// The last limit change of the model `selector` that has not simply succeeded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitWork {
+    pub selector: String,
+    pub limit: Limit,
+    pub state: LimitState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LimitState {
+    Saving,
+    /// omp's warning; [`PickerAction::ConfirmLimit`] saves the same text anyway.
+    Confirm {
+        warning: String,
+        text: String,
+    },
+    Failed(String),
+}
+
+/// `272K tokens · global setting`.
+pub fn compaction_text(m: &ModelInfo, l: &ModelLimits) -> String {
+    let by = match l.source.as_deref() {
+        Some("global") => "global setting".to_owned(),
+        Some(key) if key == m.selector => "set for this model".to_owned(),
+        Some(key) if key != "default" => format!("rule {key}"),
+        _ => "omp's default".to_owned(),
+    };
+    let Some(tokens) = l.tokens else {
+        return "Auto-compaction is off".to_owned();
+    };
+    let basis = l
+        .basis
+        .as_deref()
+        .filter(|b| *b != "fixed")
+        .map_or_else(String::new, |b| format!("{b}, "));
+    format!("{} tokens · {basis}{by}", fmt_tokens(tokens))
+}
+
+/// What a saved limit means now: `Claude Opus compacts at 600K`.
+pub(crate) fn limit_saved(name: &str, limit: Limit, l: &ModelLimits) -> String {
+    let tokens = |n: Option<u64>| n.map_or_else(|| "?".to_owned(), fmt_tokens);
+    match limit {
+        Limit::Compact if l.tokens.is_none() => {
+            format!("Saved for {name}. Auto-compaction is off")
+        }
+        Limit::Compact => format!("{name} compacts at {}", tokens(l.tokens)),
+        Limit::Window => format!(
+            "{name} has a {} context window and compacts at {}",
+            tokens(l.window),
+            tokens(l.tokens)
+        ),
+    }
+}
+
+/// The text a limit's field starts with: the model's own value, empty when it has none that the
+/// field can express (omp's scaled `400k` base).
+pub fn limit_text(l: &ModelLimits, limit: Limit) -> String {
+    match limit {
+        Limit::Compact => match l.own.as_deref() {
+            Some(own) if own.ends_with('%') => own.to_owned(),
+            Some(own) => own.strip_prefix('f').unwrap_or_default().to_owned(),
+            None => String::new(),
+        },
+        Limit::Window => match l.own_window {
+            Some(n) if n % 1_000_000 == 0 => format!("{}m", n / 1_000_000),
+            Some(n) if n % 1_000 == 0 => format!("{}k", n / 1_000),
+            Some(n) => n.to_string(),
+            None => String::new(),
+        },
+    }
+}
+
+/// `600k`, `1.5m`, `272,000 tokens` → a whole number of tokens.
+pub fn parse_tokens(text: &str) -> Option<u64> {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text.strip_suffix("tokens").unwrap_or(&text).trim_end();
+    let (digits, scale) = match text.chars().last()? {
+        'k' => (&text[..text.len() - 1], 1_000),
+        'm' => (&text[..text.len() - 1], 1_000_000),
+        _ => (text, 1),
+    };
+    let digits: String = digits
+        .chars()
+        .filter(|c| !matches!(c, ',' | '_' | ' '))
+        .collect();
+    let (whole, part) = digits.split_once('.').unwrap_or((&digits, ""));
+    if whole.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let mut tokens = whole.parse::<u64>().ok()?.checked_mul(scale)?;
+    let mut unit = scale;
+    for digit in part.bytes() {
+        // A second '.' is no digit; more places than the unit has are no whole token.
+        let digit = u64::from(digit.checked_sub(b'0')?);
+        if digit > 0 && unit % 10 != 0 {
+            return None;
+        }
+        unit /= 10;
+        tokens = tokens.checked_add(digit * unit)?;
+    }
+    // omp's numbers are JavaScript's.
+    (1..=9_007_199_254_740_991)
+        .contains(&tokens)
+        .then_some(tokens)
+}
+
+/// The change `text` asks for; empty text drops the model's own value.
+pub(crate) fn limit_change(limit: Limit, text: &str) -> Result<LimitChange, &'static str> {
+    let text = text.trim();
+    Ok(match limit {
+        Limit::Window if text.is_empty() => LimitChange::Window(None),
+        Limit::Window => LimitChange::Window(Some(
+            parse_tokens(text).ok_or("Enter a token count, such as 400k or 1m")?,
+        )),
+        Limit::Compact => LimitChange::Compact {
+            // omp reads a bare count as a base it scales; people mean "compact there".
+            input: if text.is_empty() || text.ends_with('%') {
+                text.to_owned()
+            } else {
+                let count = parse_tokens(text)
+                    .ok_or("Enter a token count such as 600k, or a share such as 80%")?;
+                format!("f{count}")
+            },
+            confirmed: false,
+        },
+    })
+}
+
 // ------------------------------------------------------------------ UI
 
 #[derive(Default)]
 pub struct PickerState {
+    /// The last change of a model's limits, until it succeeded or another one started.
+    limit: Option<LimitWork>,
     /// Open the popup on the next drawn frame (the command palette's "Switch model…", omp's own
     /// model picker redirected): asked at, so a request nobody drew for does not open it later.
     open_requested: Option<std::time::Instant>,
@@ -586,6 +740,34 @@ impl PickerState {
     /// Ask for the dropdown to open as if its chip had been clicked.
     pub fn request_open(&mut self) {
         self.open_requested = Some(std::time::Instant::now());
+    }
+
+    /// What became of the last change of `selector`'s `limit`; `None`: nothing to report.
+    pub fn limit_state(&self, selector: &str, limit: Limit) -> Option<&LimitState> {
+        self.limit
+            .as_ref()
+            .filter(|w| w.selector == selector && w.limit == limit)
+            .map(|w| &w.state)
+    }
+
+    pub fn limit_saving(&self) -> bool {
+        matches!(&self.limit, Some(w) if w.state == LimitState::Saving)
+    }
+
+    /// The change [`LimitState::Confirm`] waits for.
+    pub(crate) fn warned_limit(&self) -> Option<(String, Limit, String)> {
+        match &self.limit {
+            Some(LimitWork {
+                selector,
+                limit,
+                state: LimitState::Confirm { text, .. },
+            }) => Some((selector.clone(), *limit, text.clone())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_limit_work(&mut self, work: Option<LimitWork>) {
+        self.limit = work;
     }
 
     /// Remember the model task agents of `tab` run on now (omp's reply to `TaskModelOverride`:
@@ -623,6 +805,16 @@ pub enum PickerAction {
     SetProvider(Option<String>),
     /// Open the login wizard, preselected to a provider (`None`: the provider list).
     Login(Option<String>),
+    /// Save the typed `text` as the model's own limit; empty text drops it.
+    SetLimit {
+        selector: String,
+        limit: Limit,
+        text: String,
+    },
+    /// Save what [`LimitState::Confirm`] warned about.
+    ConfirmLimit,
+    /// Forget the last limit change's error or warning.
+    ForgetLimit,
 }
 
 /// Why task mode is unavailable for a tab whose live-control link is `link`.
@@ -805,6 +997,53 @@ mod tests {
         let rows = build_rows(&c, "zed", None, &f);
         assert_eq!(rows[..2], [Row::FavoritesHeader, Row::Favorite(0)]);
         assert!(!build_rows(&c, "opus", None, &f).contains(&Row::FavoritesHeader));
+    }
+
+    #[test]
+    fn typed_token_counts_are_whole_and_bounded() {
+        for (text, tokens) in [
+            ("600k", Some(600_000)),
+            (" 1.05M ", Some(1_050_000)),
+            ("272,000 tokens", Some(272_000)),
+            ("1.2345k", None),
+            ("1.2340k", Some(1_234)),
+            ("0", None),
+            ("k", None),
+            (".5m", None),
+            ("1.2.3k", None),
+            ("-5k", None),
+            ("99999999999999999999", None),
+            ("9007199254740992", None),
+            ("80%", None),
+        ] {
+            assert_eq!(parse_tokens(text), tokens, "{text}");
+        }
+    }
+
+    #[test]
+    fn typed_limits_become_omps_exact_trigger_and_back() {
+        let compact = |text| match limit_change(Limit::Compact, text) {
+            Ok(LimitChange::Compact { input, .. }) => input,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(compact("600k"), "f600000");
+        assert_eq!(compact(" 80% "), "80%");
+        assert_eq!(compact("  "), "");
+        assert!(limit_change(Limit::Compact, "soon").is_err());
+        assert_eq!(
+            limit_change(Limit::Window, ""),
+            Ok(LimitChange::Window(None))
+        );
+        assert!(limit_change(Limit::Window, "80%").is_err());
+        let own = |own: &str| ModelLimits {
+            own: Some(own.to_owned()),
+            own_window: Some(1_048_576),
+            ..Default::default()
+        };
+        assert_eq!(limit_text(&own("f600k"), Limit::Compact), "600k");
+        // A scaled base is not where omp compacts: never shown as if it were.
+        assert_eq!(limit_text(&own("400k"), Limit::Compact), "");
+        assert_eq!(limit_text(&own("80%"), Limit::Window), "1048576");
     }
 
     #[test]

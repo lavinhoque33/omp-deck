@@ -63,6 +63,12 @@ use crate::statusfmt::Activity;
 /// Version of this protocol. A different version is refused at the handshake.
 pub const PROTOCOL: u32 = 1;
 
+/// The newest [`Request::level`] this build decodes. A gateway hangs up on a request it cannot
+/// decode, and a new desktop may have to work with the still busy gateway of the previous release,
+/// so every added topic, query or mutation gets the next level. 1: [`Topic::Ci`],
+/// [`Mutation::CiTell`], [`Mutation::RestartIdle`], [`Mutation::ModelLimit`].
+pub const LEVEL: u32 = 1;
+
 /// Frame kinds.
 pub mod kind {
     pub const HELLO: u8 = 1;
@@ -167,6 +173,9 @@ pub struct Welcome {
     pub profile: Profile,
     pub mode: GatewayMode,
     pub maintenance: Option<MaintenanceMarker>,
+    /// Its [`LEVEL`] (absent before there was one).
+    #[serde(default)]
+    pub level: u32,
 }
 
 /// Why a handshake was refused.
@@ -236,6 +245,24 @@ pub enum Request {
         target: SessionTarget,
         facts: ModelFactsView,
     },
+}
+
+impl Request {
+    /// The [`LEVEL`] a gateway needs to decode this.
+    pub fn level(&self) -> u32 {
+        match self {
+            Request::Subscribe(Topic::Ci)
+            | Request::Unsubscribe(Topic::Ci)
+            | Request::Query(Query::Topic(Topic::Ci)) => 1,
+            Request::Mutate { op, .. } => match **op {
+                Mutation::CiTell { .. }
+                | Mutation::RestartIdle(_)
+                | Mutation::ModelLimit { .. } => 1,
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
 }
 
 /// [`crate::controller::ModelFacts`] as sent by a client.
@@ -321,6 +348,8 @@ pub enum Topic {
     Orchestration,
     /// Checkpoints of this session file.
     Checkpoints(PathBuf),
+    /// GitHub runs of the checkouts live sessions work in.
+    Ci,
 }
 
 impl Topic {
@@ -684,6 +713,25 @@ pub enum TopicValue {
     Worktrees(Box<WorktreesView>),
     Orchestration(OrchestrationView),
     Checkpoints(CheckpointsView),
+    Ci(CiState),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiState {
+    pub repos: Vec<deck_core::ci::CiRepo>,
+    /// Sessions that work in one of `repos`.
+    pub sessions: Vec<CiSession>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiSession {
+    pub key: SessionKey,
+    /// Index into [`CiState::repos`].
+    pub repo: usize,
+    /// Its agent gets a message when the runs end ([`Mutation::CiTell`]).
+    pub tell: bool,
+    /// Whether it can get one (live control).
+    pub can_tell: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1443,6 +1491,9 @@ pub enum Mutation {
         names: Vec<String>,
         wait: bool,
     },
+    /// Like [`Mutation::Restart`], but only if omp agrees that nothing would be lost (it is idle
+    /// and holds no draft, question, job or live subagent); else refused with the reason.
+    RestartIdle(SessionTarget),
     /// Close the gateway's controller (backend sessions keep running; a direct program is
     /// killed only if `kill_direct`).
     Close {
@@ -1550,6 +1601,13 @@ pub enum Mutation {
     OmpReset {
         key: String,
     },
+    /// Sets or drops one limit of the model `provider/id`: [`Done::ModelLimit`]. Running sessions
+    /// follow.
+    ModelLimit {
+        provider: String,
+        id: String,
+        change: LimitChange,
+    },
     /// Replace `provider`'s entries of omp's `auth.accountPolicies` with `policies` (empty: back to
     /// omp's automatic order); other providers' entries are kept as they are.
     AccountPolicies {
@@ -1647,6 +1705,11 @@ pub enum Mutation {
     InboxClear,
     /// A sample desktop notification.
     InboxTest,
+    /// Tell the session's agent, once, when the GitHub runs of its branch end.
+    CiTell {
+        target: SessionTarget,
+        on: bool,
+    },
     /// Cancel a running job.
     CancelJob(RequestKey),
     /// Cancel the job holding the backup lane, whoever started it (inline result).
@@ -1926,6 +1989,7 @@ impl Mutation {
         match self {
             Mutation::Launch(_) => "launch",
             Mutation::Restart { .. } => "restart",
+            Mutation::RestartIdle(_) => "restart-idle",
             Mutation::Stop(_) => "stop",
             Mutation::StopWatch { .. } => "stop-watch",
             Mutation::Kill(_) => "kill",
@@ -1952,6 +2016,7 @@ impl Mutation {
             Mutation::SwitchBranch { .. } => "git-switch",
             Mutation::OmpSet { .. } => "omp-set",
             Mutation::OmpReset { .. } => "omp-reset",
+            Mutation::ModelLimit { .. } => "model-limit",
             Mutation::AccountPolicies { .. } => "account-policies",
             Mutation::PreferAccount { .. } => "prefer-account",
             Mutation::AgentEdit { .. } => "agent-edit",
@@ -1988,6 +2053,7 @@ impl Mutation {
             Mutation::InboxDismiss(_) => "inbox-dismiss",
             Mutation::InboxClear => "inbox-clear",
             Mutation::InboxTest => "inbox-test",
+            Mutation::CiTell { .. } => "ci-tell",
             Mutation::CancelJob(_) => "cancel-job",
             Mutation::CancelBackupJob => "cancel-backup-job",
             Mutation::UsageRefresh => "usage-refresh",
@@ -2036,6 +2102,7 @@ impl Mutation {
     pub fn target(&self) -> Option<&SessionTarget> {
         match self {
             Mutation::Restart { target: t, .. }
+            | Mutation::RestartIdle(t)
             | Mutation::Stop(t)
             | Mutation::Kill(t)
             | Mutation::Close { target: t, .. }
@@ -2046,6 +2113,7 @@ impl Mutation {
             | Mutation::Ctl { target: t, .. }
             | Mutation::InboxOpen(t)
             | Mutation::InboxDismiss(t)
+            | Mutation::CiTell { target: t, .. }
             | Mutation::Review { target: t, .. }
             | Mutation::AnswerUi { target: t, .. }
             | Mutation::WorktreeMoveSession { target: t, .. }
@@ -2158,6 +2226,15 @@ impl Outcome {
     }
 }
 
+/// One limit of a model ([`Mutation::ModelLimit`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LimitChange {
+    /// Where it compacts (see [`deck_core::omp::Omp::set_model_compaction`]); empty: no own entry.
+    Compact { input: String, confirmed: bool },
+    /// Its context window in tokens; `None`: no own window.
+    Window(Option<u64>),
+}
+
 /// A successful mutation's result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Done {
@@ -2182,6 +2259,7 @@ pub enum Done {
     /// Per file: `None` = deleted, else the error text.
     Deleted(Vec<(PathBuf, Option<String>)>),
     Setting(serde_json::Value),
+    ModelLimit(deck_core::omp::LimitSaved),
     /// [`Mutation::WorktreeRemove`]: the git result and the ids of the sessions it moved into the
     /// primary repository.
     Removed {

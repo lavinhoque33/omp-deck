@@ -398,7 +398,7 @@ impl App {
             });
     }
 
-    fn on_tab_restarted(&mut self, uid: u64, result: Result<Done, String>) {
+    pub(super) fn on_tab_restarted(&mut self, uid: u64, result: Result<Done, String>) {
         let (target, view) = match result {
             Ok(Done::Session(target, view)) => (target, view),
             Ok(other) => {

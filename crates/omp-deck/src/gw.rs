@@ -30,9 +30,10 @@ use deck_service::gateway::client::{
     ClientEvent, GatewayClient, GatewayOptions, Link, Pending, RemoteSettings,
 };
 use deck_service::gateway::protocol::{
-    Accepted, Answer, AppUpdateView, BackupView, ClientState, ControllerInfo, Done, GatewayError,
-    GatewayStatus, InboxView, MobileView, ModelFactsView, Mutation, OmpAccountsView, OmpUpdateView,
-    Outcome, Permissions, Progress, Query, SecretText, Topic, TopicValue, UsageView, ViewRole,
+    Accepted, Answer, AppUpdateView, BackupView, CiState, ClientState, ControllerInfo, Done,
+    GatewayError, GatewayStatus, InboxView, MobileView, ModelFactsView, Mutation, OmpAccountsView,
+    OmpUpdateView, Outcome, Permissions, Progress, Query, SecretText, Topic, TopicValue, UsageView,
+    ViewRole,
 };
 use deck_service::gateway::running::RunningSnapshot;
 
@@ -224,6 +225,11 @@ impl Gw {
     /// The gateway's mobile-access record: relay, link state, devices, open pairing.
     pub fn mobile(&self) -> Option<Arc<MobileView>> {
         self.client.state().mobile.get()
+    }
+
+    /// GitHub runs of the checkouts the live sessions work in.
+    pub fn ci(&self) -> Option<Arc<CiState>> {
+        self.client.state().ci.get()
     }
 
     /// A mutation whose answer carries nothing: `done` gets the error text, if any.

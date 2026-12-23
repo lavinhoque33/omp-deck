@@ -88,6 +88,17 @@ pub struct DockSession<'a> {
     pub location: Option<(usize, usize)>,
 }
 
+/// The GitHub runs of a session's branch.
+#[derive(Clone)]
+pub struct SessionRuns {
+    pub target: deck_service::controller::SessionTarget,
+    pub repo: deck_core::ci::CiRepo,
+    /// Its agent gets a message when they end.
+    pub tell: bool,
+    /// Whether it can get one (live control).
+    pub can_tell: bool,
+}
+
 /// Application state driven by the GPUI window.
 pub struct Desktop {
     pub(super) app: App,
@@ -361,6 +372,33 @@ impl Desktop {
     pub fn bar(&self) -> &crate::statusbar::BarView {
         &self.app.bar_view
     }
+    /// The GitHub runs of the active session's branch, if it has any.
+    pub fn runs(&self) -> Option<SessionRuns> {
+        let target = self.app.active_target()?;
+        let state = self.app.gw.ci()?;
+        let session = state.sessions.iter().find(|s| s.key == target.key)?.clone();
+        let repo = state.repos.get(session.repo)?;
+        (!repo.runs.is_empty()).then(|| SessionRuns {
+            target,
+            repo: repo.clone(),
+            tell: session.tell,
+            can_tell: session.can_tell,
+        })
+    }
+
+    /// Whether the session's agent gets a message when the runs end.
+    pub fn tell_runs(&mut self, target: deck_service::controller::SessionTarget, on: bool) {
+        let op = deck_service::gateway::protocol::Mutation::CiTell { target, on };
+        self.app.gw.mutate(op, move |app, result| match result {
+            Ok(_) if on => app.toasts.success(
+                &app.ctx,
+                "This session gets a message when the GitHub runs end",
+            ),
+            Ok(_) => {}
+            Err(e) => app.toasts.error(&app.ctx, e),
+        });
+    }
+
     pub fn quota(&self) -> Option<String> {
         let (card, which) = crate::statusbar::usage_chip_card(self.bar())?;
         if let Some(label) = which.chip_text(card) {
@@ -401,6 +439,17 @@ impl Desktop {
     }
     pub fn change_model(&mut self, action: crate::model_picker::PickerAction) {
         self.app.apply_picker_action(action);
+    }
+    /// See [`crate::model_picker::PickerState::limit_state`].
+    pub fn limit_state(
+        &self,
+        selector: &str,
+        limit: crate::model_picker::Limit,
+    ) -> Option<&crate::model_picker::LimitState> {
+        self.app.picker.limit_state(selector, limit)
+    }
+    pub fn limit_saving(&self) -> bool {
+        self.app.picker.limit_saving()
     }
     pub fn task_model_blocked(&self) -> Option<&'static str> {
         crate::model_picker::task_unavailable(self.app.ctl_link())

@@ -310,6 +310,9 @@ impl Deck {
                 true,
                 cx,
             ),
+            Id::NotifyGithubRuns => {
+                self.notify_toggle(i, NotifyToggle::GithubRuns, notify.github_runs, true, cx)
+            }
             Id::NotifyWhileViewing => self.notify_toggle(
                 i,
                 NotifyToggle::WhileViewing,

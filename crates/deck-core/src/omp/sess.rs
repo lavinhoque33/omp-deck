@@ -5,13 +5,13 @@
 //! advisor files. One omp process serves a whole batch of requests ([`Omp::sess_run`]).
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Omp, headless, strip_error_prefix};
+use super::limits::run_helper;
+use super::{Omp, headless};
 use crate::platform;
 
 /// A foreign coding-agent session source omp can import from.
@@ -209,12 +209,9 @@ impl Omp {
         } else {
             None
         };
-        let (req_path, out_path, err_path) = (
-            work.path().join("requests"),
-            work.path().join("results"),
-            work.path().join("stderr"),
-        );
-        let started = (|| -> std::io::Result<_> {
+        let (req_path, out_path) = (work.path().join("requests"), work.path().join("results"));
+        let mut replies: Vec<Option<Value>> = vec![None; requests.len()];
+        let ended = (|| {
             let body: Vec<String> = requests
                 .iter()
                 .enumerate()
@@ -230,10 +227,7 @@ impl Omp {
                 .arg(&ext)
                 .env("NO_COLOR", "1")
                 .env("OMPDECK_SESS_REQ", &req_path)
-                .env("OMPDECK_SESS_OUT", &out_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(std::fs::File::create(&err_path)?);
+                .env("OMPDECK_SESS_OUT", &out_path);
             for (k, v) in &self.env {
                 cmd.env(k, v);
             }
@@ -244,42 +238,16 @@ impl Omp {
             }
             headless(&mut cmd);
             super::overlay::exclude_helper(self, &mut cmd);
-            platform::spawn_killable(cmd)
+            let timeout = Duration::from_secs(20 + 2 * requests.len() as u64);
+            run_helper(cmd, work.path(), timeout, || {
+                read_replies(&out_path, &mut replies);
+                replies.iter().all(Option::is_some)
+            })
         })();
-        let mut child = match started {
-            Ok(c) => c,
+        let ended = match ended {
+            Ok(end) => end,
             Err(e) => return fail_all(e.into()),
         };
-
-        let deadline = Instant::now() + Duration::from_secs(20 + 2 * requests.len() as u64);
-        let mut timed_out = false;
-        let mut replies: Vec<Option<Value>> = vec![None; requests.len()];
-        loop {
-            read_replies(&out_path, &mut replies);
-            if replies.iter().all(Option::is_some) {
-                break;
-            }
-            match child.try_wait() {
-                // The exit code is not trusted (omp exits 1 without a default model after the
-                // extension ran); the result lines are.
-                Ok(Some(_)) => {
-                    read_replies(&out_path, &mut replies);
-                    break;
-                }
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Ok(None) => {
-                    timed_out = true;
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
-        drop(child); // kills the tree and reaps
-        let stderr = std::fs::read(&err_path).unwrap_or_default();
-        let stderr = String::from_utf8_lossy(&stderr[..stderr.len().min(64 * 1024)]);
-        let stderr = strip_error_prefix(stderr.trim()).to_owned();
 
         replies
             .into_iter()
@@ -293,11 +261,8 @@ impl Omp {
                         SessError::Failed(msg.to_owned())
                     })
                 }
-                None if timed_out => Err(SessError::Timeout),
-                None if stderr.is_empty() => {
-                    Err(SessError::Failed("omp produced no result".into()))
-                }
-                None => Err(SessError::Failed(stderr.clone())),
+                None if ended.timed_out => Err(SessError::Timeout),
+                None => Err(SessError::Failed(ended.why())),
             })
             .collect()
     }

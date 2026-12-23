@@ -52,6 +52,7 @@ impl Deck {
         report: model::Diagnostics,
         cx: &Context<Self>,
     ) -> crate::scrollbar::Area {
+        let restart = report.restart;
         let mut list = column()
             .id("health")
             .flex_1()
@@ -171,7 +172,41 @@ impl Deck {
                         });
                     }
                 }
-                if i != 1 {
+                if i == 1 {
+                    section = section.when(!restart.skipped.is_empty(), |s| {
+                        s.child(
+                            column()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .px_3()
+                                .py_2()
+                                .border_t_1()
+                                .border_color(rgb(LINE))
+                                .child(label("Left alone"))
+                                .children(restart.skipped.iter().map(|(name, why)| {
+                                    div()
+                                        .whitespace_normal()
+                                        .text_size(px(12.5))
+                                        .child(format!("{name}: {why}"))
+                                })),
+                        )
+                    });
+                    if let Some(progress) = &restart.progress {
+                        actions = actions
+                            .child(crate::chrome::busy_ring())
+                            .child(label(progress.clone()));
+                    } else if restart.idle > 0 {
+                        actions = actions.child(
+                            focusable(crate::chrome::raised_button("health-restart-idle"))
+                                .child(format!("Restart all idle ({})", restart.idle))
+                                .on_click(cx.listener(|d, _, _, cx| {
+                                    d.desktop.restart_outdated();
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+                if i != 1 || restart.progress.is_some() || restart.idle > 0 {
                     section = section.child(actions);
                 }
             }

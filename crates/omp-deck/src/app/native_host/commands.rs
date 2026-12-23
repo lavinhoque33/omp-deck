@@ -424,6 +424,7 @@ pub enum InboxGroup {
     Attention,
     Failures,
     Messages,
+    Runs,
     Finished,
     Ended,
 }
@@ -454,6 +455,8 @@ fn look(kind: &Kind) -> (&'static str, InboxTone) {
         Kind::Attention => (ICON_CIRCLE_ALERT, InboxTone::Warn),
         Kind::Exited { code: Some(0) } => (ICON_POWER, InboxTone::Weak),
         Kind::Exited { .. } => (ICON_POWER, InboxTone::Danger),
+        Kind::Runs { ok: true, .. } => (ICON_CIRCLE_CHECK, InboxTone::Ok),
+        Kind::Runs { ok: false, .. } => (ICON_CIRCLE_X, InboxTone::Danger),
         Kind::AgentMessage { level, .. } => (
             ICON_BOT,
             match level.as_str() {
@@ -597,6 +600,8 @@ impl Desktop {
                     Kind::Exited { .. } => InboxGroup::Failures,
                     Kind::AgentMessage { .. } => InboxGroup::Messages,
                     Kind::Finished => InboxGroup::Finished,
+                    Kind::Runs { ok: true, .. } => InboxGroup::Runs,
+                    Kind::Runs { ok: false, .. } => InboxGroup::Failures,
                 },
                 tone,
                 icon,

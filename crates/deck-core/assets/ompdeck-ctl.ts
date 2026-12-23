@@ -1791,6 +1791,25 @@ export default async function ompdeckCtl(api: any) {
             return { ok: true };
           } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
         }
+        if (cmd.t === "refresh_limits") {
+          const models = mainCtx.modelRegistry;
+          const session = mainSession();
+          if (typeof models?.refresh !== "function" || typeof session?.settings?.reloadFromDisk !== "function") return { ok: false, error: "refresh unavailable" };
+          try {
+            // Compaction points. omp's own watcher reads them seconds later and tells nobody.
+            await session.settings.reloadFromDisk();
+            // models.yml. The session keeps the window of the row it was bound to.
+            await models.refresh("offline");
+            const now = session.model;
+            const found = now && models.find(now.provider, now.id);
+            const next = found && (models.fitContextWindow?.(found, session.settings) ?? found);
+            // As omp does for its own window policies: only the window moves, nothing is written and no
+            // provider session is reset. Safe during a turn.
+            if (next && next.contextWindow !== now.contextWindow) session.agent.setModel({ ...now, contextWindow: next.contextWindow });
+            refreshNow();
+            return { ok: true };
+          } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+        }
         if (cmd.t === "delete_agents") return deleteAgents(cmd);
         if (cmd.t === "fork_at" || cmd.t === "navigate") {
           const want = rootFile();

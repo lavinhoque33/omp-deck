@@ -221,6 +221,8 @@ pub const FEATURE_WORKSPACE: &str = "workspace_settings";
 pub const FEATURE_TEAM: &str = "agent_team";
 pub const FEATURE_RECOVERY: &str = "workspace_recovery";
 pub const FEATURE_ADMIN: &str = "mobile_admin";
+/// [`PushPrefs::github_runs`].
+pub const FEATURE_RUNS: &str = "github_runs";
 /// Fields of a [`UiFormView`] at most.
 pub const MAX_FORM_FIELDS: usize = 40;
 /// Cards of a [`UiFormView`] at most.
@@ -1071,6 +1073,9 @@ pub struct PushPrefs {
     pub agent_messages: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_titles: Option<bool>,
+    /// The GitHub runs of a push from the desktop ended. Absent: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_runs: Option<bool>,
 }
 
 impl Default for PushPrefs {
@@ -1082,6 +1087,7 @@ impl Default for PushPrefs {
             show_titles: false,
             agent_messages: None,
             agent_titles: None,
+            github_runs: None,
         }
     }
 }

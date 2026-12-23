@@ -6,6 +6,8 @@ pub mod agents;
 pub mod backup;
 pub mod changes;
 pub mod checkpoints;
+pub mod choices;
+pub mod ci;
 pub mod config;
 pub mod ctl;
 pub mod fleet;

@@ -25,7 +25,7 @@ use deck_core::sessions::{SessionsRoot, find_copy, find_fork, sessions_under};
 use deck_core::worktree::{self, Removal, Removed, Worktree};
 
 use super::protocol::{
-    Answer, Done, GatewayError, Progress, Query, RestorePlanView, RunningDetail,
+    Answer, Done, GatewayError, LimitChange, Progress, Query, RestorePlanView, RunningDetail,
     ServerConnectOutcome, ServerView,
 };
 use crate::backend::Backends;
@@ -630,6 +630,25 @@ pub fn omp_reset(ctx: &JobCtx, key: &str) -> Result<Done, GatewayError> {
         .reset_setting(key)
         .map(|()| Done::Unit)
         .map_err(failed)
+}
+
+pub fn model_limit(
+    ctx: &JobCtx,
+    provider: &str,
+    id: &str,
+    change: &LimitChange,
+) -> Result<Done, GatewayError> {
+    let omp = ctx.omp()?;
+    match change {
+        LimitChange::Compact { input, confirmed } => {
+            omp.set_model_compaction(provider, id, input, *confirmed)
+        }
+        LimitChange::Window(tokens) => {
+            omp.set_model_window(provider, id, *tokens, &deck_core::omp::models_backup_dir())
+        }
+    }
+    .map(Done::ModelLimit)
+    .map_err(failed)
 }
 
 pub fn account_policies(

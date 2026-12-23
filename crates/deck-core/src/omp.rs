@@ -1,7 +1,7 @@
 //! Thin wrapper around the `omp` CLI: settings catalog + editing, update checks, session
 //! move/copy argv. omp performs every write to its own store/config; OmpDeck never edits
-//! `~/.omp/**` itself, except the user-authored agent definitions ([`crate::agent_defs`]), which
-//! omp only reads. Every call here blocks: run them on a worker thread.
+//! `~/.omp/**` itself, except user-authored files omp only reads: the agent definitions
+//! ([`crate::agent_defs`]) and a model's context window in `models.yml` ([`limits`]). Every call here blocks: run them on a worker thread.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Map, Value};
 
 pub mod auth;
+mod limits;
 pub mod overlay;
 mod plugins;
 pub mod presets;
@@ -19,6 +20,7 @@ mod usage_reset;
 pub use auth::{
     AuthError, AuthOrigin, LoginEvent, LoginProvider, LoginRun, LogoutOutcome, StoredAccount,
 };
+pub use limits::{LimitSaved, ModelLimits, models_backup_dir};
 pub use plugins::{
     MarketplaceEntry, MarketplacePlugin, NpmPlugin, PluginConfig, PluginFeature, PluginFeatures,
     PluginList, PluginManifest, PluginScope, PluginSetting, PluginSettingKind,
@@ -321,6 +323,9 @@ pub struct ModelInfo {
     /// omp's catalog output-speed estimate in tokens/s (`tps`); `None` when unmeasured.
     pub catalog_tps: Option<f64>,
     pub measured: Option<MeasuredSpeed>,
+    /// Where it compacts and how large its window is; `None` when omp did not say.
+    #[serde(default)]
+    pub limits: Option<ModelLimits>,
 }
 
 /// omp's catalog metrics of one model object: `int` and `tps`. A non-positive speed means
@@ -387,6 +392,7 @@ pub fn parse_models(stdout: &str) -> Result<Vec<ModelInfo>, OmpError> {
                 intelligence,
                 catalog_tps,
                 measured: None,
+                limits: None,
                 provider,
                 id,
             })
@@ -1051,6 +1057,8 @@ fn headless(cmd: &mut Command) -> &mut Command {
     platform::no_window(cmd)
 }
 
+type LimitsByModel = std::collections::HashMap<String, ModelLimits>;
+
 struct Captured {
     stdout: String,
     stderr: String,
@@ -1148,9 +1156,9 @@ impl Omp {
     }
 
     /// `omp models --json`, plus what omp's model browser shows beyond it: catalog intelligence
-    /// and speed from a concurrent headless RPC `get_available_models`, and the measured speed in
-    /// omp's `agent.db`. Either extra source failing only leaves those fields unset. Can take
-    /// >1 s; call from a worker.
+    /// and speed from a concurrent headless RPC `get_available_models`, the limits its helper
+    /// reports beside it, and the measured speed in omp's `agent.db`. An extra source failing only
+    /// leaves its fields unset. Can take >1 s; call from a worker.
     pub fn models(&self) -> Result<Vec<ModelInfo>, OmpError> {
         let (cli, rpc) = std::thread::scope(|s| {
             let rpc = s.spawn(|| self.rpc_models());
@@ -1162,7 +1170,17 @@ impl Omp {
         });
         let mut models = parse_models(&cli?.stdout)?;
         match rpc {
-            Ok(list) => apply_catalog_metrics(&mut models, &list),
+            Ok((list, limits)) => {
+                apply_catalog_metrics(&mut models, &list);
+                match limits {
+                    Ok(mut limits) => {
+                        for m in &mut models {
+                            m.limits = limits.remove(&format!("{}/{}", m.provider, m.id));
+                        }
+                    }
+                    Err(e) => log::warn!("model limits unavailable: {e}"),
+                }
+            }
             Err(e) => log::warn!("model catalog metrics unavailable: {e}"),
         }
         match read_model_perf(&self.sessions_root().agent_dir().join("agent.db")) {
@@ -1173,23 +1191,39 @@ impl Omp {
     }
 
     /// The registry models of a headless `omp --mode rpc --no-session --no-extensions`
-    /// (`get_available_models`), as omp's JSON. 20 s timeout.
-    fn rpc_models(&self) -> Result<Value, OmpError> {
+    /// (`get_available_models`), as omp's JSON, and the limits the helper loaded into the same
+    /// omp reports for them. 20 s timeout.
+    fn rpc_models(&self) -> Result<(Value, Result<LimitsByModel, OmpError>), OmpError> {
+        let probe = limits::LimitsProbe::new()?;
         let args = [
             OsString::from("--no-session"),
             OsString::from("--no-extensions"),
+            OsString::from("-e"),
+            probe.extension.clone().into(),
         ];
         let request = serde_json::json!({"id": "1", "type": "get_available_models"});
-        self.rpc_exchange(
+        probe.reading(self).rpc_exchange(
             &args,
             platform::root_dir(),
             &[request],
             std::time::Duration::from_secs(20),
             |id, v| {
                 (id == Some("1")).then(|| {
-                    v.pointer("/data/models").cloned().ok_or_else(|| {
+                    let models = v.pointer("/data/models").cloned().ok_or_else(|| {
                         OmpError::Parse("get_available_models without models".into())
-                    })
+                    })?;
+                    // The helper answers on `session_start`, which may still run.
+                    let wait = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let limits = loop {
+                        match probe.answer() {
+                            Some(answer) => break answer.and_then(limits::parse_catalog),
+                            None if std::time::Instant::now() >= wait => {
+                                break Err(failed("omp did not report them"));
+                            }
+                            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+                        }
+                    };
+                    Ok((models, limits))
                 })
             },
         )

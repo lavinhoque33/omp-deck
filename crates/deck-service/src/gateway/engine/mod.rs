@@ -12,6 +12,7 @@ mod agent_tools;
 mod auth;
 mod bookmarks;
 pub(super) mod checkpoints;
+mod ci;
 mod deferred;
 mod device;
 mod health;
@@ -56,7 +57,7 @@ use super::jobs::{Handles, JobCtx};
 use super::journal::Journal;
 use super::protocol::{
     Answer, ClientState, Done, Effective, Envelope, GatewayError, GatewayStatus, Hello, JobInfo,
-    MaintenanceOp, PROTOCOL, Progress, Query, Refusal, Reply, Request, Role, ServerEvent,
+    LEVEL, MaintenanceOp, PROTOCOL, Progress, Query, Refusal, Reply, Request, Role, ServerEvent,
     Supervision, Topic, ViewRole, Welcome,
 };
 use super::running::{RunningMonitor, RunningSnapshot};
@@ -507,6 +508,7 @@ pub(crate) struct Engine {
     auth: auth::Auth,
     agent_tools: agent_tools::AgentTools,
     checkpoints: checkpoints::State,
+    ci: ci::Ci,
     mobile: remote::Mobile,
     /// Device-protocol state shared by every device session.
     devices: device::Devices,
@@ -668,6 +670,7 @@ impl Engine {
             auth: auth::Auth::default(),
             agent_tools: agent_tools::AgentTools::default(),
             checkpoints: checkpoints::State::default(),
+            ci: ci::Ci::default(),
             mobile,
             devices: device::Devices::default(),
             worktree: worktree::Worktrees::default(),
@@ -765,6 +768,7 @@ impl Engine {
         self.step_interest(now);
         self.step_worktrees(now);
         self.step_notifications(now);
+        self.step_ci(now);
         self.step_schedules(now);
         self.step_auth(now);
         self.step_lifetime(now);
@@ -918,6 +922,7 @@ impl Engine {
             profile: self.profile.clone(),
             mode: self.cfg.gateway_mode,
             maintenance: self.barrier.clone(),
+            level: LEVEL,
         }
     }
 
@@ -1626,6 +1631,7 @@ impl Engine {
             Topic::Backup => TopicValue::Backup(self.backup_view()),
             Topic::OmpUpdate => TopicValue::OmpUpdate(self.sched.omp_view()),
             Topic::Mobile => TopicValue::Mobile(self.mobile_view()),
+            Topic::Ci => TopicValue::Ci(self.ci.state.clone()),
             Topic::Live(key) => self.live_value(key),
             Topic::Worktrees(dir) => self.worktrees_value(dir),
             Topic::Orchestration => TopicValue::Orchestration(self.orchestration_value()),
@@ -1677,6 +1683,7 @@ fn always_on(t: &Topic) -> bool {
             | Topic::Backup
             | Topic::OmpUpdate
             | Topic::Mobile
+            | Topic::Ci
     )
 }
 

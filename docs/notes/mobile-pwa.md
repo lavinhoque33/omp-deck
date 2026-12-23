@@ -133,6 +133,19 @@ non-cancellable jobs, including automatic settings backups, remain visible witho
 `push_prefs` adds optional `agent_messages` and `agent_titles`. Absent values follow `attention`
 and `show_titles` until set independently. Older clients neither receive nor overwrite the
 overrides. `push_test` is a View request targeting only the requesting phone, once per 30 seconds.
+
+### GitHub runs (`github_runs`)
+
+`push_prefs` adds optional `github_runs`: a push when the GitHub runs of a push from the desktop end.
+Absent means off, and an older client neither receives nor overwrites it. The desktop's own switch for
+the class silences the phone too. The phone has no view of the runs.
+
+### Quick replies
+
+When a reply ends with numbered options, buttons above the composer answer them (`QuickReplies.tsx`,
+parser shared with the desktop through `choices.json`). They send an ordinary prompt with Control
+permission and leave the phone's draft alone. Only the options scroll; the send row stays in view.
+They are hidden in the landscape layout with an open keyboard.
 `unit` means queued, not delivered. Web Push sends immediately; Android waits ten seconds for
 the user to background the app. Neither payload contains session information.
 

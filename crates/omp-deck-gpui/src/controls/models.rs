@@ -1,4 +1,4 @@
-use super::*;
+use super::{limits::LimitEdit, *};
 
 /// Filtering and ranking can inspect thousands of model IDs. Share the result
 /// between keyboard navigation and virtual rows until the actual inputs change.
@@ -15,7 +15,25 @@ impl Picker {
     pub(super) fn reset_results(&mut self) {
         self.preview = None;
         self.highlighted = None;
+        self.limits = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    /// Keeps the keyboard in one of the picker's fields: the limits editor's while it is open,
+    /// else the search.
+    pub(crate) fn hold_focus(&self, w: &mut Window, cx: &mut App) {
+        let limits = self.limits.as_ref().map(LimitEdit::inputs);
+        let focused = |f: &Entity<Search>| f.read(cx).focused(w);
+        if focused(&self.search)
+            || focused(&self.provider_filter)
+            || limits
+                .as_ref()
+                .is_some_and(|l| l.iter().any(|f| focused(f)))
+        {
+            return;
+        }
+        let field = limits.map_or(&self.search, |[first, _]| first);
+        field.update(cx, |f, cx| f.focus(w, cx));
     }
 }
 
@@ -98,6 +116,9 @@ impl Deck {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.limit_key(event, w, cx) {
+            return;
+        }
         let Some(p) = &self.picker else { return };
         let key = &event.keystroke;
         let m = key.modifiers;
@@ -163,14 +184,15 @@ impl Deck {
             return;
         }
         let star = !filtering && ctrl_only && k == "d";
-        if !star
+        let limits = !filtering && ctrl_only && k == "l";
+        if !(star || limits)
             && (key.modifiers.modified()
                 || !matches!(k, "up" | "down" | "pageup" | "pagedown" | "enter"))
         {
             return;
         }
         cx.stop_propagation();
-        if event.is_held && (star || k == "enter") {
+        if event.is_held && (star || limits || k == "enter") {
             return;
         }
         if filtering {
@@ -229,6 +251,17 @@ impl Deck {
             return;
         };
         let i = choices[rank];
+        if limits {
+            if let Some(selector) = self.row_model(&rows[i]).map(|m| m.selector.clone()) {
+                if let Some(p) = &mut self.picker {
+                    p.highlighted = Some(i);
+                    p.preview = None;
+                    p.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+                }
+                self.open_limits(selector, w, cx);
+            }
+            return;
+        }
         if star {
             let selector = match rows[i] {
                 Model(j) | Favorite(j) => cat.all()[j].selector.clone(),
@@ -254,9 +287,20 @@ impl Deck {
         } else if let Some(p) = &mut self.picker {
             p.highlighted = Some(i);
             p.preview = None;
+            p.limits = None;
             p.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
         }
         cx.notify();
+    }
+
+    /// The catalog model a row stands for.
+    fn row_model(&self, row: &ModelRow) -> Option<&deck_core::omp::ModelInfo> {
+        let cat = self.desktop.catalog();
+        match row {
+            ModelRow::Model(i) | ModelRow::Favorite(i) => cat.all().get(*i),
+            ModelRow::Role(i) => cat.get(cat.roles()[*i].target()?.0),
+            _ => None,
+        }
     }
 
     pub(super) fn provider_panel(&self, p: &Picker, wide: bool, cx: &Context<Self>) -> Div {
@@ -326,9 +370,19 @@ impl Deck {
             )
     }
 
-    pub(super) fn model_preview(&self, p: &Picker, rows: &[ModelRow], wide: bool) -> Div {
+    pub(super) fn model_preview(
+        &self,
+        p: &Picker,
+        rows: &[ModelRow],
+        wide: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         use ModelRow::*;
         let cat = self.desktop.catalog();
+        let editing = p
+            .limits
+            .as_ref()
+            .and_then(|e| Some((e, cat.get(&e.selector)?)));
         let selected = p
             .preview
             .or(p.highlighted)
@@ -340,15 +394,16 @@ impl Deck {
             });
         let mut body = column().p_3().gap_2().flex_shrink_0();
         let model = match selected {
-            Some(Model(i) | Favorite(i)) => Some(&cat.all()[*i]),
-            Some(Role(i)) => {
+            _ if editing.is_some() => editing.map(|(_, m)| m),
+            Some(row @ (Model(_) | Favorite(_))) => self.row_model(row),
+            Some(row @ Role(i)) => {
                 let role = &cat.roles()[*i];
                 body = body.child(heading(role.selector())).child(label(
                     role.model
                         .clone()
                         .unwrap_or_else(|| "Role is not configured".into()),
                 ));
-                role.target().and_then(|(s, _)| cat.get(s))
+                self.row_model(row)
             }
             Some(UnavailableFavorite(i)) => {
                 body = body
@@ -383,7 +438,9 @@ impl Deck {
                         }),
                 )
                 .child(label(m.selector.clone()).text_color(rgb(BLUE)));
-            if !m.thinking.is_empty()
+            if let Some((edit, _)) = editing {
+                body = body.child(self.limits_editor(edit, m, cx));
+            } else if !m.thinking.is_empty()
                 || m.reasoning == Some(true)
                 || m.input.iter().any(|s| s == "image")
             {
@@ -404,7 +461,12 @@ impl Deck {
                         ),
                 );
             }
-            for (name, value) in desktop::model_facts(m) {
+            let facts = if editing.is_some() {
+                Vec::new()
+            } else {
+                desktop::model_facts(m)
+            };
+            for (name, value) in facts {
                 let included = name == "Price" && cat.included(m);
                 let list = included && value.starts_with('$');
                 body = body.child(
@@ -427,6 +489,19 @@ impl Deck {
                         ),
                 );
             }
+            if editing.is_none() && m.limits.is_some() {
+                let selector = m.selector.clone();
+                body = body.child(
+                    row().pt_1().child(
+                        crate::chrome::raised_button("edit-limits")
+                            .child(icon("\u{e29a}").text_size(px(13.)))
+                            .child("Edit limits")
+                            .on_click(cx.listener(move |d, _, w, cx| {
+                                d.open_limits(selector.clone(), w, cx);
+                            })),
+                    ),
+                );
+            }
         }
         column()
             .rounded_lg()
@@ -434,7 +509,10 @@ impl Deck {
             .border_color(rgb(LINE))
             .bg(rgb(PANEL))
             .when(wide, |d| d.w(px(286.)).flex_shrink_0())
-            .when(!wide, |d| d.h(px(112.)).flex_shrink_1())
+            .when(!wide, |d| {
+                d.h(px(if editing.is_some() { 300. } else { 112. }))
+                    .flex_shrink_1()
+            })
             .child(
                 column()
                     .id(("model-facts", p.preview.or(p.highlighted).unwrap_or(0)))

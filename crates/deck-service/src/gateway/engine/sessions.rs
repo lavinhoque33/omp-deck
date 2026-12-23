@@ -107,6 +107,29 @@ impl Parking {
     }
 }
 
+/// A restart in progress.
+enum Restarting {
+    /// omp is asked to end the session by itself, which it does only when nothing would be lost
+    /// ([`Mutation::RestartIdle`]).
+    Asked {
+        key: RequestKey,
+        ask: Ask,
+        until: Instant,
+    },
+    /// The old process ends, then the new one is launched.
+    Replacing,
+}
+
+#[derive(PartialEq, Eq)]
+enum Ask {
+    /// For the control socket, or omp's first state.
+    Waiting,
+    /// The `park_idle` request with this id.
+    Sent(u64),
+    Accepted,
+    Refused(String),
+}
+
 /// Where a launch learns the backend that already holds its session name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Owner {
@@ -371,6 +394,7 @@ pub(super) struct Managed {
     stopped: bool,
     /// Set only for a deliberately detached backend session.
     parking: Option<Parking>,
+    restarting: Option<Restarting>,
     /// omp's reason for refusing the last park request (meaningful while `Detached { retry: Some }`).
     park_refusal: Option<String>,
     /// The view owning focus, geometry, palette and the clipboard.
@@ -454,6 +478,12 @@ impl Managed {
 
     pub(super) fn parking_in_flight(&self) -> bool {
         self.parking.is_some_and(Parking::in_flight)
+            || matches!(self.restarting, Some(Restarting::Asked { .. }))
+    }
+
+    /// Its process ends to be replaced: no session end to tell anybody about.
+    pub(super) fn restarting(&self) -> bool {
+        self.restarting.is_some()
     }
 
     fn supports_parking(&self) -> bool {
@@ -1435,6 +1465,10 @@ impl Engine {
     fn poll_parking(&mut self, now: Instant) {
         let park_after = self.park_after();
         for i in (0..self.sess.managed.len()).rev() {
+            if self.sess.managed[i].restarting() {
+                self.poll_restart(i, now);
+                continue;
+            }
             let m = &self.sess.managed[i];
             // Never viewed since it started or was adopted (a gateway restart or update, a
             // restart without a tab): it waits like a session whose last view closed. An agent's
@@ -1492,21 +1526,8 @@ impl Engine {
             let ready = !self.stopping
                 && self.barrier.is_none()
                 && !viewed
-                && m.ctl.terminal().accepts_input()
-                && m.ctl.activity() == Activity::Idle
-                && !m.checkpoint_pending_command()
-                && !self.checkpoint_restore_busy(target)
-                && !self.checkpoint_deferred_pending(target)
-                && !self.has_live_parking_child(&target.key)
                 && self.sess.launching.is_none()
-                && m.ctl.session_path().is_some()
-                && m.live.as_ref().is_some_and(|link| {
-                    link.client.latest().is_some_and(|snapshot| {
-                        snapshot.main_idle == Some(true)
-                            && snapshot.session_file.as_deref() == m.ctl.session_path()
-                            && snapshot.pending_ui.is_empty()
-                    })
-                });
+                && self.end_blocker(i).is_none();
             let Parking::Detached { deadline, retry } = parking else {
                 continue;
             };
@@ -1567,6 +1588,125 @@ impl Engine {
         }
     }
 
+    /// What keeps session `i` from being ended by omp itself, as far as it shows here (omp checks
+    /// the rest: drafts, queued messages, jobs, live subagents, the saved file).
+    fn end_blocker(&self, i: usize) -> Option<&'static str> {
+        let m = &self.sess.managed[i];
+        let target = m.ctl.target();
+        let Some(snapshot) = m.live.as_ref().and_then(|link| link.client.latest()) else {
+            return Some("it runs without live control");
+        };
+        if !snapshot.pending_ui.is_empty() || m.ctl.activity() == Activity::Attention {
+            Some("it waits for your answer")
+        } else if m.ctl.activity() != Activity::Idle
+            || snapshot.main_idle != Some(true)
+            || !m.ctl.terminal().accepts_input()
+            || m.checkpoint_pending_command()
+        {
+            Some("it is working")
+        } else if self.checkpoint_restore_busy(target) || self.checkpoint_deferred_pending(target) {
+            Some("a checkpoint rollback is running")
+        } else if self.has_live_parking_child(&target.key) {
+            Some("a session it opened is still running")
+        } else if m.ctl.session_path().is_none()
+            || snapshot.session_file.as_deref() != m.ctl.session_path()
+        {
+            Some("its conversation is not saved yet")
+        } else {
+            None
+        }
+    }
+
+    /// Restarts session `i` if omp agrees to end it: see [`Ask`].
+    pub(super) fn begin_restart_idle(&mut self, i: usize, key: RequestKey) {
+        let m = &self.sess.managed[i];
+        let refusal = if m.exited() {
+            Some("it is not running")
+        } else if m.restarting() || m.closing.is_some() {
+            Some("it is already ending")
+        } else if m.mux.is_none() || m.ctl_key.is_none() {
+            Some("it runs without live control")
+        } else if m.agent_child.is_some() {
+            Some("another session's agent opened it")
+        } else if self.waits_for_ci(&m.ctl.target().key) {
+            Some("it waits for GitHub runs")
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            self.job_failed(key, GatewayError::Refused(why.to_owned()));
+            return;
+        }
+        self.ensure_live(i);
+        self.sess.managed[i].restarting = Some(Restarting::Asked {
+            key,
+            ask: Ask::Waiting,
+            until: Instant::now() + CTL_CONNECT,
+        });
+        self.waker.now();
+    }
+
+    fn poll_restart(&mut self, i: usize, now: Instant) {
+        let blocker = self.end_blocker(i);
+        let m = &mut self.sess.managed[i];
+        let exited = m.exited();
+        let Some(Restarting::Asked { ask, until, .. }) = &mut m.restarting else {
+            return;
+        };
+        let expired = now >= *until;
+        let refused = match ask {
+            Ask::Refused(why) => std::mem::take(why),
+            // The rest is what every restart does: wait for the backend to let go, launch again.
+            Ask::Accepted | Ask::Sent(_) if exited => {
+                if let Some(Restarting::Asked { key, .. }) = m.restarting.take() {
+                    self.begin_restart(i, key, None);
+                }
+                return;
+            }
+            _ if exited => "it is not running".to_owned(),
+            // A message typed at that very moment makes omp stay.
+            Ask::Accepted if expired => "omp did not end it".to_owned(),
+            Ask::Sent(_) if expired => "omp did not answer".to_owned(),
+            Ask::Accepted | Ask::Sent(_) => {
+                let left = *until - now;
+                self.wake_within(left);
+                return;
+            }
+            Ask::Waiting => {
+                let link = m.live.as_ref();
+                let known = link.is_some_and(|l| l.client.latest().is_some())
+                    && m.ctl.activity() != Activity::Unknown;
+                let connection = link.and_then(|l| l.client.connection_with_feature("park_idle"));
+                match (blocker, connection, link.zip(m.ctl.session_path())) {
+                    _ if !known && !expired => {
+                        let left = *until - now;
+                        self.wake_within(left);
+                        return;
+                    }
+                    (Some(why), ..) => why.to_owned(),
+                    (None, Some(connection), Some((link, root))) => {
+                        let id = link.client.send_on(
+                            connection,
+                            CtlCommand::ParkIdle {
+                                root: root.to_path_buf(),
+                                expires_at: crate::gateway::unix_ms()
+                                    + PARK_REQUEST_TIMEOUT.as_millis() as u64,
+                            },
+                        );
+                        *ask = Ask::Sent(id);
+                        *until = now + PARK_REQUEST_TIMEOUT + CTL_CONNECT;
+                        self.wake_within(PARK_REQUEST_TIMEOUT + CTL_CONNECT);
+                        return;
+                    }
+                    _ => "its version cannot check whether it is safe to end".to_owned(),
+                }
+            }
+        };
+        if let Some(Restarting::Asked { key, .. }) = m.restarting.take() {
+            self.job_failed(key, GatewayError::Refused(refused));
+        }
+    }
+
     /// Removes controller `i`: its last events are delivered, its unfinished submits end with
     /// their record (or Cancelled), its views end with `end`.
     fn remove_session(&mut self, i: usize, end: ViewEnd, now: Instant) -> SessionKey {
@@ -1622,6 +1762,9 @@ impl Engine {
                 true
             }
         });
+        if let Some(Restarting::Asked { key, .. }) = m.restarting.take() {
+            self.job_failed(key, GatewayError::Refused("it was closed".to_owned()));
+        }
         // In-flight live-control commands of the session will never be answered.
         if let Some(link) = m.live.take() {
             for key in link.into_jobs() {
@@ -1728,6 +1871,7 @@ impl Engine {
     /// `view`: the view to relaunch in (`None`: the one the session runs in now).
     pub(super) fn begin_restart(&mut self, i: usize, key: RequestKey, view: Option<SessionView>) {
         let m = &mut self.sess.managed[i];
+        m.restarting = Some(Restarting::Replacing);
         let session = m.ctl.target().key.clone();
         match (&m.mux, &m.mux_name) {
             (Some(mux), Some(name)) => {
@@ -1767,6 +1911,9 @@ impl Engine {
         result: Result<(), String>,
     ) {
         if let Err(e) = result {
+            if let Some(i) = self.sess.find(&session) {
+                self.sess.managed[i].restarting = None;
+            }
             self.job_failed(key, GatewayError::Failed(format!("restart: {e}")));
             return;
         }
@@ -1841,21 +1988,17 @@ impl Engine {
         self.waker.now();
     }
 
-    /// Best-effort refresh through the same connection/queue as journaled ctl work.
-    pub(super) fn refresh_live_provider(&mut self, provider: &str) {
+    /// Best-effort `cmd` to every running session, through the same connection/queue as journaled
+    /// ctl work.
+    pub(super) fn broadcast_ctl(&mut self, cmd: CtlCommand) {
         for i in 0..self.sess.managed.len() {
             if self.sess.managed[i].exited() || self.sess.managed[i].ctl_key.is_none() {
                 continue;
             }
             self.ensure_live(i);
             if let Some(link) = &mut self.sess.managed[i].live {
-                link.queued.push((
-                    None,
-                    CtlCommand::RefreshProvider {
-                        provider: provider.to_owned(),
-                    },
-                    Instant::now() + CTL_CONNECT,
-                ));
+                link.queued
+                    .push((None, cmd.clone(), Instant::now() + CTL_CONNECT));
             }
         }
         // The Running monitor probes the control endpoint for every live backend name,
@@ -1876,8 +2019,7 @@ impl Engine {
                 .collect()
         });
         if !detached.is_empty() {
-            let provider = provider.to_owned();
-            self.spawn_worker("provider-refresh", move || {
+            self.spawn_worker("ctl-broadcast", move || {
                 // Keep clients alive through connection and reply; immediately dropping
                 // a fire-and-forget client could discard its queued command. All endpoint
                 // handshakes run concurrently and only this worker waits.
@@ -1889,9 +2031,7 @@ impl Engine {
                 while !clients.is_empty() && Instant::now() < deadline {
                     clients.retain_mut(|(client, pending)| {
                         if pending.is_none() && client.connected() {
-                            *pending = Some(client.send(CtlCommand::RefreshProvider {
-                                provider: provider.clone(),
-                            }));
+                            *pending = Some(client.send(cmd.clone()));
                         }
                         !client
                             .take_replies()
@@ -1903,7 +2043,7 @@ impl Engine {
                     }
                 }
                 Fin::Logged {
-                    what: "provider refresh",
+                    what: "session broadcast",
                     result: Ok(()),
                 }
             });
@@ -2111,6 +2251,17 @@ impl Engine {
                 if let Some(at) = link.editor.iter().position(|(id, _)| *id == rid) {
                     let (_, sent) = link.editor.swap_remove(at);
                     m.ctl.editor_answered(sent, reply.editor_empty());
+                    self.waker.now();
+                    continue;
+                }
+                if let Some(Restarting::Asked { ask, .. }) = &mut m.restarting
+                    && *ask == Ask::Sent(rid)
+                {
+                    *ask = if reply.ok {
+                        Ask::Accepted
+                    } else {
+                        Ask::Refused(reply.error.unwrap_or_else(|| "omp refused".to_owned()))
+                    };
                     self.waker.now();
                     continue;
                 }
@@ -2850,6 +3001,7 @@ impl Engine {
                     closing: None,
                     stopped: false,
                     parking: None,
+                    restarting: None,
                     park_refusal: None,
                     controlling: None,
                     copy,

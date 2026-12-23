@@ -259,6 +259,7 @@ impl Render for DockTip {
                 git(deck, text),
                 Some(("Ctrl+Shift+G", "Review changes")),
             ),
+            "GitHub runs" => (Some("Click to open a run"), 338., runs(deck), None),
             "Working directory" => (None, 338., body().child(field("Path", text())), None),
             "Context" | "Cost" | "Progress" | "Tokens" => (
                 Some("Click the status chip to pin this view"),
@@ -285,6 +286,7 @@ fn card(
         "Log in" => ("\u{e10d}", GOLD),
         "Agents" => ("\u{e125}", BLUE),
         "Git changes" => ("\u{e0e2}", BLUE),
+        "GitHub runs" => ("\u{e0e3}", BLUE),
         "Working directory" => ("\u{e0d7}", BLUE),
         "Context" | "Tokens" => ("\u{e06b}", BLUE),
         "Cost" => ("\u{e097}", BLUE),
@@ -615,7 +617,40 @@ fn git(deck: &Deck, fallback: impl FnOnce() -> String) -> Div {
     if let Some((label, _)) = &git.pr {
         content = content.child(field("Pull request", label.clone()));
     }
+    if let Some(runs) = deck.desktop.runs()
+        && let Some(state) = runs.repo.state()
+    {
+        content = content.child(
+            tone_box().child(
+                row()
+                    .justify_between()
+                    .child(note("GitHub runs").flex_1())
+                    .child(badge(runs.repo.summary(), super::runs::color(state))),
+            ),
+        );
+    }
     content
+}
+
+fn runs(deck: &Deck) -> Div {
+    let Some(runs) = deck.desktop.runs() else {
+        return body().child(note("No GitHub runs for this branch."));
+    };
+    let now = deck_core::ci::unix_ms();
+    body()
+        .child(tone_box().children([
+            kv("Branch", runs.repo.branch.clone()),
+            kv("Commit", runs.repo.short_commit().to_owned()),
+        ]))
+        .child(tone_box().children(runs.repo.runs.iter().map(|run| {
+            row()
+                .justify_between()
+                .child(prose(run.name.clone()).flex_1())
+                .child(badge(run.describe(now), super::runs::color(run.state)))
+        })))
+        .when(runs.tell, |content| {
+            content.child(note("This session gets a message when they end."))
+        })
 }
 
 #[derive(Default)]

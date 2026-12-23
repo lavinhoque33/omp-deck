@@ -1889,6 +1889,9 @@ impl Engine {
                     push.prefs.agent_messages = None;
                     push.prefs.agent_titles = None;
                 }
+                if !gates.runs {
+                    push.prefs.github_runs = None;
+                }
                 serde_json::to_vec(&api::Event::Feed {
                     feed: feed.clone(),
                     value: FeedValue::Device {

@@ -62,6 +62,10 @@ pub const DELETE_EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-del.ts
 /// `OMPDECK_SESS_REQ` and `OMPDECK_SESS_OUT` are set.
 pub const SESS_EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-sess.ts");
 
+/// The model-limits helper (see [`crate::omp::Omp::set_model_window`]): inert unless
+/// `OMPDECK_LIMITS_OUT` is set.
+pub const LIMITS_EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-limits.ts");
+
 /// Provider login/list/logout helper: inert unless all `OMPDECK_AUTH_*` variables are set.
 pub const AUTH_EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-auth.ts");
 
@@ -75,6 +79,7 @@ const DELETE_EXTENSION_FILE: &str = "ompdeck-del.ts";
 const SESS_EXTENSION_FILE: &str = "ompdeck-sess.ts";
 const ADVISOR_MODULE_FILE: &str = "ompdeck-advisor.ts";
 const AUTH_EXTENSION_FILE: &str = "ompdeck-auth.ts";
+const LIMITS_EXTENSION_FILE: &str = "ompdeck-limits.ts";
 /// Longest accepted protocol line; longer ones are dropped.
 const MAX_LINE: usize = 8 * 1024 * 1024;
 const PROTOCOL_VERSION: u32 = 1;
@@ -114,6 +119,11 @@ pub fn install_sess_extension(dir: &Path) -> io::Result<PathBuf> {
 /// [`install_extension`] for the provider-authentication helper, with the same hardening.
 pub fn install_auth_extension(dir: &Path) -> io::Result<PathBuf> {
     install_asset(dir, AUTH_EXTENSION_FILE, AUTH_EXTENSION_SOURCE)
+}
+
+/// [`install_extension`] for the model-limits helper, with the same hardening.
+pub fn install_limits_extension(dir: &Path) -> io::Result<PathBuf> {
+    install_asset(dir, LIMITS_EXTENSION_FILE, LIMITS_EXTENSION_SOURCE)
 }
 
 fn install_asset(dir: &Path, file: &str, source: &str) -> io::Result<PathBuf> {
@@ -968,6 +978,9 @@ pub enum CtlCommand {
     RefreshProvider {
         provider: String,
     },
+    /// Re-read omp's settings and `models.yml`: the session's model gets its compaction point and
+    /// context window from there.
+    RefreshLimits,
     /// Pin the main session to the stored OAuth account `credential` of `provider`, the provider
     /// of its current model (`None`: unpin, omp picks again). Refused while streaming, and when
     /// `root` (if given) or the model's provider no longer match.
@@ -1665,6 +1678,7 @@ fn encode(rid: u64, cmd: &CtlCommand) -> Vec<u8> {
         CtlCommand::RefreshProvider { provider } => {
             serde_json::json!({"rid": rid, "t": "refresh_provider", "provider": provider})
         }
+        CtlCommand::RefreshLimits => serde_json::json!({"rid": rid, "t": "refresh_limits"}),
         CtlCommand::PinAccount {
             root,
             provider,

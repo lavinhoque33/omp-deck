@@ -24,6 +24,12 @@ pub enum Kind {
         body: Option<String>,
         level: String,
     },
+    /// The GitHub runs of a push ended.
+    Runs {
+        ok: bool,
+        title: String,
+        body: String,
+    },
 }
 
 impl Kind {
@@ -36,14 +42,16 @@ impl Kind {
             Kind::Exited { code: Some(0) } => "Session ended".to_owned(),
             Kind::Exited { code: Some(c) } => format!("Process exited with code {c}"),
             Kind::Exited { code: None } => "Process exited".to_owned(),
-            Kind::AgentMessage { title, .. } => title.clone(),
+            Kind::AgentMessage { title, .. } | Kind::Runs { title, .. } => title.clone(),
         }
     }
 
     /// Needs the user more than a finished turn does (the badge turns to the warn colour).
     pub fn is_warn(&self) -> bool {
-        matches!(self, Kind::Error(_) | Kind::Attention)
-            || matches!(self, Kind::AgentMessage { level, .. } if level == "warning" || level == "error")
+        matches!(
+            self,
+            Kind::Error(_) | Kind::Attention | Kind::Runs { ok: false, .. }
+        ) || matches!(self, Kind::AgentMessage { level, .. } if level == "warning" || level == "error")
     }
 }
 
@@ -75,6 +83,9 @@ impl<K> Entry<K> {
         }
         if let Kind::AgentMessage { body: message, .. } = &kind {
             body = message.clone().unwrap_or_default();
+        }
+        if let Kind::Runs { body: runs, .. } = &kind {
+            body.clone_from(runs);
         }
         Entry {
             tab,

@@ -11,7 +11,7 @@ use deck_term::{InputMeta, RemoteEvent};
 
 use super::*;
 use crate::controller::SessionKey;
-use crate::gateway::protocol::{Attach, InboxView, TopicValue};
+use crate::gateway::protocol::{Attach, InboxView, LEVEL, LimitChange, TopicValue};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -71,6 +71,7 @@ fn welcome_as(s: &mut Stream, epoch: ServiceEpoch, profile: &Profile, version: &
         profile: profile.clone(),
         mode: GatewayMode::Off,
         maintenance: None,
+        level: if version == GATEWAY_VERSION { LEVEL } else { 0 },
     };
     wire::write_frame(s, kind::WELCOME, &serde_json::to_vec(&w).expect("json")).expect("welcome");
 }
@@ -284,7 +285,8 @@ fn a_drained_older_owner_is_replaced_before_the_link_comes_up() {
 }
 
 /// An older owner that stays busy is never told to exit: once the wait is over the link comes
-/// up on it, and it is not polled again.
+/// up on it, it is not polled again, and it never gets a request it cannot decode (it would hang
+/// up, on every reconnect).
 #[test]
 fn a_busy_older_owner_is_kept_and_never_told_to_exit() {
     let (_dir, profile) = test_profile("outdated-busy");
@@ -320,15 +322,25 @@ fn a_busy_older_owner_is_kept_and_never_told_to_exit() {
     }
     assert!(polls >= 2, "polled until the wait was over ({polls})");
     wait_until("link up", || matches!(client.link(), Link::Up(_)));
+    let refused = client.mutate(Mutation::ModelLimit {
+        provider: "p".into(),
+        id: "m".into(),
+        change: LimitChange::Window(None),
+    });
+    assert!(matches!(
+        refused.outcome.wait(TIMEOUT),
+        Some(Err(GatewayError::Refused(e))) if e.contains("0.0.1")
+    ));
     let _sentinel = client.query(Query::OmpVersion);
     let env = until(&mut s, &mut asm, |r| {
-        matches!(
-            r,
-            Request::Maintenance(_) | Request::Query(Query::OmpVersion)
-        )
+        r.level() > 0
+            || matches!(
+                r,
+                Request::Maintenance(_) | Request::Query(Query::OmpVersion)
+            )
     });
     assert!(
-        !matches!(env.body, Request::Maintenance(_)),
+        matches!(env.body, Request::Query(Query::OmpVersion)),
         "{:?}",
         env.body
     );

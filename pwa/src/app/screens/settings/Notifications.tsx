@@ -2,10 +2,10 @@
 // desktop pushes (turn finished, attention, ended, titles), and the inbox link.
 
 import { type ReactNode, useState } from 'react';
-import type { api } from '../../../remote/index.ts';
+import { api } from '../../../remote/index.ts';
 import { usePush } from '../../push-client.ts';
 import { useNav } from '../../nav.ts';
-import { useClient, useFeed, useOnline } from '../../ui/hooks.ts';
+import { useClient, useClientState, useFeed, useOnline } from '../../ui/hooks.ts';
 import { Card, KeyValues, NeedsS4 } from '../../ui/kit.tsx';
 import { DESKTOP_CONFIG_HELP, DESKTOP_SENDER_HELP } from '../../native-push.ts';
 import { SectionScreen, ToggleRow, ask } from './common.tsx';
@@ -30,6 +30,7 @@ function NotificationsBody(): ReactNode {
   const push = usePush();
   const client = useClient();
   const admin = useAdminSupport();
+  const runs = useClientState(s => s.welcome?.features.includes(api.FEATURE_RUNS) === true);
   const [testing, setTesting] = useState(false);
   const testDelivery = async () => {
     setTesting(true);
@@ -169,6 +170,9 @@ function NotificationsBody(): ReactNode {
         {admin && <ToggleRow title="An agent sends a message" hint="Independent of approvals and questions."
           on={prefs.agent_messages ?? prefs.attention} disabled={!online || !on || push.busy}
           onChange={value => setPref('agent_messages', value)} />}
+        {runs && <ToggleRow title="GitHub runs end" hint="The runs of something pushed from the desktop passed or failed."
+          on={prefs.github_runs === true} disabled={!online || !on || push.busy}
+          onChange={value => setPref('github_runs', value)} />}
       </Card>
 
       <Card title="Lock screen">

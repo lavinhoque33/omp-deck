@@ -18,6 +18,7 @@ import { ProgressPill, ProgressSheet } from '../ui/progress.tsx';
 import '../../styles/convo.css';
 import '../../styles/focus.css';
 import { Composer } from './conversation/Composer.tsx';
+import { closingReply } from './conversation/QuickReplies.tsx';
 import { ContextSheet } from './conversation/ContextSheet.tsx';
 import { ModelSheet } from './conversation/ModelSheet.tsx';
 import { GoneCard, PendingUiCard } from './conversation/PendingUi.tsx';
@@ -318,7 +319,7 @@ export function ConversationScreen({
         </div>
       </div>
       {live !== null && live.status.state !== 'exited' ? (
-        <Composer live={live} busy={busy} share={contextShare} onMeter={() => setSheet('meter')} onUploads={setHasUploads} />
+        <Composer live={live} busy={busy} share={contextShare} reply={closingReply(transcript?.items ?? [])} onMeter={() => setSheet('meter')} onUploads={setHasUploads} />
       ) : session !== null ? (
         <div className="composer">
           <div className="line spread">

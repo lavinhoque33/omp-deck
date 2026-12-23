@@ -147,6 +147,7 @@ impl App {
             NotifyAction::Attention(v) => cfg.attention = v,
             NotifyAction::Exited(v) => cfg.exited = v,
             NotifyAction::AgentMessages(v) => cfg.agent_messages = v,
+            NotifyAction::GithubRuns(v) => cfg.github_runs = v,
             NotifyAction::OnlyWhenUnfocused(v) => cfg.only_when_unfocused = v,
             NotifyAction::WhileViewing(v) => cfg.while_viewing = v,
             NotifyAction::Sound(v) => cfg.sound = v,

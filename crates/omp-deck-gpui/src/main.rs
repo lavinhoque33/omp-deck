@@ -3,6 +3,7 @@
 mod advanced;
 mod backups;
 mod changes;
+mod choices;
 mod chrome;
 mod commands;
 mod composer;
@@ -86,6 +87,7 @@ struct Deck {
     title_press: Option<Point<Pixels>>,
     frame_override: bool,
     questions: questions::Inbox,
+    choices: choices::QuickReplies,
     inventory: inventory::Inventory,
     trails: trails::Trails,
     review: changes::ReviewPanel,
@@ -223,6 +225,7 @@ impl Deck {
             title_press: None,
             frame_override,
             questions: Default::default(),
+            choices: Default::default(),
             inventory: Default::default(),
             trails: Default::default(),
             review: Default::default(),

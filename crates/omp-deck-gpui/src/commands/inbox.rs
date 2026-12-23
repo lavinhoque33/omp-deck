@@ -183,6 +183,7 @@ impl Deck {
                     InboxGroup::Attention => ("Needs attention", GOLD),
                     InboxGroup::Failures => ("Failures", DANGER),
                     InboxGroup::Messages => ("Agent messages", BLUE),
+                    InboxGroup::Runs => ("GitHub runs", TEAL),
                     InboxGroup::Finished => ("Completed turns", TEAL),
                     InboxGroup::Ended => ("Ended sessions", MUTED),
                 };

@@ -1475,6 +1475,7 @@ dependencies = [
  "memchr",
  "percent-encoding",
  "pulldown-cmark",
+ "regex",
  "rusqlite",
  "russh",
  "russh-sftp",

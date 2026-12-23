@@ -402,6 +402,7 @@ impl Engine {
             | Topic::Live(_)
             | Topic::OmpUpdate
             | Topic::Mobile
+            | Topic::Ci
             | Topic::Orchestration
             | Topic::Checkpoints(_)
             | Topic::Worktrees(_) => {

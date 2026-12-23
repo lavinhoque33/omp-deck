@@ -83,6 +83,8 @@ impl Sound {
                 "success" => Sound::Finished,
                 _ => Sound::Test,
             },
+            Kind::Runs { ok: true, .. } => Sound::Finished,
+            Kind::Runs { ok: false, .. } => Sound::Error,
         }
     }
 
@@ -134,6 +136,10 @@ pub enum MobileKind {
     Ended,
     /// An explicit agent message (uses the phone's attention preference).
     AgentMessage,
+    /// The GitHub runs of a push ended.
+    Runs {
+        ok: bool,
+    },
 }
 
 impl MobileKind {
@@ -143,6 +149,7 @@ impl MobileKind {
             Kind::Attention => MobileKind::Attention,
             Kind::Exited { .. } => MobileKind::Ended,
             Kind::AgentMessage { .. } => MobileKind::AgentMessage,
+            Kind::Runs { ok, .. } => MobileKind::Runs { ok: *ok },
         }
     }
 }
@@ -424,17 +431,57 @@ impl NotificationCenter {
         if !self.cfg.agent_messages {
             return Vec::new();
         }
+        let popup = body.clone().unwrap_or_default();
+        let kind = Kind::AgentMessage {
+            title: title.clone(),
+            body,
+            level,
+        };
+        self.announce(target, kind, title, |_| popup)
+    }
+
+    /// The GitHub runs of a push from this machine ended (or one failed).
+    pub fn runs_finished(
+        &mut self,
+        target: SessionTarget,
+        ok: bool,
+        title: String,
+        body: String,
+    ) -> Vec<Effect> {
+        if !self.cfg.github_runs {
+            return Vec::new();
+        }
+        let popup = body.clone();
+        let kind = Kind::Runs {
+            ok,
+            title: title.clone(),
+            body,
+        };
+        self.announce(target, kind, title, |project| {
+            if project.is_empty() {
+                popup
+            } else {
+                format!("{project} · {popup}")
+            }
+        })
+    }
+
+    /// Records an event with a title of its own; `popup` makes the desktop pop-up's text from the
+    /// project's name.
+    fn announce(
+        &mut self,
+        target: SessionTarget,
+        kind: Kind,
+        title: String,
+        popup: impl FnOnce(&str) -> String,
+    ) -> Vec<Effect> {
         let Some(known) = self.known.get(&target) else {
             return Vec::new();
         };
         let looking = self.window_focused && known.visible;
-        let kind = Kind::AgentMessage { title, body, level };
-        let Kind::AgentMessage { title, body, .. } = &kind else {
-            unreachable!()
-        };
         let mut effects = vec![Effect::Mobile {
             target: target.clone(),
-            kind: MobileKind::AgentMessage,
+            kind: MobileKind::of(&kind),
             title: format!("{}: {title}", known.title),
         }];
         if tracker::desktop_wanted(&self.cfg, self.window_focused) {
@@ -442,12 +489,11 @@ impl NotificationCenter {
             effects.push(Effect::Show {
                 target: target.clone(),
                 title: title.clone(),
-                body: body.clone().unwrap_or_default(),
+                body: popup(&known.project),
                 sound: self.cfg.sound.then(|| Sound::of(&kind)),
             });
         }
         if !looking || self.cfg.while_viewing {
-            let title = title.clone();
             let entry = Entry::new(target, kind, &title, &known.project, SystemTime::now());
             self.inbox.record(if looking {
                 entry.while_looking()

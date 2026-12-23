@@ -9,9 +9,12 @@ use desktop::{LoadState, ModelRow, PickerAction};
 use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+mod limits;
 mod models;
+mod runs;
 mod shortcuts;
 mod tips;
+pub(super) use runs::RunsMenu;
 use shortcuts::Shortcut;
 pub(super) use shortcuts::command_overlay;
 pub(super) use tips::{Insights, Side, offset_tip};
@@ -1124,6 +1127,8 @@ pub(super) struct Picker {
     tasks: bool,
     highlighted: Option<usize>,
     scroll: UniformListScrollHandle,
+    /// The limits editor, in place of the preview's facts.
+    limits: Option<limits::LimitEdit>,
 }
 impl Deck {
     pub(super) fn shortcut(
@@ -1138,9 +1143,7 @@ impl Deck {
         let k = &ev.keystroke;
         if self.desktop.confirmation().is_some() {
             if k.key == "escape" {
-                self.desktop.confirm(false);
-                self.request_focus = true;
-                cx.notify();
+                self.answer_confirmation(false, window, cx);
             }
             cx.stop_propagation();
             return;
@@ -1517,6 +1520,7 @@ impl Deck {
                 },
             ));
         }
+        details = details.children(self.runs_chip(cx));
         if let Some((label, url)) = b
             .git
             .as_ref()
@@ -1714,6 +1718,7 @@ impl Deck {
             tasks: false,
             highlighted: None,
             scroll: Default::default(),
+            limits: None,
         });
         self.desktop.change_model(PickerAction::Refresh);
         cx.notify();
@@ -1748,7 +1753,7 @@ impl Deck {
         let tasks = p.tasks;
         let wide = viewport.width >= px(980.);
         let providers = self.provider_panel(p, wide, cx);
-        let preview = self.model_preview(p, &rows, wide);
+        let preview = self.model_preview(p, &rows, wide, cx);
         let bar = self.desktop.bar();
         let effort = if tasks {
             Vec::new()
@@ -1943,7 +1948,7 @@ impl Deck {
             layout.child(column().flex_1().gap_2().child(results).child(preview))
         })
             .child(row().flex_shrink_0().px_3().py_2().justify_between()
-                .child(label("Tab · providers    ↑↓ · browse    Enter · select    Ctrl+D · favorite    Ctrl+T · target").min_w_0().truncate())
+                .child(label("Tab · providers    ↑↓ · browse    Enter · select    Ctrl+D · favorite    Ctrl+L · limits    Ctrl+T · target").min_w_0().truncate())
                 .child(label("Esc · close")));
         div()
             .absolute()
@@ -2106,8 +2111,35 @@ impl Deck {
                     cx.notify();
                 }))
         });
+        let limits = matches!(r, Model(_) | Favorite(_))
+            .then(|| cat.get(&selector)?.limits.as_ref())
+            .flatten()
+            .map(|l| {
+                let key = selector.clone();
+                let own = limits::customized(l);
+                button(("limits", i))
+                    .size(px(30.))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .px_0()
+                    .border_color(rgb(CONTROL_LINE))
+                    .bg(button_face(PANEL))
+                    .when(own, chosen)
+                    .text_color(rgb(if own { BLUE } else { MUTED }))
+                    .child(icon("\u{e29a}").text_size(px(14.)))
+                    .hoverable_tooltip(move |_, cx| {
+                        cx.new(|_| {
+                            StatusTip("Limits", "Compaction point and context window".into())
+                        })
+                        .into()
+                    })
+                    .on_click(cx.listener(move |d, _, w, cx| {
+                        d.open_limits(key.clone(), w, cx);
+                    }))
+            });
         line.on_mouse_move(cx.listener(move |d, _, _, cx| {
             if let Some(p) = &mut d.picker
+                && p.limits.is_none()
                 && p.preview != Some(i)
             {
                 p.preview = Some(i);
@@ -2144,6 +2176,7 @@ impl Deck {
                 .child(details)
                 .into_any_element()
         })
+        .children(limits)
         .children(favorite)
     }
 }

@@ -3239,6 +3239,10 @@ fn admin_vectors() -> Value {
     serde_json::from_str(include_str!("vectors/api-admin.json")).unwrap()
 }
 
+fn runs_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-runs.json")).unwrap()
+}
+
 fn recovery_vectors() -> Value {
     serde_json::from_str(include_str!("vectors/api-recovery.json")).unwrap()
 }
@@ -3260,6 +3264,7 @@ fn workspace_vectors_require_manage_for_every_write() {
         .chain(admin_vectors()["messages"].as_array().unwrap())
         .chain(team_vectors()["messages"].as_array().unwrap())
         .chain(recovery_vectors()["messages"].as_array().unwrap())
+        .chain(runs_vectors()["messages"].as_array().unwrap())
     {
         let text = message["json"].as_str().unwrap();
         if message["type"] == "reply" {
