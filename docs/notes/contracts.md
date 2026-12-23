@@ -6050,6 +6050,8 @@ there is no alternate renderer or relaunch. Older renderer notes below and above
   UTF-16 offsets in that text for Markdown images and HTML image tags, including in explicit
   HTML drawings. Ordinary code stays literal. `line` remains for standalone previews on older
   clients. Both Android and the PWA use the existing thumbnail and zoom viewer.
+- One full-screen viewer for images and drawings (`pwa/src/app/ui/ZoomViewer.tsx`): it zooms itself, because the Android WebView has
+  page zoom off. Android Back closes it (`dialog.zoom-viewer` in `App.tsx`).
 - View permission, existing `blob` operation and download limits. No path parameter. The
   gateway matches each `p-` id against the requesting device's current session/subagent
   transcript subscription, not the whole store. Only regular, non-hidden PNG/JPEG/GIF/WebP

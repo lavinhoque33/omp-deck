@@ -1055,7 +1055,8 @@ Tap **Source** or **Copy** for the markup.
 Tap a drawing to enlarge it, pinch to zoom and drag to pan. **Fit** resets the view. Previews support a
 subset of layout and styling; they never run scripts or fetch external resources. Unsupported blocks show source.
 
-Tap an image in a reply to enlarge it. Markdown images and `<img>` tags can appear in the middle
+Tap an image to enlarge it, then pinch or double tap to zoom and drag to pan, as with drawings. **Actual size** shows it
+pixel for pixel. Tap beside the image to close it. Markdown images and `<img>` tags can appear in the middle
 of a sentence or share a line. For PNG, JPEG, GIF or WebP files inside the session's project,
 the desktop sends the current file through the encrypted connection. Relative paths and absolute
 paths inside the project work. For a local image outside the project, desktop chat and the phone

@@ -273,7 +273,7 @@ function Shell({ initialRoute, launching, theme, onTheme, standalone, onShellLin
   switcherOpen.current = switcher;
   useEffect(() => {
     onShellBack(() => {
-      const preview = document.querySelector<HTMLDialogElement>('dialog.drawing-viewer[open]');
+      const preview = document.querySelector<HTMLDialogElement>('dialog.zoom-viewer[open]');
       if (preview) {
         preview.close();
         return true;

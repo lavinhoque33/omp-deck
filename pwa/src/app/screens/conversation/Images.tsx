@@ -5,6 +5,7 @@ import { type ReactNode, useEffect, useState } from 'react';
 import type { api } from '../../../remote/index.ts';
 import { download, rasterBlob } from '../../transfer.ts';
 import { useClient, useClientState, useDesktopsState, useOnline } from '../../ui/hooks.ts';
+import { ImageViewer } from '../../ui/ZoomViewer.tsx';
 import { fileSize } from './compose.ts';
 import { autoLoads, imageKey, imageLoads, transcriptImages } from './images.ts';
 
@@ -152,17 +153,7 @@ function ImageThumbnail({ image, source, alt, cacheKey, blob, loadImmediately = 
         <button type="button" className="img-thumb" onClick={() => setOpen(true)} aria-label={alt !== undefined && alt !== '' ? `Open image: ${alt} (${label})` : `Open image (${label})`}>
           <img src={phase.url} alt={described} />
         </button>
-        {open && (
-          <div className="img-viewer" role="dialog" aria-modal="true" aria-label="Image" onClick={() => setOpen(false)}>
-            <header>
-              <span className="chip accent">{label}</span>
-              <button type="button" className="icon-btn" onClick={() => setOpen(false)} aria-label="Close">
-                ✕
-              </button>
-            </header>
-            <img src={phase.url} alt={described} />
-          </div>
-        )}
+        {open && <ImageViewer src={phase.url} alt={described} note={label} close={() => setOpen(false)} />}
       </>
     );
   }

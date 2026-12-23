@@ -2034,7 +2034,7 @@ try {
     { type: 'tool_result', call_id: 'img-out', name: 'write', text: 'Wrote out://reply.md', is_error: false, truncated: false },
   ]);
   try {
-    await scenario('images: assistant and out:// reply previews in place, tap to zoom, Markdown and code untouched', imagesConversation, async (page) => {
+    await scenario('images: assistant and out:// reply previews in place, pinch to zoom, Markdown and code untouched', imagesConversation, async (page, context) => {
       const answers = page.locator('.answer:has(.reply-img)');
       await answers.nth(1).waitFor();
       if ((await answers.count()) !== 2) throw new Error(`expected 2 answers with a preview, found ${await answers.count()}`);
@@ -2085,14 +2085,82 @@ try {
       if ((await caption.getAttribute('aria-expanded')) !== 'true') throw new Error('a tap does not open the caption');
       await page.screenshot({ path: join(OUT, 'reply-image-preview.png') });
 
-      // Tap to zoom, then back.
-      await first.locator('button.img-thumb').click();
-      const viewer = page.locator('.img-viewer');
-      await viewer.locator('img').waitFor();
-      if ((await viewer.locator('img').getAttribute('alt')) !== imagesAlt) throw new Error('the viewer image lacks the alt');
-      await page.screenshot({ path: join(OUT, 'reply-image-zoom.png') });
-      await viewer.getByRole('button', { name: 'Close' }).click();
-      await viewer.waitFor({ state: 'detached' });
+      // Tap to enlarge, also at another app scale: pinch and double tap zoom at the fingers, a finger pans.
+      const viewer = page.getByRole('dialog', { name: 'Image preview' });
+      const picture = viewer.locator('img');
+      const box = () => picture.evaluate((node) => {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        return { x, y, width, height };
+      });
+      const cdp = await context.newCDPSession(page);
+      const tools = async (width: number) => {
+        await page.setViewportSize({ width, height: 844 });
+        await page.waitForFunction((value) => innerWidth === value, width);
+        await page.screenshot({ path: join(OUT, `reply-image-viewer-${width}.png`) });
+        if (!await viewer.evaluate((node) => [...node.querySelectorAll('button')].every((button) => button.getBoundingClientRect().right <= innerWidth))) {
+          throw new Error(`a viewer button is cut off at ${width} px`);
+        }
+      };
+      const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', ...points: [number, number][]) =>
+        cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+      for (const scale of ['1.3', '1']) {
+        await page.evaluate((value) => document.documentElement.style.setProperty('--phone-scale', value), scale);
+        await first.locator('button.img-thumb').click();
+        await picture.evaluate((node) => (node as HTMLImageElement).decode());
+        if ((await picture.getAttribute('alt')) !== imagesAlt) throw new Error('the viewer image lacks the alt');
+        await tools(320);
+        await tools(390);
+        const whole = await box();
+        const { width: across } = page.viewportSize()!;
+        if (whole.x < -1 || whole.x + whole.width > across + 1) throw new Error(`the image starts cut off: ${JSON.stringify(whole)}`);
+        const [cx, cy] = [whole.x + whole.width * 0.6, whole.y + whole.height * 0.4];
+        /** Where in the image the fingers are. */
+        const held = (at: typeof whole, x = cx, y = cy) => [(x - at.x) / at.width, (y - at.y) / at.height] as const;
+        const same = (a: readonly number[], b: readonly number[]) => a.every((value, i) => Math.abs(value - b[i]!) < 0.01);
+
+        await touch('touchStart', [cx - 30, cy], [cx + 30, cy]);
+        await touch('touchMove', [cx - 90, cy], [cx + 90, cy]);
+        await touch('touchEnd');
+        const close = await box();
+        if (Math.abs(close.width / whole.width - 3) > 0.1) throw new Error(`pinch zoomed ${close.width / whole.width}×, not 3×, at scale ${scale}`);
+        if (!same(held(close), held(whole))) throw new Error(`pinch moved the image under the fingers at scale ${scale}`);
+        await touch('touchStart', [cx, cy]);
+        await touch('touchMove', [cx - 40, cy + 30]);
+        await touch('touchEnd');
+        const moved = await box();
+        if (Math.abs(moved.x - close.x + 40) > 1 || Math.abs(moved.y - close.y - 30) > 1) throw new Error(`the image did not follow the finger at scale ${scale}`);
+        if (scale === '1') await page.screenshot({ path: join(OUT, 'reply-image-zoom.png') });
+
+        // The picture turns with the phone without losing the detail.
+        await page.setViewportSize({ width: 844, height: 390 });
+        await page.waitForFunction(() => innerWidth === 844);
+        if (Math.abs((await box()).width - close.width) > 1) throw new Error('turning the phone reset the zoom');
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.waitForFunction(() => innerWidth === 390);
+
+        await viewer.getByText('Fit').tap();
+        if (Math.abs((await box()).width - whole.width) > 1) throw new Error('fit did not show the whole image');
+        const [x, y] = [whole.x + whole.width * 0.3, whole.y + whole.height * 0.55];
+        await page.touchscreen.tap(x, y);
+        await page.touchscreen.tap(x, y);
+        const near = await box();
+        if (near.width < whole.width * 2) throw new Error('a double tap did not zoom in');
+        if (!same(held(near, x, y), held(whole, x, y))) throw new Error('a double tap moved the image under the finger');
+        await page.touchscreen.tap(x, y);
+        await page.touchscreen.tap(x, y);
+        if (Math.abs((await box()).width - whole.width) > 1) throw new Error('a second double tap did not zoom out');
+        await viewer.getByText('Actual size').tap();
+        const pixels = await picture.evaluate((node) => (node as HTMLImageElement).naturalWidth / devicePixelRatio);
+        if (Math.abs((await box()).width - pixels) > 1) throw new Error('actual size is not a pixel per screen pixel');
+        await viewer.getByText('Fit').tap();
+
+        // A tap beside the image closes the viewer and nothing behind it is tapped.
+        if (scale === '1') await viewer.getByRole('button', { name: 'Close preview' }).tap();
+        else await page.touchscreen.tap(across / 2, 800);
+        await viewer.waitFor({ state: 'detached' });
+        await page.waitForTimeout(400);
+        if (await page.locator('dialog[open]').count()) throw new Error('the closing tap went through the viewer');
+      }
     });
 
     if (only === null || only === 'images:') {
@@ -2185,9 +2253,9 @@ try {
               ['<strong>before</strong>', 'reply-img', '<strong>after</strong>'].map(part => node.innerHTML.indexOf(part)));
             if (order[0]! < 0 || order[0]! >= order[1]! || order[1]! >= order[2]!) throw new Error('the inline image lost its surrounding Markdown');
             await md.getByRole('button', { name: /Open image: External Markdown/ }).click();
-            const viewer = page.getByRole('dialog', { name: 'Image', exact: true });
+            const viewer = page.getByRole('dialog', { name: 'Image preview' });
             await viewer.getByRole('img', { name: 'External Markdown' }).waitFor();
-            await viewer.getByRole('button', { name: 'Close' }).click();
+            await viewer.getByRole('button', { name: 'Close preview' }).click();
 
             await drawing.getByRole('button', { name: 'Source', exact: true }).click();
             if ((await drawing.locator('pre code').textContent()) !== `<figure>${html}<figcaption>HTML figure caption</figcaption></figure>`) {
