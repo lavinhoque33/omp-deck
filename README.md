@@ -461,6 +461,25 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
 
   </details>
 
+- **Project shell**: Open your own shell under the conversation, in the folder the active tab works in.
+
+  <details><summary>More</summary>
+
+  Ctrl+Shift+J, the terminal icon in the action bar, or the shell chip in the status bar. It is your normal shell
+  (`$SHELL`; PowerShell on Windows), for checking a build, running a server or trying something by hand. The panel follows
+  the active tab: another project or worktree shows its own shells. A shell only starts when you open one, and **+** adds
+  another in the same folder. The ones you left in other folders are behind the "elsewhere" button.
+
+  Hiding the panel or quitting OmpDeck does not stop a shell: a build or server goes on, and its output is there when you
+  come back. It ends when you type `exit` or press the bin, which asks first while something is running. Removing a
+  worktree is refused while a shell in it is busy; an idle one ends with the worktree.
+
+  Ctrl+Shift+F searches the shell's output: Enter goes to older matches, Shift+Enter to newer ones. Drag the panel's top edge to resize it,
+  double-click the edge to reset it, or expand the panel over the conversation. Shells are not omp sessions: they appear in no
+  session list, agents cannot see or use them, and the phone app does not show them.
+
+  </details>
+
 - **Command palette**: Find actions by name or jump straight to a tab, session or project.
 
   <details><summary>More</summary>
@@ -694,6 +713,8 @@ The default session store is `$PI_CODING_AGENT_DIR/sessions` if set, otherwise `
 | Ctrl+Shift+E | Quick switcher: open tabs, sessions, projects |
 | Ctrl+Shift+G | Changes panel |
 | Ctrl+Shift+O | Browser panel: the page the agent has open |
+| Ctrl+Shift+J | Project shell: open, focus, hide |
+| Ctrl+Shift+F | Search the project shell's output while you are in it |
 | Ctrl+PgUp / Ctrl+PgDn | Previous / next tab |
 | Ctrl+Shift+A | Agents dashboard |
 | Ctrl+Alt+Arrow | Move focus between split panes |

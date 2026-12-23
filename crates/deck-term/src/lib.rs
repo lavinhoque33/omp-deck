@@ -19,6 +19,7 @@ mod pty;
 mod remote;
 mod render;
 mod scan;
+mod search;
 mod theme;
 mod tsp;
 mod wake;
@@ -33,6 +34,7 @@ pub use crate::frontend::{
 };
 pub use crate::out::{InputProgress, wait_detached};
 pub use crate::remote::{Observer, ObserverTx, Remote, RemoteEvent, RemoteRx, RemoteTx};
+pub use crate::search::{Found, Search, Span, Step};
 pub use crate::theme::{TermColors, TermTheme};
 pub use crate::tsp::{TspHandle, TspRefused};
 pub use crate::wake::Wake;

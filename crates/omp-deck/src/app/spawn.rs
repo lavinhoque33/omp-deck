@@ -238,18 +238,21 @@ impl Focus {
 }
 
 impl App {
-    /// This window's own terminal view of the gateway session `target`.
-    pub(super) fn open_view(&self, target: &SessionTarget) -> Terminal {
-        let opts = TermOptions {
+    pub(super) fn term_options(&self) -> TermOptions {
+        TermOptions {
             scrollback: 10_000,
             theme: deck_service::gateway::terminal_theme(self.cfg.theme, self.cfg.style),
             clipboard: self.clipboard.clone(),
             // ConPTY does not implement the kitty keyboard protocol; the owner (not this side)
             // answers `CSI ? u`, so this only selects the key encoder.
             kitty_keyboard: !cfg!(windows),
-        };
+        }
+    }
+
+    /// This window's own terminal view of the gateway session `target`.
+    pub(super) fn open_view(&self, target: &SessionTarget) -> Terminal {
         let frontend = self.gw.frontend(target.clone(), ViewRole::Controlling);
-        Terminal::frontend(frontend, opts, self.ctx.wake())
+        Terminal::frontend(frontend, self.term_options(), self.ctx.wake())
     }
 
     pub(super) fn spawn_tab_post(&mut self, req: SpawnReq) {

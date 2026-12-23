@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::FileId;
+use super::{FileId, ShellJob};
 
 pub fn root_dir() -> PathBuf {
     PathBuf::from("/")
@@ -91,6 +91,113 @@ pub fn tree_open_files(roots: &[u32]) -> Vec<Vec<PathBuf>> {
 /// ppid → children of every process (`/proc/*/stat`, Linux; empty elsewhere).
 pub fn process_children() -> HashMap<u32, Vec<u32>> {
     proc_children()
+}
+
+/// The job-control facts of a process (`/proc/<pid>/stat`).
+struct JobStat {
+    /// Its process group.
+    group: i32,
+    session: i32,
+    /// The process group in the foreground of its terminal.
+    foreground: i32,
+}
+
+fn job_stat(pid: u32) -> Option<JobStat> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the `)` closing the (arbitrary) comm: state ppid pgrp session tty tpgid.
+    let mut fields = stat[stat.rfind(')')? + 1..].split_ascii_whitespace();
+    if fields.next()? == "Z" {
+        return None;
+    }
+    let mut number = |skip: usize| fields.nth(skip)?.parse().ok();
+    Some(JobStat {
+        group: number(1)?,
+        session: number(0)?,
+        foreground: number(1)?,
+    })
+}
+
+/// The command line of `pid`, its program without the folder; the process name when the kernel
+/// shows none.
+fn command_line(pid: u32) -> Option<String> {
+    /// Enough for any label; a command line may be megabytes.
+    const MAX: usize = 300;
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let raw = &raw[..raw.len().min(4 * MAX)];
+    let mut args = raw.split(|b| *b == 0).filter(|a| !a.is_empty());
+    let Some(program) = args.next() else {
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        return Some(comm.trim().to_owned()).filter(|c| !c.is_empty());
+    };
+    let program = String::from_utf8_lossy(program);
+    // A process that writes its own title has it whole in the first argument.
+    let mut line = match program.rsplit_once('/') {
+        Some((_, name)) if !program.contains(' ') && !name.is_empty() => name.to_owned(),
+        _ => program.trim().to_owned(),
+    };
+    for arg in args {
+        line.push(' ');
+        line.push_str(&String::from_utf8_lossy(arg));
+    }
+    let line: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX)
+        .collect();
+    Some(line)
+}
+
+pub fn shell_jobs(shells: &[u32]) -> Vec<Option<ShellJob>> {
+    if !cfg!(target_os = "linux") {
+        return shells.iter().map(|_| None).collect();
+    }
+    let mut table = None;
+    shells
+        .iter()
+        .map(|&shell| {
+            let own = job_stat(shell)?;
+            let busy = own.foreground > 0 && own.foreground != own.group;
+            // The leader of a pipeline may be gone while the rest of it runs.
+            if busy && let Some(command) = u32::try_from(own.foreground).ok().and_then(command_line)
+            {
+                return Some(ShellJob {
+                    command,
+                    background: false,
+                });
+            }
+            let children = table.get_or_insert_with(proc_children).get(&shell);
+            let job = children.into_iter().flatten().find_map(|&child| {
+                let stat = job_stat(child)?;
+                let wanted = if busy {
+                    stat.group == own.foreground
+                } else {
+                    stat.session == own.session && stat.group != own.group
+                };
+                Some(ShellJob {
+                    command: wanted.then(|| command_line(child))??,
+                    background: !busy,
+                })
+            });
+            job.or_else(|| {
+                busy.then(|| ShellJob {
+                    command: "a command".to_owned(),
+                    background: false,
+                })
+            })
+        })
+        .collect()
+}
+
+pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+pub fn user_shell() -> PathBuf {
+    std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && super::is_executable(p))
+        .or_else(|| super::find_on_path("bash"))
+        .unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
 pub(super) fn physical_memory() -> Option<(u64, u64)> {

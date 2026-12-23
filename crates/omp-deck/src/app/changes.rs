@@ -21,7 +21,6 @@ use crate::changes_view::{
 };
 use crate::confirm::Confirm;
 use crate::gw::Gw;
-use crate::tabs::TabRole;
 
 /// Paths listed in a confirmation before "and N more".
 const CONFIRM_PATHS: usize = 12;
@@ -210,25 +209,18 @@ fn agent_working(info: &deck_service::gateway::protocol::ControllerInfo) -> bool
 
 /// The folder the panel follows: the active session tab's git folder (the worktree the agent is
 /// followed into, else its live cwd: what the status bar shows), else the tab's stored cwd.
-fn target_of(app: &App) -> Option<(u64, PathBuf)> {
+pub(super) fn target_of(app: &App) -> Option<(u64, PathBuf)> {
     let t = app.tabs.get(app.active)?;
-    let live = (t.role == TabRole::Session)
-        .then(|| app.gw.status_of(t.target()))
-        .flatten();
-    Some((t.uid, git_folder(live, &t.cwd)))
+    Some((t.uid, git_folder(app.status_snapshot().as_deref(), &t.cwd)))
 }
 
 /// The folder whose changes a tab's status stands for: the followed worktree, else omp's live
 /// cwd, else the tab's stored cwd.
-fn git_folder(status: Option<deck_core::status::SessionStatus>, tab_cwd: &Path) -> PathBuf {
-    match status {
-        Some(s) => match s.git_follow {
-            Some(f) => f.dir,
-            None if !s.cwd.as_os_str().is_empty() => s.cwd,
-            None => tab_cwd.to_path_buf(),
-        },
-        None => tab_cwd.to_path_buf(),
-    }
+fn git_folder(status: Option<&deck_core::status::SessionStatus>, tab_cwd: &Path) -> PathBuf {
+    let live = status.map(|s| s.git_follow.as_ref().map_or(&s.cwd, |f| &f.dir));
+    live.filter(|dir| !dir.as_os_str().is_empty())
+        .map_or(tab_cwd, |dir| dir)
+        .to_path_buf()
 }
 
 /// Confirmation text naming what is about to be lost.
@@ -1131,7 +1123,7 @@ mod tests {
             cwd: "/repo".into(),
             ..SessionStatus::default()
         };
-        assert_eq!(git_folder(Some(live.clone()), tab), PathBuf::from("/repo"));
+        assert_eq!(git_folder(Some(&live), tab), PathBuf::from("/repo"));
         let followed = SessionStatus {
             git_follow: Some(GitFollow {
                 dir: "/tmp/wt".into(),
@@ -1139,8 +1131,8 @@ mod tests {
             }),
             ..live
         };
-        assert_eq!(git_folder(Some(followed), tab), PathBuf::from("/tmp/wt"));
+        assert_eq!(git_folder(Some(&followed), tab), PathBuf::from("/tmp/wt"));
         assert_eq!(git_folder(None, tab), tab);
-        assert_eq!(git_folder(Some(SessionStatus::default()), tab), tab);
+        assert_eq!(git_folder(Some(&SessionStatus::default()), tab), tab);
     }
 }

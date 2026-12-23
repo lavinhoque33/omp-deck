@@ -82,6 +82,7 @@ mod project_sync;
 mod redirect;
 mod restart_idle;
 mod settings_ext;
+pub(crate) mod shell;
 mod spawn;
 mod split;
 use split::PaneClaim;
@@ -225,6 +226,10 @@ enum PendingConfirm {
     },
     /// Discard or delete files from the Changes panel.
     Changes(changes::PendingWrite),
+    /// End one of the user's own shells while something runs in it.
+    EndShell {
+        name: String,
+    },
 }
 
 /// What a sidebar restart was asked about.
@@ -503,6 +508,7 @@ pub struct App {
     /// Changes panel.
     changes: changes::ChangesUi,
     browser: browser::BrowserUi,
+    shell: shell::ShellUi,
     /// Agent → OmpDeck tools: pending review requests and `show_changes` answers.
     agent_tools: agent_tools::AgentToolsUi,
     /// Health → "Restart all idle": its queue and result.
@@ -543,6 +549,7 @@ impl App {
         cfg.ui_scale = clamp_ui_scale(cfg.ui_scale);
 
         let root = deck_core::sessions::SessionsRoot::at(profile.sessions_root.clone());
+        let shell = shell::ShellUi::new(&profile.host_namespace, cfg.shell_panel);
         let gw = Gw::start(
             &ctx,
             GatewayOptions::new(profile, Role::Gui, {
@@ -681,6 +688,7 @@ impl App {
             mobile: mobile::MobileUi::new(),
             changes: changes::ChangesUi::default(),
             browser: browser::BrowserUi::default(),
+            shell,
             agent_tools: agent_tools::AgentToolsUi::default(),
             restart_idle: restart_idle::RestartIdle::default(),
             app_update: app_update::AppUpdateUi::new(),
@@ -1415,6 +1423,7 @@ impl App {
         for tab in self.tabs.iter_mut() {
             tab.terminal_mut().set_theme(tt);
         }
+        self.shell.restyle(tt);
         self.dirty = true;
     }
 
@@ -1999,6 +2008,7 @@ impl App {
             PendingConfirm::SwitchMain { entry, open } => self.execute_switch_main(entry, open),
             PendingConfirm::DropSyncRow { path } => self.drop_sync_row(&path),
             PendingConfirm::Changes(w) => self.execute_changes_write(w),
+            PendingConfirm::EndShell { name } => self.end_shell(name),
             PendingConfirm::StopChildren(kills) => self.execute_stop_children(kills),
             PendingConfirm::Rollback { uid, session, seq } => {
                 self.execute_rollback(uid, session, seq);
@@ -2089,7 +2099,12 @@ impl App {
     /// its baseline. Never blocks: the gateway persists on its own thread.
     fn submit_settings(&mut self) {
         let edited = self.pending_config();
-        let edit = Edit::between(self.cfg_base.clone(), &edited);
+        let mut edit = Edit::between(self.cfg_base.clone(), &edited);
+        // An older gateway that was kept because it is busy refuses an edit with a setting it
+        // does not know. How the shell panel was left is not worth the others.
+        let level = self.gw.level();
+        edit.changes
+            .retain(|c| !matches!(c, settings::Setting::ShellPanel(_)) || c.level() <= level);
         if edit.changes.is_empty() {
             return;
         }
@@ -2942,6 +2957,7 @@ impl App {
         self.drive_dashboard();
         self.drive_changes(ctx);
         self.drive_browser();
+        self.drive_shell();
         self.drive_agent_tools();
     }
 

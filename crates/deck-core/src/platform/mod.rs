@@ -124,6 +124,36 @@ pub fn process_start(pid: u32) -> Option<SystemTime> {
     imp::process_start_os(pid)
 }
 
+/// What an interactive shell is running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellJob {
+    /// The command as a person would name it: its line on Linux (`cargo run --release`), the
+    /// program's name on Windows.
+    pub command: String,
+    /// Started with `&` or suspended, while the shell itself is at its prompt (Linux only).
+    pub background: bool,
+}
+
+/// What each shell of `pids` is running, in that order; `None` = nothing but itself. One pass
+/// over the process table at most. Blocking: call off the UI thread.
+pub fn shell_jobs(pids: &[u32]) -> Vec<Option<ShellJob>> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    imp::shell_jobs(pids)
+}
+
+/// The folder process `pid` is in; `None` when it is gone or the OS does not tell (Windows).
+pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+    imp::process_cwd(pid)
+}
+
+/// The user's interactive shell. Unix: `$SHELL`, else `bash`, else `/bin/sh`. Windows:
+/// PowerShell 7, else Windows PowerShell, else `%COMSPEC%`.
+pub fn user_shell() -> PathBuf {
+    imp::user_shell()
+}
+
 /// Home directory, else the filesystem root: the cwd of last resort.
 pub fn home_or_root() -> PathBuf {
     dirs::home_dir().unwrap_or_else(root_dir)

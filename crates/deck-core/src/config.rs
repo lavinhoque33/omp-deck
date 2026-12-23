@@ -173,6 +173,8 @@ pub struct AppConfig {
     pub running_dock_height: f32,
     /// The "Running" dock folded to its header.
     pub running_dock_collapsed: bool,
+    /// The panel with the user's own shells under the conversation.
+    pub shell_panel: ShellPanel,
     /// Split-view layout of the global tab set (`panes` index into `open_tabs`).
     pub split: Option<SplitState>,
     /// Lifetime of the per-user mobile-companion gateway (`Off` for configs that predate it).
@@ -181,6 +183,15 @@ pub struct AppConfig {
     pub session_view: SessionView,
     /// New-tab view version this file was written with (see [`VIEW_REV`]).
     pub view_rev: u32,
+}
+
+/// How the shell panel was left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellPanel {
+    pub open: bool,
+    /// Points; 0 = default.
+    pub height: f32,
 }
 
 /// How a session is shown. `Chat` runs omp in Tern Surface Protocol mode on the OmpDeck session
@@ -454,6 +465,7 @@ impl Default for AppConfig {
             changes_panel_width: 0.0,
             running_dock_height: 0.0,
             running_dock_collapsed: false,
+            shell_panel: ShellPanel::default(),
             removed_worktrees: BTreeMap::new(),
             parked_branches: Vec::new(),
             split: None,

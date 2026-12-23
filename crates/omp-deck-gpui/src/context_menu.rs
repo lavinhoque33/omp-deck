@@ -16,6 +16,7 @@ use std::{
 pub(super) enum Menu {
     Sidebar(SidebarMenu),
     Tabs(Popup),
+    Shells(Popup),
     Orch(crate::fleet::orch::menu::Actions),
     Chat(crate::live::ChatMenu),
     Activity(crate::fleet::ActivityMenu),
@@ -440,6 +441,7 @@ impl Deck {
                     .collect();
                 div().child(popup.render("Open tabs", items, window, cx, Self::pick_tab))
             }
+            Menu::Shells(popup) => div().child(self.shell_list(popup, window, cx)),
             Menu::Orch(m) => m.render(window, cx),
             Menu::Chat(m) => div().child(self.chat_context_menu(m, window, cx)),
             Menu::Activity(m) => m.render(window, cx),

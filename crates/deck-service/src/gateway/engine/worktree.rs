@@ -1231,14 +1231,19 @@ impl Engine {
                     },
                 );
                 self.wt_views_changed();
-                self.wt_worker("worktree-retire", move || WtFin::RetireInspected {
-                    path,
-                    result: inspect(&asked, recorded)
-                        .map(|(base, st)| {
-                            let v = retirement(&st, &base, &label);
-                            (base, v)
-                        })
-                        .map_err(|e| format!("Worktree “{label}”: {e}")),
+                let shells = self.shells.clone();
+                self.wt_worker("worktree-retire", move || {
+                    // Before any session is moved out of it.
+                    let result = match jobs::shell_in_the_way(shells.as_ref(), &path) {
+                        Some(why) => Err(format!("Cannot remove “{label}”: {why}")),
+                        None => inspect(&asked, recorded)
+                            .map(|(base, st)| {
+                                let v = retirement(&st, &base, &label);
+                                (base, v)
+                            })
+                            .map_err(|e| format!("Worktree “{label}”: {e}")),
+                    };
+                    WtFin::RetireInspected { path, result }
                 });
             }
             Mutation::WorktreeContinue {

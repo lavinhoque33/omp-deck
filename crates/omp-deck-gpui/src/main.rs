@@ -28,6 +28,7 @@ mod questions;
 mod scrollbar;
 mod search;
 mod selection_bar;
+mod shell;
 mod side_pane;
 mod sidebar;
 mod split;
@@ -97,6 +98,7 @@ struct Deck {
     browser: browser::BrowserPane,
     /// Where `review` or `browser` is shown.
     side: side_pane::SidePane,
+    shell: shell::ShellPane,
     selection_bars: selection_bar::Areas,
     destination: destination::Inputs,
     usage: usage::UsageUi,
@@ -238,6 +240,7 @@ impl Deck {
             review: Default::default(),
             browser: Default::default(),
             side: Default::default(),
+            shell: shell::ShellPane::new(cx.focus_handle()),
             selection_bars: Default::default(),
             destination: Default::default(),
             usage: Default::default(),
@@ -320,6 +323,7 @@ impl Deck {
 
     fn open(&mut self, entry: &SessionEntry, cx: &mut Context<Self>) {
         self.desktop.open(entry);
+        self.shell.expanded = false;
         self.nav.follow(&entry.path, cx);
         self.request_focus = true;
         cx.notify();
@@ -328,6 +332,7 @@ impl Deck {
     fn select(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         if let Some(tab) = index.and_then(|i| self.tabs.get(i)) {
             self.desktop.activate(tab.uid);
+            self.shell.expanded = false;
             // A switch follows the new path once in sync_workspace.
             if self.active == index
                 && let Some(path) = &tab.path

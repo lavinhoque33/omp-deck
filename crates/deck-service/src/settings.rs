@@ -314,6 +314,7 @@ settings! {
     ChangesPanelWidth(changes_panel_width: f32) = Device,
     RunningDockHeight(running_dock_height: f32) = Device,
     RunningDockCollapsed(running_dock_collapsed: bool) = Device,
+    ShellPanel(shell_panel: deck_core::config::ShellPanel) = Device,
     GatewayMode(gateway_mode: GatewayMode) = Device,
     SessionView(session_view: SessionView) = Shared,
 }

@@ -397,6 +397,7 @@ impl Parts {
             exit_reported: false,
             banner: None,
             displaced: false,
+            lost: false,
             shut_down: false,
             read_only: false,
             frontend: None,
@@ -445,6 +446,7 @@ pub struct Terminal {
     /// Text drawn over the bottom row once the session ended here (exit, displaced, lost).
     pub(crate) banner: Option<String>,
     displaced: bool,
+    lost: bool,
     shut_down: bool,
     read_only: bool,
     /// Gateway frontend state (`None` for owners and observers).
@@ -668,6 +670,7 @@ impl Terminal {
         }
         if self.exit_code.is_none() && !self.displaced && !(self.read_only && self.shut_down) {
             self.exit_code = Some(-1);
+            self.lost = true;
             self.banner = Some("[connection to the session host lost]".to_owned());
         }
     }
@@ -778,6 +781,11 @@ impl Terminal {
     /// Some once the child exited (signal → -1; a lost remote connection → -1).
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code
+    }
+
+    /// The connection to the process ended without news of it: it may still run.
+    pub fn is_lost(&self) -> bool {
+        self.lost
     }
 
     pub fn is_exited(&self) -> bool {

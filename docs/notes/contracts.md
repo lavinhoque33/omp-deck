@@ -3023,6 +3023,7 @@ under their primary repo" presentation and its "(removed)" groups.
   the session's new path (`get_state`'s session file, else `<dest bucket>/<same file name>` verified to exist).
   `dest` must be an existing absolute directory without control characters. Header cwd already `dest` → `Ok(file)`
   without running omp. Live-writer refusal retried ≤ ~3 s; 60 s timeout, process tree killed. Blocking.
+  A saved model omp cannot restore: see "Headless runs on a session whose model is gone".
 - **deck-service**
   - `controller::Command::MoveTo { dest: PathBuf }` (`CommandKind::MoveTo`) → `Job::slash("Move to folder",
     "/move <dest>", Requires::Idle)`; rejected while busy, and when `dest` is relative or has control characters.
@@ -6350,3 +6351,51 @@ The desktop shows the page omp's browser tool has open and passes the user's inp
 - Addresses: `http`, `https`, `file`, `about` only. New windows are offered (here, own browser, ignore), never opened unasked.
 - Not covered: file choosers, date and color pickers (type the value), a page's own copy handlers, bare modifier presses, lists in
   frames of another origin.
+
+## Project shell (user, 2026-12-23)
+The user's own shells under the conversation, on the session host. Gates: `deck-core/tests/shells.rs` (real host: detach, reattach
+with scrollback, background job, end, exit), the shell cases in `deck-service/tests/worktree.rs`, `deck_term::search` tests.
+
+### Apart from omp sessions (`deck_core::shell`)
+- **Own host namespace:** `sh-<24 hex of sha256(host namespace)>`. Everything that lists, stops, restarts or controls omp sessions
+  enumerates the session namespace, so a shell can never appear in Running, the session manager, Health, agent tools or on the phone.
+  Never list shells there, and never put an omp session here.
+- The desktop attaches to a shell's daemon itself (`HostRemote::new_shell` / `running_shell`). The gateway has no topic, query or
+  mutation for shells; it only looks at them when it removes a worktree and stores `Setting::ShellPanel` (request level 4).
+- `running_shell` never starts anything: a shell that ended meanwhile is over, not replaced.
+- The shell is `$SHELL` (else bash, `/bin/sh`), on Windows `pwsh`, `powershell`, `%COMSPEC%`. It gets the terminal identity and none of the
+  variables OmpDeck gives its omp sessions, also when OmpDeck was started from inside one. AppImage variables are removed.
+- A missing folder is an error, never another folder instead.
+
+### Panel (`omp-deck/src/app/shell.rs`, `omp-deck-gpui/src/shell.rs`)
+- It follows the active tab's folder, else the focused folder. **Switching tabs never starts a shell.** When the folder changes under the same
+  tab after 5 s or more (the agent moved to a worktree), the shell on screen stays.
+- Only the shown shell is attached. One out of sight for 60 s loses its view, never its process. A second window that shows it takes it over;
+  the first says so and offers "Use it here".
+- A shell that fails within 3 s of its start, or whose connection broke, stays on screen with its last output. Any other exit removes it, and
+  the last one of a folder hides the panel. The panel comes back at launch only when the folder still has a running shell.
+- "End" looks at what runs now and asks only then. Busy = a foreground or background job of the shell.
+- View ids have the top bit set (`is_shell_view`), so they never meet a tab's uid.
+- Keys without a chord and Alt+P go to the shell; the window's own shortcuts stay with the window. A terminal's line feed (Ctrl+J) is
+  not Ctrl+Shift+J.
+- The height (`AppConfig.shell_panel`, a share of the window) leaves the conversation 430 px, at least 130 px for the panel.
+
+### Search (`deck_term::search`)
+- Plain text in any letter case, across wrapped lines and wide characters. The current match is the terminal's selection, so Copy copies it.
+- It covers the 10 000 lines a view keeps; the daemon keeps 50 000. A recount runs at most once a second (135 ms for a full
+  scrollback in a debug build).
+
+### Worktrees
+- Removal is refused while a shell started in the worktree is busy, or one from elsewhere runs something in it (the latter is Linux only: Windows
+  does not tell another process's folder). Idle shells of the worktree end with it, after its sessions moved.
+
+## Headless runs on a session whose model is gone (2026-12-23)
+- omp ≥ 18.6.3 opens no session without a UI when it cannot restore the session's saved model (provider logged out or in
+  `disabledProviders`, model removed, model of an extension that is not loaded): exit 1 at start-up with
+  `SessionModelRestoreError: Could not restore model <selector>`, before any request is handled.
+- `Omp::fork_at` and `Omp::relocate_session` then run once more with `-e ompdeck-nomodel.ts --model ompdeck-placeholder/none`.
+  Neither asks a model anything. omp (≥ 18.18.5) writes no `model_change` for an explicit `--model provider/id`, so the session and
+  its fork keep the saved model. Never name a role alias there: that one is recorded.
+- Only after that refusal, never by default: every other session keeps opening with its own model.
+- `copy_session` needs none of it: omp writes the copy before it refuses, and a second run would make a second copy.
+- `omp::failure` reads named error classes (`<Class>Error: …`) out of a crash dump, not only `error:` / `Error:`.

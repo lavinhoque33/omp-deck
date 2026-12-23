@@ -1,7 +1,7 @@
 //! deck-term's [`Remote`] over an OmpDeck session host connection.
 //!
 //! The connection is made lazily on the terminal's reader thread, so opening a tab never blocks
-//! the UI: the terminal exists at once, shows "Starting session…", and the first real event is
+//! the UI: the terminal exists at once, says that it is starting, and the first real event is
 //! the host's snapshot. A failure is printed into the terminal (with the daemon's log path)
 //! followed by an exit. What the terminal reports meanwhile (grid size, palette, a detach or
 //! kill request) is remembered and applied once the connection is up.
@@ -88,8 +88,6 @@ fn attach_gate(ns: &Namespace, name: &str) -> Arc<AttachGate> {
     gate
 }
 
-const STARTING: &[u8] = b"\x1b[2mStarting session\xe2\x80\xa6\x1b[0m";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Grid {
     cols: u16,
@@ -143,12 +141,57 @@ impl Link {
 /// A session to create or attach to, as a deck-term [`Remote`].
 pub struct HostRemote {
     ns: Namespace,
-    spec: SessionSpec,
+    name: String,
+    /// How to start it when it does not run; `None` = only attach.
+    spec: Option<SessionSpec>,
+    words: Words,
 }
+
+/// What the terminal says before the session's own output: while connecting, and what could not
+/// be done.
+#[derive(Clone, Copy)]
+struct Words {
+    waiting: &'static str,
+    failed: &'static str,
+}
+
+const SESSION_WORDS: Words = Words {
+    waiting: "Starting session",
+    failed: "start the session",
+};
 
 impl HostRemote {
     pub fn new(ns: Namespace, spec: SessionSpec) -> HostRemote {
-        HostRemote { ns, spec }
+        HostRemote {
+            ns,
+            name: spec.name.clone(),
+            spec: Some(spec),
+            words: SESSION_WORDS,
+        }
+    }
+
+    /// A new shell of the user's own ([`deck_core::shell`]).
+    pub fn new_shell(ns: Namespace, spec: SessionSpec) -> HostRemote {
+        HostRemote {
+            words: Words {
+                waiting: "Starting shell",
+                failed: "start the shell",
+            },
+            ..HostRemote::new(ns, spec)
+        }
+    }
+
+    /// A running shell of the user's own. One that ended meanwhile is not started again.
+    pub fn running_shell(ns: Namespace, name: String) -> HostRemote {
+        HostRemote {
+            ns,
+            name,
+            spec: None,
+            words: Words {
+                waiting: "Connecting",
+                failed: "connect to the shell",
+            },
+        }
     }
 }
 
@@ -162,12 +205,19 @@ impl Remote for HostRemote {
             }),
             changed: Condvar::new(),
         });
-        let HostRemote { ns, spec } = *self;
+        let HostRemote {
+            ns,
+            name,
+            spec,
+            words,
+        } = *self;
         let rx = HostRx {
             link: Arc::clone(&link),
             state: RxState::Banner,
             ns,
+            name,
             spec,
+            words,
         };
         (Box::new(rx), Box::new(HostTx { link }))
     }
@@ -188,7 +238,9 @@ struct HostRx {
     link: Arc<Link>,
     state: RxState,
     ns: Namespace,
-    spec: SessionSpec,
+    name: String,
+    spec: Option<SessionSpec>,
+    words: Words,
 }
 
 impl HostRx {
@@ -221,7 +273,7 @@ impl HostRx {
                 return None;
             }
         }
-        let gate = attach_gate(&self.ns, &self.spec.name);
+        let gate = attach_gate(&self.ns, &self.name);
         let _permit = match gate.enter(ATTACH_QUEUE_TIMEOUT) {
             Ok(permit) => permit,
             Err(error) => {
@@ -251,12 +303,14 @@ impl HostRx {
         if request == Request::Detach {
             // A reopened tab may already control this session. Even a momentary attach would
             // displace it, so preserve an accepted launch using the creation-only API.
-            let result = deck_host::start(
-                &self.ns,
-                &self.spec,
-                if params.cols == 0 { 80 } else { params.cols },
-                if params.rows == 0 { 24 } else { params.rows },
-            );
+            let result = self.spec.as_ref().map_or(Ok(()), |spec| {
+                deck_host::start(
+                    &self.ns,
+                    spec,
+                    if params.cols == 0 { 80 } else { params.cols },
+                    if params.rows == 0 { 24 } else { params.rows },
+                )
+            });
             let mut phase = self.link.lock();
             if matches!(
                 &*phase,
@@ -265,7 +319,7 @@ impl HostRx {
                     ..
                 }
             ) {
-                let _ = self.ns.kill(&self.spec.name);
+                let _ = self.ns.kill(&self.name);
             }
             *phase = Phase::Dead;
             self.link.changed.notify_all();
@@ -274,7 +328,11 @@ impl HostRx {
                 Err(e) => Some(Err(e)),
             };
         }
-        let attached = match create_or_attach(&self.ns, &self.spec, params.clone()) {
+        let attached = match &self.spec {
+            Some(spec) => create_or_attach(&self.ns, spec, params.clone()),
+            None => deck_host::attach(&self.ns, &self.name, params.clone()),
+        };
+        let attached = match attached {
             Ok(attached) => attached,
             Err(e) => {
                 *self.link.lock() = Phase::Dead;
@@ -340,7 +398,9 @@ impl RemoteRx for HostRx {
             match &mut self.state {
                 RxState::Banner => {
                     self.state = RxState::Connect;
-                    return Ok(RemoteEvent::Output(STARTING.to_vec()));
+                    return Ok(RemoteEvent::Output(
+                        format!("\x1b[2m{}…\x1b[0m", self.words.waiting).into_bytes(),
+                    ));
                 }
                 RxState::Connect => match self.connect(FIRST_EVENT_TIMEOUT) {
                     None => self.state = RxState::Over,
@@ -349,7 +409,8 @@ impl RemoteRx for HostRx {
                         return Ok(event(first));
                     }
                     Some(Err(e)) => {
-                        let text = failure_text(&e, self.ns.log_path(&self.spec.name).as_deref());
+                        let log = self.ns.log_path(&self.name);
+                        let text = failure_text(self.words.failed, &e, log.as_deref());
                         self.state = RxState::Failed;
                         return Ok(RemoteEvent::Output(text));
                     }
@@ -378,10 +439,10 @@ fn event(e: HostEvent) -> RemoteEvent {
     }
 }
 
-/// The terminal text for a session that could not be started: the reason (the daemon's own
+/// The terminal text for what could not be done (`what`): the reason (the daemon's own
 /// log lines when it died at startup) and where its log is.
-fn failure_text(error: &deck_host::Error, log: Option<&std::path::Path>) -> Vec<u8> {
-    let mut text = String::from("\r\n\x1b[1;31mCould not start the session\x1b[0m\r\n");
+fn failure_text(what: &str, error: &deck_host::Error, log: Option<&std::path::Path>) -> Vec<u8> {
+    let mut text = format!("\r\n\x1b[1;31mCould not {what}\x1b[0m\r\n");
     for line in error.to_string().lines() {
         text.push_str(line.trim_end());
         text.push_str("\r\n");
@@ -830,7 +891,9 @@ mod tests {
             link: Arc::clone(&link),
             state: RxState::Connect,
             ns,
-            spec: spec(name),
+            name: name.to_owned(),
+            spec: Some(spec(name)),
+            words: SESSION_WORDS,
         };
         assert!(matches!(
             reader.connect(Duration::from_millis(30)),
@@ -847,7 +910,12 @@ mod tests {
     #[test]
     fn a_failure_is_shown_with_the_log_path_then_the_terminal_exits() {
         let e = deck_host::Error::DaemonStartup("boom\nsecond line".into());
-        let text = String::from_utf8(failure_text(&e, Some(Path::new("/l/x.log")))).unwrap();
+        let text = String::from_utf8(failure_text(
+            SESSION_WORDS.failed,
+            &e,
+            Some(Path::new("/l/x.log")),
+        ))
+        .unwrap();
         assert!(text.contains("Could not start the session"));
         assert!(text.contains("boom\r\nsecond line\r\n"), "{text:?}");
         assert!(text.ends_with("Host log: /l/x.log\r\n"));

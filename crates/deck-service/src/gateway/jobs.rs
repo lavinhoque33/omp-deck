@@ -22,6 +22,7 @@ use deck_core::omp::{
     SettingsCatalog,
 };
 use deck_core::sessions::{SessionsRoot, find_copy, find_fork, sessions_under};
+use deck_core::shell::{ShellInfo, Shells};
 use deck_core::worktree::{self, Removal, Removed, Worktree};
 
 use super::protocol::{
@@ -162,6 +163,8 @@ pub struct JobCtx {
     pub root: SessionsRoot,
     pub backends: Backends,
     pub ctl_ns: String,
+    /// The user's own shells: a worktree is not removed under a busy one.
+    pub shells: Option<Shells>,
     /// The backup service (all destinations).
     pub service: Arc<Service>,
     /// The active destination when the job started.
@@ -549,11 +552,45 @@ pub fn switch_branch(dir: &Path, branch: &str) -> Result<Done, GatewayError> {
         .map_err(failed)
 }
 
+/// Why a folder cannot be removed under the user's own shells inside it (`inside`): one of them
+/// is running something.
+fn busy_shell(inside: &[ShellInfo]) -> Option<String> {
+    let job = inside.iter().find_map(|s| s.job.as_ref())?;
+    // Not the whole command line: this text also reaches the phone.
+    let program = job.command.split_whitespace().next().unwrap_or("a command");
+    Some(format!(
+        "a shell in it is still running “{program}”. End that shell first, or let it finish"
+    ))
+}
+
+/// [`busy_shell`] of `dir`, asked now. Blocking.
+pub fn shell_in_the_way(shells: Option<&Shells>, dir: &Path) -> Option<String> {
+    busy_shell(&shells?.inside(dir))
+}
+
+/// Ends the idle shells in `dir`, which is about to go away; refuses while one is busy.
+fn end_shells(shells: Option<&Shells>, dir: &Path) -> Result<(), GatewayError> {
+    let Some(shells) = shells else {
+        return Ok(());
+    };
+    let inside = shells.inside(dir);
+    if let Some(why) = busy_shell(&inside) {
+        return Err(GatewayError::Refused(why));
+    }
+    for s in &inside {
+        if let Err(e) = shells.end(&s.name) {
+            log::warn!("ending shell {} before a removal: {e}", s.name);
+        }
+    }
+    Ok(())
+}
+
 /// Stops `stop` (backend names), moves every session of the worktree (header cwd inside it,
 /// stubs included) into its primary repository with omp's `/move`, then removes the worktree
-/// (`how`: merged, or parked with its branch kept). Nothing is moved while removal would be
-/// refused, and the first failed move keeps the worktree. A removal whose git step failed after
-/// the folder was deleted still counts as removed (the branch note says why).
+/// (`how`: merged, or parked with its branch kept) together with the idle shells in it. Nothing
+/// is moved while removal would be refused, and the first failed move keeps the worktree. A
+/// removal whose git step failed after the folder was deleted still counts as removed (the
+/// branch note says why).
 pub fn worktree_remove(
     ctx: &JobCtx,
     wt: &Worktree,
@@ -575,6 +612,9 @@ pub fn worktree_remove(
             )));
         }
     }
+    if let Some(why) = shell_in_the_way(ctx.shells.as_ref(), &wt.path) {
+        return Err(GatewayError::Refused(why));
+    }
     let found = sessions_under(&ctx.root, &wt.path);
     if !found.is_empty() {
         let omp = ctx.omp()?;
@@ -588,6 +628,7 @@ pub fn worktree_remove(
         }
     }
     let sessions = found.into_iter().map(|(_, id)| id).collect();
+    end_shells(ctx.shells.as_ref(), &wt.path)?;
     match worktree::remove(wt, base, how) {
         Ok(removed) => Ok(Done::Removed { removed, sessions }),
         Err(e) if !wt.path.exists() => Ok(Done::Removed {

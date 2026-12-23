@@ -152,6 +152,8 @@ pub(super) struct State {
 
     // ---- painting
     pub snap: native::Snapshot,
+    /// Text that was searched for.
+    pub marks: Vec<deck_term::Span>,
     pub images: Vec<native::ImageRun>,
     pub textures: HashMap<(u32, u64), std::sync::Arc<gpui::RenderImage>>,
     pub hover: native::Hover,
@@ -185,6 +187,7 @@ impl State {
             focused: false,
             candidate_bounds: None,
             snap: native::Snapshot::default(),
+            marks: Vec::new(),
             images: Vec::new(),
             textures: HashMap::new(),
             hover: native::Hover::default(),

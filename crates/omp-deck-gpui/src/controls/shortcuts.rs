@@ -41,6 +41,7 @@ pub(super) fn workspace(event: &KeyDownEvent) -> Option<Shortcut> {
         (true, true, false, "i") => Open(NeedsYou),
         (true, true, false, "g") => Open(Changes),
         (true, true, false, "o") => Open(Browser),
+        (true, true, false, "j") => Open(Shell),
         (true, true, false, "b") => Open(Tree),
         (true, true, false, "a") => Open(Agents),
         (true, true, false, "s") => Open(Sessions),
@@ -95,6 +96,16 @@ mod tests {
         for other in ["ctrl-l", "alt-l", "ctrl-alt-l", "alt-shift-l"] {
             assert!(!matches!(workspace(&key(other)), Some(Shortcut::Quote)));
         }
+    }
+
+    #[test]
+    fn a_terminals_own_line_feed_does_not_open_the_shell() {
+        assert!(matches!(
+            workspace(&key("ctrl-shift-j")),
+            Some(Shortcut::Open(NativeAction::Shell))
+        ));
+        assert!(workspace(&key("ctrl-j")).is_none());
+        assert!(workspace(&key("ctrl-alt-j")).is_none());
     }
 
     #[test]

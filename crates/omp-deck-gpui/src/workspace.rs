@@ -493,6 +493,7 @@ impl Deck {
             }
             NativeAction::Usage => "view.usage",
             NativeAction::Agents => "view.dashboard",
+            NativeAction::Shell => return self.toggle_shell(cx),
             NativeAction::Changes => "view.changes",
             NativeAction::Browser => "view.browser",
             NativeAction::Sessions => "view.sessions",
@@ -1354,7 +1355,12 @@ impl Deck {
         if !paths.paths().is_empty() {
             let paths =
                 deck_term::input::encode_dropped_paths(paths.paths().iter().map(|p| p.as_path()));
-            self.insert(uid, Insert::Paths(paths), window, cx);
+            if let Some(term) = self.desktop.shell_terminal(uid) {
+                term.paste_dropped(&paths);
+                cx.notify();
+            } else {
+                self.insert(uid, Insert::Paths(paths), window, cx);
+            }
         }
     }
 

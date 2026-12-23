@@ -576,6 +576,11 @@ impl App {
         verdict: Retirement,
     ) {
         let label = worktree_ui::worktree_label(&wt);
+        let shells = if self.has_shell_in(&wt.path) {
+            " Your idle shells in that folder end with it."
+        } else {
+            ""
+        };
         match verdict {
             Retirement::Blocked(why) => self.toasts.error(&self.ctx, why),
             Retirement::Remove => {
@@ -583,7 +588,7 @@ impl App {
                     Confirm {
                         title: "Remove worktree?".to_owned(),
                         body: format!(
-                            "{} is clean and merged into {base}.\n\nIts sessions move into {}. Tabs running in {} move there too once omp is idle and keep running; a tab still busy after 30 s is stopped. This deletes {}.",
+                            "{} is clean and merged into {base}.\n\nIts sessions move into {}. Tabs running in {} move there too once omp is idle and keep running; a tab still busy after 30 s is stopped. This deletes {}.{shells}",
                             match &wt.branch {
                                 Some(_) => format!("Branch “{label}”"),
                                 None => format!("The detached worktree “{label}”"),
@@ -612,7 +617,7 @@ impl App {
                     Confirm {
                         title: "Park worktree?".to_owned(),
                         body: format!(
-                            "Branch “{branch}” is clean and pushed to {upstream}, but not merged into {base} yet (for example, its PR is still open).\n\nThe local branch is kept and never deleted by OmpDeck — delete it by hand when you are done. Sessions move into {}; tabs running in {} move there too once omp is idle and keep running (a tab still busy after 30 s is stopped). This removes the folder {}. Continue later from a session's menu.",
+                            "Branch “{branch}” is clean and pushed to {upstream}, but not merged into {base} yet (for example, its PR is still open).\n\nThe local branch is kept and never deleted by OmpDeck — delete it by hand when you are done. Sessions move into {}; tabs running in {} move there too once omp is idle and keep running (a tab still busy after 30 s is stopped). This removes the folder {}.{shells} Continue later from a session's menu.",
                             abbreviate_home(&wt.primary),
                             wt.path.display(),
                             wt.path.display()

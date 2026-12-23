@@ -139,27 +139,29 @@ impl Deck {
     ) -> Div {
         let Some(split) = self.desktop.split() else {
             self.panes.divider_drag = None;
-            let single = self.conversation(window, width, cx);
-            if self.active.is_none() {
-                return single;
-            }
-            let surface = column().relative().flex_1().child(single).when_some(
-                self.active
-                    .filter(|&i| !self.tabs[i].terminal && !self.raw_fallback),
-                |p, i| {
-                    p.child(chat_geometry(
-                        self.tabs[i].uid,
-                        true,
-                        self.live.page.is_some(),
-                        cx,
-                    ))
-                },
-            );
-            return column()
+            let shell = self.shell_panel(width, window, cx);
+            let mut area = column()
                 .flex_1()
-                .when(self.desktop.preferences().separated_panels, |p| p.gap_2())
-                .child(self.single_drop_zones(surface, width, cx))
-                .child(self.status_strip(width, cx));
+                .when(self.desktop.preferences().separated_panels, |p| p.gap_2());
+            if shell.is_none() || !self.shell.expanded {
+                let single = self.conversation(window, width, cx);
+                let surface = column().relative().flex_1().child(single).when_some(
+                    self.active
+                        .filter(|&i| !self.tabs[i].terminal && !self.raw_fallback),
+                    |p, i| {
+                        p.child(chat_geometry(
+                            self.tabs[i].uid,
+                            true,
+                            self.live.page.is_some(),
+                            cx,
+                        ))
+                    },
+                );
+                area = area.child(self.single_drop_zones(surface, width, cx));
+            }
+            return area.children(shell).when(self.active.is_some(), |p| {
+                p.child(self.status_strip(width, cx))
+            });
         };
         let layout = split.layout();
         let focused = split.focused();
@@ -179,6 +181,15 @@ impl Deck {
             || self.panes.divider_drag.is_some_and(|d| d.layout != layout)
         {
             self.panes.divider_drag = None;
+        }
+        let separated = self.desktop.preferences().separated_panels;
+        let shell = self.shell_panel(width, window, cx);
+        if shell.is_some() && self.shell.expanded {
+            return column()
+                .flex_1()
+                .when(separated, |p| p.gap_2())
+                .children(shell)
+                .child(self.status_strip(width, cx));
         }
 
         let dragged_tab = self.pane_drag(cx);
@@ -283,8 +294,9 @@ impl Deck {
         }
         column()
             .flex_1()
-            .when(self.desktop.preferences().separated_panels, |p| p.gap_2())
+            .when(separated, |p| p.gap_2())
             .child(body)
+            .children(shell)
             .child(self.status_strip(width, cx))
     }
 

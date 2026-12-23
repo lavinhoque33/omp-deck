@@ -30,6 +30,7 @@ pub use app::native_host::usage;
 pub use app::native_host::{DestinationField, SaveSlot};
 pub use app::native_host::{advanced, backups, extensions};
 pub use app::phone;
+pub use app::shell::{ShellPanel, ShellState, ShellTab, ShellWish, is_shell_view};
 pub use app_update::{Phase as UpdatePhase, SettingsCard as UpdateCard, UpdateAction};
 pub use deck_core::ctl::browser;
 pub use deck_service::gateway::protocol::BrowserView;

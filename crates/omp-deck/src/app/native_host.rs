@@ -77,6 +77,7 @@ pub enum NativeAction {
     Agents,
     Changes,
     Browser,
+    Shell,
     Palette,
     Switcher,
     Sessions,
@@ -661,8 +662,13 @@ impl Desktop {
 
     /// Blur the former keyboard owner even after a tab switch removed it from the layout.
     pub fn blur_terminal(&mut self, uid: u64, release: impl FnOnce(&mut deck_term::Terminal)) {
-        if let Some(tab) = self.app.tabs.iter_mut().find(|tab| tab.uid == uid) {
-            let term = tab.terminal_mut();
+        let term = if super::shell::is_shell_view(uid) {
+            self.shell_terminal(uid)
+        } else {
+            let tab = self.app.tabs.iter_mut().find(|tab| tab.uid == uid);
+            tab.map(|tab| tab.terminal_mut())
+        };
+        if let Some(term) = term {
             release(term);
             term.set_focused(false);
         }

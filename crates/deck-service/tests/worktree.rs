@@ -5,7 +5,9 @@
 //! checkout, switching back and continuing it in a new worktree, the finish flow's refusal
 //! without a session and its cancel while waiting on one, and a finish that ends in removing
 //! the clean, merged worktree (regular and squash merge) while its session moves out and keeps
-//! running (a real omp answered by a scripted model, [`support::fake_model`]).
+//! running (a real omp answered by a scripted model, [`support::fake_model`]). A worktree with a
+//! busy shell of the user in it stays; an idle one ends with it. A closed session moves out even
+//! when omp no longer knows its model.
 //!
 //! Everything runs in a private HOME/XDG tree under a unique `omp-deck-test-*` namespace (backend
 //! sockets included); the real omp store and the real `omp-deck` tmux server are never touched.
@@ -19,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deck_core::config::AppConfig;
+use deck_core::shell::{self, Shells};
 use deck_core::worktree::Worktree;
 use deck_service::controller::SessionTarget;
 use deck_service::gateway::Profile;
@@ -163,6 +166,11 @@ impl Drop for Sandbox {
         if let Ok(ns) = deck_host::Namespace::new(&self.ns) {
             for name in ns.list() {
                 let _ = ns.kill(&name);
+            }
+        }
+        if let Ok(shells) = Shells::new(&self.ns) {
+            for (name, _) in shells.list() {
+                let _ = shells.end(&name);
             }
         }
         if !cfg!(windows) {
@@ -318,6 +326,55 @@ fn new_worktree(client: &GatewayClient, repo: &Path, branch: &str) -> Worktree {
     deck_core::worktree::resolve(&dest).expect("a linked worktree")
 }
 
+/// A shell of the user in `dir`, and a connection to type into it.
+fn open_shell(shells: &Shells, dir: &Path) -> (String, deck_host::Attached) {
+    let name = shell::new_name(std::time::SystemTime::now());
+    let spec = shell::spec(&name, dir).expect("shell spec");
+    let params = deck_host::protocol::AttachParams {
+        cols: 80,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+        history_lines: 0,
+        palette: Default::default(),
+    };
+    let attached =
+        deck_host::create_or_attach(shells.namespace(), &spec, params).expect("shell started");
+    (name, attached)
+}
+
+/// A closed session of `cwd` in the store (`entries`: the jsonl lines after its header and
+/// title), once the gateway lists it.
+fn seed_session(client: &GatewayClient, store: &Path, name: &str, cwd: &Path, entries: &str) {
+    let seed = format!("{name}-seed.jsonl");
+    let dir = store.join(format!("--{name}--"));
+    std::fs::create_dir_all(&dir).expect("store dir");
+    let header = serde_json::json!({
+        "type": "session",
+        "id": format!("{name}-seed"),
+        "cwd": cwd.to_string_lossy(),
+        "timestamp": "2026-10-29T00:00:00Z",
+    });
+    let title = serde_json::json!({ "type": "title", "title": "Seeded" });
+    std::fs::write(dir.join(&seed), format!("{header}\n{title}\n{entries}")).expect("seed session");
+    client.subscribe(Topic::Sessions);
+    done(client, Mutation::RefreshSessions);
+    wait_for("the seeded session scanned", WAIT, || {
+        match client.query(Query::Topic(Topic::Sessions)).wait(WAIT) {
+            Some(Ok(Answer::Topic(v))) => match *v {
+                TopicValue::Sessions(s) => s
+                    .groups
+                    .iter()
+                    .flat_map(|g| &g.sessions)
+                    .any(|e| e.path.file_name().is_some_and(|n| n == seed.as_str()))
+                    .then_some(()),
+                other => panic!("sessions value: {other:?}"),
+            },
+            other => panic!("sessions query: {other:?}"),
+        }
+    });
+}
+
 fn retired(d: Done) -> (Vec<String>, u32, bool) {
     match d {
         Done::Retired {
@@ -406,32 +463,7 @@ fn finish_removes(
     let target = match session {
         FinishSession::Running => Some(launch_omp(client, &w.path, &format!("omp-fin-{branch}"))),
         FinishSession::Closed(store) => {
-            let dir = store.join(format!("--{branch}--"));
-            std::fs::create_dir_all(&dir).expect("store dir");
-            let header = serde_json::json!({
-                "type": "session",
-                "id": format!("{branch}-seed"),
-                "cwd": w.path.to_string_lossy(),
-                "timestamp": "2026-10-29T00:00:00Z",
-            });
-            let title = serde_json::json!({ "type": "title", "title": "Seeded" });
-            std::fs::write(dir.join(&seed), format!("{header}\n{title}\n")).expect("seed session");
-            client.subscribe(Topic::Sessions);
-            done(client, Mutation::RefreshSessions);
-            wait_for("the seeded session scanned", WAIT, || {
-                match client.query(Query::Topic(Topic::Sessions)).wait(WAIT) {
-                    Some(Ok(Answer::Topic(v))) => match *v {
-                        TopicValue::Sessions(s) => s
-                            .groups
-                            .iter()
-                            .flat_map(|g| &g.sessions)
-                            .any(|e| e.path.file_name().is_some_and(|n| n == seed.as_str()))
-                            .then_some(()),
-                        other => panic!("sessions value: {other:?}"),
-                    },
-                    other => panic!("sessions query: {other:?}"),
-                }
-            });
+            seed_session(client, store, branch, &w.path, "");
             None
         }
     };
@@ -623,6 +655,30 @@ fn worktree_flows_run_in_the_gateway() {
         &["merge", "-q", "--no-ff", "-m", "merge feat-a", "feat-a"],
     );
     assert_eq!(verdict(&client, &a), Retirement::Remove);
+    // Not under a command the user runs there (which command is only known on Linux).
+    let shells = Shells::new(&sb.ns).expect("shells");
+    let (idle, _idle) = open_shell(&shells, &a.path);
+    let (outside, _outside) = open_shell(&shells, &repo);
+    if cfg!(target_os = "linux") {
+        let (busy, attached) = open_shell(&shells, &a.path);
+        let (_rx, tx) = attached.split();
+        tx.input(b"sleep 300\n").expect("typed");
+        wait_for("the busy shell", WAIT, || shells.get(&busy)?.job);
+        let why = failure(
+            &client,
+            Mutation::WorktreeRetire {
+                worktree: a.clone(),
+                park: false,
+            },
+        );
+        assert!(
+            why.starts_with("Cannot remove “feat-a”: a shell in it is still running “sleep”"),
+            "{why}"
+        );
+        assert!(a.path.is_dir() && branch_exists(&repo, "feat-a"));
+        assert!(shells.get(&idle).is_some() && shells.get(&busy).is_some());
+        shells.end(&busy).expect("ended");
+    }
     let (_, moved, parked) = retired(done(
         &client,
         Mutation::WorktreeRetire {
@@ -633,6 +689,9 @@ fn worktree_flows_run_in_the_gateway() {
     assert_eq!((moved, parked), (0, false));
     assert!(!a.path.exists());
     assert!(!branch_exists(&repo, "feat-a"));
+    // Its idle shell went with it, the one next to it did not.
+    let left: Vec<String> = shells.list().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(left, [outside]);
     let cfg = config(&client);
     assert!(!cfg.worktree_bases.contains_key(&a.path));
     assert!(cfg.removed_worktrees.contains_key(&a.path));
@@ -644,21 +703,51 @@ fn worktree_flows_run_in_the_gateway() {
         .then_some(())
     });
 
-    // Squash merge: the same.
+    // Squash merge: the same, with a closed session whose model omp does not know anymore.
+    let store = sb.profile.sessions_root.clone();
     let b = new_worktree(&client, &repo, "feat-b");
     commit(&b.path, "b.txt", "b\n");
     git(&repo, &["merge", "-q", "--squash", "feat-b"]);
     git(&repo, &["commit", "-qm", "squash feat-b"]);
+    let entries = concat!(
+        r#"{"type":"model_change","id":"m0","parentId":null,"timestamp":"2026-10-29T00:00:00Z","model":"gone/old-1","role":"default"}"#,
+        "\n",
+        r#"{"type":"message","id":"u1","parentId":"m0","timestamp":"2026-10-29T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":1}}"#,
+        "\n",
+    );
+    seed_session(&client, &store, "feat-b", &b.path, entries);
     assert_eq!(verdict(&client, &b), Retirement::Remove);
-    let (_, _, parked) = retired(done(
+    let (sessions, _, parked) = retired(done(
         &client,
         Mutation::WorktreeRetire {
             worktree: b.clone(),
             park: false,
         },
     ));
+    assert_eq!(sessions, ["feat-b-seed"]);
     assert!(!parked);
     assert!(!b.path.exists());
+    let kept: Vec<String> = std::fs::read_dir(&store)
+        .expect("store")
+        .flatten()
+        .filter_map(|bucket| std::fs::read_to_string(bucket.path().join("feat-b-seed.jsonl")).ok())
+        .collect();
+    let [text] = &kept[..] else {
+        panic!("the moved session: {kept:?}");
+    };
+    let lines = |kind: &str| -> Vec<serde_json::Value> {
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["type"] == kind)
+            .collect()
+    };
+    assert_eq!(
+        lines("session")[0]["cwd"].as_str().map(Path::new),
+        Some(repo.as_path())
+    );
+    let models = lines("model_change");
+    assert_eq!(models.len(), 1, "{text}");
+    assert_eq!(models[0]["model"], "gone/old-1");
 
     // Pushed but not merged (an open PR): removing is refused, parking keeps the branch.
     let c = new_worktree(&client, &repo, "feat-c");
@@ -784,7 +873,6 @@ fn worktree_flows_run_in_the_gateway() {
 
     // Finishing a clean, merged worktree removes it: regular merge and squash merge alike.
     let log = sb.profile.state_dir().join("gateway.log");
-    let store = sb.profile.sessions_root.clone();
     finish_removes(
         &client,
         &log,

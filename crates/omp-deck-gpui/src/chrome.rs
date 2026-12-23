@@ -278,6 +278,20 @@ pub fn panel() -> Div {
         .rounded_xl()
         .overflow_hidden()
 }
+/// A strip in a panel that says or asks something.
+pub(super) fn strip(tone: u32) -> Div {
+    row()
+        .flex_shrink_0()
+        .flex_wrap()
+        .gap_2()
+        .px_2()
+        .py(px(5.))
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(tone).alpha(0.7))
+        .bg(rgb(tone).alpha(0.08))
+}
+
 /// Hover lifts a control off the canvas: its face barely changes, light pools under it.
 /// One paint, with no extra layout child, hitbox or animation frames for each control.
 pub(super) fn lift<T: Styled>(style: T) -> T {
@@ -1164,17 +1178,20 @@ impl Render for Deck {
         let modal = overlay || self.desktop.dashboard().is_some() || self.live.zoom.is_some();
         if modal && !self.was_modal {
             self.live.end_drag();
-            if self.active.is_some_and(|i| {
-                self.terminal.focused(window)
-                    || self
-                        .drafts
-                        .get(&self.tabs[i].uid)
-                        .is_some_and(|e| e.read(cx).focused(window))
-            }) || self
-                .live
-                .remote_focus
-                .as_ref()
-                .is_some_and(|f| f.is_focused(window))
+            let from_shell = self.shell.leave(self.desktop.active(), window, cx);
+            if from_shell
+                || self.active.is_some_and(|i| {
+                    self.terminal.focused(window)
+                        || self
+                            .drafts
+                            .get(&self.tabs[i].uid)
+                            .is_some_and(|e| e.read(cx).focused(window))
+                })
+                || self
+                    .live
+                    .remote_focus
+                    .as_ref()
+                    .is_some_and(|f| f.is_focused(window))
             {
                 self.workspace_focus.focus(window, cx);
             }
@@ -1211,6 +1228,7 @@ impl Render for Deck {
             }
             self.request_focus = false;
         }
+        self.sync_shell(modal, window, cx);
         self.desktop.mobile_track();
         let wide = window.viewport_size().width >= px(1080.);
         // Don't let the optional inspector squeeze the editor on laptop displays.
@@ -1297,6 +1315,7 @@ impl Render for Deck {
                 cx.listener(|d, _, _, cx| {
                     d.nav.end_dock_drag();
                     d.side.end_drag();
+                    d.shell.end_drag();
                     if d.live.end_drag() | d.end_sidebar_drag() {
                         cx.notify();
                     }
@@ -1307,6 +1326,7 @@ impl Render for Deck {
                 cx.listener(|d, _, _, cx| {
                     d.nav.end_dock_drag();
                     d.side.end_drag();
+                    d.shell.end_drag();
                     if d.live.end_drag() | d.end_sidebar_drag() {
                         cx.notify();
                     }
@@ -1316,12 +1336,14 @@ impl Render for Deck {
                 if e.pressed_button != Some(MouseButton::Left) {
                     d.nav.end_dock_drag();
                     d.side.end_drag();
+                    d.shell.end_drag();
                     if d.live.end_drag() | d.end_sidebar_drag() {
                         cx.notify();
                     }
                 } else if d.drag_dock(e.position.y, w.viewport_size().height, cx)
                     | d.drag_sidebar(e.position.x, w.viewport_size().width)
                     | d.side.drag(e.position.x, w.viewport_size().width)
+                    | d.drag_shell(e.position.y, w.viewport_size().height)
                     | d.live.dragging
                 {
                     cx.notify();
@@ -1329,6 +1351,9 @@ impl Render for Deck {
             }))
             .when(self.sidebar_dragging(), |s| {
                 s.cursor(CursorStyle::ResizeLeftRight)
+            })
+            .when(self.shell.dragging(), |s| {
+                s.cursor(CursorStyle::ResizeUpDown)
             })
             .bg(rgb(0x09111d))
             .font(Font {

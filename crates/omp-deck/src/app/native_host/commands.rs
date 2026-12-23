@@ -196,6 +196,12 @@ fn effect(id: &str) -> Option<&'static str> {
         "worktree.cancel" => "Cancel the pending finish for this checkout.",
         "view.changes" => "Inspect diffs, leave review comments or browse rollback checkpoints.",
         "view.browser" => "Watch the page the agent's browser has open, and click or type in it.",
+        "shell.toggle" => {
+            "Work in a shell of your own in this folder. It keeps running when you hide the panel or quit."
+        }
+        "shell.new" => "Start another shell in this folder.",
+        "shell.search" => "Find text in the shell's output and scrollback.",
+        "shell.end" => "Stop the shell on screen and everything it runs.",
         "view.sessions" => "Manage saved conversations and running processes across projects.",
         "view.dashboard" => "Inspect agents, activity and orchestration across sessions.",
         "view.usage" => "Review provider quotas, costs and account preferences.",
@@ -392,6 +398,7 @@ fn screen_of(id: &str) -> Option<NativeAction> {
         "view.dashboard" => NativeAction::Agents,
         "view.changes" => NativeAction::Changes,
         "view.browser" => NativeAction::Browser,
+        "shell.toggle" => NativeAction::Shell,
         "view.sessions" => NativeAction::Sessions,
         "view.switcher" => NativeAction::Switcher,
         "session.tree" => NativeAction::Tree,

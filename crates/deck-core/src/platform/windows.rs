@@ -48,7 +48,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::core::PWSTR;
 
-use super::FileId;
+use super::{FileId, ShellJob};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// `SW_SHOWNORMAL`.
@@ -124,10 +124,70 @@ pub fn process_start_os(pid: u32) -> Option<SystemTime> {
 /// ppid → children of every process, from a Toolhelp32 snapshot (empty when it fails).
 pub fn process_children() -> HashMap<u32, Vec<u32>> {
     let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
+    each_process(|entry| {
+        map.entry(entry.th32ParentProcessID)
+            .or_default()
+            .push(entry.th32ProcessID);
+    });
+    map
+}
+
+/// The first program each shell started that still runs. Windows has no process groups to tell
+/// a foreground command from one left running.
+pub fn shell_jobs(shells: &[u32]) -> Vec<Option<ShellJob>> {
+    let mut jobs: Vec<Option<ShellJob>> = shells.iter().map(|_| None).collect();
+    each_process(|entry| {
+        let Some(i) = shells.iter().position(|s| *s == entry.th32ParentProcessID) else {
+            return;
+        };
+        if jobs[i].is_some() {
+            return;
+        }
+        // Windows reuses ids: a process older than the shell had another parent.
+        let (own, shell) = (
+            process_start_os(entry.th32ProcessID),
+            process_start_os(shells[i]),
+        );
+        if matches!((own, shell), (Some(own), Some(shell)) if own < shell) {
+            return;
+        }
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let file = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        let name = Path::new(&file)
+            .file_stem()
+            .map_or_else(|| file.clone(), |s| s.to_string_lossy().into_owned());
+        if !name.eq_ignore_ascii_case("conhost") {
+            jobs[i] = Some(ShellJob {
+                command: name,
+                background: false,
+            });
+        }
+    });
+    jobs
+}
+
+pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+pub fn user_shell() -> PathBuf {
+    ["pwsh.exe", "powershell.exe"]
+        .into_iter()
+        .find_map(super::find_on_path)
+        .or_else(|| std::env::var_os("COMSPEC").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
+/// Calls `f` with every entry of a Toolhelp32 snapshot (never when it fails).
+fn each_process(mut f: impl FnMut(&PROCESSENTRY32W)) {
     // SAFETY: plain snapshot of all processes; the handle is owned and closed by `OwnedHandle`.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE {
-        return map;
+        return;
     }
     // SAFETY: we own the snapshot handle.
     let _snap = unsafe { OwnedHandle::from_raw_handle(snap as RawHandle) };
@@ -137,13 +197,10 @@ pub fn process_children() -> HashMap<u32, Vec<u32>> {
     // SAFETY: `entry.dwSize` is set and `snap` is a process snapshot.
     let mut more = unsafe { Process32FirstW(snap, &mut entry) } != 0;
     while more {
-        map.entry(entry.th32ParentProcessID)
-            .or_default()
-            .push(entry.th32ProcessID);
+        f(&entry);
         // SAFETY: as for `Process32FirstW`.
         more = unsafe { Process32NextW(snap, &mut entry) } != 0;
     }
-    map
 }
 
 /// Private bytes of `pid` (`PrivateUsage`: committed memory it does not share), else its working

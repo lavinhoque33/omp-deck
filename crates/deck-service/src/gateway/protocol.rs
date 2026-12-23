@@ -72,8 +72,9 @@ pub const PROTOCOL: u32 = 1;
 /// comments ([`Topic::Review`], [`Mutation::ReviewEdit`], [`Mutation::ReviewSend`],
 /// [`ReviewReply::Saved`]) and changes of a branch or commit ([`Topic::Compared`],
 /// [`Query::History`], [`Query::ScopedDiff`], [`Query::ScopedPatch`]). 3: the pages of omp's
-/// browser ([`Topic::Browser`], [`Request::Browser`], [`Setting::BrowserView`]).
-pub const LEVEL: u32 = 3;
+/// browser ([`Topic::Browser`], [`Request::Browser`], [`Setting::BrowserView`]). 4:
+/// [`Setting::ShellPanel`].
+pub const LEVEL: u32 = 4;
 
 /// Frame kinds.
 pub mod kind {
@@ -261,6 +262,17 @@ pub enum Request {
     },
 }
 
+impl Setting {
+    /// The [`LEVEL`] a gateway needs to decode an edit with this setting.
+    pub fn level(&self) -> u32 {
+        match self {
+            Setting::ShellPanel(_) => 4,
+            Setting::BrowserView(_) => 3,
+            _ => 0,
+        }
+    }
+}
+
 impl Request {
     /// The [`LEVEL`] a gateway needs to decode this.
     pub fn level(&self) -> u32 {
@@ -278,13 +290,8 @@ impl Request {
             ) => 2,
             Request::Browser { .. } => 3,
             Request::Mutate { op, .. } => match &**op {
-                Mutation::Settings(edit)
-                    if edit
-                        .changes
-                        .iter()
-                        .any(|c| matches!(c, Setting::BrowserView(_))) =>
-                {
-                    3
+                Mutation::Settings(edit) => {
+                    edit.changes.iter().map(Setting::level).max().unwrap_or(0)
                 }
                 Mutation::ReviewEdit { .. }
                 | Mutation::ReviewSend { .. }

@@ -24,6 +24,7 @@ mod secret_chips;
 pub mod selfupdate;
 pub mod sessions;
 pub mod sharpshooter;
+pub mod shell;
 pub mod status;
 pub mod theme;
 pub mod tmux;

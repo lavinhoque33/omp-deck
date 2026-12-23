@@ -300,6 +300,7 @@ fn paint_grid(shared: &Shared, bounds: Bounds<Pixels>, window: &mut Window, cx: 
     let origin = guard.origin();
     let State {
         snap,
+        marks,
         images,
         textures,
         hover,
@@ -352,6 +353,16 @@ fn paint_grid(shared: &Shared, bounds: Bounds<Pixels>, window: &mut Window, cx: 
                 ));
             }
         }
+    }
+    for span in marks.iter().filter(|s| s.row < rows) {
+        let to = span.to.min(cols);
+        window.paint_quad(fill(
+            Bounds::new(
+                at(span.row, span.from),
+                size(cw * to.saturating_sub(span.from) as f32, ch),
+            ),
+            Hsla::from(crate::chrome::ink(crate::chrome::GOLD).alpha(0.34)),
+        ));
     }
     // 2. Pixels belong above backgrounds but below cursor, glyphs and decorations.
     let image_rect = |[x, y, w, h]: [f32; 4]| {

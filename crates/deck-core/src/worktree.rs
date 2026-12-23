@@ -1057,7 +1057,7 @@ pub struct TabCwd {
 
 /// The canonical form of `p`: symlinks resolved; a path that no longer exists keeps its missing
 /// tail below the deepest existing ancestor. The Windows verbatim prefix is dropped.
-fn canonical(p: &Path) -> PathBuf {
+pub(crate) fn canonical(p: &Path) -> PathBuf {
     let mut tail: Vec<&OsStr> = Vec::new();
     let mut cur = p;
     loop {
@@ -1089,6 +1089,11 @@ fn keys(p: &Path) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Whether `dir` is `root` (in [`canonical`] form) or lies inside it.
+pub(crate) fn lies_inside(dir: &Path, root: &Path) -> bool {
+    keys(&canonical(dir)).starts_with(&keys(root))
 }
 
 /// The tabs to stop when the worktree goes away: those whose live folder is inside it. A tab

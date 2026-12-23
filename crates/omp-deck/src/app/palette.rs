@@ -799,6 +799,24 @@ impl App {
             need(self.cfg.browser_view, "Turned off in Settings")
                 .or(need(self.changes_available(), NEED_TAB)),
         );
+        let shell_why = self.shell_blocked();
+        add(
+            "shell.toggle",
+            "View: Shell",
+            Some("Ctrl+Shift+J"),
+            ICON_TERMINAL,
+            shell_why,
+        );
+        add("shell.new", "Shell: New", None, ICON_PLUS, shell_why);
+        let shown_why = self.shell_missing();
+        add(
+            "shell.search",
+            "Shell: Find in output…",
+            Some("Ctrl+Shift+F"),
+            ICON_SEARCH,
+            shown_why,
+        );
+        add("shell.end", "Shell: End", None, ICON_POWER, shown_why);
         add(
             "view.switcher",
             "Go to tab, session or project…",
@@ -1440,6 +1458,10 @@ impl App {
             }
             "view.changes" => self.toggle_changes_panel(),
             "view.browser" => self.toggle_browser_panel(),
+            "shell.toggle" => self.open_shell_panel(),
+            "shell.new" => self.new_shell(),
+            "shell.search" => self.shell.search(),
+            "shell.end" => self.request_end_shown_shell(),
             "app.settings" => self.open_settings(),
             "mobile.pair" => self.start_pairing(),
             "mobile.show-pairing" => self.mobile.restore(),

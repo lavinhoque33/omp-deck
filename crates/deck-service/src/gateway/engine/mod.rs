@@ -53,6 +53,7 @@ use deck_core::inventory::{InventoryEntry, StatsCache};
 use deck_core::omp::{Omp, UpdateStatus};
 use deck_core::selfupdate::{Applied, InstallKind, Release};
 use deck_core::sessions::{SessionWatcher, SessionsRoot};
+use deck_core::shell::Shells;
 use deck_core::status::{GitFollowPolicy, StatusWatcher};
 use deck_core::usage::UsageSnapshot;
 use deck_term::{Clipboard, InputMeta};
@@ -475,6 +476,9 @@ pub(crate) struct Engine {
     root: SessionsRoot,
     backends: Backends,
     ctl_ns: String,
+    /// The user's own shells (never listed or controlled here): a worktree is not removed
+    /// under a busy one.
+    shells: Option<Shells>,
     ctl_ext: Option<PathBuf>,
     omp: Option<Omp>,
     /// The settings overlay every omp session launched here reads (`PI_CONFIG_FILES`), kept in
@@ -568,6 +572,9 @@ impl Engine {
         let backends = Backends::detect(cfg.session_backend);
         backends.prepare();
         let ctl_ns = backends.ctl_namespace();
+        let shells = Shells::new(&profile.host_namespace)
+            .inspect_err(|e| log::warn!("the user's shells cannot be reached: {e}"))
+            .ok();
         let ctl_ext = dirs::data_dir().and_then(|d| {
             deck_core::ctl::install_extension(&d.join("omp-deck"))
                 .map_err(|e| log::warn!("live control extension unavailable: {e}"))
@@ -647,6 +654,7 @@ impl Engine {
             root,
             backends,
             ctl_ns,
+            shells,
             ctl_ext,
             omp,
             omp_overlay,
@@ -817,6 +825,7 @@ impl Engine {
             root: self.root.clone(),
             backends: self.backends.clone(),
             ctl_ns: self.ctl_ns.clone(),
+            shells: self.shells.clone(),
             service: self.service.clone(),
             destination: self.cfg.backup_destination,
             handles: self.handles.clone(),

@@ -79,6 +79,7 @@ enum DockMenu {
 #[derive(Clone, Copy)]
 enum DockPick {
     Command(&'static str),
+    Shell,
     Menu(DockMenu),
     Palette,
 }
@@ -199,6 +200,13 @@ const DOCK_ACTIONS: &[DockAction] = &[
         kind: None,
         pick: DockPick::Command("view.browser"),
         hint: "Watch and use the page the agent has open (Ctrl+Shift+O).",
+    },
+    DockAction {
+        title: "Shell",
+        glyph: "\u{e181}",
+        kind: None,
+        pick: DockPick::Shell,
+        hint: "Work in a shell of your own in this folder (Ctrl+Shift+J).",
     },
     DockAction {
         title: "More",
@@ -595,6 +603,7 @@ fn run(deck: &mut Deck, pick: DockPick, cx: &mut Context<Deck>) {
             deck.request_focus = true;
             cx.notify();
         }
+        DockPick::Shell => deck.press_shell(cx),
         DockPick::Palette => deck.command(NativeAction::Palette, cx),
         DockPick::Menu(_) => {}
     }
@@ -1329,6 +1338,12 @@ impl Deck {
             }
             return;
         }
+        if self.shell.has_keys(window, cx)
+            && (self.shell_key(ev, window, cx)
+                || matches!(chord, None | Some(Shortcut::Open(NativeAction::Models))))
+        {
+            return;
+        }
         if self.hold_down(ev, window, cx) {
             window.prevent_default();
             cx.stop_propagation();
@@ -1558,6 +1573,17 @@ impl Deck {
                     .child(dock_text(text))
                     .on_click(cx.listener(|d, _, _, cx| d.command(NativeAction::Browser, cx))),
                 "Agent's browser",
+                cx,
+                move |_| hint.clone(),
+            )
+        }));
+        details = details.children(self.shell_chip().map(|(text, hint)| {
+            dock_tip(
+                dock_chip("shell", "\u{e181}", TEAL)
+                    .max_w(px(170.))
+                    .child(dock_text(text))
+                    .on_click(cx.listener(|d, _, _, cx| d.press_shell(cx))),
+                "Shell",
                 cx,
                 move |_| hint.clone(),
             )

@@ -182,7 +182,8 @@ impl TerminalPane {
         self.views.retain(|uid, v| {
             if !hidden
                 && (desktop.active() == Some(*uid)
-                    || desktop.split().is_some_and(|s| s.slot_of(*uid).is_some()))
+                    || desktop.split().is_some_and(|s| s.slot_of(*uid).is_some())
+                    || desktop.shell_on_screen() == Some(Some(*uid)))
                 && desktop.tsp(*uid).is_none_or(|handle| !handle.live())
             {
                 return true;
@@ -204,14 +205,24 @@ impl TerminalPane {
         }
     }
 
+    /// Whether a tab's terminal has the keyboard (a shell's is not one).
     pub(crate) fn focused(&self, window: &Window) -> bool {
-        self.views.values().any(|v| {
-            v.focus.is_focused(window)
-                || v.menu
-                    .as_ref()
-                    .is_some_and(|menu| menu.popup.is_focused(window))
+        self.views.iter().any(|(uid, v)| {
+            !desktop::is_shell_view(*uid)
+                && (v.focus.is_focused(window)
+                    || v.menu
+                        .as_ref()
+                        .is_some_and(|menu| menu.popup.is_focused(window)))
         })
     }
+
+    /// Fills in the text to mark in a view just drawn with [`TerminalPane::view`].
+    pub(crate) fn mark(&self, uid: u64, fill: impl FnOnce(&mut Vec<deck_term::Span>)) {
+        if let Some(v) = self.views.get(&uid) {
+            fill(&mut v.shared.borrow_mut().marks);
+        }
+    }
+
     /// Applies the input queued since the last frame to `term` and returns the view of it.
     /// `focus` takes keyboard focus for the view (a tab was just shown or clicked).
     pub(crate) fn view(
@@ -464,7 +475,9 @@ impl TerminalPane {
                 } else {
                     None
                 }
-            });
+            })
+            // The shell panel says these itself, with the way out.
+            .filter(|_| !(desktop::is_shell_view(uid) && (term.is_displaced() || term.is_lost())));
 
         let mut root = div()
             .id(("terminal", uid))
@@ -510,7 +523,9 @@ impl TerminalPane {
 
 impl Deck {
     fn shown_terminal(&mut self, uid: u64) -> Option<&mut Terminal> {
-        if self.desktop.split().is_some() {
+        if desktop::is_shell_view(uid) {
+            self.desktop.shell_terminal(uid)
+        } else if self.desktop.split().is_some() {
             self.desktop.pane_terminal(uid)
         } else {
             self.desktop.terminal_mut(uid)

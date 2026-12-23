@@ -85,20 +85,6 @@ fn notice(title: &'static str, text: impl Into<SharedString>) -> Div {
         )
 }
 
-/// A strip above the page that asks for something.
-fn strip(tone: u32) -> Div {
-    row()
-        .flex_shrink_0()
-        .flex_wrap()
-        .gap_2()
-        .px_2()
-        .py(px(5.))
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(tone).alpha(0.7))
-        .bg(rgb(tone).alpha(0.08))
-}
-
 impl Deck {
     pub(super) fn close_browser(&mut self, cx: &mut Context<Self>) {
         if self.desktop.browser().is_some() {

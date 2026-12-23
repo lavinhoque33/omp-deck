@@ -162,6 +162,15 @@ impl Gw {
         matches!(self.link, Link::Up(_))
     }
 
+    /// What the linked gateway understands
+    /// ([`LEVEL`](deck_service::gateway::protocol::LEVEL)); 0 without one.
+    pub fn level(&self) -> u32 {
+        match &self.link {
+            Link::Up(w) => w.level,
+            _ => 0,
+        }
+    }
+
     pub fn settings(&self) -> &RemoteSettings {
         &self.settings
     }
@@ -654,12 +663,6 @@ impl Gw {
     /// client's active tab, with that session's target.
     pub fn status(&self) -> Option<(SessionTarget, SessionStatus)> {
         self.client.state().status.get()?.as_ref().clone()
-    }
-
-    /// [`Gw::status`] when it belongs to `target`'s session.
-    pub fn status_of(&self, target: &SessionTarget) -> Option<SessionStatus> {
-        let (t, s) = self.status()?;
-        (t.key == target.key).then_some(s)
     }
 
     pub fn usage(&self) -> Option<Arc<UsageView>> {
