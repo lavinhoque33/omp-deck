@@ -195,6 +195,7 @@ fn effect(id: &str) -> Option<&'static str> {
         "worktree.remove" => "Review the branch and working tree before removing this checkout.",
         "worktree.cancel" => "Cancel the pending finish for this checkout.",
         "view.changes" => "Inspect diffs, leave review comments or browse rollback checkpoints.",
+        "view.browser" => "Watch the page the agent's browser has open, and click or type in it.",
         "view.sessions" => "Manage saved conversations and running processes across projects.",
         "view.dashboard" => "Inspect agents, activity and orchestration across sessions.",
         "view.usage" => "Review provider quotas, costs and account preferences.",
@@ -300,7 +301,7 @@ impl Desktop {
                 p.summary = effect(id);
                 match id.as_str() {
                     "tab.reopen" | "project.unfocus" => return Some(p),
-                    "view.changes" | "view.chat" | "view.terminal" => {}
+                    "view.changes" | "view.browser" | "view.chat" | "view.terminal" => {}
                     _ if matches!(
                         id.split('.').next(),
                         Some("session" | "project" | "tab" | "worktree" | "model" | "thinking")
@@ -390,6 +391,7 @@ fn screen_of(id: &str) -> Option<NativeAction> {
         "view.usage" => NativeAction::Usage,
         "view.dashboard" => NativeAction::Agents,
         "view.changes" => NativeAction::Changes,
+        "view.browser" => NativeAction::Browser,
         "view.sessions" => NativeAction::Sessions,
         "view.switcher" => NativeAction::Switcher,
         "session.tree" => NativeAction::Tree,

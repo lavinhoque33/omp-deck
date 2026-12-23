@@ -44,14 +44,14 @@ pub(super) struct PendingWrite {
 
 /// A gateway topic this window is subscribed to, and the revision of it last taken.
 #[derive(Default)]
-struct Follow {
+pub(super) struct Follow {
     topic: Option<Topic>,
     seen: u64,
 }
 
 impl Follow {
     /// Subscribes to `topic` instead of the one followed so far; `None` only stops.
-    fn point(&mut self, gw: &Gw, topic: Option<Topic>) {
+    pub(super) fn point(&mut self, gw: &Gw, topic: Option<Topic>) {
         if self.topic == topic {
             return;
         }
@@ -65,7 +65,7 @@ impl Follow {
     }
 
     /// The topic's value when it is newer than the one taken before.
-    fn news(&mut self, gw: &Gw) -> Option<TopicValue> {
+    pub(super) fn news(&mut self, gw: &Gw) -> Option<TopicValue> {
         let topic = self.topic.as_ref()?;
         let revision = gw.revision(topic);
         if revision == 0 || revision == self.seen {
@@ -286,9 +286,8 @@ impl App {
 
     /// Shows the panel (it replaces the agents dashboard, which would hide it).
     pub(super) fn open_changes_panel(&mut self) {
-        if !self.changes.open {
-            self.changes.open = true;
-        }
+        self.changes.open = true;
+        self.browser.open = false;
         self.close_dashboard();
         self.ctx.request_repaint();
     }

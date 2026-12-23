@@ -870,6 +870,7 @@ impl Engine {
                         .as_ref()
                         .and_then(|snapshot| snapshot.model.as_ref())
                         .map(|model| model.thinking.clone()),
+                    browser_pages: self.browser_pages(snapshot.as_deref()).to_vec(),
                     role: m.role.clone(),
                     label: m.display_label(),
                     cwd: m.cwd.clone(),
@@ -2379,8 +2380,13 @@ impl Engine {
                     != current.and_then(|s| s.progress.as_ref());
                 let pending_ui_changed = controller_pending_ui(previous, link.seen_ui_hook)
                     != controller_pending_ui(current, ui_hook);
-                self.dirty.controllers |=
-                    connection_changed || progress_changed || model_changed || pending_ui_changed;
+                let pages_changed =
+                    previous.map(|s| &s.browser_pages) != current.map(|s| &s.browser_pages);
+                self.dirty.controllers |= connection_changed
+                    || progress_changed
+                    || model_changed
+                    || pending_ui_changed
+                    || pages_changed;
                 link.seen_ui_hook = ui_hook;
                 link.seen = (connected, latest);
                 changed.push((key, connection_changed || model_changed));

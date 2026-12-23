@@ -22,10 +22,11 @@ use std::sync::Arc;
 
 use deck_core::agents::{AgentsSnapshot, AgentsTarget};
 use deck_core::config::{AppConfig, GatewayMode};
+use deck_core::ctl::browser::BrowserAct;
 use deck_core::fleet::{FleetSnapshot, FleetTarget};
 use deck_core::sessions::ProjectGroup;
 use deck_core::status::SessionStatus;
-use deck_service::controller::{Command, RequestKey, SessionTarget, Submitted};
+use deck_service::controller::{Command, RequestKey, SessionKey, SessionTarget, Submitted};
 use deck_service::gateway::client::{
     ClientEvent, GatewayClient, GatewayOptions, Link, Pending, RemoteSettings,
 };
@@ -189,6 +190,27 @@ impl Gw {
             let f = f.take()?;
             let r = r.map_err(|e| e.to_string());
             Some(Some(Box::new(move |app: &mut App| f(app, r)) as Job))
+        }));
+        self.ctx.request_repaint();
+    }
+
+    /// Does `act` with the page `id` of `session`'s browser; `done` runs with the copied text,
+    /// if any.
+    pub fn browser(
+        &mut self,
+        session: SessionKey,
+        page: String,
+        id: u64,
+        act: BrowserAct,
+        done: impl FnOnce(&mut App, Result<Option<String>, String>) + 'static,
+    ) {
+        let pending = self.client.browser(session, page, id, act);
+        let mut done = Some(done);
+        self.polls.push(Box::new(move || {
+            let r = pending.try_take()?;
+            let done = done.take()?;
+            let r = r.map_err(|e| e.to_string());
+            Some(Some(Box::new(move |app: &mut App| done(app, r)) as Job))
         }));
         self.ctx.request_repaint();
     }

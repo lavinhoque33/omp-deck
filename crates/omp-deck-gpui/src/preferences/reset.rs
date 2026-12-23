@@ -112,6 +112,7 @@ pub(super) fn change(id: Id, env: &Env<'_>) -> Option<Change> {
             Change::HonorSubagentEffort
         ),
         Id::Checkpoints => changed!(c.checkpoints, d.checkpoints, Change::Checkpoints),
+        Id::BrowserView => changed!(c.browser_view, d.browser_view, Change::BrowserView),
         Id::MemoryProfile => changed!(memory.profile, d.memory.profile, |profile| {
             Change::Memory(deck_core::config::MemoryConfig { profile, ..memory })
         }),

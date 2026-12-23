@@ -34,6 +34,7 @@ use crate::{
     context_menu::Popup,
 };
 use grid::GridElement;
+pub(crate) use input::punctuation_base;
 use menu::{Menu, Pick};
 use state::{Metrics, Ptr, Queued, Shared, State};
 

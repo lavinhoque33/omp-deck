@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+pub mod browser;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -40,12 +41,15 @@ pub const EXTENSION_SOURCE: &str = include_str!("../assets/ompdeck-ctl.ts");
 
 const HANDOFF_MODULE_SOURCE: &str = include_str!("../assets/ompdeck-handoff.ts");
 
-/// Lowercase SHA-256 of the embedded control and handoff code, before stamping.
+const BROWSER_MODULE_SOURCE: &str = include_str!("../assets/ompdeck-browser.ts");
+
+/// Lowercase SHA-256 of the embedded control code and its modules, before stamping.
 pub fn extension_revision() -> &'static str {
     static REVISION: LazyLock<String> = LazyLock::new(|| {
         let digest = Sha256::new()
             .chain_update(EXTENSION_SOURCE)
-            .chain_update(HANDOFF_MODULE_SOURCE);
+            .chain_update(HANDOFF_MODULE_SOURCE)
+            .chain_update(BROWSER_MODULE_SOURCE);
         format!("{:x}", digest.finalize())
     });
     REVISION.as_str()
@@ -102,6 +106,7 @@ pub fn install_extension(dir: &Path) -> io::Result<PathBuf> {
     });
     install_asset(dir, ADVISOR_MODULE_FILE, ADVISOR_MODULE_SOURCE)?;
     install_asset(dir, "ompdeck-handoff.ts", HANDOFF_MODULE_SOURCE)?;
+    install_asset(dir, "ompdeck-browser.ts", BROWSER_MODULE_SOURCE)?;
     install_asset(dir, EXTENSION_FILE, STAMPED_SOURCE.as_str())
 }
 
@@ -438,6 +443,9 @@ pub struct LiveSnapshot {
     /// conversation instead of steering the run. [`CtlCommand::Steer`] steers it regardless.
     #[serde(default)]
     pub steer_aside: bool,
+    /// The pages omp's browser tool has open, subagents' included.
+    #[serde(default)]
+    pub browser_pages: Vec<browser::BrowserPage>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -1240,6 +1248,8 @@ struct WireSnapshot {
     progress: Option<Lenient<WireProgress>>,
     #[serde(default, rename = "steerAside")]
     steer_aside: bool,
+    #[serde(default, rename = "browserPages")]
+    browser_pages: Vec<Lenient<browser::BrowserPage>>,
 }
 
 #[derive(Deserialize)]
@@ -1481,6 +1491,14 @@ impl From<WireSnapshot> for LiveSnapshot {
             pid: w.pid,
             session_file: w.session_file,
             steer_aside: w.steer_aside,
+            browser_pages: w
+                .browser_pages
+                .into_iter()
+                .filter_map(|p| match p {
+                    Lenient::Ok(p) => Some(p),
+                    Lenient::Bad(_) => None,
+                })
+                .collect(),
             main_idle: w.main_idle,
             leaf: w.leaf,
             tail: w.tail,

@@ -443,6 +443,24 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
 
   </details>
 
+- **Browser panel**: Watch the page omp's agent is working in, and click, type and scroll in it yourself.
+
+  <details><summary>More</summary>
+
+  Ctrl+Shift+O, or click the page's chip in the status bar while the agent has one open. The page appears beside the
+  conversation, live, in the same place as the Changes panel. Click it to take the keyboard: log in, fill in
+  a field or correct the agent, then let it go on. The panel says when the agent is using the page.
+  Back, Forward, Reload and the address field work as in a browser, and copy and paste go through your clipboard. Questions
+  the page asks (confirm, prompt) and its dropdown lists appear in the panel. A page that wants a new window is offered
+  to you: open it here, in your own browser, or ignore it. Closing the panel leaves the page open for the agent.
+
+  The panel shows pages of the browsers omp starts itself (its WebKit and Chromium). A page the agent uses in your own browser is only
+  listed. File choosers and date or color pickers cannot be shown; a date can be typed. The pictures stay on your
+  computer and are not saved. The phone app does not show pages. Sessions started by an older OmpDeck need a restart first.
+  Turn it off under **Settings → General → Show the agent's browser**.
+
+  </details>
+
 - **Command palette**: Find actions by name or jump straight to a tab, session or project.
 
   <details><summary>More</summary>
@@ -675,6 +693,7 @@ The default session store is `$PI_CODING_AGENT_DIR/sessions` if set, otherwise `
 | Ctrl+Shift+K | Command palette |
 | Ctrl+Shift+E | Quick switcher: open tabs, sessions, projects |
 | Ctrl+Shift+G | Changes panel |
+| Ctrl+Shift+O | Browser panel: the page the agent has open |
 | Ctrl+PgUp / Ctrl+PgDn | Previous / next tab |
 | Ctrl+Shift+A | Agents dashboard |
 | Ctrl+Alt+Arrow | Move focus between split panes |

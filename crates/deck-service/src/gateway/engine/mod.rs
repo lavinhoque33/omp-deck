@@ -11,6 +11,7 @@
 mod agent_tools;
 mod auth;
 mod bookmarks;
+mod browser;
 pub(super) mod checkpoints;
 mod ci;
 mod compared;
@@ -1151,6 +1152,24 @@ impl Engine {
                 }
                 self.reply(conn, id, Ok(Answer::Done));
             }
+            Request::Browser {
+                session,
+                page,
+                id: page_id,
+                act,
+            } => {
+                if role == Role::Supervisor {
+                    self.reply(
+                        conn,
+                        id,
+                        Err(GatewayError::Refused(
+                            "the supervisor has no sessions".to_owned(),
+                        )),
+                    );
+                    return;
+                }
+                self.browser_act(conn, id, (session, page), page_id, act);
+            }
             Request::ObserveModel { target, facts } => {
                 if role == Role::Supervisor {
                     self.reply(
@@ -1526,6 +1545,8 @@ impl Engine {
         {
             self.write_overlay();
         }
+        // Every session's page list, and whether a page may be shown.
+        self.dirty.controllers |= old.browser_view != self.cfg.browser_view;
         self.sync_mobile_link();
         self.changed(Topic::Settings);
     }
@@ -1666,6 +1687,7 @@ impl Engine {
             Topic::Inventory
             | Topic::Changes(_)
             | Topic::Compared { .. }
+            | Topic::Browser { .. }
             | Topic::Tree(_)
             | Topic::Fleet
             | Topic::Agents

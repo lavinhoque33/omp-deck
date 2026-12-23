@@ -3259,6 +3259,7 @@ mod tests {
             progress: None,
             pending_ui: Vec::new(),
             current_thinking: None,
+            browser_pages: Vec::new(),
             target: SessionTarget {
                 epoch: ServiceEpoch([7; 16]),
                 key: SessionKey::tmux("omp-deck-test-1", "omp-x"),

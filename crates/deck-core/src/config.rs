@@ -159,6 +159,8 @@ pub struct AppConfig {
     pub follow_agent_worktree: bool,
     /// Capture the repository before the main agent's first mutating tool in each run.
     pub checkpoints: bool,
+    /// Show the pages omp's browser tool has open, and let the user use them.
+    pub browser_view: bool,
     /// Look for new OmpDeck releases at startup and every 6 h.
     pub check_app_updates: bool,
     /// Version the user chose to skip ("Skip this version").
@@ -445,6 +447,7 @@ impl Default for AppConfig {
             handoff: HandoffConfig::default(),
             follow_agent_worktree: false,
             checkpoints: false,
+            browser_view: true,
             check_app_updates: true,
             skipped_app_version: None,
             palette_recent: Vec::new(),

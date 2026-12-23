@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod advanced;
 mod backups;
+mod browser;
 mod changes;
 mod choices;
 mod chrome;
@@ -27,6 +28,7 @@ mod questions;
 mod scrollbar;
 mod search;
 mod selection_bar;
+mod side_pane;
 mod sidebar;
 mod split;
 mod terminal;
@@ -92,6 +94,9 @@ struct Deck {
     inventory: inventory::Inventory,
     trails: trails::Trails,
     review: changes::ReviewPanel,
+    browser: browser::BrowserPane,
+    /// Where `review` or `browser` is shown.
+    side: side_pane::SidePane,
     selection_bars: selection_bar::Areas,
     destination: destination::Inputs,
     usage: usage::UsageUi,
@@ -231,6 +236,8 @@ impl Deck {
             inventory: Default::default(),
             trails: Default::default(),
             review: Default::default(),
+            browser: Default::default(),
+            side: Default::default(),
             selection_bars: Default::default(),
             destination: Default::default(),
             usage: Default::default(),

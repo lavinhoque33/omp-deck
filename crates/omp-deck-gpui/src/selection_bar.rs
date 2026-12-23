@@ -124,7 +124,7 @@ impl Deck {
             Source::Diff => self.quote_diff(cwd),
         };
         let mut order = [Source::Conversation, Source::Diff];
-        if self.review.owns_keys(window, cx) {
+        if self.review_has_keys(window, cx) {
             order.reverse();
         }
         let Some((source, quoted)) = order
@@ -137,7 +137,7 @@ impl Deck {
         if self.insert(uid, Insert::Lines(quoted.text), window, cx) {
             self.end_selection(source);
             // The message is behind a review that fills the window.
-            self.review.expanded = false;
+            self.side.expanded = false;
         } else {
             self.desktop.note(
                 "This session can't take text right now. Your selection is still there: try again once its input is free.",

@@ -347,7 +347,7 @@ impl Deck {
             .gap_1()
             .min_w_0()
             .p_2()
-            .bg(rgb(CANVAS))
+            .bg(rgb(crate::side_pane::CANVAS))
             .rounded_md()
             .border_1()
             .border_color(rgb(BLUE))

@@ -413,6 +413,8 @@ pub enum SettingsAction {
     Handoff(deck_core::config::HandoffConfig),
     /// "Checkpoint the repo before agent edits" (`AppConfig.checkpoints`).
     Checkpoints(bool),
+    /// "Show the agent's browser" (`AppConfig.browser_view`).
+    BrowserView(bool),
     /// "Guess it from the agent's commands" (`AppConfig.follow_agent_worktree`).
     FollowAgentWorktree(bool),
     SetCheckUpdates(bool),

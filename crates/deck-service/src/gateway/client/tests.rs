@@ -331,6 +331,17 @@ fn a_busy_older_owner_is_kept_and_never_told_to_exit() {
         refused.outcome.wait(TIMEOUT),
         Some(Err(GatewayError::Refused(e))) if e.contains("0.0.1")
     ));
+    let steps = Vec::new();
+    let refused = client.browser(
+        SessionKey::tmux("ns", "s"),
+        "page".into(),
+        1,
+        BrowserAct::Input { steps },
+    );
+    assert!(matches!(
+        refused.wait(TIMEOUT),
+        Some(Err(GatewayError::Refused(e))) if e.contains("0.0.1")
+    ));
     let _sentinel = client.query(Query::OmpVersion);
     let env = until(&mut s, &mut asm, |r| {
         r.level() > 0

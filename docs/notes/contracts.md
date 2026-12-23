@@ -6302,3 +6302,49 @@ Gateway request level 2: `Topic::{Compared, Review}`, `Query::{History, ScopedDi
   Markdown quote. It is inserted at the caret of the active tab's composer and never sent.
 - Into omp's own editor or a terminal it is a bracketed paste, refused where the program did not ask for one. The terminal
   view's own text selection has no path or lines and offers nothing.
+
+## The agent's browser, live (user, 2026-12-23)
+The desktop shows the page omp's browser tool has open and passes the user's input to it. Gate: `deck-service/tests/browser_live.rs`
+(real omp, scripted model; Chromium, and WebKit when `PI_BROWSER_WEBKIT_PATH` names a host). Gateway request level 3:
+`Topic::Browser`, `Request::Browser`, `Setting::BrowserView`. No device api: the phone does not show pages.
+
+### Way to the page (`assets/ompdeck-browser.ts`, `deck_core::ctl::browser`)
+- **Nothing sits between omp and its browser.** The control extension imports omp's own `tools/browser/tab-supervisor` and uses the
+  connection omp has. omp keeps choosing, starting and updating the engine; `PI_BROWSER_WEBKIT_PATH` is never set.
+- Optional: the hello lists the feature `browser` only when the running omp has what it needs. Without it the rest of
+  live control works as before. Sessions started earlier need a restart.
+- The open pages are in the control snapshot (`browserPages`: name, id, kind, address, title, subagent, `live`). An id names one
+  opened page; one opened again under the same name has another. `live: false` = a page in the user's own browser
+  (relay, connected, Tern): listed, never shown or driven.
+- Pictures and input travel on two extra connections to the session's control endpoint, so neither delays the other or a command.
+  Frames are a long poll (`after`, `shot`); a view ends 3 s after the last question, and nothing is pictured while nobody looks.
+- Looking keeps a page from counting as idle. Input resumes a Chromium page omp froze between turns, and the view
+  freezes it again when it ends.
+
+### Gateway (`engine/browser.rs`)
+- One watch per looked-at page, with a thread for pictures and one for input. Only a client subscribed to the page may act on it.
+- Input is never journaled, repeated or sent again. `AppConfig.browser_view` (default on) off: no pages, no topic, no input.
+
+### Engine facts (omp 19.8.10; each cost a bug)
+- **WebKit has no push:** it is asked for a picture at most every 66 ms, down to twice a second on a still page. It draws nothing
+  while a `confirm`/`prompt` is open, and the picture asked for arrives once it is answered.
+- **WebKit questions are answered through omp** (`tab.dialog()`, then `tab.handleDialog()`). omp reads its events later than we do: a
+  question it learns of only after the answer looks open to it, and it refuses every following call on the page.
+- **Chromium drops changes** while three screencast frames are unacknowledged and never sends the last one later. A screenshot is
+  taken once such a page rests.
+- **Chromium opens no popups on a page that was frozen and resumed once**, and an open list is never in the pictures. OmpDeck draws the
+  list of a focused `<select>` itself: opened by the user's own press on it, Space, F4 or Alt+Up/Down; a pick sets the option and
+  sends `input` and `change`. Lists the page draws itself (`appearance: base-select`) are left to it.
+- Chromium drops input sent before the page's first paint.
+- A page that stopped at a question before anyone looked tells only omp's own session: it is read and answered through `runInTab`.
+- What the page returns (selection, list) is read in an isolated world. A password field's selection is never copied.
+
+### Desktop (`omp-deck/src/app/browser.rs`, `omp-deck-gpui/src/{browser,browser/keys,browser/page,side_pane}.rs`)
+- Changes and the browser share one place beside the conversation (`SidePane`), one at a time, with one width.
+- A click on the picture gives it the keyboard and reaches the page. Pointer moves are sent only then, so the agent's own hovering is
+  left alone. The wheel works without it.
+- The panel keeps Ctrl+C/X/V, Shift+Insert/Delete, Ctrl+L, Ctrl+R/F5 and Alt+Left/Right. Escape: address field → page; question →
+  dismiss; page → the page; otherwise it closes the panel. Everything else goes to the page.
+- Addresses: `http`, `https`, `file`, `about` only. New windows are offered (here, own browser, ignore), never opened unasked.
+- Not covered: file choosers, date and color pickers (type the value), a page's own copy handlers, bare modifier presses, lists in
+  frames of another origin.

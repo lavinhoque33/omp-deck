@@ -17,6 +17,7 @@ import type { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/sess
 import type { cfgWorktreeOnExit } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { readPlanFile } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type * as BrowserView from "./ompdeck-browser.ts";
 
 // Replaced by install_extension. Keep the identity in this loaded module: the installed
 // file may be replaced while this process is still serving the older build.
@@ -333,6 +334,12 @@ export default async function ompdeckCtl(api: any) {
         G.__ompdeckHandoff = true;
       } catch (e) { log("handoff API unavailable: " + e); }
     }
+    // Optional: the live view of the browser tool's pages. Nothing is loaded for it: omp's own session imports the module.
+    let browser: typeof BrowserView | undefined;
+    try {
+      browser = await import("./ompdeck-browser.ts");
+      if (!browser.available) browser = undefined;
+    } catch (e) { log("browser view unavailable: " + e); }
     // Static imports would fail the entire extension on older omp; only parking depends on these exports.
     let readParkHeader: typeof readSessionHeaderId | undefined;
     let worktreeOnExit: typeof cfgWorktreeOnExit | undefined;
@@ -908,8 +915,14 @@ export default async function ompdeckCtl(api: any) {
           return typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
         } catch { return null; }
       };
+      const browserPages = () => {
+        try {
+          return browser?.browserPages(id => { const ref = registry.get(id); return ref && ref.kind !== "main" ? ref.displayName || id : null; }) ?? [];
+        } catch (e) { log("browser pages failed: " + e); return []; }
+      };
       const snapshot = () => {
         const root = rootFile();
+        const pages = browserPages();
         let agents: any[] = [];
         try {
           // The registry is process-global and keeps agents of earlier sessions (/new, /resume): scope to the current root like the Hub.
@@ -923,7 +936,7 @@ export default async function ompdeckCtl(api: any) {
               unread: unreadOf(r.id),
             }));
         } catch (e) { log("snapshot failed: " + e); }
-        return { t: "agents", pid: process.pid, sessionFile: root, mainIdle: mainIdle(), leaf: mainLeaf(), tail: mainTail(), agents, context: contextCache, model: mainModel(), account: mainAccount(), progress: mainProgress(), pendingUi: [...pendingUi.values()].map(p => p.summary), ...(steersAside() ? { steerAside: true } : {}) };
+        return { t: "agents", pid: process.pid, sessionFile: root, mainIdle: mainIdle(), leaf: mainLeaf(), tail: mainTail(), agents, context: contextCache, model: mainModel(), account: mainAccount(), progress: mainProgress(), pendingUi: [...pendingUi.values()].map(p => p.summary), ...(pages.length ? { browserPages: pages } : {}), ...(steersAside() ? { steerAside: true } : {}) };
       };
       let lastSnapshot = "";
       const push = (m: unknown) => {
@@ -1746,6 +1759,12 @@ export default async function ompdeckCtl(api: any) {
       async function handle(cmd: any): Promise<any> {
         if (cmd.t === "list") return { ok: true, snapshot: snapshot() };
         if (cmd.t === "steer") return steer(cmd);
+        if (browser && String(cmd.t).startsWith("browser_")) {
+          return browser.browserCommand(cmd, () => {
+            const sess = mainSession();
+            return sess?.settings && { cwd: sess.sessionManager.getCwd(), settings: sess.settings };
+          });
+        }
         // Before text that reaches omp as one `send` event: only omp's paste handler looks for secrets.
         if (cmd.t === "check_secrets") {
           const sess = mainSession();
@@ -2253,7 +2272,7 @@ export default async function ompdeckCtl(api: any) {
           ui_hook: uiState.hook,
           extension_revision: EXTENSION_REVISION,
           omp: String(VERSION),
-          features: tools.length ? ["tools", "deliver", "deliver_no_wake", "park_idle"] : ["park_idle"],
+          features: [...(tools.length ? ["tools", "deliver", "deliver_no_wake"] : []), "park_idle", ...(browser ? ["browser"] : [])],
           ...(tools.length ? { tools } : {}),
         }) + "\n");
         write(s, JSON.stringify(snapshot()) + "\n", true);

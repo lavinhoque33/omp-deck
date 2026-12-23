@@ -194,6 +194,13 @@ const DOCK_ACTIONS: &[DockAction] = &[
         hint: "Review changes in this project (Ctrl+Shift+G).",
     },
     DockAction {
+        title: "Browser",
+        glyph: "\u{e0e8}",
+        kind: None,
+        pick: DockPick::Command("view.browser"),
+        hint: "Watch and use the page the agent has open (Ctrl+Shift+O).",
+    },
+    DockAction {
         title: "More",
         glyph: "\u{e0b6}",
         kind: None,
@@ -1275,8 +1282,22 @@ impl Deck {
                 cx.stop_propagation();
                 return;
             }
-            if self.review.expanded || (chord.is_none() && self.review.owns_keys(window, cx)) {
+            if self.side.expanded || (chord.is_none() && self.review_has_keys(window, cx)) {
                 self.review_key(k, window, cx);
+                return;
+            }
+        }
+        if self.desktop.browser().is_some() && self.picker.is_none() && !self.desktop.detail_open()
+        {
+            if matches!(chord, Some(Shortcut::Open(NativeAction::Browser))) {
+                if !ev.is_held {
+                    self.close_browser(cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if self.side.expanded || (chord.is_none() && self.browser_has_keys(window, cx)) {
+                self.browser_key(k, window, cx);
                 return;
             }
         }
@@ -1364,7 +1385,7 @@ impl Deck {
                     self.desktop.reopen();
                 }
             }
-            Some(Shortcut::Open(Tree | Changes)) if self.active.is_none() => return,
+            Some(Shortcut::Open(Tree | Changes | Browser)) if self.active.is_none() => return,
             Some(Shortcut::Open(Models))
                 if self.raw_fallback || self.active.is_none_or(|i| self.tabs[i].terminal) =>
             {
@@ -1530,6 +1551,17 @@ impl Deck {
             ));
         }
         details = details.children(self.runs_chip(cx));
+        details = details.children(self.browser_chip().map(|(text, hint)| {
+            dock_tip(
+                dock_chip("browser", "\u{e0e8}", TEAL)
+                    .max_w(px(170.))
+                    .child(dock_text(text))
+                    .on_click(cx.listener(|d, _, _, cx| d.command(NativeAction::Browser, cx))),
+                "Agent's browser",
+                cx,
+                move |_| hint.clone(),
+            )
+        }));
         if let Some((label, url)) = b
             .git
             .as_ref()

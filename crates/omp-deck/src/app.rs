@@ -66,6 +66,7 @@ mod agents;
 mod app_update;
 mod backup;
 mod bar;
+pub(crate) mod browser;
 mod changes;
 mod chat_focus;
 mod ctl;
@@ -501,6 +502,7 @@ pub struct App {
     mobile: mobile::MobileUi,
     /// Changes panel.
     changes: changes::ChangesUi,
+    browser: browser::BrowserUi,
     /// Agent → OmpDeck tools: pending review requests and `show_changes` answers.
     agent_tools: agent_tools::AgentToolsUi,
     /// Health → "Restart all idle": its queue and result.
@@ -678,6 +680,7 @@ impl App {
             sync: project_sync::SyncUi::new(),
             mobile: mobile::MobileUi::new(),
             changes: changes::ChangesUi::default(),
+            browser: browser::BrowserUi::default(),
             agent_tools: agent_tools::AgentToolsUi::default(),
             restart_idle: restart_idle::RestartIdle::default(),
             app_update: app_update::AppUpdateUi::new(),
@@ -1810,6 +1813,11 @@ impl App {
                 self.cfg.checkpoints = v;
                 self.dirty = true;
             }
+            SettingsAction::BrowserView(v) => {
+                self.cfg.browser_view = v;
+                self.browser.open &= v;
+                self.dirty = true;
+            }
             SettingsAction::FollowAgentWorktree(v) => {
                 self.cfg.follow_agent_worktree = v;
                 self.dirty = true;
@@ -2933,6 +2941,7 @@ impl App {
         self.drive_agents();
         self.drive_dashboard();
         self.drive_changes(ctx);
+        self.drive_browser();
         self.drive_agent_tools();
     }
 

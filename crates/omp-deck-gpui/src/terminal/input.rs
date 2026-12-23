@@ -32,7 +32,7 @@ fn button(b: MouseButton) -> Option<TermButton> {
 /// GPUI exposes a layout key, not a scan code. XKB also folds Shift into symbols.
 /// Recover the US punctuation base as a fallback for modified keys, while
 /// retaining the layout symbol and typed text separately.
-fn punctuation_base(key: &str) -> Option<&'static str> {
+pub(crate) fn punctuation_base(key: &str) -> Option<&'static str> {
     Some(match key {
         "~" => "`",
         "!" => "1",

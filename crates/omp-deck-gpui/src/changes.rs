@@ -26,15 +26,11 @@ use compare::compare_label;
 
 const RED: u32 = 0xff8f8f;
 const SURFACE: u32 = 0x101d30;
-const CANVAS: u32 = 0x0e1724;
 
 type FileMenu = (crate::context_menu::Popup, Option<u64>, u64, Section, usize);
 
 #[derive(Default)]
 pub(super) struct ReviewPanel {
-    pub(super) expanded: bool,
-    width: Option<Pixels>,
-    pub(super) resize: Option<(Pixels, Pixels)>,
     pub(super) menu: Option<FileMenu>,
     compare_menu: Option<crate::context_menu::Popup>,
     drafts: HashMap<PathBuf, Draft>,
@@ -116,29 +112,6 @@ fn listen<E>(
 }
 
 impl ReviewPanel {
-    pub(super) fn owns_keys(&self, w: &Window, cx: &App) -> bool {
-        self.expanded
-            || self
-                .focus
-                .as_ref()
-                .is_some_and(|f| f.contains_focused(w, cx))
-    }
-
-    pub(super) fn extent(&self, window: Pixels) -> Pixels {
-        self.width
-            .unwrap_or(window * 0.43)
-            .clamp(px(476.), (window - px(410.)).max(px(476.)))
-    }
-
-    pub(super) fn drag(&mut self, x: Pixels, window: Pixels) -> bool {
-        if let Some((start, width)) = self.resize {
-            self.width =
-                Some((width + start - x).clamp(px(476.), (window - px(410.)).max(px(476.))));
-            true
-        } else {
-            false
-        }
-    }
     /// Drops the text selected in the shown diff.
     pub(super) fn clear_selection(&mut self) -> bool {
         self.diff.clear_selection()
@@ -149,14 +122,24 @@ impl ReviewPanel {
 }
 
 impl Deck {
+    /// Whether keys without an app command belong to the open panel.
+    pub(super) fn review_has_keys(&self, w: &Window, cx: &App) -> bool {
+        self.desktop.changes().is_some()
+            && (self.side.expanded
+                || self
+                    .review
+                    .focus
+                    .as_ref()
+                    .is_some_and(|f| f.contains_focused(w, cx)))
+    }
+
     pub(super) fn close_changes(&mut self, cx: &mut Context<Self>) {
         self.review.end_drag();
         self.review.diff.clear_selection();
         self.review.focus = None;
         self.review.menu = None;
         self.review.compare_menu = None;
-        self.review.expanded = false;
-        self.review.resize = None;
+        self.side.close();
         self.desktop.changes_action(Act::Close);
         self.request_focus = true;
         cx.notify();
@@ -449,7 +432,7 @@ impl Deck {
         let Some(v) = self.desktop.changes() else {
             return div();
         };
-        let expanded = self.review.expanded;
+        let expanded = self.side.expanded;
         let compact = width < px(970.);
         let short = window.viewport_size().height < px(760.);
         let tight = width / window.rem_size() < 30. && short;
@@ -509,7 +492,7 @@ impl Deck {
                 control("review-expand")
                     .child(if expanded { "Dock" } else { "Expand" })
                     .on_click(cx.listener(move |d, _, w, cx| {
-                        d.review.expanded = !expanded;
+                        d.side.expanded = !expanded;
                         if !expanded && let Some(f) = &d.review.focus {
                             f.focus(w, cx);
                         }
@@ -583,17 +566,8 @@ impl Deck {
                 shell = shell.child(self.comment_list(root, short, cx));
             }
         }
-        div()
-            .when(expanded, |v| {
-                v.absolute()
-                    .inset_0()
-                    .p(px(if compact { 9. } else { 20. }))
-                    .bg(rgb(CANVAS).alpha(0.78))
-            })
-            .when(!expanded, |v| {
-                v.relative().flex_none().h_full().w(width).pl(px(6.))
-            })
-            .occlude()
+        self.side
+            .frame(width, cx)
             .capture_any_mouse_down(cx.listener(|d, e: &MouseDownEvent, _, cx| {
                 if e.button == MouseButton::Left
                     && !e.modifiers.shift
@@ -632,34 +606,6 @@ impl Deck {
                 }),
             )
             .child(shell)
-            .when(!expanded, |v| {
-                v.child(
-                    div()
-                        .id("review-grip")
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(7.))
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .hover(|s| s.bg(rgb(BLUE).alpha(0.5)))
-                        .tooltip(crate::inventory::tip(
-                            "Drag to resize review · double-click to reset",
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |d, e: &MouseDownEvent, _, cx| {
-                                if e.click_count == 2 {
-                                    d.review.width = None;
-                                    d.review.resize = None;
-                                } else {
-                                    d.review.resize = Some((e.position.x, width));
-                                }
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        ),
-                )
-            })
+            .children(self.side.grip(width, cx))
     }
 }

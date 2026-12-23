@@ -29,6 +29,7 @@ use deck_core::backup::{
 };
 use deck_core::changes::{BranchBase, ChangedFile, Changes, DiffSide, FileDiff, History, Scope};
 use deck_core::config::{GatewayMode, SessionView};
+use deck_core::ctl::browser::{BrowserAct, BrowserFrame, BrowserPage};
 use deck_core::ctl::{CtlCommand, LiveSnapshot};
 use deck_core::fleet::{FleetSnapshot, FleetTarget};
 use deck_core::inventory::{InventoryEntry, SessionStats};
@@ -57,7 +58,7 @@ use crate::controller::{
 };
 use crate::notifications::inbox::Kind as InboxKind;
 use crate::review::saved::{ReviewEdit, Saved};
-use crate::settings::{Edit, SettingsError, Snapshot};
+use crate::settings::{Edit, Setting, SettingsError, Snapshot};
 use crate::status::TabStatus;
 use crate::statusfmt::Activity;
 
@@ -70,8 +71,9 @@ pub const PROTOCOL: u32 = 1;
 /// [`Mutation::CiTell`], [`Mutation::RestartIdle`], [`Mutation::ModelLimit`]. 2: saved review
 /// comments ([`Topic::Review`], [`Mutation::ReviewEdit`], [`Mutation::ReviewSend`],
 /// [`ReviewReply::Saved`]) and changes of a branch or commit ([`Topic::Compared`],
-/// [`Query::History`], [`Query::ScopedDiff`], [`Query::ScopedPatch`]).
-pub const LEVEL: u32 = 2;
+/// [`Query::History`], [`Query::ScopedDiff`], [`Query::ScopedPatch`]). 3: the pages of omp's
+/// browser ([`Topic::Browser`], [`Request::Browser`], [`Setting::BrowserView`]).
+pub const LEVEL: u32 = 3;
 
 /// Frame kinds.
 pub mod kind {
@@ -231,6 +233,14 @@ pub enum Request {
         seq: u64,
         value: SecretText,
     },
+    /// What the user does with the page `id` they look at ([`Topic::Browser`]): never journaled
+    /// or sent again. Answered with [`Answer::Browser`] when it is done.
+    Browser {
+        session: SessionKey,
+        page: String,
+        id: u64,
+        act: BrowserAct,
+    },
     /// Re-send pending review events after a GUI's event queue overflowed.
     AgentReviewsResync,
     /// Wait until every earlier settings edit is committed.
@@ -258,6 +268,7 @@ impl Request {
             Request::Subscribe(topic)
             | Request::Unsubscribe(topic)
             | Request::Query(Query::Topic(topic)) => match topic {
+                Topic::Browser { .. } => 3,
                 Topic::Compared { .. } | Topic::Review(_) => 2,
                 Topic::Ci => 1,
                 _ => 0,
@@ -265,7 +276,16 @@ impl Request {
             Request::Query(
                 Query::History { .. } | Query::ScopedDiff { .. } | Query::ScopedPatch { .. },
             ) => 2,
-            Request::Mutate { op, .. } => match **op {
+            Request::Browser { .. } => 3,
+            Request::Mutate { op, .. } => match &**op {
+                Mutation::Settings(edit)
+                    if edit
+                        .changes
+                        .iter()
+                        .any(|c| matches!(c, Setting::BrowserView(_))) =>
+                {
+                    3
+                }
                 Mutation::ReviewEdit { .. }
                 | Mutation::ReviewSend { .. }
                 | Mutation::AgentReviewReply {
@@ -374,6 +394,24 @@ pub enum Topic {
     },
     /// The saved review comments of the repository at this root.
     Review(PathBuf),
+    /// The page a session's browser tool has open under this name.
+    Browser {
+        session: SessionKey,
+        page: String,
+    },
+}
+
+/// [`Topic::Browser`]'s value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum BrowserView {
+    /// The session was not reached yet.
+    Connecting,
+    /// No such page is open.
+    Closed,
+    /// It cannot be shown, and why.
+    Unavailable(String),
+    /// Always with the page's last picture, if there is one.
+    Shown(Box<BrowserFrame>),
 }
 
 /// What [`Topic::Compared`] shows.
@@ -405,6 +443,7 @@ impl Topic {
             Topic::Inventory
                 | Topic::Changes(_)
                 | Topic::Compared { .. }
+                | Topic::Browser { .. }
                 | Topic::Tree(_)
                 | Topic::Fleet
                 | Topic::Agents
@@ -587,6 +626,8 @@ pub enum Answer {
     Maintenance(DrainState),
     /// A mutation was accepted (see [`Accepted`]).
     Accepted(Accepted),
+    /// [`Request::Browser`]: the text it copied.
+    Browser(Option<String>),
     /// [`Request::Outcome`].
     Outcome(Outcome),
     /// Subscribe/Unsubscribe/ClientState done.
@@ -760,6 +801,7 @@ pub enum TopicValue {
     /// `None`: not computed yet.
     Compared(Option<Result<Compared, String>>),
     Review(Vec<Saved>),
+    Browser(BrowserView),
     Tree {
         revision: u64,
         tree: Option<deck_core::tree::SessionTree>,
@@ -1102,6 +1144,9 @@ pub struct ControllerInfo {
     pub pending_ui: Vec<deck_core::ctl::PendingUi>,
     #[serde(default)]
     pub current_thinking: Option<String>,
+    /// The pages its browser tool has open; none while the setting is off.
+    #[serde(default)]
+    pub browser_pages: Vec<BrowserPage>,
     pub exit_code: Option<i32>,
     /// The indicator without the client's own bell marker ([`ServerEvent::Bell`]).
     pub status: TabStatus,

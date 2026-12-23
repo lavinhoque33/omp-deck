@@ -76,6 +76,7 @@ pub enum NativeAction {
     Usage,
     Agents,
     Changes,
+    Browser,
     Palette,
     Switcher,
     Sessions,
@@ -755,6 +756,53 @@ impl Desktop {
     pub fn changes(&self) -> Option<&crate::changes_view::ViewState> {
         let a = &self.app;
         (a.changes.open && a.changes_available() && !a.dash.open).then_some(&a.changes.view)
+    }
+
+    /// The pages the active session's browser has open; none while the setting is off.
+    pub fn browser_pages(&self) -> &[deck_core::ctl::browser::BrowserPage] {
+        self.app.browser_pages()
+    }
+
+    /// `None` while the browser panel is closed.
+    pub fn browser(&self) -> Option<crate::app::browser::BrowserPanel<'_>> {
+        self.app.browser_panel()
+    }
+
+    /// No pictures are needed while the window is not on screen.
+    pub fn browser_hidden(&mut self, hidden: bool) {
+        self.app.browser_hidden(hidden);
+    }
+
+    /// The newest picture of the shown page (JPEG as base64), once.
+    pub fn browser_picture(&mut self) -> Option<String> {
+        self.app.browser_picture()
+    }
+
+    pub fn browser_pick(&mut self, page: String) {
+        self.app.browser_pick(page);
+    }
+
+    pub fn browser_act(&mut self, act: deck_core::ctl::browser::BrowserAct) {
+        self.app.browser_act(act);
+    }
+
+    /// Opens the typed address in the shown page; false when it is none.
+    pub fn browser_open(&mut self, address: &str) -> bool {
+        self.app.browser_open(address)
+    }
+
+    /// Opens the window the page wanted in this page (`here`) or the user's own browser, or
+    /// neither.
+    pub fn browser_popup(&mut self, here: Option<bool>) {
+        self.app.browser_popup(here);
+    }
+
+    pub fn browser_external(&self) {
+        self.app.browser_external();
+    }
+
+    pub fn browser_copy_url(&mut self) {
+        self.app.browser_copy_url();
     }
 
     pub fn changes_action(&mut self, action: crate::changes_view::ChangesAction) {

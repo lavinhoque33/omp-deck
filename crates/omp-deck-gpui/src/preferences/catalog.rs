@@ -104,6 +104,7 @@ pub(super) enum Id {
     HandoffFullContext,
     HandoffRules,
     Checkpoints,
+    BrowserView,
     MemoryProfile,
     MemoryInheritParking,
     MemoryAgentIdle,
@@ -227,6 +228,14 @@ pub(super) static ITEMS: &[Item] = &[
         "Session backend",
         "Where new sessions run. Running sessions keep their backend.",
         "tmux host auto"
+    ),
+    item!(
+        Id::BrowserView,
+        General,
+        "Sessions",
+        "Show the agent's browser",
+        "Watch the page the agent has open beside the conversation, and click, type and scroll in it (Ctrl+Shift+O). Off: OmpDeck never looks at those pages.",
+        "browser webkit chromium page live picture web"
     ),
     item!(
         Id::NativeDecorations,

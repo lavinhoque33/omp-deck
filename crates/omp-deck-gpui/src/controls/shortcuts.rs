@@ -40,6 +40,7 @@ pub(super) fn workspace(event: &KeyDownEvent) -> Option<Shortcut> {
         (true, true, false, "u") => Open(Usage),
         (true, true, false, "i") => Open(NeedsYou),
         (true, true, false, "g") => Open(Changes),
+        (true, true, false, "o") => Open(Browser),
         (true, true, false, "b") => Open(Tree),
         (true, true, false, "a") => Open(Agents),
         (true, true, false, "s") => Open(Sessions),

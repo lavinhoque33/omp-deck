@@ -58,6 +58,7 @@ pub enum PreferenceChange {
     HandoffEnabled(bool),
     HandoffFullContext(bool),
     Checkpoints(bool),
+    BrowserView(bool),
     FollowAgentWorktree(bool),
     Notify(NotifyToggle, bool),
     /// Ask the gateway for a sample notification.
@@ -325,6 +326,7 @@ impl Desktop {
             }
             PreferenceChange::AgentTools(v) => A::AgentTools(v),
             PreferenceChange::Checkpoints(v) => A::Checkpoints(v),
+            PreferenceChange::BrowserView(v) => A::BrowserView(v),
             PreferenceChange::HonorSubagentEffort(v) => A::HonorSubagentEffort(v),
             PreferenceChange::Handoff(v) => A::Handoff(v),
             PreferenceChange::HandoffEnabled(enabled) => {

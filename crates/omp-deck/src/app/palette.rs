@@ -792,6 +792,14 @@ impl App {
             need(self.changes_available(), NEED_TAB),
         );
         add(
+            "view.browser",
+            "View: Agent's browser",
+            Some("Ctrl+Shift+O"),
+            ICON_GLOBE,
+            need(self.cfg.browser_view, "Turned off in Settings")
+                .or(need(self.changes_available(), NEED_TAB)),
+        );
+        add(
             "view.switcher",
             "Go to tab, session or project…",
             Some("Ctrl+Shift+E"),
@@ -1431,6 +1439,7 @@ impl App {
                 self.open_dashboard(false, crate::dashboard::DashTab::Orchestration)
             }
             "view.changes" => self.toggle_changes_panel(),
+            "view.browser" => self.toggle_browser_panel(),
             "app.settings" => self.open_settings(),
             "mobile.pair" => self.start_pairing(),
             "mobile.show-pairing" => self.mobile.restore(),

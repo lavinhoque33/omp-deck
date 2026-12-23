@@ -24,12 +24,15 @@ pub use crate::{
     checkpoints_view::Preview as CheckpointPreview,
     review::{About, Loc, Place, Saved},
 };
+pub use app::browser::BrowserPanel;
 pub use app::native_host::fleet;
 pub use app::native_host::usage;
 pub use app::native_host::{DestinationField, SaveSlot};
 pub use app::native_host::{advanced, backups, extensions};
 pub use app::phone;
 pub use app_update::{Phase as UpdatePhase, SettingsCard as UpdateCard, UpdateAction};
+pub use deck_core::ctl::browser;
+pub use deck_service::gateway::protocol::BrowserView;
 pub mod updates {
     pub use crate::app_update::{
         CheckState, cannot_update, is_package, mib, percent, relay_busy, relay_state_text,

@@ -40,6 +40,7 @@ pub(super) struct Interest {
     fleet: Option<FleetFollow>,
     agents: Option<AgentsFollow>,
     pub(super) compared: super::compared::Watches,
+    pub(super) browser: super::browser::Watches,
 }
 
 struct TranscriptFollow {
@@ -91,6 +92,7 @@ impl Engine {
         self.step_inventory(wanted.contains(&Topic::Inventory));
         self.step_changes(&wanted, now);
         self.step_compared(&wanted, now);
+        self.step_browser(&wanted);
         let wake = self.waker.callback();
 
         // Session trees.
@@ -369,6 +371,7 @@ impl Engine {
                     .unwrap_or(Ok(None)),
             ),
             Topic::Compared { dir, with } => TopicValue::Compared(i.compared.value(dir, with)),
+            Topic::Browser { session, page } => TopicValue::Browser(i.browser.value(session, page)),
             Topic::Tree(path) => match i.trees.get(path) {
                 Some((w, _)) => TopicValue::Tree {
                     revision: w.revision(),

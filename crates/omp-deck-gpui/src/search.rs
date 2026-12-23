@@ -95,6 +95,12 @@ impl Search {
         cx.notify();
     }
 
+    /// Shows a text that is too long for the field from its start.
+    pub(super) fn rewind(&mut self) {
+        self.anchor = 0;
+        self.caret = 0;
+    }
+
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
         if !self.value.is_empty() {
             self.value = "".into();

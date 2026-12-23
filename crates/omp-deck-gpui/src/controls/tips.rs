@@ -260,6 +260,17 @@ impl Render for DockTip {
                 Some(("Ctrl+Shift+G", "Review changes")),
             ),
             "GitHub runs" => (Some("Click to open a run"), 338., runs(deck), None),
+            "Agent's browser" => {
+                let text = text();
+                let (hint, url) = text.split_once('\n').unwrap_or((&text, ""));
+                let content = body().child(prose(hint.to_owned()));
+                (
+                    Some("The page it has open"),
+                    338.,
+                    content.child(field("Address", url.to_owned())),
+                    Some(("Ctrl+Shift+O", "Show or hide the page")),
+                )
+            }
             "Working directory" => (None, 338., body().child(field("Path", text())), None),
             "Context" | "Cost" | "Progress" | "Tokens" => (
                 Some("Click the status chip to pin this view"),
@@ -287,6 +298,7 @@ fn card(
         "Agents" => ("\u{e125}", BLUE),
         "Git changes" => ("\u{e0e2}", BLUE),
         "GitHub runs" => ("\u{e0e3}", BLUE),
+        "Agent's browser" | "Browser" => ("\u{e0e8}", BLUE),
         "Working directory" => ("\u{e0d7}", BLUE),
         "Context" | "Tokens" => ("\u{e06b}", BLUE),
         "Cost" => ("\u{e097}", BLUE),

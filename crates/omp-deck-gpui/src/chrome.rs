@@ -1070,6 +1070,16 @@ impl Deck {
             .child(body)
     }
 }
+impl Deck {
+    /// The panel beside the conversation.
+    fn side_panel(&mut self, width: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if self.desktop.browser().is_some() {
+            self.browser_panel(width, window, cx)
+        } else {
+            self.changes_panel(width, window, cx)
+        }
+    }
+}
 impl Render for Deck {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.desktop.preferences();
@@ -1082,8 +1092,11 @@ impl Render for Deck {
             16.
         }) * cfg.ui_scale;
         window.set_rem_size(rem);
+        let visible = window.visibility().is_visible();
+        self.desktop
+            .browser_hidden(!visible || self.desktop.detail_open());
         self.tick(window, cx);
-        if !window.visibility().is_visible() {
+        if !visible {
             return div();
         }
         self.sync_workspace(cx);
@@ -1114,17 +1127,21 @@ impl Render for Deck {
         {
             popup.restore_focus(window, cx);
         }
-        if !review_open {
-            self.review.expanded = false;
-            self.review.resize = None;
+        let browser_open = self.desktop.browser().is_some();
+        if !browser_open {
+            self.browser = Default::default();
         }
-        let expanded = review_open && self.review.expanded;
-        let docked = review_open
+        let side_open = review_open || browser_open;
+        if !side_open {
+            self.side.close();
+        }
+        let expanded = side_open && self.side.expanded;
+        let docked = side_open
             && !expanded
             && self.desktop.dashboard().is_none()
             && !self.desktop.detail_open();
         let drawer = docked && window.viewport_size().width < px(950.);
-        let review_width = self.review.extent(window.viewport_size().width);
+        let side_width = self.side.extent(window.viewport_size().width);
         let overlay = self.desktop.inventory_open()
             || self.desktop.trails_open()
             || self.desktop.usage_open()
@@ -1219,7 +1236,7 @@ impl Render for Deck {
         let sidebar_width = self.sidebar_extent(window.viewport_size().width);
         let left = self.sidebar
             && (wide || !inspect || self.active.is_none())
-            && (!docked || window.viewport_size().width - review_width - sidebar_width >= px(435.));
+            && (!docked || window.viewport_size().width - side_width - sidebar_width >= px(435.));
         let right =
             !docked && !self.desktop.detail_open() && inspect && (wide || self.active.is_some());
         self.live.drag_selection(window);
@@ -1234,7 +1251,7 @@ impl Render for Deck {
         };
         let mut tab_width = window.viewport_size().width - rem;
         if docked && !drawer {
-            tab_width -= review_width + gutter;
+            tab_width -= side_width + gutter;
         }
         if left {
             tab_width -= sidebar_width + gutter;
@@ -1279,7 +1296,7 @@ impl Render for Deck {
                 MouseButton::Left,
                 cx.listener(|d, _, _, cx| {
                     d.nav.end_dock_drag();
-                    d.review.resize = None;
+                    d.side.end_drag();
                     if d.live.end_drag() | d.end_sidebar_drag() {
                         cx.notify();
                     }
@@ -1289,7 +1306,7 @@ impl Render for Deck {
                 MouseButton::Left,
                 cx.listener(|d, _, _, cx| {
                     d.nav.end_dock_drag();
-                    d.review.resize = None;
+                    d.side.end_drag();
                     if d.live.end_drag() | d.end_sidebar_drag() {
                         cx.notify();
                     }
@@ -1298,13 +1315,13 @@ impl Render for Deck {
             .on_mouse_move(cx.listener(|d, e: &MouseMoveEvent, w, cx| {
                 if e.pressed_button != Some(MouseButton::Left) {
                     d.nav.end_dock_drag();
-                    d.review.resize = None;
+                    d.side.end_drag();
                     if d.live.end_drag() | d.end_sidebar_drag() {
                         cx.notify();
                     }
                 } else if d.drag_dock(e.position.y, w.viewport_size().height, cx)
                     | d.drag_sidebar(e.position.x, w.viewport_size().width)
-                    | d.review.drag(e.position.x, w.viewport_size().width)
+                    | d.side.drag(e.position.x, w.viewport_size().width)
                     | d.live.dragging
                 {
                     cx.notify();
@@ -1357,7 +1374,7 @@ impl Render for Deck {
                     .child(center)
                     .relative()
                     .when(docked, |r| {
-                        let panel = self.changes_panel(review_width, window, cx);
+                        let panel = self.side_panel(side_width, window, cx);
                         if drawer {
                             r.child(
                                 div()
@@ -1365,7 +1382,7 @@ impl Render for Deck {
                                     .top_0()
                                     .bottom_0()
                                     .right_0()
-                                    .w(review_width)
+                                    .w(side_width)
                                     .child(panel),
                             )
                         } else {
@@ -1381,7 +1398,7 @@ impl Render for Deck {
                     }),
             )
             .when(expanded, |d| {
-                d.child(self.changes_panel(window.viewport_size().width, window, cx))
+                d.child(self.side_panel(window.viewport_size().width, window, cx))
             })
             .when(review_open, |d| {
                 d.children(self.file_menu(window, cx))

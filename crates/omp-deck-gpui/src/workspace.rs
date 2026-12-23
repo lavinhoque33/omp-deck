@@ -494,6 +494,7 @@ impl Deck {
             NativeAction::Usage => "view.usage",
             NativeAction::Agents => "view.dashboard",
             NativeAction::Changes => "view.changes",
+            NativeAction::Browser => "view.browser",
             NativeAction::Sessions => "view.sessions",
             NativeAction::Tree => "session.tree",
         };

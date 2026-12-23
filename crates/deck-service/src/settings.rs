@@ -307,6 +307,7 @@ settings! {
     Handoff(handoff: deck_core::config::HandoffConfig) = Shared,
     FollowAgentWorktree(follow_agent_worktree: bool) = Shared,
     Checkpoints(checkpoints: bool) = Shared,
+    BrowserView(browser_view: bool) = Shared,
     CheckAppUpdates(check_app_updates: bool) = Shared,
     SkippedAppVersion(skipped_app_version: Option<String>) = Shared,
     PaletteRecent(palette_recent: Vec<String>) = Device,

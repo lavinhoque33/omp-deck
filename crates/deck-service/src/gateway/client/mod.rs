@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use deck_core::agents::AgentsTarget;
 use deck_core::config::GatewayMode;
+use deck_core::ctl::browser::BrowserAct;
 use deck_core::fleet::FleetTarget;
 use deck_host::transport::{self, Endpoint, Stream};
 
@@ -50,7 +51,8 @@ pub use super::protocol::{Accepted, ViewRole};
 use super::wire::{self, Assembly};
 use super::{GATEWAY_VERSION, MaintenanceMarker, OWNER_ENDPOINT, Profile, Program};
 use crate::controller::{
-    Command, ControllerEvent, RequestId, RequestKey, RequestKeys, ServiceEpoch, SessionTarget,
+    Command, ControllerEvent, RequestId, RequestKey, RequestKeys, ServiceEpoch, SessionKey,
+    SessionTarget,
 };
 use crate::settings::{Edit, SettingsError, Snapshot};
 
@@ -463,6 +465,27 @@ impl GatewayClient {
     pub fn login_answer(&self, job: u64, seq: u64, value: super::protocol::SecretText) {
         self.shared()
             .notice(Request::OmpLoginAnswer { job, seq, value });
+    }
+
+    /// Does `act` with the page `id` this client shows ([`Topic::Browser`]); answered with the
+    /// copied text, if any. Never journaled or sent again.
+    pub fn browser(
+        &self,
+        session: SessionKey,
+        page: String,
+        id: u64,
+        act: BrowserAct,
+    ) -> Pending<Result<Option<String>, GatewayError>> {
+        let body = Request::Browser {
+            session,
+            page,
+            id,
+            act,
+        };
+        self.shared().call(body, |answer| match answer {
+            Answer::Browser(copied) => Ok(copied),
+            other => Err(GatewayError::Failed(format!("unexpected answer {other:?}"))),
+        })
     }
 
     pub fn query(&self, q: Query) -> Pending<Result<Answer, GatewayError>> {
@@ -1535,6 +1558,7 @@ fn request_label(r: &Request) -> &'static str {
         Request::Mutate { .. } => "mutation",
         Request::Outcome(_) => "outcome lookup",
         Request::OmpLoginAnswer { .. } => "login answer",
+        Request::Browser { .. } => "browser input",
         Request::AgentReviewsResync => "agent reviews resync",
         Request::Flush => "flush",
         Request::Maintenance(_) => "maintenance",

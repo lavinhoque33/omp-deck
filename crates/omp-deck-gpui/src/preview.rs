@@ -6,6 +6,7 @@ mod diagram;
 mod html;
 pub(crate) mod markup;
 mod raster;
+pub(crate) use raster::jpeg;
 mod svg;
 
 use crate::{

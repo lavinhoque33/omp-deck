@@ -393,6 +393,15 @@ impl Deck {
                     cx,
                 )
                 .into_any_element(),
+            Id::BrowserView => self
+                .toggle(
+                    i,
+                    cfg.browser_view,
+                    true,
+                    Change::BrowserView(!cfg.browser_view),
+                    cx,
+                )
+                .into_any_element(),
             Id::MemoryProfile => {
                 let memory = cfg.memory;
                 extra = Some(label(memory::blurb(memory.profile, memory)).into_any_element());

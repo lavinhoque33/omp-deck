@@ -122,6 +122,12 @@ fn decode(mime: &str, bytes: &[u8]) -> Result<Arc<RenderImage>, &'static str> {
     decode_raster(Some(mime), bytes, MAX_BYTES, MAX_PIXELS, false)
 }
 
+/// A picture sent as base64, at its own size.
+pub(crate) fn jpeg(base64: &str) -> Result<Arc<RenderImage>, &'static str> {
+    let bytes = STANDARD.decode(base64).map_err(|_| INVALID)?;
+    decode_blob(Some("image/jpeg"), &bytes)
+}
+
 pub(super) fn decode_blob(
     mime: Option<&str>,
     bytes: &[u8],
