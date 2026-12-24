@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::status::run_capture;
 
+mod failures;
+pub use failures::{Excerpt, FailedJob, Failures, Log, failures};
+
 /// How often the checkouts' pushed commits are looked at.
 const LOOK_EVERY: Duration = Duration::from_secs(10);
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);

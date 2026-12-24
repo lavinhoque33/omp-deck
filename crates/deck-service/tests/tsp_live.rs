@@ -137,8 +137,16 @@ fn nodes(doc: &Value) -> Vec<(String, String, Value)> {
     out
 }
 
-/// `(surface id, editor node id)` once omp shows a sendable composer.
+/// `(surface id, editor node id)` once omp is idle and shows a sendable composer. The composer
+/// stays sendable during a turn, whose end follows the last of its text; a message sent before that
+/// can be answered beside the turn (`steeringTarget: aside`).
 fn composer(doc: &Value) -> Option<(String, String)> {
+    if nodes(doc)
+        .iter()
+        .any(|(_, _, p)| p["role"] == "omp.working")
+    {
+        return None;
+    }
     let sf = doc["surfaces"]
         .as_array()?
         .iter()

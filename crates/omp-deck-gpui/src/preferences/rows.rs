@@ -679,6 +679,22 @@ impl Deck {
                                 ),
                             )
                         })
+                        .when_some(st.app_previous, |line, version| {
+                            line.child(
+                                action(
+                                    eid(i, 2),
+                                    Some("\u{e1f5}"),
+                                    format!("Go back to {version}…"),
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |d, _, _, cx| {
+                                        d.desktop.update_action(UpdateAction::GoBack);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
                     }
                     _ => line,
                 };

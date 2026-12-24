@@ -70,6 +70,21 @@
 .changes .change-tools { flex-wrap: wrap; }
 .change-tools .scope-pill { min-width: 0; max-width: 100%; & span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
 .change-tools .review-pill { flex: none; margin-left: auto; }
+.review-progress { padding: 2px 0 6px; font-size: 13px; & .done { color: var(--ok-text); } }
+.screen.changes .check-btn .check { border-radius: 5px; }
+/* The reviewed mark: round, with a faint tick, so it never reads as the selection box in front. */
+.screen.changes .mark-btn {
+  margin: 0 -8px 0 0;
+  & .check { border-radius: 50%; }
+  /* A selected row fills the box in front only. */
+  &:not(.reviewed, .changed) .check { border-color: var(--border); background: var(--raised); color: var(--muted); & svg { opacity: 0.55; } }
+  &.changed .check { border-color: var(--warn); color: var(--warn); background: none; }
+}
+.screen.changes .session.is-reviewed :is(.copy, .chip) { opacity: 0.6; }
+.mark-actions {
+  position: sticky; bottom: 0; flex-wrap: wrap; justify-content: flex-end; gap: 8px;
+  margin-top: 10px; padding: 10px 0 2px; background: var(--surface); border-top: 1px solid var(--border);
+}
 .screen.changes .body .session {
   gap: 5px; padding: var(--row-gap, 8px) 10px; margin: 0; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; box-shadow: none;
   & .copy { min-height: 44px; }

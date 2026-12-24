@@ -1,5 +1,77 @@
 //! Pure text formatting for the usage chip, cards and tables.
 
+use deck_core::usage::forecast::{Outlook, Tells};
+use deck_core::usage::format_remaining;
+
+/// What a quota row says about lasting until the reset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForecastLine {
+    pub text: String,
+    /// What the estimate rests on, for the hover text.
+    pub basis: String,
+    pub tone: ForecastTone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForecastTone {
+    /// No estimate.
+    Quiet,
+    /// It lasts.
+    Fine,
+    /// It runs out before the reset.
+    Short,
+}
+
+pub fn forecast_line(o: &Outlook) -> ForecastLine {
+    let read = format!("Read {} ago.", format_remaining(o.read_ago_ms));
+    let (text, tone) = match o.tells {
+        Tells::TooOld => (
+            format!(
+                "No estimate · last read {} ago",
+                format_remaining(o.read_ago_ms)
+            ),
+            ForecastTone::Quiet,
+        ),
+        Tells::TooEarly => ("Too early to estimate".to_owned(), ForecastTone::Quiet),
+        Tells::Under { left } => (
+            format!(
+                "Under pace · about {:.0}% left at the reset",
+                left.clamp(0.0, 1.0) * 100.0
+            ),
+            ForecastTone::Fine,
+        ),
+        Tells::On => (
+            "On pace · about enough until the reset".to_owned(),
+            ForecastTone::Fine,
+        ),
+        Tells::Ahead {
+            runs_out_in_ms,
+            before_reset_ms,
+        } => (
+            if runs_out_in_ms > 0 {
+                format!(
+                    "Ahead of pace · runs out in about {}, {} before the reset",
+                    format_remaining(runs_out_in_ms),
+                    format_remaining(before_reset_ms)
+                )
+            } else {
+                "Ahead of pace · may have run out by now".to_owned()
+            },
+            ForecastTone::Short,
+        ),
+    };
+    let basis = match o.tells {
+        Tells::TooOld => "Refresh to read the quota again.".to_owned(),
+        Tells::TooEarly => {
+            format!("Too little of this window had passed to tell a pace. {read}")
+        }
+        _ => format!(
+            "Assumes the average use since this window began continues. An estimate, not omp's own figure. {read}"
+        ),
+    };
+    ForecastLine { text, basis, tone }
+}
+
 /// Whole percent left of a window that is `used_fraction` used (omp: `max(0, round((1-f)·100))`).
 pub fn left_pct(used_fraction: f64) -> u32 {
     let left = ((1.0 - used_fraction) * 100.0).round();

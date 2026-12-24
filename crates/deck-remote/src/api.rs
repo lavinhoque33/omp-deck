@@ -226,6 +226,8 @@ pub const FEATURE_RUNS: &str = "github_runs";
 /// Answers on a push notification: [`PushPrefs::answers`], [`PushPrefs::quiet`] and
 /// [`Op::AnswerPush`]. The gateway puts answers only into pushes of a device that announced it.
 pub const FEATURE_PUSH_ANSWERS: &str = "push_answers";
+/// [`PushPrefs::ongoing`].
+pub const FEATURE_ONGOING: &str = "ongoing_work";
 /// Announced by a connection that only answers a notification ([`Op::AnswerPush`]) while the app
 /// may be connected too: it neither replaces the device's session nor is replaced by it, and
 /// every op but `answer_push` and `ping` is refused on it.
@@ -233,6 +235,8 @@ pub const FEATURE_ANSWER_ONLY: &str = "answer_only";
 /// Review comments the desktop keeps ([`Feed::Review`], `review_*`) and changes compared with a
 /// branch base or a commit ([`Feed::Compared`], [`Op::ComparedDiff`], [`Op::ReviewHistory`]).
 pub const FEATURE_REVIEW: &str = "saved_review";
+/// Files marked as reviewed ([`Feed::Marks`], [`Op::ReviewMark`]) and [`Diff::change`].
+pub const FEATURE_REVIEW_MARKS: &str = "review_marks";
 /// Fields of a [`UiFormView`] at most.
 pub const MAX_FORM_FIELDS: usize = 40;
 /// Cards of a [`UiFormView`] at most.
@@ -792,6 +796,10 @@ fn names_unknown(op: &serde_json::Value) -> bool {
             unknown(feed.and_then(|f| f.get("feed")), Feed::NAMES)
                 || unknown(with.and_then(|w| w.get("type")), CompareWith::NAMES)
         }
+        "review_mark" => {
+            let with = op.get("with").and_then(|w| w.get("type"));
+            unknown(with, CompareWith::NAMES) || each(op.get("files"), "side", DiffSide::NAMES)
+        }
         "diff" => unknown(op.get("side"), DiffSide::NAMES),
         "compared_diff" => unknown(
             op.get("with").and_then(|w| w.get("type")),
@@ -1077,6 +1085,21 @@ fn comment_text(text: &str) -> Result<(), String> {
     }
 }
 
+/// Files of one [`Op::ReviewMark`] at most.
+pub const MAX_MARK_FILES: usize = 200;
+
+/// A file to mark as reviewed, or to take the mark from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkFile {
+    /// [`ChangedFile::path`].
+    pub file: String,
+    /// Which of its diffs; `unstaged` in a comparison.
+    pub side: DiffSide,
+    /// [`Diff::change`] of the diff on screen: the gateway refuses to mark a file that is
+    /// another change by now. `None` when its diff was not looked at.
+    pub seen: Option<String>,
+}
+
 fn comment_ids(ids: &[u64]) -> Result<(), String> {
     if (1..=MAX_COMMENTS).contains(&ids.len()) {
         Ok(())
@@ -1243,6 +1266,11 @@ pub struct PushPrefs {
     /// Hold pushes back while the user is at the computer. Absent: on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet: Option<bool>,
+    /// One silent notification shows what the desktop is working on for as long as it does
+    /// ([`FEATURE_ONGOING`]; Android app only). It follows `attention`, `show_titles` and
+    /// `quiet`. Absent: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ongoing: Option<bool>,
 }
 
 impl Default for PushPrefs {
@@ -1257,6 +1285,7 @@ impl Default for PushPrefs {
             github_runs: None,
             answers: None,
             quiet: None,
+            ongoing: None,
         }
     }
 }
@@ -2096,6 +2125,15 @@ pub enum Op {
         comments: Vec<u64>,
         send: bool,
     },
+    // ---- reviewed files (gated by [`FEATURE_REVIEW_MARKS`]) ----
+    /// Marks files listed by [`Feed::Changes`] (`with: None`) or [`Feed::Compared`] as
+    /// reviewed, or takes their marks back.
+    ReviewMark {
+        project: String,
+        with: Option<CompareWith>,
+        files: Vec<MarkFile>,
+        reviewed: bool,
+    },
     AgentChange {
         target: String,
         change: AgentChange,
@@ -2235,6 +2273,7 @@ impl Op {
         "review_text",
         "review_remove",
         "review_send",
+        "review_mark",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -2352,6 +2391,7 @@ impl Op {
             Op::ReviewText { .. } => "review_text",
             Op::ReviewRemove { .. } => "review_remove",
             Op::ReviewSend { .. } => "review_send",
+            Op::ReviewMark { .. } => "review_mark",
         }
     }
 
@@ -2445,6 +2485,7 @@ impl Op {
             | Op::ReviewAdd { .. }
             | Op::ReviewText { .. }
             | Op::ReviewRemove { .. }
+            | Op::ReviewMark { .. }
             | Op::ReviewSend { .. } => Class::Control,
             Op::DeleteSessions { .. }
             | Op::CopySession { .. }
@@ -2518,6 +2559,16 @@ impl Op {
             Op::ReviewText { text, .. } => comment_text(text),
             Op::ReviewRemove { comments, .. } | Op::ReviewSend { comments, .. } => {
                 comment_ids(comments)
+            }
+            Op::ReviewMark { with, files, .. } => {
+                let ok = |f: &MarkFile| {
+                    (1..=4096).contains(&f.file.len())
+                        && f.seen.as_ref().is_none_or(|c| c.len() <= 256)
+                };
+                if !(1..=MAX_MARK_FILES).contains(&files.len()) || !files.iter().all(ok) {
+                    return Err(format!("1..={MAX_MARK_FILES} files"));
+                }
+                with.as_ref().map_or(Ok(()), CompareWith::check)
             }
             Op::AttachmentQuota { gib } if !(1..=100).contains(gib) => {
                 Err("Attachment quota must be 1–100 GiB".into())
@@ -2650,6 +2701,12 @@ pub enum Feed {
     Review {
         project: String,
     },
+    // ---- reviewed files (gated by [`FEATURE_REVIEW_MARKS`]) ----
+    /// Which files of [`Feed::Changes`] (`with: None`) or [`Feed::Compared`] are reviewed.
+    Marks {
+        project: String,
+        with: Option<CompareWith>,
+    },
 }
 
 impl Feed {
@@ -2680,6 +2737,7 @@ impl Feed {
         "session_index",
         "compared",
         "review",
+        "marks",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -2709,6 +2767,7 @@ impl Feed {
             Feed::SessionIndex { .. } => "session_index",
             Feed::Compared { .. } => "compared",
             Feed::Review { .. } => "review",
+            Feed::Marks { .. } => "marks",
         }
     }
 
@@ -2727,7 +2786,10 @@ impl Feed {
             Feed::Inventory { limit, .. } if !(1..=MAX_INVENTORY_LIMIT).contains(limit) => {
                 Err(format!("inventory limit must be 1..={MAX_INVENTORY_LIMIT}"))
             }
-            Feed::Compared { with, .. } => with.check(),
+            Feed::Compared { with, .. }
+            | Feed::Marks {
+                with: Some(with), ..
+            } => with.check(),
             _ => Ok(()),
         }
     }
@@ -2910,6 +2972,11 @@ pub enum FeedValue {
     /// In the order they were written.
     Review {
         comments: Vec<SavedComment>,
+        truncated: bool,
+    },
+    /// Only files that were marked at some point; the others are not reviewed.
+    Marks {
+        files: Vec<FileMark>,
         truncated: bool,
     },
 }
@@ -3329,6 +3396,17 @@ pub struct ChangedFile {
     pub is_dir: bool,
 }
 
+/// A changed file the user marked as reviewed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMark {
+    /// [`ChangedFile::path`].
+    pub path: String,
+    /// Which of its diffs; always `unstaged` in a comparison.
+    pub side: DiffSide,
+    /// It is another change than the one that was reviewed: the mark does not count.
+    pub changed: bool,
+}
+
 /// A review comment the desktop keeps.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedComment {
@@ -3359,6 +3437,10 @@ pub struct Diff {
     pub truncated: bool,
     pub added: u32,
     pub removed: u32,
+    /// [`FEATURE_REVIEW_MARKS`] (omitted otherwise, and when it cannot be told): which change
+    /// this is, for [`MarkFile::seen`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -4021,6 +4103,29 @@ pub struct ContextView {
     pub computed_unix_ms: u64,
 }
 
+/// How spending compares with an even spread over a quota's window, when it was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageStage {
+    /// Too little of the window had passed to tell.
+    Early,
+    Under,
+    On,
+    Ahead,
+}
+
+/// Whether a quota lasts until its reset if the use so far goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsagePaceView {
+    pub stage: UsageStage,
+    /// `ahead` only: when it runs out, before the reset.
+    pub runs_out_unix_ms: Option<u64>,
+    /// The share left at the reset; `None` for `early`.
+    pub left_at_reset: Option<f64>,
+    /// From here on the reading is too old to tell.
+    pub current_until_unix_ms: u64,
+}
+
 /// One quota of a provider report.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UsageLimitView {
@@ -4038,6 +4143,9 @@ pub struct UsageLimitView {
     pub unit: String,
     /// omp's limit status.
     pub status: String,
+    /// Omitted when nothing can be told (and by older gateways).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace: Option<UsagePaceView>,
 }
 
 /// A provider quota card.

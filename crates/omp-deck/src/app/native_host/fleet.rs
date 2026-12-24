@@ -2,7 +2,9 @@ use super::Desktop;
 pub use crate::{
     agent_ctl::{Link, Restart, chat_disabled_reason},
     agent_manage::{Gate, Scope, selected},
-    agent_model::{status_label, visible as roster},
+    agent_model::{
+        CardView as AgentCard, Doing, Show, fmt_duration, status_label, visible as roster,
+    },
     dashboard::{
         DashAction, DashState, DashTab,
         activity::{Kind, Scope as Range, anchor_of},
@@ -10,10 +12,17 @@ pub use crate::{
             Bucket, Edge, Node, NodeRef, OrchAction, PlanView, RootCard, Row, TaskRow, WatchEnd,
             WatchRow, task_finished,
         },
+        timeline::{
+            Block, Call, Lane, MAIN, Pick, Place, Step, TimelineState, View, blocks, span_at,
+        },
     },
     dashboard_model::{CardKey, FILTERS, Query, visible},
 };
-pub use crate::{agent_popup::PopupTab, sidebar::format_age, transcript_view::Anchor};
+pub use crate::{
+    agent_popup::PopupTab,
+    sidebar::{format_age, format_ago},
+    transcript_view::Anchor,
+};
 use crate::{
     app::chat_focus,
     chat_view::{FocusOutcome, events},
@@ -60,6 +69,11 @@ pub struct AgentDetail<'a> {
 impl Desktop {
     pub fn detail_open(&self) -> bool {
         self.app.popup.is_some()
+    }
+    /// Which agent's transcript is open: its session file and its id.
+    pub fn detail_of(&self) -> Option<(&std::path::Path, &str)> {
+        let popup = self.app.popup.as_ref()?;
+        Some((&popup.session, &popup.agent_id))
     }
     pub fn close_detail(&mut self) {
         self.app.close_agent_popup();
@@ -334,6 +348,10 @@ impl Desktop {
         let sessions = activity::sessions_with_agents(d);
         activity::prepare(&self.app.ctx, d, &sessions);
         sessions
+    }
+    /// Brings the Timeline tab up to date; the sessions it can show.
+    pub fn timeline_sessions(&mut self) -> Vec<(PathBuf, String)> {
+        crate::dashboard::timeline::prepare(&self.app.ctx, &mut self.app.dash)
     }
     pub fn activity_offset(&mut self, current: f32, stride: f32) -> f32 {
         self.app.dash.activity.reader_offset(current, stride)

@@ -143,4 +143,37 @@ class PushPayloadTest {
         assertEquals(fallback, PushPayload.navigate(null, DESKTOP_A))
         assertEquals(fallback, PushPayload.navigate(42, DESKTOP_A))
     }
+
+    private fun ongoing(fields: String, expires: Long = now + PushPayload.WORK_TTL_MS) =
+        parse("""{"web_push":8030,"ongoing":$fields,"expires_unix_ms":$expires}""")
+
+    private fun work(fields: String) = (ongoing(fields) as ParsedPayload.Work).work
+
+    @Test
+    fun theOngoingStateIsReadAndItsLinksStayInTheApp() {
+        val w = work("""{"working":2,"waiting":1,"current":"Fix\u0007 it: Tests","since_unix_ms":17,"navigate":"https://r.example/#s=a","needs":"https://r.example/#s=b"}""")
+        assertEquals(listOf(2, 1), listOf(w.working, w.waiting))
+        assertEquals("Fix it: Tests", w.current)
+        assertEquals(17L, w.sinceMs)
+        assertEquals("/#s=a&d=$DESKTOP_A", w.navigate)
+        assertEquals("/#s=b&d=$DESKTOP_A", w.needs)
+        assertEquals(now + PushPayload.WORK_TTL_MS, w.untilMs)
+
+        val end = work("""{"working":0,"waiting":0}""")
+        assertTrue(end.ended && end.sinceMs == null && end.needs == null)
+        assertEquals("/#d=$DESKTOP_A", work("""{"working":1,"waiting":0,"navigate":"javascript:alert(1)"}""").navigate)
+    }
+
+    @Test
+    fun aMalformedOngoingStateIsRefused() {
+        for (bad in listOf(
+            "null", "7", "{}", """{"working":1}""", """{"working":-1,"waiting":0}""", """{"working":"1","waiting":0}""",
+            """{"working":1,"waiting":0,"current":5}""", """{"working":1,"waiting":0,"since_unix_ms":"now"}""", """{"working":1,"waiting":0,"needs":1}""",
+        )) {
+            assertEquals(bad, PayloadError.MALFORMED, (ongoing(bad) as ParsedPayload.Rejected).error)
+        }
+        val fine = """{"working":1,"waiting":0}"""
+        assertEquals(PayloadError.TOO_FAR_IN_FUTURE, (ongoing(fine, now + PushPayload.WORK_TTL_MS + PushPayload.SKEW_MS + 1) as ParsedPayload.Rejected).error)
+        assertEquals(PayloadError.EXPIRED, (ongoing(fine, now - PushPayload.SKEW_MS - 1) as ParsedPayload.Rejected).error)
+    }
 }

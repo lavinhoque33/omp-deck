@@ -87,6 +87,10 @@ pub struct AppUpdateTracker {
     /// This window runs the install job (download, verify, apply): the gateway's install phases
     /// belong to it.
     pub installing: bool,
+    /// What this window runs or ran last is going back to the previous release, not an update.
+    pub going_back: bool,
+    /// The release kept from before the last update; `None` when there is none to go back to.
+    pub previous: Option<String>,
     /// How this copy was installed; `None` until the gateway reported.
     pub kind: Option<InstallKind>,
     /// The gateway's last check time, for [`AppUpdateTracker::ask`].
@@ -135,6 +139,7 @@ impl AppUpdateTracker {
             v.install.clone()
         });
         self.relay.clone_from(&v.relay);
+        self.previous.clone_from(&v.previous);
         match &v.phase {
             UpdatePhase::Checking => {
                 self.check = CheckState::Checking;
@@ -161,7 +166,8 @@ impl AppUpdateTracker {
                         Phase::Failed("The gateway updated a different desktop build.".into());
                     return Adopted::Nothing;
                 }
-                if self.phase != Phase::Restarting && (ours || self.runs_older_copy(v, applied)) {
+                if self.phase != Phase::Restarting && (ours || self.runs_replaced_copy(v, applied))
+                {
                     self.phase = Phase::Restarting;
                     Adopted::Applied(applied.clone())
                 } else {
@@ -222,15 +228,16 @@ impl AppUpdateTracker {
         self.check = state;
     }
 
-    /// Another client installed a version newer than this build over the very file this window
-    /// runs from: this window is now outdated and restarts too. A development build, or a window
-    /// of another installation, keeps running.
-    fn runs_older_copy(&self, v: &AppUpdateView, applied: &Applied) -> bool {
-        let newer = v
-            .applied_version
-            .as_deref()
-            .is_some_and(|version| selfupdate::is_newer(version, CURRENT));
-        newer
+    /// Another client replaced the very file this window runs from, with a newer version or by
+    /// going back from this one: this window is outdated and restarts too. A development build,
+    /// or a window of another installation, keeps running. Any other older version does not
+    /// restart it: the successor could be told the same again.
+    fn runs_replaced_copy(&self, v: &AppUpdateView, applied: &Applied) -> bool {
+        let replaced = v.rolled_back_from.as_deref() == Some(CURRENT)
+            || v.applied_version
+                .as_deref()
+                .is_some_and(|version| selfupdate::is_newer(version, CURRENT));
+        replaced
             && self.own_exe.as_ref().is_some_and(|own| {
                 *own == applied.executable
                     || applied.executable.canonicalize().is_ok_and(|p| p == *own)
@@ -328,12 +335,16 @@ pub fn spawn_successor() {
 pub struct PillView<'a> {
     pub release: &'a Release,
     pub phase: &'a Phase,
+    /// See [`AppUpdateTracker::going_back`].
+    pub going_back: bool,
 }
 
 /// What the popover asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateAction {
     Install,
+    /// Ask, then go back to the release kept from before the last update.
+    GoBack,
     Cancel,
     OpenPage(String),
     Skip(String),
@@ -350,8 +361,9 @@ impl PillView<'_> {
             },
             Phase::Applying => "Installing…".to_owned(),
             Phase::Restarting => "Restarting…".to_owned(),
+            Phase::Failed(_) if self.going_back => "Going back failed".to_owned(),
             Phase::Failed(_) => "Update failed".to_owned(),
-            Phase::NeedsManual { .. } => "Finish the update manually".to_owned(),
+            Phase::NeedsManual { .. } => "Finish the installation manually".to_owned(),
             Phase::Idle => format!("OmpDeck {}", self.release.version),
         }
     }
@@ -387,6 +399,8 @@ pub struct SettingsCard<'a> {
     /// The newest known release, which a later failed check does not erase.
     pub available: Option<&'a Release>,
     pub phase: &'a Phase,
+    /// See [`AppUpdateTracker::going_back`].
+    pub going_back: bool,
     pub kind: Option<&'a InstallKind>,
     /// The configured relay (`None` hides the relay card).
     pub relay: Option<&'a RelayView>,
@@ -469,6 +483,8 @@ mod tests {
             phase,
             applied_version: None,
             installing: false,
+            previous: None,
+            rolled_back_from: None,
             relay: None,
         }
     }
@@ -787,6 +803,75 @@ mod tests {
     }
 
     #[test]
+    fn going_back_restarts_every_window_of_the_version_that_was_left_and_no_other() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let exe = dir.path().join("omp-deck");
+        std::fs::write(&exe, b"").expect("installed file");
+        let applied = Applied {
+            executable: exe.clone(),
+        };
+        let went_back = |from: &str, to: &str| AppUpdateView {
+            applied_version: Some(to.to_owned()),
+            rolled_back_from: Some(from.to_owned()),
+            ..view(None, Some(1), UpdatePhase::Applied(applied.clone()))
+        };
+        let window = || AppUpdateTracker {
+            own_exe: Some(exe.canonicalize().expect("canonical")),
+            ..AppUpdateTracker::default()
+        };
+
+        let mut t = window();
+        assert_eq!(
+            t.adopt(&went_back(CURRENT, "0.0.1")),
+            Adopted::Applied(applied.clone())
+        );
+        assert_eq!(t.adopt(&went_back(CURRENT, "0.0.1")), Adopted::Nothing);
+
+        // The window that comes back runs the restored version; a gateway still finishing its
+        // work tells it the same, which must not restart it over and over.
+        let mut t = window();
+        assert_eq!(t.adopt(&went_back("999.0.0", CURRENT)), Adopted::Nothing);
+        // A window older than both is not the one that was left either.
+        assert_eq!(t.adopt(&went_back("999.0.1", "0.0.1")), Adopted::Nothing);
+        // Another installation stays.
+        let mut t = AppUpdateTracker {
+            own_exe: Some(dir.path().join("elsewhere")),
+            ..AppUpdateTracker::default()
+        };
+        assert_eq!(t.adopt(&went_back(CURRENT, "0.0.1")), Adopted::Nothing);
+    }
+
+    #[test]
+    fn going_back_offers_the_kept_release_and_can_end_in_a_command() {
+        let mut t = AppUpdateTracker::default();
+        t.adopt(&AppUpdateView {
+            previous: Some("0.0.1".into()),
+            ..idle(None, Some(1))
+        });
+        assert_eq!(t.previous.as_deref(), Some("0.0.1"));
+        // The window asked: the gateway's idle phase before the installer runs changes nothing.
+        t.installing = true;
+        t.going_back = true;
+        t.phase = Phase::Applying;
+        t.adopt(&AppUpdateView {
+            installing: true,
+            ..idle(None, Some(1))
+        });
+        assert_eq!(t.phase, Phase::Applying);
+        let command = "sudo rpm -U --oldpackage /tmp/x.rpm".to_owned();
+        t.adopt(&view(
+            None,
+            Some(1),
+            UpdatePhase::NeedsManual {
+                command: command.clone(),
+            },
+        ));
+        assert_eq!(t.phase, Phase::NeedsManual { command });
+        assert!(!t.installing);
+        assert_eq!(t.previous, None, "a view without one takes it away");
+    }
+
+    #[test]
     fn a_failed_install_this_window_started_is_an_install_failure() {
         let mut t = AppUpdateTracker {
             installing: true,
@@ -836,7 +921,11 @@ mod tests {
     fn the_pill_label_follows_the_install_phase() {
         let r = release("0.9.0");
         fn view<'a>(release: &'a Release, phase: &'a Phase) -> PillView<'a> {
-            PillView { release, phase }
+            PillView {
+                release,
+                phase,
+                going_back: false,
+            }
         }
         assert_eq!(view(&r, &Phase::Idle).label(), "OmpDeck 0.9.0");
         let downloading = Phase::Downloading {
@@ -849,5 +938,11 @@ mod tests {
             view(&r, &Phase::Failed("x".into())).label(),
             "Update failed"
         );
+        let failed = Phase::Failed("x".into());
+        let going_back = PillView {
+            going_back: true,
+            ..view(&r, &failed)
+        };
+        assert_eq!(going_back.label(), "Going back failed");
     }
 }

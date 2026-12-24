@@ -89,6 +89,8 @@ export const FEATURE_ADMIN = 'mobile_admin';
 export const FEATURE_RUNS = 'github_runs';
 /** Answers on a notification: `answers` and `quiet` in {@link PushPrefs}, and the `answer_push` op. */
 export const FEATURE_PUSH_ANSWERS = 'push_answers';
+/** `ongoing` in {@link PushPrefs}: the Android app's ongoing notification. */
+export const FEATURE_ONGOING = 'ongoing_work';
 /**
  * Announced by a connection that only answers a notification while the app may be connected too: it
  * neither replaces the phone's session nor is replaced by it (`app/answer.ts`).
@@ -99,6 +101,8 @@ export const FEATURE_ANSWER_ONLY = 'answer_only';
  * or a commit (`compared` feed, `compared_diff`, `review_history`).
  */
 export const FEATURE_REVIEW = 'saved_review';
+/** Files marked as reviewed (`marks` feed, `review_mark` op) and `Diff.change`. */
+export const FEATURE_REVIEW_MARKS = 'review_marks';
 /**
  * The whole session index (every project's sessions, ordered by project id then session id) in
  * pages of up to {@link MAX_SESSION_INDEX_PAGE} entries (`session_index` feed). Requires `s4`.
@@ -236,6 +240,27 @@ export type CompareWith =
   /** One commit, by its full id. */
   | { type: 'commit'; id: string };
 
+/** Files of one `review_mark` at most. */
+export const MAX_MARK_FILES = 200;
+
+/** A file to mark as reviewed, or to take the mark from. */
+export interface MarkFile {
+  file: string;
+  /** Which of its diffs; `unstaged` in a comparison. */
+  side: DiffSide;
+  /** {@link Diff.change} of the diff on screen: another change is never marked in its place. `null`: not looked at. */
+  seen: string | null;
+}
+
+/** A changed file the user marked as reviewed. */
+export interface FileMark {
+  path: string;
+  /** Which of its diffs; always `unstaged` in a comparison. */
+  side: DiffSide;
+  /** It is another change than the one that was reviewed: the mark does not count. */
+  changed: boolean;
+}
+
 /** The version of a file a comment's line numbers count in: after the change, or before it (deleted lines). */
 export type LineSide = 'new' | 'old';
 /** What became of a comment's lines: `edited` numbers name what is there now, `gone` ones where they were. */
@@ -313,6 +338,8 @@ export interface PushPrefs {
   answers?: boolean;
   /** Hold pushes back while the user is at the computer. Absent: on. */
   quiet?: boolean;
+  /** One silent notification shows what the desktop is working on for as long as it does (Android app only). Absent: off. */
+  ongoing?: boolean;
 }
 
 /** A tool-approval decision (tag `type`). */
@@ -402,7 +429,9 @@ export type Feed =
   | { feed: 'session_index'; offset: number }
   // feature `saved_review`
   | { feed: 'compared'; project: string; with: CompareWith }
-  | { feed: 'review'; project: string };
+  | { feed: 'review'; project: string }
+  // feature `review_marks`: of the `changes` feed (`with: null`) or of `compared`
+  | { feed: 'marks'; project: string; with: CompareWith | null };
 
 export interface BackupJobView {
   id: string;
@@ -591,7 +620,9 @@ export type Op =
   | { op: 'review_add'; project: string; at: CommentAt | null; text: string }
   | { op: 'review_text'; project: string; comment: number; text: string }
   | { op: 'review_remove'; project: string; comments: number[] }
-  | { op: 'review_send'; live: LiveRef; comments: number[]; send: boolean };
+  | { op: 'review_send'; live: LiveRef; comments: number[]; send: boolean }
+  // feature `review_marks`
+  | { op: 'review_mark'; project: string; with: CompareWith | null; files: MarkFile[]; reviewed: boolean };
 
 export type OpName = Op['op'];
 
@@ -717,6 +748,7 @@ const OP_CLASS: { readonly [K in OpName]: Class } = {
   review_text: 'control',
   review_remove: 'control',
   review_send: 'control',
+  review_mark: 'control',
 };
 
 /** Every op tag, in Rust `Op::NAMES` order. */
@@ -1374,6 +1406,8 @@ export type FeedValue =
   | { feed: 'compared'; files: ChangedFile[]; base: string | null; error: string | null; truncated: boolean }
   /** In the order they were written. */
   | { feed: 'review'; comments: SavedComment[]; truncated: boolean }
+  /** Only files that were marked at some point; the others are not reviewed. */
+  | { feed: 'marks'; files: FileMark[]; truncated: boolean }
   | {
       feed: 'device';
       name: string;
@@ -1468,6 +1502,18 @@ export interface ContextView {
   computed_unix_ms: number;
 }
 
+/** Whether a quota lasts until its reset if the use so far goes on. */
+export interface UsagePaceView {
+  /** How spending compares with an even spread over the window; `early`: too little of it had passed to tell. */
+  stage: 'early' | 'under' | 'on' | 'ahead';
+  /** `ahead` only: when it runs out, before the reset. */
+  runs_out_unix_ms: number | null;
+  /** The share left at the reset; `null` for `early`. */
+  left_at_reset: number | null;
+  /** From here on the reading is too old to tell. */
+  current_until_unix_ms: number;
+}
+
 export interface UsageLimitView {
   id: string;
   label: string;
@@ -1480,6 +1526,8 @@ export interface UsageLimitView {
   remaining_fraction: number | null;
   unit: string;
   status: string;
+  /** Omitted when nothing can be told (and by older gateways). */
+  pace?: UsagePaceView;
 }
 
 export interface UsageReportView {
@@ -1621,6 +1669,8 @@ export interface Diff {
   truncated: boolean;
   added: number;
   removed: number;
+  /** Feature `review_marks`: which change this is, for {@link MarkFile.seen}. */
+  change?: string;
 }
 
 export interface Model {
@@ -2170,6 +2220,7 @@ const feed = tagged<Feed, 'feed'>('feed', {
   session_index: { offset: u32 },
   compared: { project: str, with: compareWith },
   review: { project: str },
+  marks: { project: str, with: nullable(compareWith) },
 });
 
 // Slice-4 shapes of both directions, ahead of their users.
@@ -2178,7 +2229,7 @@ const syncParts = struct<SyncParts>({ omp: bool, sessions: bool, memory: bool })
 const pushPrefs = struct<PushPrefs>({
   turn_finished: bool, attention: bool, ended: bool, show_titles: bool,
   agent_messages: optional(bool), agent_titles: optional(bool), github_runs: optional(bool),
-  answers: optional(bool), quiet: optional(bool),
+  answers: optional(bool), quiet: optional(bool), ongoing: optional(bool),
 });
 const treeFilter = oneOf<TreeFilter>(['conversation', 'default', 'all', 'labeled']);
 const imageRef = struct<ImageRef>({ blob: str, mime: str, bytes: u64 });
@@ -2367,6 +2418,14 @@ const usageView = struct<UsageView>({
           remaining_fraction: nullable(f64),
           unit: str,
           status: str,
+          pace: optional(
+            struct<UsagePaceView>({
+              stage: oneOf(['early', 'under', 'on', 'ahead']),
+              runs_out_unix_ms: nullable(u64),
+              left_at_reset: nullable(f64),
+              current_until_unix_ms: u64,
+            }),
+          ),
         }),
       ),
       notes: list(str),
@@ -2800,6 +2859,7 @@ const feedValue = tagged<FeedValue, 'feed'>('feed', {
   session_index: { offset: u32, total: u32, revision: str, entries: list(sessionIndexEntry) },
   compared: { files: list(changedFile), base: nullable(str), error: nullable(str), truncated: bool },
   review: { comments: list(savedComment), truncated: bool },
+  marks: { files: list(struct<FileMark>({ path: str, side: diffSide, changed: bool })), truncated: bool },
   admin: {
     quota_gib: int(1, 100), omp_found: bool, live_control: bool, gui_clients: u32, jobs: u32, low_memory: bool,
     using_server: bool, drive_available: bool, drive_signed_in: bool, server: nullable(str), alternative: nullable(str),
@@ -2807,7 +2867,7 @@ const feedValue = tagged<FeedValue, 'feed'>('feed', {
   },
 });
 
-const diff = struct<Diff>({ text: str, binary: bool, truncated: bool, added: u32, removed: u32 });
+const diff = struct<Diff>({ text: str, binary: bool, truncated: bool, added: u32, removed: u32, change: optional(str) });
 const model = struct<Model>({
   selector: str,
   provider: str,
@@ -3082,6 +3142,12 @@ const opV = tagged<Op, 'op'>('op', {
   review_text: { project: str, comment: u64, text: str },
   review_remove: { project: str, comments: list(u64) },
   review_send: { live: liveRef, comments: list(u64), send: bool },
+  review_mark: {
+    project: str,
+    with: nullable(compareWith),
+    files: list(struct<MarkFile>({ file: str, side: diffSide, seen: nullable(str) })),
+    reviewed: bool,
+  },
   device_rename: { name: str },
   unpair: {},
   upload_begin: { name: str, mime: str, size: u64 },

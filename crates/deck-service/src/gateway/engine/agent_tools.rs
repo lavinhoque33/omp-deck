@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 use super::{Engine, Fin};
 use crate::controller::SessionTarget;
-use crate::gateway::protocol::{ReviewReply, Role, ServerEvent, Split};
+use crate::gateway::protocol::{GatewayError, ReviewReply, Role, ServerEvent, Split};
 
 pub(super) mod children;
 mod worktrees;
@@ -113,6 +113,12 @@ impl AgentTools {
         } else {
             Some((target, command))
         }
+    }
+
+    /// A session an agent asked for is on its way: a worktree for it is being made, or the
+    /// desktop has not started it yet.
+    pub(super) fn opening(&self) -> bool {
+        self.pending.values().any(|p| p.opens_session)
     }
 
     fn at_capacity(&self, target: &SessionTarget) -> bool {
@@ -319,6 +325,13 @@ impl Engine {
                 "too many pending OmpDeck requests".to_owned(),
                 None,
             );
+            return;
+        }
+        if matches!(req.name.as_str(), "open_session" | "fan_out")
+            && let Some(maintenance) = &self.barrier
+        {
+            let refused = GatewayError::Maintenance(maintenance.clone()).to_string();
+            self.tool_result(&target, req.connection, req.id, false, refused, None);
             return;
         }
         let cwd = m.current_cwd().to_path_buf();

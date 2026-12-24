@@ -1119,7 +1119,9 @@ impl Engine {
         }
 
         // A disconnected GUI delays eligible work; disabling the tool cancels queued work.
+        // Neither starts anything while this gateway is about to be replaced.
         let gates_ok = group.bound
+            && self.barrier.is_none()
             && self.cfg.agent_tools.fan_out
             && self.desktop_conn().is_some()
             && self.fanout_opener_current(group);

@@ -7,12 +7,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use deck_core::changes::{ChangedFile, FileDiff};
+use deck_core::changes::{ChangedFile, FileDiff, Picked};
 use deck_service::controller::Delivery;
 use deck_service::gateway::protocol::{
     Answer, CompareWith, Done, Mutation, Query, ReviewReply, Topic, TopicValue,
 };
 use deck_service::review::saved::ReviewEdit;
+use deck_service::review::saved::marks::MarkFile;
 
 use super::native_host::SaveSlot;
 use super::{App, PendingConfirm};
@@ -24,6 +25,10 @@ use crate::gw::Gw;
 
 /// Paths listed in a confirmation before "and N more".
 const CONFIRM_PATHS: usize = 12;
+/// What a gateway has to understand to keep marks of reviewed files.
+const MARKS_LEVEL: u32 = 5;
+/// What it has to understand to move single lines and to commit.
+const COMMIT_LEVEL: u32 = 6;
 /// Shown while the gateway cannot be reached: the listing is the last one received.
 const OFFLINE: &str =
     "The OmpDeck gateway is not reachable — this is the last list received; changes are paused.";
@@ -89,6 +94,8 @@ pub(super) struct ChangesUi {
     uid: Option<u64>,
     /// Folder the panel follows.
     cwd: Option<PathBuf>,
+    /// The file to select once the listing has come.
+    pub(super) want: Option<PathBuf>,
     /// What the folders looked at in this run are compared with, unless their uncommitted
     /// changes are shown.
     compares: HashMap<PathBuf, Compare>,
@@ -96,6 +103,8 @@ pub(super) struct ChangesUi {
     listing: Follow,
     /// The saved comments of the listed repository.
     comments: Follow,
+    /// The files of the listing marked as reviewed.
+    marks: Follow,
     /// The checkpoints of the tab's session.
     checkpoints: Follow,
     diff_generation: u64,
@@ -116,6 +125,7 @@ impl ChangesUi {
         }
         self.uid = Some(uid);
         self.cwd = Some(cwd);
+        self.want = None;
         self.view.clear_listing();
         self.view.compare = self
             .cwd
@@ -163,13 +173,35 @@ impl ChangesUi {
         })
     }
 
+    /// The topic with the marks of what is shown.
+    fn marks_topic(&self) -> Option<Topic> {
+        if !self.view.can_mark {
+            return None;
+        }
+        Some(match self.listing_topic()? {
+            Topic::Compared { dir, with } => Topic::Marks {
+                dir,
+                with: Some(with),
+            },
+            _ => Topic::Marks {
+                dir: self.cwd.clone()?,
+                with: None,
+            },
+        })
+    }
+
     /// Shows a listing the gateway published; whether the shown diff has to be asked for again.
     fn take_listing(&mut self, value: TopicValue) -> bool {
         let before = self.view.root.clone();
+        if self.view.load != LoadState::Ready {
+            // A listing that failed took its marks with it, and they may not have changed since.
+            self.marks.reread();
+        }
         let failure = match value {
             TopicValue::Changes(Ok(listing)) => {
                 self.leave_root(&before, listing.as_ref().map(|c| &c.root));
                 self.view.apply_listing(listing);
+                self.select_wanted();
                 return true;
             }
             TopicValue::Compared(Some(Ok(listing))) => {
@@ -189,6 +221,21 @@ impl ChangesUi {
         }
         self.view.load = LoadState::Failed(failure);
         false
+    }
+
+    /// Selects the file the user came for, once it is listed.
+    fn select_wanted(&mut self) {
+        let Some(want) = &self.want else {
+            return;
+        };
+        let listed = (self.view.files.iter())
+            .filter(|f| want.ends_with(&f.os_path))
+            .max_by_key(|f| f.path.len())
+            .map(|f| f.path.clone());
+        if let Some(path) = listed {
+            self.view.select_path(&path);
+            self.want = None;
+        }
     }
 
     /// The listing moved to another repository: nothing of the old one stays.
@@ -280,6 +327,7 @@ impl App {
     pub(super) fn open_changes_panel(&mut self) {
         self.changes.open = true;
         self.browser.open = false;
+        self.files.open = false;
         self.close_dashboard();
         self.ctx.request_repaint();
     }
@@ -322,7 +370,12 @@ impl App {
     /// Stops following the panel's gateway topics (the gateway then stops watching them).
     fn unfollow_changes(&mut self) {
         let ch = &mut self.changes;
-        for followed in [&mut ch.listing, &mut ch.comments, &mut ch.checkpoints] {
+        for followed in [
+            &mut ch.listing,
+            &mut ch.comments,
+            &mut ch.marks,
+            &mut ch.checkpoints,
+        ] {
             followed.point(&self.gw, None);
         }
     }
@@ -527,6 +580,24 @@ impl App {
         if let Some(value) = ch.listing.news(&self.gw) {
             diff = ch.take_listing(value);
         }
+        // An older gateway hangs up on what it does not know. Without a link its version is not
+        // known: what was so before stands.
+        if self.gw.is_up() {
+            let level = self.gw.level();
+            ch.view.can_mark = level >= MARKS_LEVEL;
+            ch.view.can_commit = level >= COMMIT_LEVEL;
+        }
+        ch.marks.point(&self.gw, ch.marks_topic());
+        if !ch.view.can_mark {
+            ch.view.set_marks(Vec::new());
+        }
+        // Marks belong to a listing: they wait for it.
+        if ch.view.load == LoadState::Ready
+            && let Some(TopicValue::Marks(marks)) = ch.marks.news(&self.gw)
+        {
+            // The shown file is not what was reviewed any more: read it again.
+            diff |= ch.view.set_marks(marks);
+        }
         ch.comments
             .point(&self.gw, ch.view.root.clone().map(Topic::Review));
         if let Some(TopicValue::Review(comments)) = ch.comments.news(&self.gw) {
@@ -544,6 +615,7 @@ impl App {
     pub(super) fn drive_changes(&mut self, _ctx: &crate::runtime::Runtime) {
         if !self.changes.open {
             self.unfollow_changes();
+            self.changes.view.stay();
             return;
         }
         let Some((uid, cwd)) = target_of(self) else {
@@ -664,6 +736,7 @@ impl App {
                 {
                     (shown.binary, shown.truncated) = (d.binary, d.truncated);
                     (shown.added, shown.removed) = (d.added, d.removed);
+                    (shown.change, shown.exact) = (d.change, d.exact);
                 } else {
                     view.diff = DiffPane::Ready(Box::new(ShownDiff {
                         key,
@@ -672,6 +745,8 @@ impl App {
                         truncated: d.truncated,
                         added: d.added,
                         removed: d.removed,
+                        change: d.change,
+                        exact: d.exact,
                     }));
                 }
             }
@@ -708,11 +783,81 @@ impl App {
         let Some(root) = self.changes.view.root.clone() else {
             return;
         };
-        if files.is_empty() || self.changes.view.busy.is_some() {
+        if !files.is_empty() {
+            self.git_write(label, root.clone(), op(root, files));
+        }
+    }
+
+    /// Stages picked lines of the diff on screen, or unstages them.
+    fn move_lines(&mut self, picked: Picked) {
+        let view = &self.changes.view;
+        let (Some(label), Some(root), Some(file), DiffPane::Ready(shown)) = (
+            view.moves_lines(),
+            view.root.clone(),
+            view.selected_file().cloned(),
+            &view.diff,
+        ) else {
+            return;
+        };
+        if picked.is_empty() {
+            self.toasts
+                .info(&self.ctx, "The selection has no changed lines");
+            return;
+        }
+        let op = Mutation::MoveLines {
+            root: root.clone(),
+            file,
+            side: shown.key.section.side(),
+            seen: deck_core::changes::fingerprint(shown.model.source(), shown.exact.as_deref()),
+            picked,
+        };
+        self.git_write(label, root, op);
+    }
+
+    /// Commits what the listing shows as staged. The outcome arrives in the returned slot.
+    pub(super) fn commit_staged(&mut self, message: String) -> SaveSlot {
+        let slot = SaveSlot::default();
+        let view = &mut self.changes.view;
+        let refused = |why: &str| Some(Err(why.to_owned()));
+        if let Some(why) = view.uncommittable() {
+            *slot.borrow_mut() = refused(why);
+            return slot;
+        }
+        let (Some(root), Some(index)) = (view.root.clone(), view.index.clone()) else {
+            *slot.borrow_mut() = refused("The changes are still loading");
+            return slot;
+        };
+        view.busy = Some("Committing…".to_owned());
+        let done = Rc::clone(&slot);
+        let commit = Mutation::Commit {
+            root: root.clone(),
+            message,
+            index,
+        };
+        self.gw.mutate(commit, move |app, r| {
+            if app.changes.view.root.as_deref() == Some(root.as_path()) {
+                app.changes.view.busy = None;
+                app.changes.listing.reread();
+            }
+            *done.borrow_mut() = Some(match r {
+                Ok(Done::Committed(id)) => {
+                    app.toasts.success(&app.ctx, format!("Committed as {id}"));
+                    Ok(())
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            });
+            app.ctx.request_repaint();
+        });
+        slot
+    }
+
+    fn git_write(&mut self, label: &'static str, root: PathBuf, op: Mutation) {
+        if self.changes.view.busy.is_some() {
             return;
         }
         self.changes.view.busy = Some(format!("{label}…"));
-        self.gw.mutate(op(root.clone(), files), move |app, r| {
+        self.gw.mutate(op, move |app, r| {
             if app.changes.view.root.as_deref() != Some(root.as_path()) {
                 return;
             }
@@ -726,6 +871,7 @@ impl App {
             }
             // The gateway re-lists after a write; read what it already has.
             app.changes.listing.reread();
+            app.changes_request_diff();
         });
     }
 
@@ -772,9 +918,7 @@ impl App {
     pub(super) fn apply_changes_action(&mut self, action: ChangesAction) {
         match action {
             ChangesAction::Select(key) => {
-                if self.changes.view.selected.as_ref() != Some(&key) {
-                    self.changes.view.selected = Some(key);
-                    self.changes.view.diff = DiffPane::Loading;
+                if self.changes.view.select(key) {
                     self.changes_request_diff();
                 }
             }
@@ -792,9 +936,19 @@ impl App {
                     files,
                 });
             }
+            ChangesAction::MoveLines(picked) => self.move_lines(picked),
             ChangesAction::Discard(ids) => self.ask_changes_write(WriteKind::Discard, &ids),
             ChangesAction::DeleteUntracked(ids) => {
                 self.ask_changes_write(WriteKind::DeleteUntracked, &ids);
+            }
+            ChangesAction::OpenFile(i, line) => {
+                let v = &self.changes.view;
+                if let (Some(root), Some(f)) = (&v.root, v.files.get(i)) {
+                    // A commit's lines are not those of the file as it is now.
+                    let line = line.filter(|_| !matches!(v.compare, Compare::Commit { .. }));
+                    let path = root.join(&f.os_path);
+                    self.show_file(path, line);
+                }
             }
             ChangesAction::OpenFolder(i) => {
                 if let (Some(root), Some(f)) = (
@@ -841,6 +995,22 @@ impl App {
             }
             ChangesAction::Compare(compare) => self.changes.compare(compare),
             ChangesAction::LoadCommits => self.load_commits(),
+            ChangesAction::Mark(keys, reviewed) => {
+                let files = self.changes.view.mark_files(&keys, reviewed);
+                self.save_marks(files, reviewed, None);
+            }
+            ChangesAction::MarkShown { reviewed, advance } => {
+                match self.changes.view.mark_shown(reviewed, advance) {
+                    Ok(Some((nr, files))) => self.save_marks(files, reviewed, Some(nr)),
+                    Ok(None) => {}
+                    Err(why) => self.toasts.info(&self.ctx, why),
+                }
+            }
+            ChangesAction::ToggleReviewed => {
+                let v = &mut self.changes.view;
+                v.hide_reviewed = !v.hide_reviewed;
+                v.marks_revision = v.marks_revision.wrapping_add(1);
+            }
             ChangesAction::InsertReview => self.hand_review(false),
             ChangesAction::SendReview => self.hand_review(true),
             ChangesAction::ReturnReview => self.answer_review(None),
@@ -856,6 +1026,33 @@ impl App {
                 self.changes.open = false;
             }
         }
+    }
+
+    /// Has the gateway save marks the view shows already. It refuses a file that is not what its
+    /// diff on screen shows; the marks are then as they were. `shown` is the number of a mark of
+    /// the shown file.
+    fn save_marks(&mut self, files: Vec<MarkFile>, reviewed: bool, shown: Option<u64>) {
+        let view = &self.changes.view;
+        let Some(root) = view.root.clone().filter(|_| !files.is_empty()) else {
+            return;
+        };
+        let mark = Mutation::MarkReviewed {
+            root,
+            scope: view.scope.clone(),
+            files,
+            reviewed,
+        };
+        self.gw.mutate(mark, move |app, r| {
+            if let Some(nr) = shown {
+                app.changes.view.marked(nr, r.is_ok());
+                app.ctx.request_repaint();
+            }
+            if let Err(e) = r {
+                app.toasts.error(&app.ctx, format!("Not marked: {e}"));
+                app.changes.marks.reread();
+                app.changes_request_diff();
+            }
+        });
     }
 
     /// Saves a comment of `root`'s review: a new one at `loc`, or the text of comment `id`. The
@@ -1041,6 +1238,7 @@ mod tests {
         ch.view.apply_listing(Some(Changes {
             root: PathBuf::from(root),
             branch: Some("main".into()),
+            index: String::new(),
             files: vec![ChangedFile {
                 path: "a.txt".into(),
                 os_path: OsString::from("a.txt"),
@@ -1074,6 +1272,23 @@ mod tests {
             "the new folder's listing is read afresh"
         );
         assert!(ch.diff_generation > diff);
+    }
+
+    #[test]
+    fn marks_are_asked_for_once_a_gateway_keeps_them() {
+        let mut ch = loaded("/repo-a");
+        assert!(ch.listing_topic().is_some() && ch.marks_topic().is_none());
+        ch.view.can_mark = true;
+        let of = |ch: &ChangesUi| match ch.marks_topic() {
+            Some(Topic::Marks { dir, with }) => (dir, with),
+            _ => panic!("no marks"),
+        };
+        assert_eq!(of(&ch), (PathBuf::from("/repo-a"), None));
+        ch.compare(Compare::Branch);
+        assert_eq!(of(&ch), ("/repo-a".into(), Some(CompareWith::Base)));
+        // It stands for the next folder too.
+        ch.retarget(1, "/repo-b".into());
+        assert_eq!(of(&ch), ("/repo-b".into(), None));
     }
 
     #[test]

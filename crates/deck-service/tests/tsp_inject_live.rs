@@ -570,8 +570,10 @@ impl Fixture {
         extra_config: &str,
         script: impl FnMut(&Value) -> Reply + Send + 'static,
     ) -> Fixture {
+        // Without the control extension a Steer is typed, and omp answers typed messages beside the
+        // turn unless told to steer (`aside` is the default since 19.8.12).
         let config = format!(
-            "{OMP_CONFIG}{extra_config}modelRoles:\n  default: {}\n",
+            "{OMP_CONFIG}{extra_config}steeringTarget: steer\nmodelRoles:\n  default: {}\n",
             fm::MODEL
         );
         support::build_host();

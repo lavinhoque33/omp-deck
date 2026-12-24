@@ -33,6 +33,8 @@ pub const ICON_CHART_PIE: Icon = Icon::new("\u{e06b}");
 
 pub const ICON_CHEVRON_LEFT: Icon = Icon::new("\u{e06e}");
 pub const ICON_CHEVRON_RIGHT: Icon = Icon::new("\u{e06f}");
+pub const ICON_CHEVRON_UP: Icon = Icon::new("\u{e070}");
+pub const ICON_CHEVRON_DOWN: Icon = Icon::new("\u{e06d}");
 
 pub const ICON_CHEVRONS_UP_DOWN: Icon = Icon::new("\u{e211}");
 
@@ -84,6 +86,8 @@ pub const ICON_LIST_TREE: Icon = Icon::new("\u{e408}");
 pub const ICON_LOG_IN: Icon = Icon::new("\u{e10d}");
 pub const ICON_LOG_OUT: Icon = Icon::new("\u{e10e}");
 pub const ICON_MAP: Icon = Icon::new("\u{e110}");
+pub const ICON_MAXIMIZE: Icon = Icon::new("\u{e113}");
+pub const ICON_MINIMIZE: Icon = Icon::new("\u{e11b}");
 
 pub const ICON_MESSAGES_SQUARE: Icon = Icon::new("\u{e40d}");
 pub const ICON_MESSAGE_CIRCLE_QUESTION: Icon = Icon::new("\u{e568}");
@@ -119,4 +123,5 @@ pub const ICON_WORKFLOW: Icon = Icon::new("\u{e425}");
 
 pub const ICON_VIBRATE: Icon = Icon::new("\u{e223}");
 
+pub const ICON_LINK: Icon = Icon::new("\u{e102}");
 pub const ICON_X: Icon = Icon::new("\u{e1b2}");

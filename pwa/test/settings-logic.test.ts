@@ -10,6 +10,7 @@ import {
   filterGroups,
   groupSyncBackups,
   latestFor,
+  paceText,
   parseJsonFor,
   parseNumber,
   preview,
@@ -23,6 +24,30 @@ import {
   untilText,
   valueText,
 } from '../src/app/screens/settings/logic.ts';
+
+describe('quota pace', () => {
+  const HOUR = 3_600_000;
+  const now = 1_792_647_505_316;
+  const limit = (pace?: Partial<api.UsagePaceView>): api.UsageLimitView => ({
+    id: 'five_hour', label: '5-hour session', window: '5h', resets_unix_ms: now + 2 * HOUR, used: 80, limit: 100, remaining: 20,
+    used_fraction: 0.8, remaining_fraction: 0.2, unit: 'percent', status: 'ok',
+    ...(pace && { pace: { stage: 'ahead', runs_out_unix_ms: null, left_at_reset: null, current_until_unix_ms: now + 1, ...pace } }),
+  });
+  const text = (pace?: Partial<api.UsagePaceView>, fetched: number | null = now - 25 * 60_000) => paceText(limit(pace), fetched, now)?.text;
+
+  test('says what the desktop says', () => {
+    expect(text()).toBeUndefined();
+    expect(text({ stage: 'early' })).toBe('Too early to estimate');
+    expect(text({ stage: 'under', left_at_reset: 0.424 })).toBe('Under pace · about 42% left at the reset');
+    expect(text({ runs_out_unix_ms: now + 0.75 * HOUR, left_at_reset: 0 })).toBe('Ahead of pace · runs out in about 45m, 1h 15m before the reset');
+  });
+
+  test('tells no figure from an old reading, and no passed time as ahead', () => {
+    expect(text({ runs_out_unix_ms: now + HOUR, current_until_unix_ms: now })).toBe('No estimate · last read 25m ago');
+    expect(text({ stage: 'on', current_until_unix_ms: now }, null)).toBe('No estimate · the reading is too old');
+    expect(text({ runs_out_unix_ms: now })).toBe('Ahead of pace · may have run out by now');
+  });
+});
 
 describe('device name', () => {
   test('mirrors the gateway rules', () => {

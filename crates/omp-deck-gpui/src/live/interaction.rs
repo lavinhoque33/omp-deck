@@ -813,8 +813,8 @@ impl Conversation {
                 if !plain {
                     return;
                 }
-                if rich_markdown::web_link(url) {
-                    cx.open_url(url);
+                if rich_markdown::own_link(url) {
+                    crate::links::open(url, cx);
                 } else {
                     // An extension's own scheme: omp hands the click to it.
                     let event = chat_events::action_value(&sf, &node, "link", Some(url));
@@ -915,9 +915,9 @@ impl Deck {
             Click::Copy => cx.write_to_clipboard(ClipboardItem::new_string(desktop::node_plain(n))),
             Click::Open => {
                 if let Some(url) = n.str("href").or_else(|| n.str("text"))
-                    && (url.starts_with("https://") || url.starts_with("http://"))
+                    && crate::links::opens(url)
                 {
-                    cx.open_url(url);
+                    crate::links::open(url, cx);
                 }
             }
             Click::Zoom => {
@@ -926,7 +926,9 @@ impl Deck {
                     .and_then(|id| self.live.surface_image(&self.live.snap, id))
                     .map(Into::into)
             }
-            Click::Send(event) => self.desktop.chat_event(uid, event),
+            Click::Send(event) => {
+                self.desktop.chat_event(uid, event);
+            }
         }
         cx.notify();
     }

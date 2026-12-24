@@ -10,10 +10,14 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.security.SecureRandom
 
+/** An ongoing notification left on screen: in which boot of the phone, and when it goes by itself. */
+data class WorkLeft(val boot: Int, val untilMs: Long)
+
 /**
  * Everything push needs to survive a process restart, in one file sealed by a [SecretBox] (Android Keystore in the
  * app): the Firebase config, the FCM token, the 32-byte key shared with each desktop, the desktops' labels, the
- * permission-asked flag, the per-install secret for notification taps and the replay cache of seen push nonces.
+ * permission-asked flag, the per-install secret for notification taps, the replay cache of seen push nonces and what
+ * became of each desktop's ongoing notification.
  *
  * Thread-safe (the FCM service, the bridge and the activity all use it). A file that does not authenticate (the
  * Keystore key is gone, or the file was altered) starts an empty state: the phone then has no keys, so nothing is
@@ -35,7 +39,11 @@ class PushStore(
 
         /** `desktop:nonce` -> the time after which the nonce can no longer arrive (the payload's expiry plus skew). */
         val replay = LinkedHashMap<String, Long>()
+        val work = LinkedHashMap<String, Work>()
     }
+
+    /** [latest]: the newest message's [PushWork.untilMs]; [left]: how the notification was left. */
+    private class Work(val latest: Long, val left: WorkLeft?)
 
     private var loaded: State? = null
     private val random = SecureRandom()
@@ -105,14 +113,15 @@ class PushStore(
         return key.copyOf()
     }
 
-    /** Removes [desktop]'s key, label and replay entries; other desktops are untouched. */
+    /** Removes [desktop]'s key, label, replay entries and ongoing state; other desktops are untouched. */
     @Synchronized
     fun forget(desktop: String) {
         val s = state()
         val had = s.keys.remove(desktop) != null
         val hadLabel = s.labels.remove(desktop) != null
         val replayed = s.replay.keys.removeIf { it.startsWith("$desktop:") }
-        if (had || hadLabel || replayed) persist(s)
+        val worked = s.work.remove(desktop) != null
+        if (had || hadLabel || replayed || worked) persist(s)
     }
 
     /** Sets one desktop's label (blank removes it). */
@@ -158,6 +167,32 @@ class PushStore(
         }
         persist(s)
         return true
+    }
+
+    // ---- ongoing notification --------------------------------------------------------------------------------
+
+    /** Records a message of [desktop]'s ongoing notification: false when this one or a newer one was already taken. */
+    @Synchronized
+    fun advanceWork(desktop: String, untilMs: Long): Boolean {
+        val s = state()
+        val last = s.work[desktop]
+        if (last != null && untilMs <= last.latest) return false
+        s.work[desktop] = Work(untilMs, last?.left)
+        persist(s)
+        return true
+    }
+
+    /** How [desktop]'s ongoing notification was left on screen, or null when it was not. */
+    @Synchronized
+    fun workLeft(desktop: String): WorkLeft? = state().work[desktop]?.left
+
+    @Synchronized
+    fun setWorkLeft(desktop: String, left: WorkLeft?) {
+        val s = state()
+        val last = s.work[desktop] ?: return
+        if (last.left == left) return
+        s.work[desktop] = Work(last.latest, left)
+        persist(s)
     }
 
     // ---- per-install secret ----------------------------------------------------------------------------------
@@ -229,6 +264,16 @@ class PushStore(
         root.put("keys", JSONObject().also { o -> s.keys.forEach { (d, k) -> o.put(d, Base64Url.encode(k)) } })
         root.put("labels", JSONObject().also { o -> s.labels.forEach { (d, l) -> o.put(d, l) } })
         root.put("replay", JSONObject().also { o -> s.replay.forEach { (id, until) -> o.put(id, until) } })
+        root.put(
+            "work",
+            JSONObject().also { o ->
+                s.work.forEach { (d, w) ->
+                    val item = JSONObject().put("latest", w.latest)
+                    w.left?.let { item.put("boot", it.boot).put("until", it.untilMs) }
+                    o.put(d, item)
+                }
+            },
+        )
         return root
     }
 
@@ -255,6 +300,13 @@ class PushStore(
         }
         root.optJSONObject("labels")?.let { o -> for (d in o.keys()) s.labels[d] = o.optString(d) }
         root.optJSONObject("replay")?.let { o -> for (id in o.keys()) s.replay[id] = o.optLong(id) }
+        root.optJSONObject("work")?.let { o ->
+            for (d in o.keys()) {
+                val item = o.optJSONObject(d) ?: continue
+                val left = if (item.has("boot")) WorkLeft(item.optInt("boot"), item.optLong("until")) else null
+                s.work[d] = Work(item.optLong("latest"), left)
+            }
+        }
         return s
     }
 

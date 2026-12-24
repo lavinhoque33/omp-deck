@@ -257,14 +257,20 @@ impl Deck {
                 )
             })
             .when(self.questions.count() > 0, |h| {
+                let (count, age) = (self.questions.count(), self.questions.age());
                 h.child(
                     button("needs-you")
                         .text_color(rgb(GOLD))
-                        .tooltip(crate::inventory::tip("Needs you · Ctrl+Shift+I"))
-                        .child(if span > 59. {
-                            format!("Needs you · {}", self.questions.count())
-                        } else {
-                            format!("! {}", self.questions.count())
+                        .tooltip(crate::inventory::tip(&format!(
+                            "Needs you · Ctrl+Shift+I\nNext waiting session · Ctrl+Shift+N{}",
+                            age.as_ref()
+                                .map(|age| format!("\nLongest wait: {age}"))
+                                .unwrap_or_default()
+                        )))
+                        .child(match age {
+                            Some(age) if span > 66. => format!("Needs you · {count} · {age}"),
+                            _ if span > 59. => format!("Needs you · {count}"),
+                            _ => format!("! {count}"),
                         })
                         .on_click(cx.listener(|d, _, _, cx| {
                             d.command(desktop::NativeAction::NeedsYou, cx)
@@ -972,10 +978,7 @@ impl Render for TabCard {
         }
         column()
             .w(px(330.))
-            .font(Font {
-                fallbacks: Some(symbol_fallbacks()),
-                ..font(family())
-            })
+            .font(ui_face())
             .text_size(px(12.))
             .text_color(rgb(INK))
             .bg(rgb(PANEL))

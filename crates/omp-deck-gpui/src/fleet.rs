@@ -15,6 +15,7 @@ use std::{
 mod activity;
 pub(crate) mod orch;
 mod sessions;
+mod timeline;
 
 pub(crate) use activity::ActivityMenu;
 
@@ -80,7 +81,7 @@ pub(super) struct Fleet {
     pub(super) detail: Option<crate::transcript::Detail>,
     opening: Option<Opening>,
     restore_reader_focus: bool,
-    searches: [Option<Entity<Search>>; 2],
+    searches: [Option<Entity<Search>>; 3],
     folds: HashMap<Fold, bool>,
     session_folds: HashMap<CardKey, bool>,
     replies: HashMap<CardKey, ExpandedReply>,
@@ -90,6 +91,8 @@ pub(super) struct Fleet {
     message: Option<(CardKey, String, Entity<Composer>)>,
     sessions_scroll: ScrollHandle,
     activity: activity::Reader,
+    tape: timeline::Tape,
+    sought: Option<timeline::Sought>,
 }
 
 struct ExpandedReply {
@@ -109,6 +112,7 @@ impl Fleet {
             *self = Self {
                 detail: self.detail.take(),
                 folds: std::mem::take(&mut self.folds),
+                sought: self.sought.take(),
                 ..Self::default()
             };
         }
@@ -421,18 +425,16 @@ impl Deck {
         for (name, t) in [
             ("Sessions", Tab::Agents),
             ("Activity", Tab::Activity),
+            ("Timeline", Tab::Timeline),
             ("Orchestration", Tab::Orchestration),
         ] {
             pages = pages.child(page_tab(name, tab == t, name).on_click(cx.listener(
                 move |d, _, w, cx| {
-                    let dash = d.desktop.dashboard_mut();
-                    dash.tab = t;
-                    if t != Tab::Activity {
-                        dash.activity.stop();
-                    }
+                    d.desktop.dashboard_mut().turn_to(t);
                     if let Some(search) = match t {
                         Tab::Agents => d.fleet.searches[0].as_ref(),
                         Tab::Activity => d.fleet.searches[1].as_ref(),
+                        Tab::Timeline => d.fleet.searches[2].as_ref(),
                         Tab::Orchestration => None,
                     } {
                         search.update(cx, |search, cx| search.focus(w, cx));
@@ -456,6 +458,7 @@ impl Deck {
         let search = match tab {
             Tab::Agents => Some((&mut self.fleet.searches[0], "Search sessions or agents")),
             Tab::Activity => Some((&mut self.fleet.searches[1], "Search activity")),
+            Tab::Timeline => Some((&mut self.fleet.searches[2], "Search steps or agents")),
             Tab::Orchestration => None,
         };
         let query = if let Some((search, hint)) = search {
@@ -467,7 +470,13 @@ impl Deck {
                 e
             });
             if restore_reader_focus {
-                search.update(cx, |f, cx| f.focus(w, cx));
+                let lanes = self.fleet.tape.focus.as_ref();
+                let lanes =
+                    lanes.filter(|_| tab == Tab::Timeline && dash.timeline.picked.is_some());
+                match lanes {
+                    Some(lanes) => lanes.focus(w, cx),
+                    None => search.update(cx, |f, cx| f.focus(w, cx)),
+                }
             }
             card = card.child(search.clone());
             search.read(cx).value().to_owned()
@@ -607,7 +616,7 @@ impl Deck {
                         move |d, _, _, cx| {
                             d.reset_activity_scroll();
                             let a = &mut d.desktop.dashboard_mut().activity;
-                            a.session = Some(p.clone());
+                            a.show(p.clone());
                             a.scope = fleet::Range::All;
                             cx.notify();
                         },
@@ -661,6 +670,7 @@ impl Deck {
                     .min_h_0()
                     .child(card.child(self.activity_list(stride, cx)));
             }
+            Tab::Timeline => return self.timeline_view(card, query, w, cx),
             Tab::Orchestration => {
                 list = list.child(self.orch_view(dash, cx));
             }

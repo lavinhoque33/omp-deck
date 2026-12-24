@@ -8,7 +8,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
-pub(super) const DANGER: u32 = 0xff8e9e;
+pub(crate) const DANGER: u32 = 0xff8e9e;
 pub(super) const SURFACE: u32 = 0x0b1523;
 pub(super) const CANVAS: u32 = 0x09111d;
 
@@ -28,7 +28,7 @@ pub(super) fn scrim() -> Div {
 /// A dialog: padded header with an icon tile, a scrolling body, footer buttons. `key` names the
 /// body's scroll state, `tone` colors the outline.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn modal(
+pub(crate) fn modal(
     key: &'static str,
     width: f32,
     glyph: &'static str,
@@ -120,7 +120,7 @@ fn tile(glyph: &'static str, tone: u32, size: f32) -> Div {
         .child(icon(glyph).text_size(px(if size > 30. { 19. } else { 14. })))
 }
 
-pub(super) fn text(s: impl Into<SharedString>) -> Div {
+pub(crate) fn text(s: impl Into<SharedString>) -> Div {
     div()
         .min_w_0()
         .whitespace_normal()
@@ -492,7 +492,7 @@ pub(super) fn chip_toned(
 }
 
 /// Backup metadata, distinct from the adjacent actions.
-pub(super) fn badge(text: impl Into<SharedString>, tone: u32) -> Div {
+pub(crate) fn badge(text: impl Into<SharedString>, tone: u32) -> Div {
     crate::chrome::badge_face(tone).child(text.into())
 }
 
@@ -523,16 +523,16 @@ pub(super) fn section(text: &'static str) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
-pub(super) fn warn(text: impl Into<SharedString>) -> Div {
+pub(crate) fn warn(text: impl Into<SharedString>) -> Div {
     note(text).text_color(rgb(GOLD))
 }
 
-pub(super) fn danger(text: impl Into<SharedString>) -> Div {
+pub(crate) fn danger(text: impl Into<SharedString>) -> Div {
     note(text).text_color(rgb(DANGER))
 }
 
 /// A wrapped explanation.
-pub(super) fn note(text: impl Into<SharedString>) -> Div {
+pub(crate) fn note(text: impl Into<SharedString>) -> Div {
     label(text).min_w_0().whitespace_normal()
 }
 
@@ -624,7 +624,7 @@ pub(super) fn pane() -> Div {
 }
 
 /// A bordered block inside a dialog.
-pub(super) fn block() -> Div {
+pub(crate) fn block() -> Div {
     column()
         .gap_3()
         .p_3()

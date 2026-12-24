@@ -13,11 +13,14 @@ mod controls;
 mod destination;
 mod extensions;
 mod feedback;
+mod files;
 mod fleet;
 mod frame;
 mod hold;
 mod image_viewer;
+mod inspector;
 mod inventory;
+mod links;
 mod live;
 mod omp_screen;
 mod phone;
@@ -79,6 +82,7 @@ struct Deck {
     fleet: fleet::Fleet,
     action_field: Option<Entity<Composer>>,
     was_modal: bool,
+    was_covered: bool,
     workspace_focus: FocusHandle,
     backups: backups::State,
     extensions: extensions::State,
@@ -96,7 +100,8 @@ struct Deck {
     trails: trails::Trails,
     review: changes::ReviewPanel,
     browser: browser::BrowserPane,
-    /// Where `review` or `browser` is shown.
+    files: files::FilesPane,
+    /// Where `review`, `browser` or `files` is shown.
     side: side_pane::SidePane,
     shell: shell::ShellPane,
     selection_bars: selection_bar::Areas,
@@ -121,9 +126,7 @@ struct Deck {
     inspector: Option<bool>,
     insights: controls::Insights,
     sidebar: bool,
-    // Manual Details overrides expire when the agent starts or stops running.
-    agent_folds: HashMap<String, bool>,
-    inspector_agents_folded: bool,
+    agent_list: inspector::AgentList,
 }
 
 fn wake(tx: &async_channel::Sender<()>) -> impl Fn() + Send + 'static {
@@ -185,6 +188,7 @@ impl Deck {
         .detach();
         cx.observe_window_activation(window, |deck, w, cx| {
             if !w.is_window_active() {
+                deck.review.r_down = false;
                 deck.end_hold(w, cx);
             }
             cx.notify();
@@ -198,6 +202,7 @@ impl Deck {
         })
         .detach();
         let weak = cx.weak_entity();
+        links::attach(weak.clone(), cx);
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |deck, cx| deck.request_close(cx)).is_err()
         });
@@ -222,6 +227,7 @@ impl Deck {
             fleet: Default::default(),
             action_field: None,
             was_modal: false,
+            was_covered: false,
             workspace_focus: cx.focus_handle(),
             backups: Default::default(),
             extensions: Default::default(),
@@ -239,6 +245,7 @@ impl Deck {
             trails: Default::default(),
             review: Default::default(),
             browser: Default::default(),
+            files: Default::default(),
             side: Default::default(),
             shell: shell::ShellPane::new(cx.focus_handle()),
             selection_bars: Default::default(),
@@ -266,8 +273,7 @@ impl Deck {
             inspector: None,
             insights: Default::default(),
             sidebar: true,
-            agent_folds: HashMap::new(),
-            inspector_agents_folded: false,
+            agent_list: Default::default(),
         }
     }
 
@@ -391,6 +397,7 @@ impl Deck {
         use desktop::WindowEffect as E;
         let mut close = std::mem::take(&mut self.closing);
         let mut needs_you = false;
+        let mut answer = None;
         let hidden = !window.visibility().is_visible();
         if self
             .hold
@@ -416,6 +423,7 @@ impl Deck {
                 }
                 E::Attention => window.request_attention(),
                 E::NeedsYou => needs_you = true,
+                E::Answer(up) => answer = Some(up),
                 E::Focus => window.activate_window(),
                 E::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
                 E::Close(want) => close = want,
@@ -423,6 +431,9 @@ impl Deck {
         );
         if needs_you {
             self.command(desktop::NativeAction::NeedsYou, cx);
+        }
+        if let Some(up) = answer {
+            self.step_answer(up, window, cx);
         }
         if let Some(uid) = self.active.and_then(|i| self.tabs.get(i)).map(|t| t.uid)
             && (hidden || self.desktop.active() != Some(uid))

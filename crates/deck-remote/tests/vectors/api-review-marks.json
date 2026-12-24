@@ -1,0 +1,49 @@
+{
+  "messages": [
+    {
+      "type": "request",
+      "case": "subscribe marks of the uncommitted changes",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"marks\",\"project\":\"p-0123456789abcdef\",\"with\":null}}}"
+    },
+    {
+      "type": "request",
+      "case": "subscribe marks since the branch base",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"subscribe\",\"feed\":{\"feed\":\"marks\",\"project\":\"p-0123456789abcdef\",\"with\":{\"type\":\"branch\"}}}}"
+    },
+    {
+      "type": "request",
+      "case": "mark the change on screen",
+      "json": "{\"id\":401,\"seq\":401,\"op\":{\"op\":\"review_mark\",\"project\":\"p-0123456789abcdef\",\"with\":null,\"files\":[{\"file\":\"src/a.rs\",\"side\":\"unstaged\",\"seen\":\"100644 1c2b 100644 9f3a\"}],\"reviewed\":true}}"
+    },
+    {
+      "type": "request",
+      "case": "mark files without having opened them",
+      "json": "{\"id\":402,\"seq\":402,\"op\":{\"op\":\"review_mark\",\"project\":\"p-0123456789abcdef\",\"with\":{\"type\":\"commit\",\"id\":\"75ccb4f275ccb4f275ccb4f275ccb4f275ccb4f2\"},\"files\":[{\"file\":\"src/a.rs\",\"side\":\"unstaged\",\"seen\":null},{\"file\":\"src/b.rs\",\"side\":\"unstaged\",\"seen\":null}],\"reviewed\":true}}"
+    },
+    {
+      "type": "request",
+      "case": "take marks back",
+      "json": "{\"id\":403,\"seq\":403,\"op\":{\"op\":\"review_mark\",\"project\":\"p-0123456789abcdef\",\"with\":null,\"files\":[{\"file\":\"src/a.rs\",\"side\":\"staged\",\"seen\":null},{\"file\":\"new/\",\"side\":\"untracked\",\"seen\":null}],\"reviewed\":false}}"
+    },
+    {
+      "type": "reply",
+      "case": "diff with its change",
+      "json": "{\"id\":6,\"ok\":{\"type\":\"diff\",\"diff\":{\"text\":\"@@ -1 +1 @@\\n-a\\n+b\\n\",\"binary\":false,\"truncated\":false,\"added\":1,\"removed\":1,\"change\":\"100644 1c2b 100644 9f3a\"}}}"
+    },
+    {
+      "type": "event",
+      "case": "marks",
+      "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"marks\",\"project\":\"p-0123456789abcdef\",\"with\":null},\"value\":{\"feed\":\"marks\",\"files\":[{\"path\":\"src/a.rs\",\"side\":\"staged\",\"changed\":false},{\"path\":\"src/a.rs\",\"side\":\"unstaged\",\"changed\":true},{\"path\":\"new/\",\"side\":\"untracked\",\"changed\":false}],\"truncated\":false}}"
+    },
+    {
+      "type": "event",
+      "case": "no marks in a commit",
+      "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"marks\",\"project\":\"p-0123456789abcdef\",\"with\":{\"type\":\"commit\",\"id\":\"75ccb4f275ccb4f275ccb4f275ccb4f275ccb4f2\"}},\"value\":{\"feed\":\"marks\",\"files\":[],\"truncated\":false}}"
+    },
+    {
+      "type": "event",
+      "case": "quotas with their pace",
+      "json": "{\"type\":\"feed\",\"feed\":{\"feed\":\"usage\"},\"value\":{\"feed\":\"usage\",\"usage\":{\"reports\":[{\"provider\":\"anthropic\",\"account\":\"me@example.com\",\"plan\":null,\"fetched_unix_ms\":1761000000000,\"limits\":[{\"id\":\"5h\",\"label\":\"5-hour\",\"window\":\"5h\",\"resets_unix_ms\":1761007200000,\"used\":null,\"limit\":null,\"remaining\":null,\"used_fraction\":0.75,\"remaining_fraction\":0.25,\"unit\":\"percent\",\"status\":\"ok\",\"pace\":{\"stage\":\"ahead\",\"runs_out_unix_ms\":1761003600000,\"left_at_reset\":null,\"current_until_unix_ms\":1761003600000}},{\"id\":\"weekly\",\"label\":\"Weekly\",\"window\":\"weekly\",\"resets_unix_ms\":1761300000000,\"used\":null,\"limit\":null,\"remaining\":null,\"used_fraction\":0.25,\"remaining_fraction\":0.75,\"unit\":\"percent\",\"status\":\"ok\",\"pace\":{\"stage\":\"under\",\"runs_out_unix_ms\":null,\"left_at_reset\":0.4375,\"current_until_unix_ms\":1761003600000}},{\"id\":\"weekly-opus\",\"label\":\"Weekly (Opus)\",\"window\":\"weekly\",\"resets_unix_ms\":1761300000000,\"used\":null,\"limit\":null,\"remaining\":null,\"used_fraction\":0.5,\"remaining_fraction\":0.5,\"unit\":\"percent\",\"status\":\"ok\",\"pace\":{\"stage\":\"on\",\"runs_out_unix_ms\":null,\"left_at_reset\":0.03125,\"current_until_unix_ms\":1761003600000}},{\"id\":\"extra\",\"label\":\"Extra\",\"window\":\"5h\",\"resets_unix_ms\":1761017900000,\"used\":null,\"limit\":null,\"remaining\":null,\"used_fraction\":0.0625,\"remaining_fraction\":0.9375,\"unit\":\"percent\",\"status\":\"ok\",\"pace\":{\"stage\":\"early\",\"runs_out_unix_ms\":null,\"left_at_reset\":null,\"current_until_unix_ms\":1761003600000}},{\"id\":\"month\",\"label\":\"Monthly\",\"window\":\"monthly\",\"resets_unix_ms\":1761300000000,\"used\":null,\"limit\":null,\"remaining\":null,\"used_fraction\":0.125,\"remaining_fraction\":0.875,\"unit\":\"percent\",\"status\":\"ok\"}],\"notes\":[]}],\"tightest_remaining\":0.25,\"unavailable\":[]},\"fetched_unix_ms\":1761000000000,\"error\":null,\"fetching\":false,\"truncated\":false}}"
+    }
+  ]
+}

@@ -274,6 +274,32 @@ fn pending_tool_distinguishes_prose_from_identical_command_text() {
 }
 
 #[test]
+fn an_agent_waits_only_while_nothing_but_waiting_tools_run() {
+    let (d, session) = store();
+    let mut scanner = AgentsScanner::new(session);
+    let path = d.path().join("sess/RunningAgent.jsonl");
+    // Its command still runs beside the wait.
+    append(
+        &path,
+        br#"{"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"w","toolName":"wait"}}
+"#,
+    );
+    assert!(!find(&scanner.scan(true), "RunningAgent").waiting);
+    append(
+        &path,
+        br#"{"type":"message","message":{"role":"toolResult","toolCallId":"tu9","toolName":"bash","content":[]}}
+"#,
+    );
+    assert!(find(&scanner.scan(true), "RunningAgent").waiting);
+    append(
+        &path,
+        br#"{"type":"message","message":{"role":"toolResult","toolCallId":"w","toolName":"wait","content":[]}}
+"#,
+    );
+    assert!(!find(&scanner.scan(true), "RunningAgent").waiting);
+}
+
+#[test]
 fn incremental_tail_waits_for_partial_lines_and_survives_inode_replace() {
     let (d, session) = store();
     let mut scanner = AgentsScanner::new(session);

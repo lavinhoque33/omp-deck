@@ -121,6 +121,8 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   After a push, a chip beside the git chip shows the branch's GitHub runs. Click it to open a run, or to have
   OmpDeck tell the session once when they end, so its agent can go on. That request is forgotten when the
   session or the OmpDeck gateway restarts. It needs the GitHub CLI (`gh`), logged in.
+  When a run failed, the same menu has **Show what failed in CI**: the failed jobs and steps with the end of their
+  logs. You can copy them or add them to your message; nothing is sent by itself.
   When dictation is enabled in omp, hold its configured key in chat to speak and release it to stop.
   For a `/live` call using your phone instead, tap **Voice** and allow one call before sending `/live`.
   The phone sends audio directly to the voice provider. Leaving the chat disconnects it.
@@ -165,6 +167,9 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   The status-bar quota chip follows the account omp selected for the focused tab, not the last account
   viewed in Usage. When several accounts could apply and the active account is unknown, the chip does
   not guess from login order.
+  Under each limit, a line says where the present pace leads: about how much will be left at the reset, or about when
+  it runs out and how long before the reset. Early in a window, or when the last reading is old, it says that there is
+  no estimate instead. It is a forecast only: OmpDeck never switches accounts because of it.
   In **Accounts**, click **Prefer everywhere** for the global default or **Prefer here** for the
   focused tab’s project. These change omp’s persistent OAuth priority, not the tab’s pin. omp still checks quota, reserve and eligibility;
   a healthy existing session does not necessarily switch. A project override stores a copy of the policy
@@ -208,6 +213,10 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   reach it. The **Activity** tab lists the responses, tool calls, errors, messages and lifecycle events of a session's
   subagents, filterable by kind, agent or subtree and searchable; Follow keeps it at the newest event, and clicking an
   event opens the transcript at it.
+  The **Timeline** tab shows the same session over time: the main session, each subagent and their background jobs on
+  lanes under one clock, with thinking, tools, waits, failures and how long each took. Drag or scroll sideways to move,
+  Ctrl+scroll to zoom, arrow keys to go from step to step, `F` for the failure before; double-click or Enter opens the
+  step where it was made. A dashed outline and "≈" mark times the transcript does not tell exactly.
   For tabs running with live control, **Clean up** stops and deletes every subagent that is not running, **Select**
   lets you tick subagents (Shift+click for a range) and **Delete** them, and each row has a delete button on hover.
   Deleting is permanent: omp stops tracking the agent and its transcript, output and nested agents are removed.
@@ -246,6 +255,7 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   Show two to four tabs side by side, stacked or in a grid (tab or sidebar menu "Open in split
   right / down", or the command palette); each pane is a full terminal, Ctrl+Alt+Arrow moves between panes, and
   the status bar follows the focused pane. The layout is restored on the next start.
+  Ctrl+Shift+M, a double click on a pane's header or its arrows button shows one pane alone and brings the layout back.
 
   </details>
 
@@ -263,6 +273,8 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   (**Pick several**), here and on the phone. Your draft stays as it is.
   Once the answer is there, the steps before it become one line ("Worked for 39s · 12 steps · +40 −3"). Click it to
   open them, or switch this off in Settings → Appearance → "Fold finished work".
+  **Review changes** on that line shows everything those steps edited, file by file, as it was at the time, whatever
+  the files look like now. Each part leads back to its step; edits whose patch was not recorded in full say so.
   Select text in the conversation or in a diff and choose **Add to message** (Ctrl+Alt+Shift+L) to put it into your draft
   with its file and line numbers. Nothing is sent until you send it.
   Chat uses a local draft until you send or insert it into omp. Links in a question and its answers open on click.
@@ -434,12 +446,34 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
 
   Ctrl+Shift+G, or click the git chip in the status bar: the active tab's git changes,
   grouped into conflicted, staged, changed and untracked files, with a diff view, stage / unstage, discard,
-  delete untracked files (both confirmed first) and copy the whole diff. Click a diff line (Shift+click for a
+  delete untracked files (both confirmed first) and copy the whole diff. You can also stage or unstage a single hunk,
+  or only some lines: drag over them and choose **Stage lines**. The form under the diff commits what is staged
+  (Ctrl+Enter); your git hooks run, and what a failing one says is shown with your message kept.
+  Click a diff line (Shift+click for a
   range) to leave a review comment; **Insert into omp** puts all comments with file and line references into
   omp's input for you to edit, **Send** submits them when omp is idle.
   The menu at the top chooses what you review: the uncommitted changes, everything since the branch left its base, or
   one commit. Comments stay until omp has them, also after a restart and on the phone, and move along with
   their lines when the file changes. One whose lines were changed or deleted says so.
+  Tick files as you review them: `R` marks the open file and goes to the next one, `N` only goes on, `Shift+R` takes a
+  mark back, and reviewed files can be hidden. Marks are kept like comments, also on the phone, and a file that changes
+  afterwards counts as not reviewed again. While reviewed files are hidden, the buttons for a whole section (Stage all,
+  Discard all …) are not shown, because they would reach files you do not see.
+
+  </details>
+
+- **Files panel**: Read a project's files and search them without leaving OmpDeck.
+
+  <details><summary>More</summary>
+
+  Ctrl+Shift+F, or **Files** in Session details. Type a text to search the project (**Aa** matches the letter case, **\\b**
+  whole words, **.\*** takes a regular expression), switch to **Names** to find a file, or type a place like
+  `src/app.rs:12` to go there. Files that git ignores are left out. The panel follows the active tab's folder; the pin
+  keeps it on one project.
+  An open file shows what changed since the last commit in its margin: F7 and Shift+F7 go from change to change, and a
+  button opens its diff. Ctrl+F searches in the file. Select lines and choose **Add to message** to put them, with path and line
+  numbers, into your draft. Files an answer links to and the files of tool cards open here too. The panel only reads: use
+  its button to open a file in your own editor. The phone app does not have it.
 
   </details>
 
@@ -472,9 +506,10 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
 
   Hiding the panel or quitting OmpDeck does not stop a shell: a build or server goes on, and its output is there when you
   come back. It ends when you type `exit` or press the bin, which asks first while something is running. Removing a
-  worktree is refused while a shell in it is busy; an idle one ends with the worktree.
+  worktree is refused while a shell in it is busy or something started from another shell still runs there; an idle shell ends
+  with the worktree.
 
-  Ctrl+Shift+F searches the shell's output: Enter goes to older matches, Shift+Enter to newer ones. Drag the panel's top edge to resize it,
+  Ctrl+Shift+F in the shell searches its output: Enter goes to older matches, Shift+Enter to newer ones. Drag the panel's top edge to resize it,
   double-click the edge to reset it, or expand the panel over the conversation. Shells are not omp sessions: they appear in no
   session list, agents cannot see or use them, and the phone app does not show them.
 
@@ -496,7 +531,8 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
 
   OmpDeck checks for new releases (at startup and every 6 hours, can be turned off) and
   shows a title-bar badge; **Update and restart** downloads, verifies and installs the new version, then
-  restarts OmpDeck with your tabs re-attached. See [below](#updating-ompdeck).
+  restarts OmpDeck with your tabs re-attached. The release before it is kept, so you can go back to it.
+  See [below](#updating-ompdeck).
 
   </details>
 
@@ -690,6 +726,20 @@ file before anything is replaced; running sessions keep running and the tabs re-
 **Skip this version** hides the badge until a newer release appears; Settings → OmpDeck turns the
 automatic check off.
 
+An update keeps the release it replaces. If the new one gives you trouble, choose **Go back to x.y.z…** in
+**Tools → Software updates** or in the update window. OmpDeck installs the kept release and restarts; sessions go on, and
+tabs, drafts and settings stay, except settings only the newer release knows. The release you left is not offered again until
+you check for updates yourself. Going back is refused when the older release cannot read files the newer one wrote or cannot connect to
+a running session, and while OmpDeck is still busy with something; the message says what to do.
+If the window does not start any more, close OmpDeck and run this in a terminal:
+
+```
+omp-deck-gateway rollback
+```
+
+Only the release before the installed one is kept, and you cannot go back to 0.42.0 or older. With a `.deb` or `.rpm` install, OmpDeck
+may have to download the older package first or show you the command that installs it.
+
 ## Usage
 
 ```
@@ -711,13 +761,18 @@ The default session store is `$PI_CODING_AGENT_DIR/sessions` if set, otherwise `
 | Ctrl+Shift+T | Reopen last closed tab |
 | Ctrl+Shift+K | Command palette |
 | Ctrl+Shift+E | Quick switcher: open tabs, sessions, projects |
+| Ctrl+Shift+I | Needs You: every question waiting for you |
+| Ctrl+Shift+N | Next session waiting for you, the longest waiting first |
 | Ctrl+Shift+G | Changes panel |
 | Ctrl+Shift+O | Browser panel: the page the agent has open |
 | Ctrl+Shift+J | Project shell: open, focus, hide |
-| Ctrl+Shift+F | Search the project shell's output while you are in it |
+| Ctrl+Shift+F | Files panel: search and read the project; in the project shell, search its output |
+| F7 / Shift+F7, Ctrl+F | In an open file: next / previous change, find |
 | Ctrl+PgUp / Ctrl+PgDn | Previous / next tab |
 | Ctrl+Shift+A | Agents dashboard |
 | Ctrl+Alt+Arrow | Move focus between split panes |
+| Ctrl+Shift+M | Show the focused pane alone, and back |
+| Ctrl+Shift+Up / Down | Start of this answer, then the earlier ones / next answer, then the latest message |
 | Ctrl+Shift+B | Session tree |
 | Ctrl+Shift+= / - / 0 | Font larger / smaller / reset |
 | Ctrl+Shift+C | Copy terminal selection |
@@ -1112,6 +1167,9 @@ Build, signing and Firebase setup: [docs/android.md](docs/android.md).
 
 **Browser/PWA:** add the app to the home screen: tap **Install** on its banner where offered (Chrome, Edge,
 Opera, Samsung Internet), otherwise follow the browser-menu hint. Pair and install from the same browser.
+**While sessions work** in the app's notification settings (off by default) keeps one silent notification per desktop: how
+many sessions work or wait for you, with a running clock. See [docs/android.md](docs/android.md).
+
 Browser Web Push needs an HTTPS relay. Both clients skip notifications for the desktop currently visible and
 connected on the phone; other paired desktops retain their own notification preferences.
 Google Drive sign-in and other desktop-only steps are handed to the desktop ("Sign in on the desktop").
@@ -1156,6 +1214,9 @@ visible session swaps their panes. Ctrl+Alt+Arrow moves pane focus. Drop files o
 to insert quoted paths into its draft, or on the composer to attach the files.
 Local drafts and attachment paths are saved per session on this device. Reopening a tab restores
 the draft without sending it. If omp already has text or attachments, its editor takes priority.
+The pencil on an attached picture opens it for editing: draw, point with an arrow, frame, write, cover a part or crop before you
+send it. **Redact** replaces the pixels under it in the file that is sent, so nothing of them is left. The picture you
+attached is not changed.
 Use Ctrl+Shift+Enter to insert a local draft into omp without submitting it. Backspace in an empty
 composer cancels a pending model-switch compaction.
 
@@ -1175,6 +1236,7 @@ shown on hover to change the current model’s effort. Prices and capabilities c
 Chat and the composer share a centered reading column. Use the double chevron in the composer to
 expand it for longer drafts. **Details** toggles the session inspector; on smaller screens it starts
 closed to leave more room for chat. Running agents expand in Details and collapse when they finish.
+Its agent list counts who is working, waiting for other agents and failed, and can be searched and filtered.
 An unfolded agent thread separates its recent tool calls and output from the assignment. **Fold**
 hides the live stream without stopping the agent.
 Hover the lightning bolt to the right of the composer for a vertical shortcut bar. Compact, Shake
@@ -1193,6 +1255,13 @@ expand it to see earlier reasoning.
 Click an agent's job tile to read its **Agents → Transcript** without unfolding the original
 Task card or leaving your place in chat. **Details → Agents** lists running agents first,
 keeping their existing order.
+
+**↑ Answer** and **Answer ↓** above the conversation go from answer to answer (Ctrl+Shift+Up/Down).
+In omp's plan review, select a passage to comment on it. Comments stand under the text they are about and can be edited or
+removed. omp gets them when you press **Refine**.
+**Copy link** in Session details or a session's menu copies an `omp-deck://session/…` link for your notes. Opening it on this
+computer shows that session, and starts OmpDeck if needed. It holds only the session's ID and works on no other computer.
+OmpDeck registers itself for these links, for your user only, when you copy the first one.
 
 Chat and agent transcripts render omp’s Markdown cards, callouts, tabs, columns, steps,
 stats, trees and details. Switch tabs or fold a card locally. Find opens the matching tab
@@ -1220,7 +1289,8 @@ interactive terminal or choose **History** to read the saved conversation.
 
 Drag the right edge of Projects to resize it, or double-click the divider to reset. Hover a tab
 for session details and bookmark controls. **Needs You** (Ctrl+Shift+I) keeps pending decisions
-together; the bell opens **Activity** for notifications, pairing requests and backup progress.
+together, the longest waiting first; Ctrl+Shift+N goes from one waiting session to the next and leaves drafts alone.
+The bell opens **Activity** for notifications, pairing requests and backup progress.
 In the agent reader, use Ctrl+A and Ctrl+C to
 select and copy across the document. Open **Mobile access** from the command palette to manage
 paired devices. Compare the phone fingerprint with the one on the phone before approving access.

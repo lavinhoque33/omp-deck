@@ -175,6 +175,9 @@ impl Deck {
     }
 
     pub(super) fn hold_up(&mut self, e: &KeyUpEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.key == "r" {
+            self.review.r_down = false;
+        }
         if self.hold.as_ref().is_some_and(|h| h.key == e.keystroke.key) {
             self.end_hold(w, cx);
         }

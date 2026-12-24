@@ -1,5 +1,6 @@
 //! Review comments that last: the per-repository list the gateway keeps on disk, and how a
-//! comment finds its lines again after the file changed.
+//! comment finds its lines again after the file changed. The files marked as reviewed are kept
+//! beside them ([`marks`]).
 //!
 //! A comment on the current file carries what it quoted and the lines around it. [`follow`]
 //! looks both up in the file: the quote where its surroundings agree, else the gap between those
@@ -11,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use super::{About, Comment, Loc, Place, Side, Span};
+
+pub mod marks;
 
 /// Lines kept above and below a comment to find it again.
 const CONTEXT: usize = 3;
@@ -86,6 +89,7 @@ pub(crate) enum Change {
     },
     Remove(Vec<u64>),
     Moved(Vec<Moved>),
+    Mark(marks::Marking),
 }
 
 /// Where following found comment `id`.
@@ -105,6 +109,14 @@ struct Root {
     touched_unix_ms: u64,
     next_id: u64,
     comments: Vec<Saved>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    marks: Vec<marks::Mark>,
+}
+
+impl Root {
+    fn is_empty(&self) -> bool {
+        self.comments.is_empty() && self.marks.is_empty()
+    }
 }
 
 /// Every repository's comments, as saved.
@@ -124,18 +136,46 @@ impl Default for Store {
 }
 
 impl Store {
-    /// Reads `bytes`; comments nobody touched for [`KEEP_GONE_MS`] whose folder is gone are left
-    /// out. A file of another version is an error, so it is never overwritten.
+    /// Reads `bytes`; a folder that is gone is left out once nobody touched its review for
+    /// [`KEEP_GONE_MS`]. A file of another version is an error, so it is never overwritten.
     pub fn read(bytes: &[u8], now_unix_ms: u64) -> Result<Store, String> {
         let mut store: Store = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if store.version != VERSION {
             return Err(format!("unknown version {}", store.version));
         }
         store.roots.retain(|r| {
-            !r.comments.is_empty()
+            !r.is_empty()
                 && (now_unix_ms.saturating_sub(r.touched_unix_ms) < KEEP_GONE_MS || r.path.is_dir())
         });
         Ok(store)
+    }
+
+    /// The place of `root`, made when there is none.
+    fn place(&mut self, root: &Path, now_unix_ms: u64) -> Result<&mut Root, &'static str> {
+        if let Some(i) = self.roots.iter().position(|r| r.path == root) {
+            return Ok(&mut self.roots[i]);
+        }
+        // JSON holds text only: such a folder could never be saved.
+        if root.to_str().is_none() {
+            return Err("a review cannot be kept for a folder with this name");
+        }
+        if self.roots.len() >= MAX_ROOTS {
+            // Marks alone make room for another repository, comments never do.
+            let oldest = (0..self.roots.len())
+                .filter(|&i| self.roots[i].comments.is_empty())
+                .min_by_key(|&i| self.roots[i].touched_unix_ms)
+                .ok_or("too many repositories have review comments; send or delete some")?;
+            self.roots.swap_remove(oldest);
+        }
+        self.roots.push(Root {
+            path: root.to_path_buf(),
+            touched_unix_ms: now_unix_ms,
+            next_id: 1,
+            comments: Vec::new(),
+            marks: Vec::new(),
+        });
+        let last = self.roots.len() - 1;
+        Ok(&mut self.roots[last])
     }
 
     pub fn of(&self, root: &Path) -> &[Saved] {
@@ -157,28 +197,7 @@ impl Store {
         let changed = match change {
             Change::Add { loc, around, body } => {
                 let body = checked(&body)?;
-                let i = match i {
-                    Some(i) => i,
-                    // JSON holds text only: such a folder could never be saved.
-                    None if root.to_str().is_none() => {
-                        return Err("comments cannot be kept for a folder with this name");
-                    }
-                    None if self.roots.len() >= MAX_ROOTS => {
-                        return Err(
-                            "too many repositories have review comments; send or delete some",
-                        );
-                    }
-                    None => {
-                        self.roots.push(Root {
-                            path: root.to_path_buf(),
-                            touched_unix_ms: now_unix_ms,
-                            next_id: 1,
-                            comments: Vec::new(),
-                        });
-                        self.roots.len() - 1
-                    }
-                };
-                let r = &mut self.roots[i];
+                let r = self.place(root, now_unix_ms)?;
                 if r.comments.len() >= MAX_COMMENTS {
                     return Err(
                         "this repository has 500 review comments already; send or delete some",
@@ -207,13 +226,30 @@ impl Store {
             }
             Change::Remove(ids) => {
                 let Some(i) = i else { return Ok(false) };
-                let before = self.roots[i].comments.len();
-                self.roots[i].comments.retain(|c| !ids.contains(&c.id));
-                if self.roots[i].comments.is_empty() {
+                let r = &mut self.roots[i];
+                let before = r.comments.len();
+                r.comments.retain(|c| !ids.contains(&c.id));
+                let changed = before != r.comments.len();
+                if r.is_empty() {
                     self.roots.swap_remove(i);
-                    return Ok(true);
+                    return Ok(changed);
                 }
-                before != self.roots[i].comments.len()
+                changed
+            }
+            Change::Mark(marking) => {
+                if i.is_none() && !marking.reviewed {
+                    return Ok(false);
+                }
+                let r = self.place(root, now_unix_ms)?;
+                let changed = r.mark(marking, now_unix_ms);
+                if changed {
+                    r.touched_unix_ms = now_unix_ms;
+                }
+                let empty = r.is_empty();
+                if empty {
+                    self.roots.retain(|r| r.path != root);
+                }
+                return Ok(changed);
             }
             Change::Moved(moved) => {
                 let Some(i) = i else { return Ok(false) };

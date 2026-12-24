@@ -32,6 +32,7 @@ function NotificationsBody(): ReactNode {
   const admin = useAdminSupport();
   const runs = useClientState(s => s.welcome?.features.includes(api.FEATURE_RUNS) === true);
   const answers = useClientState(s => s.welcome?.features.includes(api.FEATURE_PUSH_ANSWERS) === true);
+  const ongoing = useClientState(s => s.welcome?.features.includes(api.FEATURE_ONGOING) === true);
   const mayAnswer = useClientState(s => s.welcome?.permissions.control === true);
   const [testing, setTesting] = useState(false);
   const testDelivery = async () => {
@@ -180,6 +181,18 @@ function NotificationsBody(): ReactNode {
           on={prefs.quiet !== false} disabled={!online || !on || push.busy}
           onChange={value => setPref('quiet', value)} />}
       </Card>
+
+      {ongoing && push.native !== null && <Card title="While sessions work">
+        <ToggleRow title="Keep a notification up"
+          hint={<>
+            One silent notification counts the working{prefs.attention ? ' and waiting' : ''} sessions, with a running clock, and
+            goes when they are done.{' '}
+            {prefs.show_titles ? 'It names the longest-running session and its current step. ' : ''}
+            {answers && prefs.quiet !== false ? 'Not shown while you use the desktop.' : ''}
+          </>}
+          on={prefs.ongoing === true} disabled={!online || !on || push.busy}
+          onChange={value => setPref('ongoing', value)} />
+      </Card>}
 
       <Card title="Lock screen">
         <ToggleRow

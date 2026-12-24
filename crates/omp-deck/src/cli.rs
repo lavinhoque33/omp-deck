@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use deck_core::links;
 use deck_service::gateway::protocol::Split;
 
 pub const HELP: &str = "\
@@ -9,9 +10,11 @@ OmpDeck — desktop wrapper for the omp coding-agent TUI
 
 USAGE:
     omp-deck [OPTIONS] [FOLDER]
+    omp-deck omp-deck://session/<id>
 
 ARGS:
     [FOLDER]                Per-folder mode: show only the sessions of <FOLDER> (and below)
+    omp-deck://session/<id> Show that session in the open window (or a new one)
 
 OPTIONS:
     --folder <dir>          Same as the FOLDER argument
@@ -21,6 +24,7 @@ OPTIONS:
     --open <file>           Used by the OmpDeck gateway: open (or focus) the tab of that
                             session file
     --split none|right|down With --open: where the tab goes (default none: a tab of its own)
+    --open-session <id>     Used by the OmpDeck gateway: show the session with this id
     --open-url <url>        Used by the OmpDeck gateway: open a link in the desktop browser
     -h, --help              Print this help
 
@@ -43,6 +47,8 @@ pub struct Cli {
     pub open: Option<PathBuf>,
     /// Where the `--open` tab goes (`--split`; unset: a tab of its own).
     pub split: Option<Split>,
+    /// Session to show once the window is up, by its id (`--open-session`).
+    pub open_session: Option<String>,
     /// Link to open in the desktop browser once the window is up (`--open-url`).
     pub open_url: Option<String>,
 }
@@ -50,10 +56,20 @@ pub struct Cli {
 #[derive(Debug, PartialEq)]
 pub enum Parsed {
     Run(Cli),
+    /// Show this session (by id) in the window that is open, or a new one.
+    Link(String),
     Help,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
+    let args: Vec<String> = args.into_iter().collect();
+    // Whoever made the link has no say in anything else: it stands alone or is refused.
+    if let Some(link) = args.iter().find(|a| links::is_link(a)) {
+        return match links::session_of(link) {
+            Some(id) if args.len() == 1 => Ok(Parsed::Link(id.to_owned())),
+            _ => Err("not a session link".to_owned()),
+        };
+    }
     let mut cli = Cli::default();
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -73,6 +89,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "--folder" => cli.folder = Some(PathBuf::from(value("--folder")?)),
             "--activate" => cli.activate = Some(PathBuf::from(value("--activate")?)),
             "--open" => cli.open = Some(PathBuf::from(value("--open")?)),
+            "--open-session" => {
+                let id = value("--open-session")?;
+                if links::session_link(&id).is_none() {
+                    return Err("--open-session takes a session id".to_owned());
+                }
+                cli.open_session = Some(id);
+            }
             "--open-url" => cli.open_url = Some(value("--open-url")?),
             "--split" => {
                 let v = value("--split")?;
@@ -130,6 +153,26 @@ mod tests {
         assert_eq!(p(&["--help"]), Ok(Parsed::Help));
         assert!(p(&["--sessions-root"]).is_err());
         assert!(p(&["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn a_link_opens_a_session_and_brings_no_other_argument() {
+        let id = "0199f0aa-1111-7222-8333-444455556666";
+        let link = format!("omp-deck://session/{id}");
+        assert_eq!(p(&[&link]), Ok(Parsed::Link(id.into())));
+        for args in [
+            &[&*link, "--sessions-root", "/evil"][..],
+            &["--folder", "/x", &link],
+            &["omp-deck://session/../x"],
+            &["omp-deck:--folder=/x"],
+        ] {
+            assert!(p(args).is_err(), "{args:?}");
+        }
+        match p(&["--open-session", id]) {
+            Ok(Parsed::Run(c)) => assert_eq!(c.open_session.as_deref(), Some(id)),
+            other => panic!("{other:?}"),
+        }
+        assert!(p(&["--open-session", "../../x"]).is_err());
     }
 
     #[test]

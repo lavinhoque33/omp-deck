@@ -18,6 +18,9 @@ use serde::{Deserialize, Deserializer};
 use crate::omp::Omp;
 use crate::platform;
 
+pub mod forecast;
+use forecast::{Forecast, Outlook};
+
 /// Default wall-clock bound for [`fetch_usage`] (providers answer in up to 10 s each).
 pub const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest stdout/stderr we keep from `omp usage`.
@@ -722,6 +725,8 @@ pub struct CardWindow {
     pub resets_in_ms: Option<i64>,
     /// Fallback text when there is no fraction (`12.3 usd used`, `5 credits left`).
     pub used_text: Option<String>,
+    /// Whether the limit lasts until its reset; only for one account's own limit, never an average.
+    pub outlook: Option<Outlook>,
 }
 
 impl CardWindow {
@@ -1090,7 +1095,12 @@ fn build_card(
                 .filter(|t| *t > now_ms)
                 .map(|t| t - now_ms);
             let statuses: Vec<LimitStatus> = g.limits.iter().map(|l| effective_status(l)).collect();
+            let outlook = match (reports, g.limits.as_slice()) {
+                ([report], [limit]) => Forecast::of(limit, report.fetched_at_ms),
+                _ => None,
+            };
             CardWindow {
+                outlook: outlook.map(|f| f.outlook(now_ms)),
                 window_tag: fullest.and_then(|l| l.window.as_ref()).map(window_tag),
                 window_ms: fullest
                     .and_then(|l| l.window.as_ref())

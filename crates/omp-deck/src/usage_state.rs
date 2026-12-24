@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deck_core::ctl::LiveAccount;
+use deck_core::usage::forecast::Forecast;
 use deck_core::usage::{
     AccountPolicy, Activity, CardWindow, Heatmap, LimitStatus, OAuthIdentity, PolicyState,
     ProviderCard, ReportIdentity, UnavailableAccount, UsageLimit, UsageReport, UsageSnapshot,
@@ -19,7 +20,9 @@ use deck_core::usage::{
 };
 use deck_service::gateway::protocol::UsageView;
 
-use crate::usage_fmt::{left_pct, left_text, money, requests, requests_short, short_date};
+use crate::usage_fmt::{
+    ForecastLine, forecast_line, left_pct, left_text, money, requests, requests_short, short_date,
+};
 use deck_service::statusfmt::fmt_tokens;
 
 /// Opening the view reads `stats.db` again when the last read is at least this old.
@@ -63,6 +66,7 @@ pub struct QuotaPill {
     /// `63% left`.
     pub text: String,
     pub status: LimitStatus,
+    pub forecast: Option<ForecastLine>,
 }
 
 const HOUR_MS: i64 = 3_600_000;
@@ -110,6 +114,7 @@ impl QuotaPill {
             tag,
             text: w.fraction.map(left_text).unwrap_or_default(),
             status: w.status,
+            forecast: w.outlook.as_ref().map(forecast_line),
         }
     }
 }
@@ -134,6 +139,7 @@ pub struct DetailRow {
     pub left_frac: Option<f32>,
     pub status: LimitStatus,
     pub resets: String,
+    pub forecast: Option<ForecastLine>,
 }
 
 /// One provider's Details table.
@@ -159,6 +165,7 @@ pub struct QuotaRow {
     pub remaining: Option<f32>,
     /// `resets in 2h14m`, only for rows with a bar.
     pub reset: Option<String>,
+    pub forecast: Option<ForecastLine>,
 }
 
 /// What a provider card shows for one account (or for the provider when it has one report).
@@ -200,6 +207,7 @@ impl CardPage {
                     .fraction
                     .and(w.resets_in_ms)
                     .map(crate::usage_fmt::resets_in_text),
+                forecast: w.outlook.as_ref().map(forecast_line),
             })
             .collect();
         let more = rows.len().saturating_sub(CARD_ROWS);
@@ -981,6 +989,8 @@ fn detail_blocks(reports: &[UsageReport], now_ms: i64) -> Vec<DetailBlock> {
                 left_frac,
                 status: status_of(l, fraction),
                 resets,
+                forecast: Forecast::of(l, r.fetched_at_ms)
+                    .map(|f| forecast_line(&f.outlook(now_ms))),
             });
         }
         // `Pro · 2 accounts`: plan of the first account, then the account count.

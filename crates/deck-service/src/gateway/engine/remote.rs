@@ -913,6 +913,7 @@ impl Engine {
                 // Pushes still queued for it are not sent.
                 self.notify.push.purge(&id);
                 self.notify.phone.forget_answers(&id);
+                self.end_phone_work(&gone);
                 // Its attachments go with it (off this thread: a directory removal). Marked
                 // first: a store still in flight removes what it writes after the removal. The
                 // mark lasts until that removal and those stores are done.

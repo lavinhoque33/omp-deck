@@ -406,10 +406,7 @@ impl Markdown {
                 self.document.0.push(Block(Kind::Rule));
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
-                if dest_url.starts_with("https://")
-                    || dest_url.starts_with("http://")
-                    || dest_url.starts_with("mailto:")
-                {
+                if crate::links::opens(&dest_url) || dest_url.starts_with("mailto:") {
                     self.anchor = Some((self.inline.text.len(), dest_url.to_string().into()));
                 }
             }
@@ -1041,7 +1038,7 @@ impl Draw<'_> {
                 }
                 && let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&byte))
             {
-                cx.open_url(url.as_ref());
+                crate::links::open(url.as_ref(), cx);
             }
         });
         (el, layout)

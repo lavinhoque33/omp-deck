@@ -316,12 +316,19 @@ pub(crate) struct Area {
     axis: Axis,
     handle: Option<ScrollHandle>,
     look: Look,
+    from_end: bool,
 }
 
 impl Area {
     /// Keeps the bar in view, for content whose hidden part must not go unnoticed.
     pub(crate) fn pinned(mut self) -> Self {
         self.look.pinned = true;
+        self
+    }
+
+    /// Shows the end of the content first. Not together with a handle of the caller's.
+    pub(crate) fn start_at_end(mut self) -> Self {
+        self.from_end = true;
         self
     }
 }
@@ -332,6 +339,7 @@ pub(crate) fn vertical(inner: Stateful<Div>) -> Area {
         axis: Axis::Vertical,
         handle: None,
         look: Look::default(),
+        from_end: false,
     }
 }
 
@@ -341,6 +349,7 @@ pub(crate) fn horizontal(inner: Stateful<Div>) -> Area {
         axis: Axis::Horizontal,
         handle: None,
         look: Look::default(),
+        from_end: false,
     }
 }
 
@@ -371,9 +380,15 @@ impl RenderOnce for Area {
         // Stateful<Div> is constructed by assigning an id.
         let id = Element::id(&self.inner).expect("scroll area has an id");
         let handle = self.handle.unwrap_or_else(|| {
-            w.use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new())
-                .read(cx)
-                .clone()
+            w.use_keyed_state(id.clone(), cx, |_, _| {
+                let handle = ScrollHandle::new();
+                if self.from_end {
+                    handle.scroll_to_bottom();
+                }
+                handle
+            })
+            .read(cx)
+            .clone()
         });
         Surface {
             inner: self.inner.track_scroll(&handle).into_any_element(),

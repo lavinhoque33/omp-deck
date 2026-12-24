@@ -535,15 +535,18 @@ fn startup_for(context: &StartupContext, file: &Path) -> Startup {
     }
 }
 
-/// Commits `mode` through the settings writer (compare-and-set on `gateway_mode`; a concurrent
+/// Commits `change` through the settings writer (compare-and-set on that field; a concurrent
 /// change of the same field is rebased onto and retried).
-fn commit_mode(settings: &SettingsService, mode: GatewayMode) -> Result<(), SettingsError> {
+pub(super) fn commit_setting(
+    settings: &SettingsService,
+    change: Setting,
+) -> Result<(), SettingsError> {
     let mut base = settings.snapshot().config;
     let mut tries = 0;
     loop {
         let edit = Edit {
             base,
-            changes: vec![Setting::GatewayMode(mode)],
+            changes: vec![change.clone()],
         };
         match settings.submit(edit).wait() {
             Ok(_) => return Ok(()),
@@ -635,7 +638,7 @@ pub fn set_mode(
         return Err(GatewayError::Maintenance(m));
     }
     if desired != GatewayMode::Background {
-        commit_mode(settings, desired).map_err(GatewayError::Settings)?;
+        commit_setting(settings, Setting::GatewayMode(desired)).map_err(GatewayError::Settings)?;
         return match autostart::remove(&profile.host_namespace) {
             Ok(_) | Err(AutostartError::Unavailable(_)) => Ok(()),
             Err(e) => Err(failed(format!(
@@ -659,7 +662,7 @@ pub fn set_mode(
     let rollback = |mode: bool| {
         if mode
             && previous != GatewayMode::Background
-            && let Err(e) = commit_mode(settings, previous)
+            && let Err(e) = commit_setting(settings, Setting::GatewayMode(previous))
         {
             log::error!("restoring gateway mode {previous:?}: {e}");
         }
@@ -689,7 +692,7 @@ pub fn set_mode(
             return Err(failed(format!("registering the gateway autostart: {e}")));
         }
     };
-    if let Err(e) = commit_mode(settings, GatewayMode::Background) {
+    if let Err(e) = commit_setting(settings, Setting::GatewayMode(GatewayMode::Background)) {
         rollback(false);
         return Err(GatewayError::Settings(e));
     }

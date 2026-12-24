@@ -251,14 +251,17 @@ pub(crate) fn job(device: &str, token: &str) -> Job {
         )
         .unwrap(),
         expires_unix_ms: expires,
+        kind: Kind::Event,
     }
 }
 
 /// A started sender and what it reports gone.
 pub(crate) fn sender(server: &Server) -> (Sender, mpsc::Receiver<Gone>) {
     let (tx, rx) = mpsc::channel();
-    let report = move |g: Gone| {
-        let _ = tx.send(g);
+    let report = move |f: Fate| {
+        if let Fate::Gone(g) = f {
+            let _ = tx.send(g);
+        }
     };
     let s = Sender::start_with(
         Arc::new(server.config()),

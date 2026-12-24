@@ -40,10 +40,7 @@ impl Render for TabPreview {
             .px_3()
             .bg(rgb(SELECT))
             .text_color(rgb(INK))
-            .font(Font {
-                fallbacks: Some(symbol_fallbacks()),
-                ..font(family())
-            })
+            .font(ui_face())
             .text_size(px(13.))
             .rounded_xl()
             .border_1()

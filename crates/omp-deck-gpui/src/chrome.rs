@@ -87,6 +87,15 @@ pub(super) fn symbol_fallbacks() -> FontFallbacks {
     SYMBOLS.clone()
 }
 
+/// The UI font with the faces that have omp's icons and, on Linux, the emoji. Text shaped by
+/// hand inherits nothing from the elements around it.
+pub(super) fn ui_face() -> Font {
+    Font {
+        fallbacks: Some(symbol_fallbacks()),
+        ..font(family())
+    }
+}
+
 pub(super) fn is_pua(c: char) -> bool {
     matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
 }
@@ -860,7 +869,7 @@ fn detail_value(id: &'static str, glyph: &'static str, key: &'static str, value:
 }
 
 impl Deck {
-    fn inspector(&mut self, blocked: bool, cx: &Context<Self>) -> Div {
+    fn inspector(&mut self, blocked: bool, cx: &mut Context<Self>) -> Div {
         let mut body = column()
             .id("agents")
             .map(crate::scrollbar::vertical)
@@ -900,163 +909,34 @@ impl Deck {
                     tab.cwd.display().to_string(),
                 ));
             if let Some((_, entry)) = tab.path.as_deref().and_then(|p| self.nav.lookup(p)) {
-                identity = identity.child(detail_value(
-                    "copy-session",
-                    "\u{e40d}",
-                    "Session ID",
-                    entry.session.id.clone(),
-                ));
+                let id = entry.session.id.clone();
+                identity = identity
+                    .child(detail_value(
+                        "copy-session",
+                        "\u{e40d}",
+                        "Session ID",
+                        id.clone(),
+                    ))
+                    .child(
+                        compact(raised_button("copy-session-link"))
+                            .child(icon(desktop::chat_glyph("link")).text_size(rems(0.86)))
+                            .child("Copy link")
+                            .tooltip(crate::inventory::tip(
+                                "Copy a link to this session, for notes and other sessions",
+                            ))
+                            .on_click(cx.listener(move |d, _, _, cx| {
+                                d.desktop
+                                    .sidebar_action(desktop::SidebarAction::CopyLink(id.clone()));
+                                cx.notify();
+                            })),
+                    );
             }
             body = body
                 .child(self.session_actions(true, blocked, cx))
                 .child(identity);
-            if let Some(session) = tab.path.as_deref()
-                && let Some(snapshot) = self.desktop.inspector_agents(session)
-            {
-                let agents = snapshot.agents();
-                let folded = self.inspector_agents_folded;
-                body = body.child(
-                    section_header("details-agents")
-                        .py_2()
-                        .child(icon("\u{e1bb}").text_color(rgb(BLUE)))
-                        .child(heading("Agents").flex_1())
-                        .child(
-                            label(agents.len().to_string())
-                                .px_2()
-                                .rounded_full()
-                                .bg(rgb(PANEL)),
-                        )
-                        .child(icon(if folded { "\u{e06f}" } else { "\u{e06d}" }))
-                        .on_navigate(cx.listener(|d, _, _, cx| {
-                            d.inspector_agents_folded = !d.inspector_agents_folded;
-                            cx.notify();
-                        })),
-                );
-                if agents.is_empty() && !folded {
-                    body = body.child(label("No subagents in this session."));
-                }
-                use deck_core::agents::AgentStatus;
-                // Keep snapshot indices and order within each group, including nested agents.
-                let rows = agents.iter().zip(&snapshot.cards).enumerate();
-                let running_first = rows
-                    .clone()
-                    .filter(|(_, (a, _))| a.status == AgentStatus::Running)
-                    .chain(rows.filter(|(_, (a, _))| a.status != AgentStatus::Running));
-                for (i, (a, info)) in running_first.take(if folded { 0 } else { agents.len() }) {
-                    let running = a.status == AgentStatus::Running;
-                    if self
-                        .agent_folds
-                        .get(&a.id)
-                        .is_some_and(|&previous| previous != running)
-                    {
-                        self.agent_folds.remove(&a.id);
-                    }
-                    let folded = self.agent_folds.get(&a.id).copied().unwrap_or(!running);
-                    let parked = info.live == Some(deck_core::ctl::LiveStatus::Parked);
-                    let status = if parked {
-                        "parked"
-                    } else {
-                        desktop::fleet::status_label(a.status)
-                    };
-                    let tone = match a.status {
-                        AgentStatus::Running => TEAL,
-                        AgentStatus::Failed => 0xff8e9e,
-                        AgentStatus::Aborted | AgentStatus::Interrupted => GOLD,
-                        AgentStatus::Done => MUTED,
-                    };
-                    let id = a.id.clone();
-                    let card = panel()
-                        .id(("inspector-agent", i))
-                        .flex_shrink_0()
-                        .bg(rgb(if running { 0x192a3f } else { 0x0b1523 }))
-                        .p_1()
-                        .gap_1()
-                        .child(
-                            button(("agent", i))
-                                .text_color(rgb(INK))
-                                .child(icon("\u{e1bb}").text_color(rgb(tone)))
-                                .child(heading(a.id.clone()).min_w_0().flex_1())
-                                .child(label(status).text_color(rgb(tone)).flex_shrink_0())
-                                .child(icon(if folded { "\u{e06f}" } else { "\u{e06d}" }))
-                                .on_navigate(cx.listener(move |d, _, _, cx| {
-                                    if d.agent_folds.remove(&id).is_none() {
-                                        d.agent_folds.insert(id.clone(), running);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            row()
-                                .flex_wrap()
-                                .min_w_0()
-                                .px_2()
-                                .pb_1()
-                                .gap_1()
-                                .when_some(
-                                    a.agent.as_deref().filter(|kind| !kind.is_empty()),
-                                    |r, kind| {
-                                        r.child(
-                                            crate::inventory::pill(
-                                                kind.to_owned(),
-                                                crate::live::TASK_ROSE,
-                                            )
-                                            .max_w_full()
-                                            .truncate(),
-                                        )
-                                    },
-                                )
-                                .child(
-                                    label({
-                                        let model = if info.short_model.is_empty() {
-                                            "Unknown model"
-                                        } else {
-                                            &info.short_model
-                                        };
-                                        // omp records no level for an agent that never set one.
-                                        match a.thinking.as_deref().unwrap_or(&info.thinking) {
-                                            "" => model.to_owned(),
-                                            level => format!("{model} · {level}"),
-                                        }
-                                    })
-                                    .min_w_0()
-                                    .max_w_full()
-                                    .truncate(),
-                                ),
-                        )
-                        .when(!folded, |card| {
-                            card.child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .border_t_1()
-                                    .border_color(rgb(LINE))
-                                    .child(a.task_gist.clone()),
-                            )
-                            .child(label(format!(
-                                "{} tools   ·   {} tokens   ·   ${:.2}",
-                                a.tool_calls, a.tokens, a.cost
-                            )))
-                            .when(!blocked, |card| {
-                                card.child(self.reader_actions(
-                                    &desktop::fleet::CardKey::Tab(tab.uid),
-                                    session,
-                                    a,
-                                    true,
-                                    cx,
-                                ))
-                            })
-                        });
-                    body = if running && !parked {
-                        let edge = rgb(tone);
-                        body.child(card.with_animation(
-                            ("inspector-pulse", i),
-                            running_pulse(),
-                            move |card, phase| card.border_color(edge.alpha(phase)),
-                        ))
-                    } else {
-                        body.child(card)
-                    };
-                }
+            let uid = tab.uid;
+            if let Some(session) = tab.path.clone() {
+                body = body.children(self.inspector_agents(uid, &session, blocked, cx));
             }
         } else {
             body = body.child(label("Select a session to inspect it."));
@@ -1087,8 +967,12 @@ impl Deck {
 impl Deck {
     /// The panel beside the conversation.
     fn side_panel(&mut self, width: Pixels, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        if self.desktop.browser().is_some() {
+        if self.recorded_on_screen() {
+            self.recorded_panel(width, cx)
+        } else if self.desktop.browser().is_some() {
             self.browser_panel(width, window, cx)
+        } else if self.desktop.files().is_some() {
+            self.files_panel(width, window, cx)
         } else {
             self.changes_panel(width, window, cx)
         }
@@ -1108,16 +992,21 @@ impl Render for Deck {
         window.set_rem_size(rem);
         let visible = window.visibility().is_visible();
         self.desktop
-            .browser_hidden(!visible || self.desktop.detail_open());
+            .side_hidden(!visible || self.desktop.detail_open() || self.recorded_on_screen());
         self.tick(window, cx);
         if !visible {
             return div();
         }
         self.sync_workspace(cx);
+        self.follow_recorded(cx);
         self.questions.sync(
             self.desktop.controllers(),
             self.active.map(|i| &self.tabs[i].target),
         );
+        if self.questions.count() > 0 {
+            // How long they wait is on screen.
+            self.desktop.wake_after(std::time::Duration::from_secs(30));
+        }
         if self.desktop.dashboard().is_none() {
             self.fleet.dashboard_closed();
         }
@@ -1145,7 +1034,15 @@ impl Render for Deck {
         if !browser_open {
             self.browser = Default::default();
         }
-        let side_open = review_open || browser_open;
+        let files_open = self.desktop.files().is_some();
+        if !files_open {
+            self.files.reset();
+        }
+        let recorded_agent = self.recorded_agent();
+        let side_open = review_open
+            || browser_open
+            || files_open
+            || self.recorded_on_screen() && !recorded_agent;
         if !side_open {
             self.side.close();
         }
@@ -1154,14 +1051,12 @@ impl Render for Deck {
             && !expanded
             && self.desktop.dashboard().is_none()
             && !self.desktop.detail_open();
-        let drawer = docked && window.viewport_size().width < px(950.);
+        let drawer = docked && window.viewport_size().width < crate::side_pane::DRAWER;
         let side_width = self.side.extent(window.viewport_size().width);
-        let overlay = self.desktop.inventory_open()
+        let covered = self.desktop.inventory_open()
             || self.desktop.trails_open()
             || self.desktop.usage_open()
             || self.desktop.login_open()
-            || expanded
-            || self.desktop.detail_open()
             || self.desktop.advanced_page().is_some()
             || self.desktop.confirmation().is_some()
             || self.desktop.action_prompt().is_some()
@@ -1169,13 +1064,27 @@ impl Render for Deck {
             || self.desktop.extensions_open()
             || self.desktop.backups_open()
             || self.updates.is_some()
+            || self.desktop.failed_run().is_some()
             || self.desktop.destination_open()
             || self.phone.open
             || self.desktop.mobile_form().is_some()
             || self.preferences.is_some()
             || self.commands.is_some()
             || self.picker.is_some();
-        let modal = overlay || self.desktop.dashboard().is_some() || self.live.zoom.is_some();
+        let page = expanded || self.desktop.detail_open() || self.desktop.dashboard().is_some();
+        let overlay = covered || expanded || self.desktop.detail_open();
+        let markup = self.markup(cx);
+        let modal = covered || page || self.live.zoom.is_some() || markup.is_some();
+        // What covered a page took the keyboard with it, and the composer that gets it back
+        // otherwise is not drawn.
+        if std::mem::replace(&mut self.was_covered, covered) && !covered && page {
+            self.workspace_focus.focus(window, cx);
+            if self.desktop.detail_open() && !recorded_agent && !expanded {
+                self.focus_detail(window, cx);
+            } else {
+                self.restore_fleet_reader_focus();
+            }
+        }
         if modal && !self.was_modal {
             self.live.end_drag();
             let from_shell = self.shell.leave(self.desktop.active(), window, cx);
@@ -1248,7 +1157,7 @@ impl Render for Deck {
         let inspect = insights
             || self.inspector.unwrap_or_else(|| {
                 self.active.is_some()
-                    && self.desktop.split().is_none()
+                    && self.desktop.panes().is_none()
                     && window.viewport_size().width >= px(1440.)
             });
         let sidebar_width = self.sidebar_extent(window.viewport_size().width);
@@ -1281,7 +1190,9 @@ impl Render for Deck {
             .flex_1()
             .gap(gutter)
             .child(self.tab_strip(tab_width, cx))
-            .child(if self.desktop.detail_open() {
+            .child(if recorded_agent {
+                self.recorded_panel(tab_width, cx).into_any_element()
+            } else if self.desktop.detail_open() {
                 self.agent_detail(window, cx)
             } else if self.desktop.dashboard().is_some() {
                 self.fleet_panel(window, cx).into_any_element()
@@ -1356,10 +1267,7 @@ impl Render for Deck {
                 s.cursor(CursorStyle::ResizeUpDown)
             })
             .bg(rgb(0x09111d))
-            .font(Font {
-                fallbacks: Some(symbol_fallbacks()),
-                ..font(family())
-            })
+            .font(ui_face())
             .text_size(rems(13. / 14.))
             .text_color(rgb(INK))
             .p_2()
@@ -1461,6 +1369,9 @@ impl Render for Deck {
                 d.child(self.backups_panel(window, cx))
             })
             .when(self.updates.is_some(), |d| d.child(self.update_panel(cx)))
+            .when_some(self.desktop.failed_run(), |d, run| {
+                d.child(self.failed_run_panel(run, cx))
+            })
             .when(self.desktop.destination_open(), |d| {
                 d.child(self.destination_panel(window, cx))
             })
@@ -1474,6 +1385,7 @@ impl Render for Deck {
             .when(self.desktop.login_open(), |d| {
                 d.child(self.provider_login_panel(window, cx))
             })
+            .children(markup.map(|(_, editor)| editor))
             .when_some(self.live.zoom.as_mut(), |d, viewer| {
                 d.child(viewer.render(window, cx))
             })

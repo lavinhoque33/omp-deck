@@ -60,7 +60,7 @@ pub struct History {
 }
 
 /// An id git printed: hex only, so it can never be read as an option or another revision syntax.
-fn commit_id(id: &str) -> Result<&str, ChangesError> {
+pub(super) fn commit_id(id: &str) -> Result<&str, ChangesError> {
     if (4..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(id)
     } else {

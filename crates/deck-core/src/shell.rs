@@ -14,7 +14,7 @@ use deck_host::{HostInfo, Namespace, SessionSpec};
 use sha2::{Digest, Sha256};
 
 use crate::mux;
-use crate::platform::{self, ShellJob};
+use crate::platform::{self, ShellJob, ShellProcess};
 use crate::sessions::abbreviate_home;
 use crate::worktree::{canonical, lies_inside};
 
@@ -40,6 +40,17 @@ pub struct ShellInfo {
     pub job: Option<ShellJob>,
 }
 
+/// How a shell stands to a folder that is to be removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Inside {
+    /// Started there and at its prompt.
+    Idle,
+    /// Started there and running this, or running this there.
+    Runs(String),
+    /// It does not answer, so nobody can tell.
+    Silent,
+}
+
 impl Shells {
     /// The shells that belong to the sessions of host namespace `host_ns`:
     /// `sh-<24 hex of its sha256>`, within the host's name rule and never equal to a session
@@ -56,32 +67,29 @@ impl Shells {
         &self.ns
     }
 
-    /// Shell `name` now; `None` when it is gone or its host does not answer.
-    pub fn get(&self, name: &str) -> Option<ShellInfo> {
-        let info = self.ns.info(name).ok()?;
-        let job = platform::shell_jobs(&[info.child_pid]).pop().flatten();
-        Some(shell_info(info, job))
+    /// Shell `name` now; `None` when it is gone. An error when its host does not answer: it may
+    /// run something.
+    pub fn get(&self, name: &str) -> deck_host::Result<Option<ShellInfo>> {
+        let info = match self.ns.info(name) {
+            Ok(info) => info,
+            Err(deck_host::Error::NotRunning(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let job = platform::shell_jobs(&[process(&info)]).pop().flatten();
+        Ok(Some(shell_info(info, job)))
     }
 
     /// Every running shell, oldest first. One whose host does not answer in time is listed
     /// without its facts: it is alive, so nobody may take it for gone.
-    pub fn list(&self) -> Vec<(String, Option<ShellInfo>)> {
-        let names = self.ns.list();
-        let infos: Vec<Option<HostInfo>> = std::thread::scope(|scope| {
-            let jobs: Vec<_> = names
-                .iter()
-                .map(|name| scope.spawn(|| self.ns.info(name).ok()))
-                .collect();
-            jobs.into_iter()
-                .map(|job| job.join().ok().flatten())
-                .collect()
-        });
-        let pids: Vec<u32> = infos.iter().flatten().map(|i| i.child_pid).collect();
-        let mut jobs = platform::shell_jobs(&pids).into_iter();
-        let mut out: Vec<(String, Option<ShellInfo>)> = names
+    pub fn list(&self) -> deck_host::Result<Vec<(String, Option<ShellInfo>)>> {
+        let infos = self.ns.infos(Duration::from_secs(1))?;
+        let known = || infos.iter().filter_map(|(_, info)| info.as_ref().ok());
+        let shells: Vec<ShellProcess<'_>> = known().map(process).collect();
+        let mut jobs = platform::shell_jobs(&shells).into_iter();
+        let mut out: Vec<(String, Option<ShellInfo>)> = infos
             .into_iter()
-            .zip(infos)
             .map(|(name, info)| {
+                let info = info.ok();
                 let info = info.map(|info| shell_info(info, jobs.next().flatten()));
                 (name, info)
             })
@@ -90,25 +98,53 @@ impl Shells {
             let key = |i: &Option<ShellInfo>| i.as_ref().map(|i| i.started);
             key(a).cmp(&key(b)).then_with(|| an.cmp(bn))
         });
-        out
+        Ok(out)
     }
 
-    /// The shells `dir` cannot be removed under: started in it, or running something in it.
-    pub fn inside(&self, dir: &Path) -> Vec<ShellInfo> {
+    /// The shells `dir` cannot be removed under without a thought: started in it, running
+    /// something in it, or not telling (asked patiently). An idle shell that only went there is
+    /// none of them.
+    pub fn inside(&self, dir: &Path) -> deck_host::Result<Vec<(String, Inside)>> {
         let root = canonical(dir);
-        self.list()
-            .into_iter()
-            .filter_map(|(_, info)| info)
-            .filter(|i| {
-                lies_inside(&i.dir, &root)
-                    || (i.job.is_some() && i.now.as_deref().is_some_and(|d| lies_inside(d, &root)))
+        let stands = |info: &HostInfo| {
+            let shell = process(info);
+            // A command may be somewhere else than the shell that started it.
+            if let Some(command) =
+                platform::shell_command_in(&shell, &mut |dir| lies_inside(dir, &root))
+            {
+                return Some(Inside::Runs(command));
+            }
+            if !lies_inside(&info.cwd, &root) {
+                return None;
+            }
+            let job = platform::shell_jobs(&[shell]).pop().flatten();
+            Some(job.map_or(Inside::Idle, |job| Inside::Runs(job.command)))
+        };
+        let infos = self.ns.infos(Duration::from_secs(5))?.into_iter();
+        Ok(infos
+            .filter_map(|(name, info)| match info {
+                Ok(info) => Some((name, stands(&info)?)),
+                Err(e) => {
+                    log::warn!("shell {name} does not answer: {e}");
+                    Some((name, Inside::Silent))
+                }
             })
-            .collect()
+            .collect())
     }
 
     /// Ends a shell and everything it runs. One that is already gone is not an error.
     pub fn end(&self, name: &str) -> deck_host::Result<()> {
-        self.ns.kill(name)
+        match self.ns.info(name) {
+            Ok(info) => platform::end_with_jobs(info.child_pid, || self.ns.kill(name)),
+            Err(_) => self.ns.kill(name),
+        }
+    }
+}
+
+fn process(info: &HostInfo) -> ShellProcess<'_> {
+    ShellProcess {
+        pid: info.child_pid,
+        program: Path::new(info.argv.first().map_or("", String::as_str)),
     }
 }
 

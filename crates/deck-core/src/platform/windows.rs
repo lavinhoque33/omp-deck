@@ -26,7 +26,8 @@ use windows_sys::Win32::Security::{
     TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -48,7 +49,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::core::PWSTR;
 
-use super::{FileId, ShellJob};
+use super::{FileId, FileStamp, ShellJob, ShellProcess};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// `SW_SHOWNORMAL`.
@@ -133,11 +134,11 @@ pub fn process_children() -> HashMap<u32, Vec<u32>> {
 }
 
 /// The first program each shell started that still runs. Windows has no process groups to tell
-/// a foreground command from one left running.
-pub fn shell_jobs(shells: &[u32]) -> Vec<Option<ShellJob>> {
+/// a foreground command from one left running, and no `exec` to put one in the shell's place.
+pub fn shell_jobs(shells: &[ShellProcess<'_>]) -> Vec<Option<ShellJob>> {
     let mut jobs: Vec<Option<ShellJob>> = shells.iter().map(|_| None).collect();
     each_process(|entry| {
-        let Some(i) = shells.iter().position(|s| *s == entry.th32ParentProcessID) else {
+        let Some(i) = (shells.iter()).position(|s| s.pid == entry.th32ParentProcessID) else {
             return;
         };
         if jobs[i].is_some() {
@@ -146,7 +147,7 @@ pub fn shell_jobs(shells: &[u32]) -> Vec<Option<ShellJob>> {
         // Windows reuses ids: a process older than the shell had another parent.
         let (own, shell) = (
             process_start_os(entry.th32ProcessID),
-            process_start_os(shells[i]),
+            process_start_os(shells[i].pid),
         );
         if matches!((own, shell), (Some(own), Some(shell)) if own < shell) {
             return;
@@ -168,6 +169,18 @@ pub fn shell_jobs(shells: &[u32]) -> Vec<Option<ShellJob>> {
         }
     });
     jobs
+}
+
+pub fn shell_command_in(
+    _shell: &ShellProcess<'_>,
+    _inside: &mut dyn FnMut(&Path) -> bool,
+) -> Option<String> {
+    None
+}
+
+/// The job object of the shell's host already ends everything with it.
+pub fn end_with_jobs<E>(_shell: u32, end: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    end()
 }
 
 pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
@@ -593,6 +606,38 @@ pub fn file_identity(file: &File) -> io::Result<FileId> {
     ))
 }
 
+/// The stamp of the regular file whose `symlink_metadata` is `meta`; `None`: not to be told
+/// (some file systems keep no change time).
+pub fn file_stamp(path: &Path, meta: &Metadata) -> Option<FileStamp> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is live; info points to a writable structure of the size given.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = u64::try_from(info.ChangeTime).ok()?;
+    let since_unix = ticks.checked_sub(FILETIME_UNIX_EPOCH)?;
+    let nanos = (since_unix % 10_000_000) as u32 * 100;
+    let since_unix = Duration::new(since_unix / 10_000_000, nanos);
+    Some(FileStamp {
+        id: file_identity(&file).ok()?,
+        len: meta.len(),
+        changed: UNIX_EPOCH.checked_add(since_unix)?,
+    })
+}
+
 fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is live; info points to a writable structure.
@@ -943,6 +988,33 @@ fn new_job(child: &Child) -> io::Result<OwnedHandle> {
 
 fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Sets a string value under `HKEY_CURRENT_USER\\<key>` (`None`: the key's default value),
+/// creating the key.
+pub(crate) fn set_user_registry(key: &str, name: Option<&str>, value: &OsStr) -> io::Result<()> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    let key = wide(OsStr::new(key));
+    let name = name.map(|n| wide(OsStr::new(n)));
+    let value = wide(value);
+    let bytes = u32::try_from(std::mem::size_of_val(&*value)).map_err(io::Error::other)?;
+    // SAFETY: every string is NUL-terminated and outlives the call; `bytes` is the size of
+    // `value` with its NUL.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ref().map_or(ptr::null(), |n| n.as_ptr()),
+            REG_SZ,
+            value.as_ptr().cast(),
+            bytes,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
 }
 
 /// `ShellExecuteW(open)`: succeeds when the shell accepted the request (result > 32).

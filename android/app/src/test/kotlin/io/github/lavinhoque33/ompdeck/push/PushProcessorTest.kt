@@ -16,7 +16,19 @@ class PushProcessorTest {
     private lateinit var keyB: ByteArray
     private val shown = mutableListOf<Triple<PushNotification, String, String>>()
     private var sinkAnswer: String? = "tag"
+    private val works = mutableListOf<Pair<PushWork, String?>>()
     private lateinit var processor: PushProcessor
+    private val sink = object : NotificationSink {
+        override fun show(notification: PushNotification, title: String, nonceText: String): String? {
+            shown += Triple(notification, title, nonceText)
+            return sinkAnswer
+        }
+
+        override fun work(work: PushWork, label: String?): PushOutcome {
+            works += work to label
+            return if (work.ended) PushOutcome.Ended else PushOutcome.Shown("work")
+        }
+    }
 
     @Before
     fun setUp() {
@@ -25,7 +37,7 @@ class PushProcessorTest {
         presence = Presence()
         keyA = store.getOrCreateKey(DESKTOP_A)!!
         keyB = store.getOrCreateKey(DESKTOP_B)!!
-        processor = PushProcessor(store, presence, { n, title, nonce -> shown += Triple(n, title, nonce); sinkAnswer }, { clock })
+        processor = PushProcessor(store, presence, sink, { clock })
     }
 
     private fun message(
@@ -97,7 +109,7 @@ class PushProcessorTest {
         assertEquals(1, shown.size)
 
         // The process died: a fresh store on the same file still knows the nonce.
-        val restarted = PushProcessor(PushStore(file, TestBox()) { clock }, presence, { n, t, nonce -> shown += Triple(n, t, nonce); "tag" }, { clock })
+        val restarted = PushProcessor(PushStore(file, TestBox()) { clock }, presence, sink, { clock })
         assertEquals(RejectReason.REPLAY, rejected(restarted.process(data)))
         assertEquals(1, shown.size)
         // Another message (new nonce) is fine.
@@ -188,8 +200,48 @@ class PushProcessorTest {
     fun unreadableStoreDropsInsteadOfCrashing() {
         val broken = File(tempDir(), "state.bin")
         broken.mkdirs() // a directory where the file should be: reading it fails with an IOException
-        val p = PushProcessor(PushStore(broken, TestBox()) { clock }, presence, { _, _, _ -> "x" }, { clock })
+        val p = PushProcessor(PushStore(broken, TestBox()) { clock }, presence, sink, { clock })
         assertEquals(RejectReason.STORE_UNAVAILABLE, rejected(p.process(message())))
+    }
+
+    private fun work(n: Int, sent: Long, state: String = """"working":1,"waiting":0,"navigate":"https://r.example/#s=a"""") =
+        message(n = n, plain = """{"web_push":8030,"ongoing":{$state},"expires_unix_ms":${sent + PushPayload.WORK_TTL_MS}}""")
+
+    @Test
+    fun onlyTheNewestStateOfADesktopCountsEvenAfterARestart() {
+        assertTrue(processor.process(work(1, now)) is PushOutcome.Shown)
+        assertTrue(processor.process(work(2, now + 2, """"working":0,"waiting":0""")) is PushOutcome.Ended)
+        // Sent before the end, delivered after it.
+        assertEquals(RejectReason.REPLAY, rejected(processor.process(work(3, now + 1))))
+        val restarted = PushProcessor(PushStore(file, TestBox()) { clock }, presence, sink, { clock })
+        assertEquals(RejectReason.REPLAY, rejected(restarted.process(work(4, now + 2))))
+        assertTrue(restarted.process(work(5, now + 3)) is PushOutcome.Shown)
+        assertEquals(listOf(false, true, false), works.map { it.first.ended })
+        assertTrue(shown.isEmpty())
+    }
+
+    @Test
+    fun theStateIsKeptTrueWhileTheDesktopIsWatched() {
+        presence.setStarted(true)
+        presence.set(DESKTOP_A, true)
+        store.replaceLabels(mapOf(DESKTOP_A to "OmpDeck on work", DESKTOP_B to "Home PC"))
+        assertTrue(processor.process(work(1, now)) is PushOutcome.Shown)
+        assertEquals("work", works.single().second)
+        // An event is still held back.
+        assertTrue(processor.process(message(n = 2)) is PushOutcome.Suppressed)
+    }
+
+    @Test
+    fun howTheNotificationWasLeftSurvivesUntilItsDesktopIsForgotten() {
+        assertEquals(null, store.workLeft(DESKTOP_A))
+        store.advanceWork(DESKTOP_A, 5)
+        store.setWorkLeft(DESKTOP_A, WorkLeft(3, 5))
+        store.advanceWork(DESKTOP_A, 6)
+        assertEquals(WorkLeft(3, 5), PushStore(file, TestBox()) { clock }.workLeft(DESKTOP_A))
+        store.setWorkLeft(DESKTOP_A, null)
+        assertEquals(null, PushStore(file, TestBox()) { clock }.workLeft(DESKTOP_A))
+        store.forget(DESKTOP_A)
+        assertTrue(store.advanceWork(DESKTOP_A, 1))
     }
 
     @Test

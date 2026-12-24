@@ -74,6 +74,8 @@ pub enum SessionsAction {
         text: String,
         what: &'static str,
     },
+    /// Put the link of the session with this id on the clipboard.
+    CopyLink(String),
     OpenFolder(PathBuf),
     /// Reveal the session file in the file manager (opens its folder).
     Reveal(PathBuf),

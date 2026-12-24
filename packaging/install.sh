@@ -65,7 +65,7 @@ if [ "$uninstall" -eq 1 ]; then
     if [ -x "$bin_dir/$APP-gateway" ]; then
         "$bin_dir/$APP-gateway" uninstall || die "gateway could not drain; no installed files were removed. Finish or stop the listed jobs and retry."
     fi
-    rm -f "$bin_dir/$APP" "$bin_dir/$APP-host" "$bin_dir/$APP-gateway" "$apps_dir/$APP.desktop" "$icon_root/scalable/apps/$APP.svg"
+    rm -f "$bin_dir/$APP" "$bin_dir/$APP-host" "$bin_dir/$APP-gateway" "$apps_dir/$APP.desktop" "$apps_dir/$APP-link.desktop" "$icon_root/scalable/apps/$APP.svg"
     if [ "$preview_installed" -eq 1 ]; then rm -f "$bin_dir/$APP-gpui"; fi
     for s in $SIZES; do
         rm -f "$icon_root/${s}x${s}/apps/$APP.png"
@@ -166,6 +166,9 @@ for executable in "$APP" "$APP-host" "$APP-gateway"; do
     install -m 0755 "$src/$executable" "$binary_stage/$executable"
 done
 if [ -x "$bin_dir/$APP-gateway" ]; then
+    # Settings > Updates can go back to the release this one replaces, once this one is in place.
+    # Releases that cannot answer whether they still fit are not kept; the installation goes on.
+    "$binary_stage/$APP-gateway" keep "$bin_dir" 2>/dev/null || :
     "$bin_dir/$APP-gateway" drain --purpose update || die "gateway could not drain; no binaries were replaced. Finish or stop the listed jobs and retry."
     gateway_drained=1
 fi

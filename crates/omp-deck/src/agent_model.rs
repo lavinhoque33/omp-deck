@@ -1,6 +1,7 @@
 //! Pure model of the Agent Hub panel: status counts, filtering / ordering of the roster, and the
 //! strings every card shows. Formatting happens once per snapshot (or age tick), never per frame.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -38,6 +39,92 @@ impl Bucket {
             AgentStatus::Failed => Bucket::Failed,
             AgentStatus::Aborted => Bucket::Aborted,
             AgentStatus::Interrupted => Bucket::Interrupted,
+        }
+    }
+}
+
+/// Its turn is over and omp keeps it only for the agents it started.
+pub(crate) fn held(a: &AgentRow, running_children: usize) -> bool {
+    a.turn_over && running_children > 0
+}
+
+/// What an agent is up to, as its row says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doing {
+    Working,
+    /// Until this many of its own subagents finish; for something else when none of them runs.
+    Waiting(usize),
+    Parked,
+    Settled(AgentStatus),
+}
+
+impl Default for Doing {
+    fn default() -> Self {
+        Doing::Settled(AgentStatus::Done)
+    }
+}
+
+impl Doing {
+    fn of(a: &AgentRow, live: Option<LiveStatus>, running_children: usize) -> Doing {
+        match a.status {
+            _ if live == Some(LiveStatus::Parked) => Doing::Parked,
+            AgentStatus::Running if a.waiting || held(a, running_children) => {
+                Doing::Waiting(running_children)
+            }
+            AgentStatus::Running => Doing::Working,
+            settled => Doing::Settled(settled),
+        }
+    }
+
+    pub fn label(self) -> Cow<'static, str> {
+        match self {
+            Doing::Working => "working".into(),
+            Doing::Waiting(0) => "waiting".into(),
+            Doing::Waiting(1) => "waiting on 1 agent".into(),
+            Doing::Waiting(n) => format!("waiting on {n} agents").into(),
+            Doing::Parked => "parked".into(),
+            Doing::Settled(status) => status_label(status).into(),
+        }
+    }
+
+    pub fn show(self) -> Show {
+        match self {
+            Doing::Working => Show::Working,
+            Doing::Waiting(_) => Show::Waiting,
+            Doing::Settled(AgentStatus::Failed) => Show::Failed,
+            Doing::Parked | Doing::Settled(_) => Show::Done,
+        }
+    }
+}
+
+/// The agents an inspector lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Show {
+    #[default]
+    All,
+    Working,
+    Waiting,
+    Failed,
+    /// Neither at work nor failed: finished, parked or stopped.
+    Done,
+}
+
+impl Show {
+    pub const EACH: [Show; 5] = [
+        Show::All,
+        Show::Working,
+        Show::Waiting,
+        Show::Failed,
+        Show::Done,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Show::All => "All",
+            Show::Working => "Working",
+            Show::Waiting => "Waiting",
+            Show::Failed => "Failed",
+            Show::Done => "Done",
         }
     }
 }
@@ -362,6 +449,7 @@ pub struct CardView {
     pub children: usize,
     /// omp's own state for this agent while the control link is up (`None`: file inference only).
     pub live: Option<LiveStatus>,
+    pub doing: Doing,
 }
 
 /// `needle`'s characters appear in `hay` in order (not necessarily adjacent): omp's fuzzy filter.
@@ -563,6 +651,31 @@ impl AgentsView {
         self.snap.as_ref().map_or(&[], |s| s.agents.as_slice())
     }
 
+    /// Agents per [`Show::EACH`].
+    pub fn shown_counts(&self) -> [usize; 5] {
+        Show::EACH.map(|show| match show {
+            Show::All => self.cards.len(),
+            show => self.cards.iter().filter(|c| c.doing.show() == show).count(),
+        })
+    }
+
+    /// The agents `show` admits and every word of `query` matches: the running ones first,
+    /// otherwise in snapshot order.
+    pub fn listed(&self, show: Show, query: &str) -> Vec<usize> {
+        let query = query.to_lowercase();
+        let agents = self.agents();
+        let mut rows: Vec<usize> = (0..agents.len().min(self.cards.len()))
+            .filter(|&i| show == Show::All || self.cards[i].doing.show() == show)
+            .filter(|&i| {
+                query
+                    .split_whitespace()
+                    .all(|token| agent_hit(&agents[i], token, true))
+            })
+            .collect();
+        rows.sort_by_key(|&i| agents[i].status != AgentStatus::Running);
+        rows
+    }
+
     /// The chat view's per-frame borrow: identity + model per subagent id.
     pub fn metas(&self) -> &[crate::chat_view::AgentMeta] {
         &self.metas
@@ -646,10 +759,13 @@ impl AgentsView {
             return;
         };
         let agents = snap.agents.as_slice();
-        let mut children: HashMap<&str, usize> = HashMap::new();
+        // All children of an agent, and those that run.
+        let mut children: HashMap<&str, (usize, usize)> = HashMap::new();
         for a in agents {
             if let Some(p) = a.parent_id.as_deref() {
-                *children.entry(p).or_default() += 1;
+                let (all, running) = children.entry(p).or_default();
+                *all += 1;
+                *running += usize::from(a.status == AgentStatus::Running);
             }
         }
         let live: HashMap<&str, &LiveAgent> = self
@@ -661,6 +777,7 @@ impl AgentsView {
             .iter()
             .map(|a| {
                 let l = live.get(a.id.as_str());
+                let (children, running) = children.get(a.id.as_str()).copied().unwrap_or_default();
                 CardView {
                     short_model: a.model.as_deref().map(short_model).unwrap_or_default(),
                     thinking: agent_thinking(a)
@@ -678,8 +795,9 @@ impl AgentsView {
                     metrics: metrics(a, now),
                     age: String::new(),
                     gist: one_line(&a.task_gist, GIST_CHARS),
-                    children: children.get(a.id.as_str()).copied().unwrap_or(0),
+                    children,
                     live: l.map(|l| l.status),
+                    doing: Doing::of(a, l.map(|l| l.status), running),
                 }
             })
             .collect();
@@ -727,6 +845,8 @@ mod tests {
             error: None,
             current: None,
             current_intent: false,
+            waiting: false,
+            turn_over: false,
             created: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
             last_activity: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
             duration: None,
@@ -1251,6 +1371,69 @@ mod tests {
         assert!(v.update(Some(&base), None, t));
         assert!(v.cards.iter().all(|c| c.live.is_none()));
         assert_eq!(v.counts.running, 0);
+    }
+
+    #[test]
+    fn an_agent_waiting_for_its_own_agents_is_not_counted_as_working() {
+        let running = |id: &str, parent, waiting| {
+            let mut a = agent(id, parent, AgentStatus::Running, 1);
+            Arc::make_mut(&mut a).waiting = waiting;
+            a
+        };
+        let base = Arc::new(AgentsSnapshot {
+            agents: Arc::new(vec![
+                agent("Old", None, AgentStatus::Failed, 1),
+                running("Lead", None, true),
+                running("Lead.One", Some("Lead"), false),
+                running("Lead.Two", Some("Lead"), false),
+                agent("Lead.Done", Some("Lead"), AgentStatus::Done, 1),
+                running("Alone", None, true),
+            ]),
+            ..AgentsSnapshot::default()
+        });
+        let mut v = AgentsView::default();
+        v.update(Some(&base), None, SystemTime::UNIX_EPOCH);
+        let said: Vec<_> = v.cards.iter().map(|c| c.doing.label()).collect();
+        assert_eq!(
+            said,
+            [
+                "failed",
+                "waiting on 2 agents",
+                "working",
+                "working",
+                "done",
+                "waiting"
+            ]
+        );
+        // All, working, waiting, failed, done.
+        assert_eq!(v.shown_counts(), [6, 2, 2, 1, 1]);
+        assert_eq!(v.listed(Show::All, ""), [1, 2, 3, 5, 0, 4]);
+        assert_eq!(v.listed(Show::Waiting, ""), [1, 5]);
+        assert_eq!(v.listed(Show::Working, "LEAD two"), [3]);
+        assert!(v.listed(Show::Failed, "lead").is_empty());
+
+        // A turn that ended leaves omp waiting for the agents it started, if any still run.
+        let over = |id: &str| {
+            let mut a = running(id, None, false);
+            Arc::make_mut(&mut a).turn_over = true;
+            a
+        };
+        let left = Arc::new(AgentsSnapshot {
+            agents: Arc::new(vec![
+                over("Lead"),
+                running("Lead.One", Some("Lead"), false),
+                over("Alone"),
+            ]),
+            ..AgentsSnapshot::default()
+        });
+        v.update(Some(&left), None, SystemTime::UNIX_EPOCH);
+        let said: Vec<_> = v.cards.iter().map(|c| c.doing.label()).collect();
+        assert_eq!(said, ["waiting on 1 agent", "working", "working"]);
+
+        // omp says it is between turns: not waiting on anybody.
+        let live = live_of(vec![live_agent("Lead", LiveStatus::Idle, None)]);
+        v.update(Some(&base), Some(&live), SystemTime::UNIX_EPOCH);
+        assert_eq!(v.cards[1].doing.label(), "done");
     }
 
     #[test]

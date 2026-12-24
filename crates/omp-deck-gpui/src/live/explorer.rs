@@ -184,6 +184,8 @@ pub(crate) enum Action {
     Step(bool),
     Pick(Place),
     Page(Place),
+    /// The start of the answer being read, then the earlier ones (`true`), or the next one.
+    Answer(bool),
     Close,
     Back,
 }
@@ -474,8 +476,43 @@ impl Finder {
                 }
             }
             Action::Page(at) => self.page = Some(at),
+            // The conversation knows where its answers start: [`Self::answer`].
+            Action::Answer(_) => {}
         }
         None
+    }
+
+    /// Goes to the next of `stops`, the rows where answers start, above or below what is on
+    /// screen. Below the last one is the end of the conversation.
+    pub fn answer(&mut self, list: &ListState, stops: &[usize], up: bool) {
+        let from = Reading {
+            offset: list.logical_scroll_top(),
+            tail: list.is_following_tail(),
+        };
+        if from.tail && !up {
+            return;
+        }
+        let end = from.offset.item_ix >= list.item_count();
+        let mut top = from.offset;
+        if end && up {
+            // At its end the list does not say which row is at the top.
+            list.scroll_by(-list.viewport_bounds().size.height);
+            top = list.logical_scroll_top();
+        }
+        let target = stop(stops, top, up).filter(|_| up || !end);
+        if target.is_some() || !up {
+            self.origin.get_or_insert(from);
+            self.auto = false;
+            self.pending = None;
+        }
+        match target {
+            Some(row) => list.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.),
+            }),
+            None if !up || from.tail => list.set_follow_mode(FollowMode::Tail),
+            None => list.scroll_to(from.offset),
+        }
     }
 
     pub fn automatic(&self, list: &ListState) -> Option<Place> {
@@ -633,10 +670,22 @@ impl Finder {
         &self,
         scope: Scope,
         len: usize,
+        answers: bool,
         snippet: impl Fn(Place, Option<Topic>) -> String,
         cx: &Context<Deck>,
     ) -> Div {
         let ui = self.ui;
+        let answer = |id: &'static str, text: &'static str, up: bool, tip: &'static str| {
+            crate::chrome::raised_button(id)
+                .text_size(px(12.))
+                .px_2()
+                .py_1()
+                .child(text)
+                .tooltip(crate::inventory::tip(tip))
+                .on_click(cx.listener(move |d, _, w, cx| {
+                    d.explorer_action(scope, ui, Action::Answer(up), w, cx)
+                }))
+        };
         let button =
             |id: &'static str, text: &'static str, action, enabled: bool, selected: bool| {
                 let control = if matches!(action, Action::Open(_)) {
@@ -706,6 +755,21 @@ impl Finder {
                     true,
                     false,
                 ))
+            })
+            .when(answers, |r| {
+                r.child(div().flex_1())
+                    .child(answer(
+                        "answer-up",
+                        "↑ Answer",
+                        true,
+                        "Start of this answer, then the earlier ones · Ctrl+Shift+Up",
+                    ))
+                    .child(answer(
+                        "answer-down",
+                        "Answer ↓",
+                        false,
+                        "Next answer, then the latest message · Ctrl+Shift+Down",
+                    ))
             });
         let mut panel = column()
             .flex_shrink_0()
@@ -896,6 +960,19 @@ impl Finder {
     }
 }
 
+/// The stop above (`up`) or below the top edge of what is on screen. An answer that starts above
+/// the edge is the one being read, so its own start comes first.
+fn stop(stops: &[usize], top: ListOffset, up: bool) -> Option<usize> {
+    let read = up && top.offset_in_item > px(4.);
+    let at =
+        stops.partition_point(|row| *row < top.item_ix || (read || !up) && *row == top.item_ix);
+    if up {
+        at.checked_sub(1).map(|at| stops[at])
+    } else {
+        stops.get(at).copied()
+    }
+}
+
 fn match_style(active: bool) -> HighlightStyle {
     HighlightStyle {
         color: Some(ink(INK).into()),
@@ -965,7 +1042,30 @@ pub(crate) fn reveal_layout(
 
 #[cfg(test)]
 mod tests {
-    use super::{Finder, Indexed, Mode, Needle, Place, Topic};
+    use super::{Finder, Indexed, Mode, Needle, Place, Topic, stop};
+    use gpui::{ListOffset, px};
+
+    #[test]
+    fn answers_are_reached_from_inside_one_and_none_lies_past_the_ends() {
+        let stops = [2, 5, 9];
+        let from = |row, into: f32, up| {
+            let top = ListOffset {
+                item_ix: row,
+                offset_in_item: px(into),
+            };
+            stop(&stops, top, up)
+        };
+        // Inside the answer, below its first row, and at its start.
+        assert_eq!(from(5, 300., true), Some(5));
+        assert_eq!(from(7, 0., true), Some(5));
+        assert_eq!(from(5, 0., true), Some(2));
+        assert_eq!(from(5, 0., false), Some(9));
+        assert_eq!(from(5, 300., false), Some(9));
+        assert_eq!(from(0, 0., false), Some(2));
+        assert_eq!(from(2, 0., true), None);
+        assert_eq!(from(9, 80., false), None);
+        assert_eq!(stop(&[], ListOffset::default(), true), None);
+    }
 
     #[test]
     fn literal_search_preserves_byte_ranges_through_unicode_lowercase_expansion() {

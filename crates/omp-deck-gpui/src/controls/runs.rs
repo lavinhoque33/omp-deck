@@ -16,6 +16,8 @@ const FAILED: u32 = 0xff8e9e;
 #[derive(Clone)]
 enum Pick {
     Open(String),
+    /// Shows why this failed run failed.
+    Why(u64),
     Tell,
 }
 
@@ -49,19 +51,21 @@ pub(super) fn color(state: RunState) -> u32 {
 impl RunsMenu {
     pub(crate) fn render(&self, w: &Window, cx: &Context<Deck>) -> Div {
         let now = deck_core::ci::unix_ms();
-        let mut items: Vec<Item<Pick>> = self
-            .runs
-            .repo
-            .runs
-            .iter()
-            .map(|run| {
-                Item::new(
-                    Pick::Open(run.url.clone()),
-                    format!("Open {}: {}", run.name, run.describe(now)),
-                    glyph(run.state),
-                )
-            })
-            .collect();
+        let mut items: Vec<Item<Pick>> = Vec::new();
+        for run in &self.runs.repo.runs {
+            items.push(Item::new(
+                Pick::Open(run.url.clone()),
+                format!("Open {}: {}", run.name, run.describe(now)),
+                glyph(run.state),
+            ));
+            if run.state == RunState::Failed {
+                items.push(Item::new(
+                    Pick::Why(run.id),
+                    format!("Show what failed in {}", run.name),
+                    "terminal",
+                ));
+            }
+        }
         let tell = Item::new(
             Pick::Tell,
             "Tell this session when they end",
@@ -118,6 +122,7 @@ impl Deck {
         menu.popup.restore_focus(w, cx);
         match pick {
             Some(Pick::Open(url)) => self.desktop.open_terminal_link(&url),
+            Some(Pick::Why(run)) => self.desktop.read_failed_run(&menu.runs, run),
             Some(Pick::Tell) => self.desktop.tell_runs(menu.runs.target, !menu.runs.tell),
             None => {}
         }

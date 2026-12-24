@@ -68,7 +68,7 @@ interface ApiVectors {
 const vectors: ApiVectors = JSON.parse(
   readFileSync(new URL('../../crates/deck-remote/tests/vectors/api-v1.json', import.meta.url), 'utf8'),
 );
-const additiveRequests = ['api-s4', 'api-android', 'api-updates', 'api-bookmarks', 'api-editor-draft', 'api-prose', 'api-live-audio', 'api-workspace', 'api-admin', 'api-team', 'api-recovery', 'api-runs', 'api-push-answers', 'api-review'].flatMap((name) => {
+const additiveRequests = ['api-s4', 'api-android', 'api-updates', 'api-bookmarks', 'api-editor-draft', 'api-prose', 'api-live-audio', 'api-workspace', 'api-admin', 'api-team', 'api-recovery', 'api-runs', 'api-push-answers', 'api-ongoing', 'api-review', 'api-review-marks'].flatMap((name) => {
   const { messages }: Pick<ApiVectors, 'messages'> = JSON.parse(
     readFileSync(new URL(`../../crates/deck-remote/tests/vectors/${name}.json`, import.meta.url), 'utf8'),
   );

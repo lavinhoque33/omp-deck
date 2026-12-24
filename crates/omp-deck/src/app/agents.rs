@@ -337,8 +337,10 @@ impl App {
         self.open_dashboard(focus_active, DashTab::Agents);
     }
 
-    /// Shows the dashboard on `tab` (it stays open when it already is: never a toggle).
+    /// Shows the dashboard on `tab` (it stays open when it already is: never a toggle), in front
+    /// of the transcript that was open.
     pub(super) fn open_dashboard(&mut self, focus_active: bool, tab: DashTab) {
+        self.close_agent_popup();
         let focus = focus_active
             .then(|| match self.tabs.get(self.active) {
                 Some(t) if t.role == TabRole::Session => Some(CardKey::Tab(t.uid)),

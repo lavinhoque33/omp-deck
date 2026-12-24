@@ -344,7 +344,7 @@ impl Search {
         };
         let run = TextRun {
             len: value.len(),
-            font: font(crate::chrome::family()),
+            font: crate::chrome::ui_face(),
             color: rgb(if empty { MUTED } else { INK }).into(),
             background_color: None,
             underline: None,

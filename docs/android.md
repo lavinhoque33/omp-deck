@@ -47,6 +47,24 @@ origin. The app does not open; the notification says what became of the answer.
 **Allow**, **Yes** and choices ask for an unlock first; **Deny** and **No** work on the lock screen. Before Android 12
 the system cannot ask from the notification: a locked phone says to unlock and press again.
 
+### Ongoing notification while sessions work
+
+**While sessions work** (Settings → Notifications, off by default, needs push notifications on) keeps one silent notification per
+paired desktop in its own channel, *Work in progress*: how many sessions work and wait for you, a running clock of the turn that
+started first, and, when titles are allowed, that session's title and its current plan step. **Needs you** opens the session
+that has waited longest; it appears only while attention notifications are on, on the phone and on the desktop.
+
+- A turn counts after ten seconds. The notification goes when nothing runs or waits any more, when the setting is turned off, when
+  the phone is unpaired, and when the desktop's gateway stops for good (not while it restarts for an update).
+- "Quiet while I'm at the computer" hides it as well, until two minutes after you left. It is not updated while the app is open.
+- Swiping it away keeps it away until the current work has ended once, or until the phone restarts.
+- Turning off titles or attention notifications takes them out of it at once. A phone that is offline shows the old text until it is
+  back; a phone unpaired from the desktop while it is offline can show it for up to twelve hours.
+- Messages are few on purpose: Google slows down frequent updates of one notification, so changes nobody has to act on can arrive some
+  minutes late. The clock runs on the phone.
+- The clock starts again after a gateway restart. A desktop that disappears without a word (power, network) leaves its last
+  state for up to twelve hours. The app needs to be the version that knows this notification; an older one ignores it.
+
 Android app settings can disable notifications or impose background/battery restrictions. A Google send acceptance is not proof that a handset received or displayed it. A force-stopped app must be opened again before Android delivers messages to it.
 
 ## Build

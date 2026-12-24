@@ -553,6 +553,23 @@ fn quota_badges<'a>(pills: &'a [QuotaPill]) -> impl Iterator<Item = Div> + 'a {
         .map(|p| reports::badge(format!("{} · {}", p.tag, p.text), quota_color(p.status)))
 }
 
+/// The limits of an account that would run out before their reset.
+fn short_quotas<'a>(pills: &'a [QuotaPill]) -> impl Iterator<Item = Stateful<Div>> + 'a {
+    pills.iter().enumerate().filter_map(|(i, p)| {
+        let line = p
+            .forecast
+            .as_ref()
+            .filter(|line| line.tone == usage::ForecastTone::Short)?;
+        Some(
+            label(format!("{} · {}", p.tag, line.text))
+                .whitespace_normal()
+                .text_color(rgb(GOLD))
+                .id(("short-quota", i))
+                .tooltip(tip(&line.basis)),
+        )
+    })
+}
+
 fn quota_color(status: LimitStatus) -> u32 {
     match status {
         LimitStatus::Ok => TEAL,
@@ -602,11 +619,14 @@ fn api_keys(
                         r.child(reports::badge(value.clone(), quota_color(q.status)))
                     })
                     .when_some(q.reset.as_ref(), |r, reset| r.child(label(reset.clone())))
+                    .children(q.forecast.as_ref().map(super::forecast))
             }));
         } else if key.pills.is_empty() {
             item = item.child(reports::badge("Quota not measured", MUTED));
         } else {
-            item = item.child(row().flex_wrap().children(quota_badges(&key.pills)));
+            item = item
+                .child(row().flex_wrap().children(quota_badges(&key.pills)))
+                .children(short_quotas(&key.pills));
         }
         item = item.children(
             p.issues
@@ -675,7 +695,8 @@ fn single_key_quota(
                         .when_some(q.value.as_ref(), |r, value| {
                             r.child(reports::badge(value.clone(), quota_color(q.status)))
                         })
-                        .when_some(q.reset.as_ref(), |r, reset| r.child(label(reset.clone()))),
+                        .when_some(q.reset.as_ref(), |r, reset| r.child(label(reset.clone())))
+                        .children(q.forecast.as_ref().map(super::forecast)),
                 )
             }))
     })
@@ -837,7 +858,9 @@ fn routing(
         }
         let mut item = account_line().id(("routing-row", i)).child(title);
         if !a.pills.is_empty() {
-            item = item.child(row().flex_wrap().children(quota_badges(&a.pills)));
+            item = item
+                .child(row().flex_wrap().children(quota_badges(&a.pills)))
+                .children(short_quotas(&a.pills));
         }
         if let Some(note) = &a.note {
             item = item.child(label(note.clone()).text_color(rgb(GOLD)));

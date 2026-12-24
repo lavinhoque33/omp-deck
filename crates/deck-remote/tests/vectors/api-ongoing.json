@@ -1,0 +1,9 @@
+{
+  "messages": [
+    {
+      "type": "request",
+      "case": "push_prefs with the ongoing notification",
+      "json": "{\"id\":1,\"seq\":null,\"op\":{\"op\":\"push_prefs\",\"prefs\":{\"turn_finished\":true,\"attention\":true,\"ended\":true,\"show_titles\":false,\"quiet\":true,\"ongoing\":true}}}"
+    }
+  ]
+}

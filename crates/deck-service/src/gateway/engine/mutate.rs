@@ -2,7 +2,7 @@
 //! keys), execution over the real executors (inline, on the controllers, or on worker jobs with
 //! progress, cancellation and the one-at-a-time backup lane) and the final outcome.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 use super::deferred::{ResumePlan, resume_plan};
 use super::lane::NOT_CANCELLABLE;
 use super::relay_update;
-use super::schedules::{Staged, check_app};
+use super::schedules::{ApplyPlan, Staged, check_app};
 use super::sessions::{LaunchJob, Owner};
 use super::{Engine, Fin, JobState, Msg, Sched, Sink, lock};
 use crate::controller::{
     Command, Rejected, RequestKey, ServiceEpoch, SessionTarget, Submission, Submitted,
 };
 use crate::gateway::desktop;
+use crate::gateway::go_back;
 use crate::gateway::jobs::{self, JobCtx};
 use crate::gateway::journal::Admission;
 use crate::gateway::protocol::{
@@ -26,6 +27,7 @@ use crate::gateway::protocol::{
 use crate::review::saved::{ReviewEdit, check_loc};
 use crate::settings::{Field, SettingsError, Snapshot};
 use deck_core::backup::Destination;
+use deck_core::changes;
 use deck_core::config::SessionView;
 use deck_core::ctl::CtlCommand;
 
@@ -425,6 +427,9 @@ impl Engine {
                 edit: ReviewEdit::Add { loc: Some(loc), .. },
                 ..
             } => check_loc(loc).err().and_then(refused),
+            Mutation::MarkReviewed { files, .. } if files.is_empty() => {
+                refused("There is no file to mark")
+            }
             Mutation::BackupConnectOnDesktop
                 if self.cfg.backup_destination != Destination::Drive =>
             {
@@ -433,7 +438,14 @@ impl Engine {
             Mutation::BackupConnectOnDesktop if self.service.creds.is_none() => {
                 refused("Google Drive is not available")
             }
-            Mutation::BackupConnectOnDesktop | Mutation::OpenOnDesktop { .. }
+            Mutation::OpenSessionLink { session, .. }
+                if deck_core::links::session_link(session).is_none() =>
+            {
+                refused("not a session link")
+            }
+            Mutation::BackupConnectOnDesktop
+            | Mutation::OpenOnDesktop { .. }
+            | Mutation::OpenSessionLink { .. }
                 if !self.desktop_reachable() =>
             {
                 refused("needs desktop")
@@ -486,6 +498,15 @@ impl Engine {
                 self.sched.download_refusal()
             }
             Mutation::AppUpdateApply => self.sched.apply_refusal(),
+            Mutation::AppRollback => self.sched.rollback_refusal().or_else(|| {
+                let opening = self
+                    .agent_tools
+                    .opening()
+                    .then_some("An agent is opening a session");
+                self.unfinished().or(opening).map(|what| {
+                    GatewayError::Refused(format!("{what}. Try again when that is done."))
+                })
+            }),
             Mutation::RelayUpdate => self.sched.relay.refusal(self.sched.release_version()),
             // Only the client's own jobs; another client's keys are refused before any lookup.
             Mutation::CancelJob(k) if k.client != key.client => {
@@ -741,10 +762,10 @@ impl Engine {
         }
         match result {
             Ok(staged) => {
-                if let Some((kind, file, dir)) = self.sched.install_plan(staged) {
+                if let Some(plan) = self.sched.install_plan(staged) {
                     self.dirty.gateway = true;
                     self.dirty.app = true;
-                    self.spawn_app_apply(key, kind, file, dir);
+                    self.spawn_app_apply(key, plan);
                 } else {
                     self.job_failed(
                         key,
@@ -761,31 +782,26 @@ impl Engine {
         }
     }
 
-    fn spawn_app_apply(
-        &self,
-        key: RequestKey,
-        kind: deck_core::selfupdate::InstallKind,
-        file: PathBuf,
-        dir: PathBuf,
-    ) {
+    fn spawn_app_apply(&self, key: RequestKey, plan: ApplyPlan) {
         let tx = self.tx.clone();
+        let flags = go_back::profile_flags(&self.profile);
         self.spawn_worker("app-update-apply", move || {
-            let result = deck_core::selfupdate::apply(&kind, &file);
+            let result = deck_core::selfupdate::previous::install(
+                &plan.kind,
+                &plan.file,
+                &plan.version,
+                &flags,
+            );
             // A failed apply (including a manual command naming the file) keeps the download.
-            if result.is_ok() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-            let outcome = result
-                .as_ref()
-                .map(|_| Box::new(Done::Unit))
-                .map_err(|err| GatewayError::Failed(err.to_string()));
-            let phase = result.map_err(|err| match err {
-                deck_core::selfupdate::UpdateError::NeedsManual { command } => {
-                    UpdatePhase::NeedsManual { command }
-                }
-                err => UpdatePhase::Failed(err.to_string()),
-            });
-            send(&tx, Sched::AppApplied(phase).into());
+            let installed = if result.is_ok() {
+                let _ = std::fs::remove_dir_all(plan.dir);
+                &plan.version
+            } else {
+                &plan.installed
+            };
+            let kept = go_back::kept_version(&plan.kind, installed);
+            let (result, outcome) = install_outcome(result);
+            send(&tx, Sched::AppApplied { result, kept }.into());
             Fin::Mutation {
                 key,
                 result: outcome,
@@ -1132,6 +1148,34 @@ impl Engine {
                     post,
                     move |_, _, _| jobs::delete_untracked(&root, &files),
                 );
+            }
+            Mutation::MoveLines {
+                root,
+                file,
+                side,
+                seen,
+                picked,
+            } => {
+                self.accepted(conn, id, &key);
+                let post = Post::Changes(root.clone());
+                self.job(key, "git-move-lines", None, false, post, move |_, _, _| {
+                    changes::move_lines(&root, &file, side, &seen, &picked)
+                        .map(|()| Done::Unit)
+                        .map_err(jobs::failed)
+                });
+            }
+            Mutation::Commit {
+                root,
+                message,
+                index,
+            } => {
+                self.accepted(conn, id, &key);
+                let post = Post::Changes(root.clone());
+                self.job(key, "git-commit", None, false, post, move |_, _, _| {
+                    changes::commit(&root, &message, &index)
+                        .map(Done::Committed)
+                        .map_err(jobs::failed)
+                });
             }
             Mutation::WorktreeCreate {
                 repo,
@@ -1693,13 +1737,49 @@ impl Engine {
                 );
             }
             Mutation::AppUpdateApply => {
-                let Some((kind, file, dir)) = self.sched.apply_plan() else {
+                let Some(plan) = self.sched.apply_plan() else {
                     return self.vanished(conn, id, key);
                 };
                 self.accepted(conn, id, &key);
                 self.dirty.app = true;
                 self.track(&key, "app-update-apply", Post::AppView);
-                self.spawn_app_apply(key, kind, file, dir);
+                self.spawn_app_apply(key, plan);
+            }
+            Mutation::AppRollback => {
+                let Some((kind, installed)) = self.sched.begin_rollback() else {
+                    return self.vanished(conn, id, key);
+                };
+                self.accepted(conn, id, &key);
+                // The older release is asked what it can work with, and it takes over in the
+                // state it saw: nothing new starts from here until it did or this failed.
+                self.hold_new_work();
+                self.dirty.app = true;
+                let tx = self.tx.clone();
+                let profile = self.profile.clone();
+                let settings = self.settings.clone();
+                self.job_worker(
+                    key,
+                    "app-rollback",
+                    None,
+                    false,
+                    Post::AppView,
+                    move |key, _, _, progress| {
+                        let report = |done, total| {
+                            progress(Progress {
+                                stage: "download".to_owned(),
+                                done,
+                                total,
+                            });
+                        };
+                        let result = go_back::run(&kind, &installed, &profile, &settings, &report);
+                        let (result, outcome) = install_outcome(result);
+                        send(&tx, Sched::AppWentBack(result).into());
+                        Fin::Mutation {
+                            key,
+                            result: outcome,
+                        }
+                    },
+                );
             }
             Mutation::RelayUpdate => {
                 let Some(config) = self.mobile.relay().cloned() else {
@@ -1942,6 +2022,16 @@ impl Engine {
                 self.accepted(conn, id, &key);
                 self.review_edit(key, root, edit);
             }
+            Mutation::MarkReviewed {
+                root,
+                scope,
+                files,
+                reviewed,
+            } => {
+                self.track(&key, "review-mark", Post::None);
+                self.accepted(conn, id, &key);
+                self.mark_reviewed(key, root, scope, files, reviewed);
+            }
             Mutation::AnswerUi {
                 request, answer, ..
             } => {
@@ -1990,7 +2080,8 @@ impl Engine {
                     file: file.clone(),
                     split,
                 };
-                if !self.to_desktop(&ev) {
+                let window = self.window_of(|open| open == file);
+                if !self.to_window(window, &ev) {
                     self.launch_gui(
                         "opening a session on the desktop",
                         vec![
@@ -1999,6 +2090,31 @@ impl Engine {
                             "--split".into(),
                             split.as_str().into(),
                         ],
+                    );
+                }
+                self.finish_journal(&key, Outcome::Done(Box::new(Done::Unit)));
+            }
+            Mutation::OpenSessionLink { session, token } => {
+                self.accepted(conn, id, &key);
+                let ev = ServerEvent::OpenSessionLink {
+                    session: session.clone(),
+                    token,
+                };
+                let saved = self
+                    .groups()
+                    .iter()
+                    .flat_map(|g| &g.sessions)
+                    .find_map(|e| (e.id == session).then(|| e.path.clone()));
+                let window = self.window_of(|open| {
+                    saved.as_deref().map_or_else(
+                        || deck_core::links::names(&session, open),
+                        |saved| saved == open,
+                    )
+                });
+                if !self.to_window(window, &ev) {
+                    self.launch_gui(
+                        "opening a session link on the desktop",
+                        vec!["--open-session".into(), session.into()],
                     );
                 }
                 self.finish_journal(&key, Outcome::Done(Box::new(Done::Unit)));
@@ -2215,19 +2331,41 @@ impl Engine {
 
     /// Sends `ev` to the focused (else the most recent) GUI; `false` without one.
     pub(super) fn to_desktop(&self, ev: &ServerEvent) -> bool {
-        self.desktop_conn()
-            .and_then(|id| self.conns.get(&id))
+        self.to_window(self.desktop_conn(), ev)
+    }
+
+    fn to_window(&self, conn: Option<u64>, ev: &ServerEvent) -> bool {
+        conn.and_then(|id| self.conns.get(&id))
             .and_then(|c| c.local())
             .inspect(|out| out.event(ev))
             .is_some()
     }
 
+    /// The window to show a session in, whose file `is` recognizes: one that has it in a tab,
+    /// else [`Self::desktop_conn`].
+    fn window_of(&self, is: impl Fn(&Path) -> bool) -> Option<u64> {
+        let shown: Vec<&str> = self
+            .views
+            .values()
+            .filter_map(|view| {
+                let window = view.window.as_deref()?;
+                let managed = &self.sess.managed[self.sess.find(&view.target.key)?];
+                is(managed.ctl.session_path()?).then_some(window)
+            })
+            .collect();
+        self.window(|c| shown.contains(&c.client_id.as_str()))
+    }
+
     /// The same designated window for desktop activation and first review delivery.
     pub(super) fn desktop_conn(&self) -> Option<u64> {
+        self.window(|_| false)
+    }
+
+    fn window(&self, preferred: impl Fn(&super::Conn) -> bool) -> Option<u64> {
         self.conns
             .iter()
             .filter(|(_, c)| c.is(Role::Gui) && c.local().is_some())
-            .max_by_key(|(_, c)| (c.state.focused, c.seq))
+            .max_by_key(|(_, c)| (preferred(c), c.state.focused, c.seq))
             .map(|(&id, _)| id)
     }
 
@@ -2331,6 +2469,24 @@ pub(super) fn fetch_usage(ctx: &JobCtx) -> Result<deck_core::usage::UsageSnapsho
         .ok_or_else(|| "omp was not found".to_owned())?;
     deck_core::usage::fetch_usage(omp, deck_core::usage::DEFAULT_FETCH_TIMEOUT)
         .map_err(|e| e.to_string())
+}
+
+/// The phase an unfinished installation leaves, and the outcome of its job. A command the user
+/// has to run is not a failure: the update view of the outcome carries it.
+fn install_outcome<T>(
+    result: Result<T, deck_core::selfupdate::UpdateError>,
+) -> (Result<T, UpdatePhase>, Result<Box<Done>, GatewayError>) {
+    match result {
+        Ok(done) => (Ok(done), Ok(Box::new(Done::Unit))),
+        Err(deck_core::selfupdate::UpdateError::NeedsManual { command }) => (
+            Err(UpdatePhase::NeedsManual { command }),
+            Ok(Box::new(Done::Unit)),
+        ),
+        Err(err) => (
+            Err(UpdatePhase::Failed(err.to_string())),
+            Err(GatewayError::Failed(err.to_string())),
+        ),
+    }
 }
 
 /// Worker: downloads and verifies the release asset into a private temporary directory.

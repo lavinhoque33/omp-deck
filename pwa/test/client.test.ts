@@ -833,6 +833,7 @@ describe('slice 4', () => {
     test('is announced, keyed per offset, and needs s4 as well', () => {
       expect(DEVICE_FEATURES).toContain('session_index');
       expect(DEVICE_FEATURES).toContain('saved_review');
+      expect(DEVICE_FEATURES).toContain('review_marks');
       expect(feedKey({ feed: 'session_index', offset: 0 })).toBe('session_index:0');
       expect(feedKey({ feed: 'session_index', offset: 500 })).not.toBe(feedKey({ feed: 'session_index', offset: 0 }));
       expect(hasSessionIndex({ ...WELCOME, features: ['s4', 'session_index'] })).toBe(true);

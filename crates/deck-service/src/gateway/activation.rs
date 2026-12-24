@@ -1,7 +1,7 @@
 //! Notification activation without a window: the gateway writes a private one-use ticket and
 //! starts `omp-deck --activate <ticket-file>`; that process [`consume`]s the ticket (only from the
-//! identity's own private ticket directory) and asks the gateway to open the session, provided the
-//! ticket's epoch is the connected gateway's.
+//! identity's own private ticket directory) and becomes the window that shows the session, unless
+//! the ticket is of an earlier gateway.
 
 use std::fs;
 use std::io;

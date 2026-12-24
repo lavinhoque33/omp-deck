@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deck_core::agents::{AgentsTarget, AgentsWatcher, LeafAnchor, TranscriptWatcher};
-use deck_core::changes::Changes;
+use deck_core::changes::{ChangedFile, Changes, Scope};
 use deck_core::fleet::{FleetTarget, FleetWatcher};
 use deck_core::inventory::InventoryEntry;
 use deck_core::tree::TreeWatcher;
 
+use super::reviews::Marks;
 use super::{Engine, Fin, lock};
-use crate::gateway::protocol::{GatewayError, Role, Topic, TopicValue};
+use crate::gateway::protocol::{CompareWith, GatewayError, Role, Topic, TopicValue};
 
 /// A followed repository's changes are recomputed this often.
 const CHANGES_EVERY: Duration = Duration::from_secs(3);
@@ -26,6 +27,15 @@ struct ChangesWatch {
     next: Option<Instant>,
     /// A mutation changed the repository: recompute as soon as the running pass ends.
     force: bool,
+    marks: Marks,
+}
+
+/// What a followed listing holds right now.
+pub(super) struct Listed<'a> {
+    pub(super) root: &'a Path,
+    /// `None`: the uncommitted changes.
+    pub(super) scope: Option<&'a Scope>,
+    pub(super) files: &'a [ChangedFile],
 }
 
 #[derive(Default)]
@@ -272,7 +282,7 @@ impl Engine {
         self.interest
             .changes
             .retain(|p, _| wanted.contains(&Topic::Changes(p.clone())));
-        let mut due: Vec<PathBuf> = Vec::new();
+        let mut due = Vec::new();
         let mut next: Option<Instant> = None;
         for t in wanted {
             let Topic::Changes(path) = t else { continue };
@@ -285,6 +295,7 @@ impl Engine {
                     busy: false,
                     next: None,
                     force: false,
+                    marks: Default::default(),
                 });
             if w.busy {
                 continue;
@@ -301,10 +312,54 @@ impl Engine {
             self.wake_within(n.saturating_duration_since(now));
         }
         for root in due {
-            self.spawn_worker("changes", move || Fin::Changes {
-                result: deck_core::changes::list(&root).map_err(|e| e.to_string()),
-                root,
+            self.spawn_worker("changes", move || {
+                let result = deck_core::changes::list(&root).map_err(|e| e.to_string());
+                Fin::Changes { root, result }
             });
+        }
+    }
+
+    /// The marks of the followed listing of `dir` and what it lists (`None`: nothing).
+    pub(super) fn listing(
+        &mut self,
+        dir: &Path,
+        with: Option<&CompareWith>,
+    ) -> Option<(&mut Marks, Option<Listed<'_>>)> {
+        if let Some(with) = with {
+            return self.interest.compared.listing(dir, with);
+        }
+        let w = self.interest.changes.get_mut(dir)?;
+        let listed = match &w.value {
+            Some(Ok(Some(c))) => Some(Listed {
+                root: &c.root,
+                scope: None,
+                files: &c.files,
+            }),
+            _ => None,
+        };
+        Some((&mut w.marks, listed))
+    }
+
+    /// Files of `root` whose changes are `ids` were marked, or their marks taken back.
+    pub(super) fn marks_saved(
+        &mut self,
+        root: &Path,
+        among: &crate::review::saved::marks::Among,
+        ids: &deck_core::changes::ChangeIds,
+    ) {
+        let store = self.reviews.store().clone();
+        let mut topics = self.interest.compared.marks_saved(&store, root, among, ids);
+        if *among == crate::review::saved::marks::Among::Uncommitted {
+            for (dir, w) in &mut self.interest.changes {
+                let shows = matches!(&w.value, Some(Ok(Some(c))) if c.root == root);
+                if shows && w.marks.add(ids, &store, root, among) {
+                    let dir = dir.clone();
+                    topics.push(Topic::Marks { dir, with: None });
+                }
+            }
+        }
+        for topic in topics {
+            self.changed(topic);
         }
     }
 
@@ -333,8 +388,9 @@ impl Engine {
         };
         if w.value.as_ref() != Some(&result) {
             w.value = Some(result);
-            self.changed(Topic::Changes(root));
+            self.changed(Topic::Changes(root.clone()));
         }
+        self.look_at_marks(root, None, None);
         if let Some(root) = work_tree {
             self.follow_reviews(&root);
         }
@@ -343,6 +399,18 @@ impl Engine {
     /// The followed changes listing of `root` (`None`: not computed yet or not followed).
     pub(super) fn changes_of(&self, root: &Path) -> Option<&ChangesResult> {
         self.interest.changes.get(root)?.value.as_ref()
+    }
+
+    /// The marked files of the followed listing of `dir`.
+    pub(super) fn marks_of(
+        &self,
+        dir: &Path,
+        with: Option<&CompareWith>,
+    ) -> &[crate::review::saved::marks::FileMark] {
+        match with {
+            None => (self.interest.changes.get(dir)).map_or(&[], |w| w.marks.value()),
+            Some(with) => self.interest.compared.marks(dir, with),
+        }
     }
 
     /// The followed items of a transcript, with their position and epoch (`None`: not
@@ -371,6 +439,9 @@ impl Engine {
                     .unwrap_or(Ok(None)),
             ),
             Topic::Compared { dir, with } => TopicValue::Compared(i.compared.value(dir, with)),
+            Topic::Marks { dir, with } => {
+                TopicValue::Marks(self.marks_of(dir, with.as_ref()).to_vec())
+            }
             Topic::Browser { session, page } => TopicValue::Browser(i.browser.value(session, page)),
             Topic::Tree(path) => match i.trees.get(path) {
                 Some((w, _)) => TopicValue::Tree {

@@ -345,7 +345,7 @@ impl Review {
 fn queue(
     inbox: &mut Inbox,
     source: &[ControllerInfo],
-    selected: &Key,
+    selected: Option<&Key>,
     compact: bool,
     opening: bool,
     cx: &Context<Deck>,
@@ -368,27 +368,28 @@ fn queue(
             .map(crate::scrollbar::vertical)
     }
     .track_scroll(scroll);
-    for (index, (controller, request)) in source
-        .iter()
-        .flat_map(|c| c.pending_ui.iter().map(move |p| (c, p)))
-        .filter(|(_, p)| {
-            !matches!(
-                p.extension,
-                Some(
-                    deck_core::ctl::UiExtension::Search { .. }
-                        | deck_core::ctl::UiExtension::Plan { .. }
-                )
-            )
-        })
-        .enumerate()
-    {
-        let key = (controller.target.clone(), request.id);
-        let active = &key == selected;
+    let now = std::time::SystemTime::now();
+    for (index, item) in model::waiting(source).into_iter().enumerate() {
+        let controller = item.controller;
+        let target = controller.target.clone();
+        let key = item.ui.map(|request| (target.clone(), request.id));
+        let active = key.is_some() && key.as_ref() == selected;
         if reveal && active {
             scroll.scroll_to_item(index);
         }
-        let sending = inbox.drafts.get(&key).is_some_and(State::sending);
+        let sending = key
+            .as_ref()
+            .and_then(|key| inbox.drafts.get(key))
+            .is_some_and(State::sending);
         let tone = if active { BLUE } else { MUTED };
+        let age = item.age(now);
+        let (kind, name) = match item.ui {
+            Some(request) => (
+                model::kind_label(request.kind),
+                model::headline(request).to_owned(),
+            ),
+            None => ("In its tab", "Open the session to answer".to_owned()),
+        };
         rows = rows.child(
             focusable(button(("decision-queue-item", index)))
                 .flex_shrink_0()
@@ -413,23 +414,36 @@ fn queue(
                         .child(
                             row()
                                 .gap_1()
-                                .child(
-                                    label(model::kind_label(request.kind))
-                                        .text_color(rgb(tone))
-                                        .flex_1(),
-                                )
-                                .when(sending, |r| {
-                                    r.child(label("Sending…").text_color(rgb(TEAL)))
+                                .child(label(kind).text_color(rgb(tone)).flex_1())
+                                .map(|r| match age {
+                                    _ if sending => {
+                                        r.child(label("Sending…").text_color(rgb(TEAL)))
+                                    }
+                                    Some(age) => r.child(label(age).text_color(rgb(GOLD))),
+                                    None => r,
                                 }),
                         )
-                        .child(title(model::headline(request).to_owned()).truncate())
+                        .child(title(name).truncate())
                         .child(label(controller.label.clone()).truncate()),
                 )
+                .when(item.since_unix_ms.is_some(), |b| {
+                    b.tooltip(crate::inventory::tip(&match item.age(now) {
+                        Some(age) => format!("Waiting for {age}"),
+                        None => "Waiting for less than a minute".to_owned(),
+                    }))
+                })
                 .on_click(cx.listener(move |d, _, _, cx| {
+                    let Some(key) = &key else {
+                        d.desktop.show_target(target.clone());
+                        d.questions.open = false;
+                        d.questions.focus = None;
+                        cx.notify();
+                        return;
+                    };
                     if d.questions
                         .source
                         .as_deref()
-                        .is_some_and(|s| find_request(s, &key).is_some())
+                        .is_some_and(|s| find_request(s, key).is_some())
                     {
                         d.questions.select(Some(key.clone()));
                         cx.notify();
@@ -455,6 +469,12 @@ fn queue(
                 .child(label(format!("{} pending", inbox.count))),
         )
         .child(rows)
+        .child(
+            label("Ctrl+Shift+N  next waiting session")
+                .text_size(px(10.5))
+                .px_1()
+                .flex_shrink_0(),
+        )
 }
 
 fn active_header(controller: &ControllerInfo, p: &PendingUi) -> Div {
@@ -812,12 +832,24 @@ impl Deck {
             .text_color(rgb(INK))
             .text_size(rems(0.82));
         let Some((key, source)) = inbox.selected.clone().zip(inbox.source.clone()) else {
-            return outer.child(panel.child(div().p_4().child(label("No unanswered questions."))));
+            let source = inbox.source.clone().filter(|_| inbox.count > 0);
+            return outer.child(match source {
+                Some(source) => panel.child(
+                    column()
+                        .flex_1()
+                        .when(!compact, |layout| layout.flex_row())
+                        .child(queue(inbox, &source, None, compact, opening, cx))
+                        .child(div().flex_1().p_4().child(label(
+                            "These sessions can only be answered in their own tabs. Select one to open it.",
+                        ))),
+                ),
+                None => panel.child(div().p_4().child(label("No unanswered questions."))),
+            });
         };
         let Some((controller, p)) = find_request(&source, &key) else {
             return outer.child(panel);
         };
-        let queue = queue(inbox, &source, &key, compact, opening, cx);
+        let queue = queue(inbox, &source, Some(&key), compact, opening, cx);
         let state = inbox
             .drafts
             .entry(key.clone())

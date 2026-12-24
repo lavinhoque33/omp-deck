@@ -2,15 +2,16 @@
 // commit; diffs with review comments (line, range, general → insert or send to omp), and
 // stage/unstage/discard/delete untracked with confirmation sheets for the destructive ones.
 
-import { type ReactNode, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import type { api } from '../../remote/index.ts';
-import { ClientError } from '../client.ts';
+import { type Client, ClientError } from '../client.ts';
 import { DetailHeader } from '../ui/DetailHeader.tsx';
 import type { DiffView } from './conversation/review.ts';
+import { type FileDiff, nextUnreviewed, sides, standing } from './conversation/reviewed.ts';
 import { SettingIcon } from './settings/common.tsx';
 import { age, perform, succeeded } from '../ui/format.ts';
 import { useCan, useClient, useFeed, useNow, useProjectDisplay } from '../ui/hooks.ts';
-import { ConfirmSheet, Empty, Sheet, StaleBanner, useS4, useSavedReview } from '../ui/kit.tsx';
+import { ConfirmSheet, Empty, Sheet, StaleBanner, useReviewMarks, useS4, useSavedReview } from '../ui/kit.tsx';
 import '../../styles/convo.css';
 import { type Review, ReviewDiff, ReviewSheet, useReview } from './conversation/Review.tsx';
 
@@ -31,12 +32,18 @@ const KIND_LETTER: Record<api.ChangeKind, string> = {
   type_changed: 'T',
 };
 
-function sides(file: api.ChangedFile): api.DiffSide[] {
-  const out: api.DiffSide[] = [];
-  if (file.unstaged !== null) out.push('unstaged');
-  if (file.staged !== null) out.push('staged');
-  if (file.untracked) out.push('untracked');
-  return out;
+const NO_MARKS: readonly api.FileMark[] = [];
+
+/** Marks diffs of listed files, or takes their marks back; whether the desktop did it. */
+async function markFiles(
+  client: Client,
+  project: string,
+  shown: Shown,
+  files: api.MarkFile[],
+  reviewed: boolean,
+): Promise<boolean> {
+  const op: api.Op = { op: 'review_mark', project, with: comparedWith(shown), files, reviewed };
+  return succeeded(await perform(client, op, reviewed ? 'Mark as reviewed' : 'Take the mark back'));
 }
 
 export function ChangesScreen({ project, display: routeDisplay }: { project: string; display: string }): ReactNode {
@@ -45,7 +52,7 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
   const can = useCan();
   const feed = useFeed({ feed: 'changes', project }, 'changes');
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [diffOf, setDiffOf] = useState<api.ChangedFile | null>(null);
+  const [diffOf, setDiffOf] = useState<FileDiff | null>(null);
   const [confirm, setConfirm] = useState<'discard' | 'delete' | null>(null);
   const [busy, setBusy] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -59,9 +66,6 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
   const wanted = comparedWith(shown);
   const compared = useFeed(wanted === null ? null : { feed: 'compared', project, with: wanted }, 'compared');
   const files = feed?.changes?.files ?? [];
-  const chosen = files.filter((file) => selected.has(file.path));
-  const tracked = chosen.filter((file) => !file.untracked);
-  const untracked = chosen.filter((file) => file.untracked);
 
   // Drop selections of files that left the list.
   useEffect(() => {
@@ -85,6 +89,48 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
   const paths = (list: readonly api.ChangedFile[]) => list.map((file) => file.path);
   const permitted = can({ op: 'stage', project, files: [] });
   const listing = wanted === null ? feed && { error: feed.error, files, truncated: feed.truncated } : compared;
+  const marking = useReviewMarks();
+  const marks = useFeed(marking ? { feed: 'marks', project, with: wanted } : null, 'marks')?.files ?? NO_MARKS;
+  const [hideReviewed, setHideReviewed] = useState(false);
+  const isCompared = wanted !== null;
+  const all = listing?.files ?? [];
+  const standingOf = (file: api.ChangedFile) => standing(marks, file.path, sides(file, isCompared));
+  const reviewed = all.filter((file) => standingOf(file) === 'reviewed').length;
+  const visible = hideReviewed ? all.filter((file) => standingOf(file) !== 'reviewed') : all;
+  // Actions reach only what the list shows.
+  const chosen = isCompared ? [] : visible.filter((file) => selected.has(file.path));
+  const tracked = chosen.filter((file) => !file.untracked);
+  const untracked = chosen.filter((file) => file.untracked);
+  const next = nextUnreviewed(all, marks, isCompared, null);
+  const open = (file: api.ChangedFile) => {
+    const own = sides(file, isCompared);
+    // The part of it that is still to be looked at, if one is.
+    const side = own.find((entry) => standing(marks, file.path, [entry]) !== 'reviewed') ?? own[0] ?? 'unstaged';
+    setDiffOf({ file, side });
+  };
+  const mark = async (file: api.ChangedFile) => {
+    const asked = sides(file, isCompared).map((side) => ({ file: file.path, side, seen: null }));
+    setBusy(true);
+    await markFiles(client, project, shown, asked, standingOf(file) !== 'reviewed');
+    setBusy(false);
+  };
+  const markButton = (file: api.ChangedFile) => {
+    if (!marking) return null;
+    const at = standingOf(file);
+    return (
+      <button
+        type="button"
+        className={`check-btn mark-btn${at === null ? '' : ` ${at}`}`}
+        role="checkbox"
+        aria-checked={at === 'changed' ? 'mixed' : at === 'reviewed'}
+        aria-label={`Reviewed ${file.path}`}
+        disabled={!permitted || busy}
+        onClick={() => void mark(file)}
+      >
+        <span className="check"><SettingIcon name="check" size={15} /></span>
+      </button>
+    );
+  };
 
   return (
     <div className="screen pushed changes">
@@ -112,6 +158,25 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
       </DetailHeader>
       <div className="body">
         <StaleBanner />
+        {marking && all.length > 0 && listing?.error === null && (
+          <div className="line spread review-progress">
+            <span className={reviewed === all.length ? 'done' : 'muted'}>
+              {reviewed} of {all.length} reviewed
+            </span>
+            <span className="line">
+              {(reviewed > 0 || hideReviewed) && (
+                <button type="button" className="chip" aria-pressed={hideReviewed} onClick={() => setHideReviewed(!hideReviewed)}>
+                  {hideReviewed ? 'Show reviewed' : 'Hide reviewed'}
+                </button>
+              )}
+              {next !== null && (
+                <button type="button" className="chip accent" onClick={() => setDiffOf(next)}>
+                  {reviewed === 0 ? 'Start review' : 'Next'}
+                </button>
+              )}
+            </span>
+          </div>
+        )}
         {listing === undefined ? (
           <Empty title="Loading changes…" />
         ) : listing.error !== null ? (
@@ -124,10 +189,12 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
               {shown.type === 'branch' ? `Nothing changed since ${compared?.base ?? 'the base'}.` : 'This commit changed no files here.'}
             </Empty>
           )
+        ) : visible.length === 0 ? (
+          <Empty title="Everything here is reviewed">A file shows up again once it changes.</Empty>
         ) : wanted !== null ? (
-          listing.files.map((file) => (
-            <div key={file.path} className="session compared">
-              <button type="button" className="copy" style={{ textAlign: 'left' }} disabled={file.is_dir} onClick={() => setDiffOf(file)}>
+          visible.map((file) => (
+            <div key={file.path} className={`session compared${standingOf(file) === 'reviewed' ? ' is-reviewed' : ''}`}>
+              <button type="button" className="copy" style={{ textAlign: 'left' }} disabled={file.is_dir} onClick={() => open(file)}>
                 <b className="mono">{file.path}</b>
                 {file.orig_path !== null && <small>from {file.orig_path}</small>}
               </button>
@@ -135,17 +202,19 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
                 {file.unstaged !== null && <span className="chip warn">{KIND_LETTER[file.unstaged]}</span>}
                 {file.untracked && <span className="chip accent">new</span>}
               </span>
+              {markButton(file)}
             </div>
           ))
         ) : (
-          files.map((file) => {
+          visible.map((file) => {
             const isSelected = selected.has(file.path);
+            const done = standingOf(file) === 'reviewed';
             return (
-              <div key={file.path} className={`session${isSelected ? ' selected' : ''}${file.conflicted ? ' attention' : ''}`}>
+              <div key={file.path} className={`session${isSelected ? ' selected' : ''}${file.conflicted ? ' attention' : ''}${done ? ' is-reviewed' : ''}`}>
                 <button type="button" className="check-btn" aria-pressed={isSelected} onClick={() => toggle(file.path)} aria-label={`Select ${file.path}`}>
                   <span className="check">{isSelected && <SettingIcon name="check" size={15} />}</span>
                 </button>
-                <button type="button" className="copy" style={{ textAlign: 'left' }} onClick={() => setDiffOf(file)}>
+                <button type="button" className="copy" style={{ textAlign: 'left' }} onClick={() => open(file)}>
                   <b className="mono">{file.path}</b>
                   {file.orig_path !== null && <small>from {file.orig_path}</small>}
                 </button>
@@ -155,13 +224,14 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
                   {file.unstaged !== null && <span className="chip warn">W·{KIND_LETTER[file.unstaged]}</span>}
                   {file.untracked && <span className="chip accent">new</span>}
                 </span>
+                {markButton(file)}
               </div>
             );
           })
         )}
         {listing?.truncated === true && <p className="muted small">The list was cut; only the first files are shown.</p>}
       </div>
-      {wanted === null && chosen.length > 0 && <div className="fab bulk-bar" role="toolbar" aria-label="Selected files">
+      {chosen.length > 0 && <div className="fab bulk-bar" role="toolbar" aria-label="Selected files">
         <span>{chosen.length} selected</span>
         <button
           type="button"
@@ -223,11 +293,23 @@ export function ChangesScreen({ project, display: routeDisplay }: { project: str
       )}
       {diffOf !== null && (
         <DiffSheet
+          key={JSON.stringify([project, wanted, diffOf.file.path, diffOf.side])}
           project={project}
-          file={diffOf}
+          file={diffOf.file}
+          side={diffOf.side}
           shown={shown}
           base={compared?.base ?? null}
           review={review}
+          marks={marking && permitted ? marks : null}
+          onSide={(side) => setDiffOf({ ...diffOf, side })}
+          onNext={() => {
+            const after = nextUnreviewed(all, marks, isCompared, diffOf);
+            if (after === null) {
+              const folders = all.some((file) => file.is_dir && standingOf(file) !== 'reviewed');
+              client.notify(folders ? 'Only folders are left: tick them in the list' : 'No other file is left to review');
+            }
+            setDiffOf(after);
+          }}
           onClose={() => setDiffOf(null)}
           onReview={() => {
             setDiffOf(null);
@@ -346,18 +428,28 @@ function ScopeSheet({
 function DiffSheet({
   project,
   file,
+  side,
   shown,
   base,
   review,
+  marks,
+  onSide,
+  onNext,
   onClose,
   onReview,
 }: {
   project: string;
   file: api.ChangedFile;
+  side: api.DiffSide;
   shown: Shown;
   /** The branch {@link Shown} `branch` is compared with. */
   base: string | null;
   review: Review;
+  /** `null`: this phone or desktop cannot mark files as reviewed. */
+  marks: readonly api.FileMark[] | null;
+  onSide: (side: api.DiffSide) => void;
+  /** Shows the next file that is not reviewed. */
+  onNext: () => void;
   onClose: () => void;
   onReview: () => void;
 }): ReactNode {
@@ -365,10 +457,31 @@ function DiffSheet({
   const comments = review.comments.length;
   const client = useClient();
   const commit = shown.type === 'commit' ? shown.commit : null;
-  const available = shown.type === 'uncommitted' ? sides(file) : [];
-  const [side, setSide] = useState<api.DiffSide>(available[0] ?? 'unstaged');
+  const available = shown.type === 'uncommitted' ? sides(file, false) : [];
   const [diff, setDiff] = useState<api.Diff | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [reads, setReads] = useState(0);
+  const at = marks === null ? null : standing(marks, file.path, [side]);
+  // Goes on from this diff, by the marks as they are by then; null once the user has left it.
+  const next = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    next.current = onNext;
+    return () => {
+      next.current = null;
+    };
+  });
+  const mark = async (reviewed: boolean) => {
+    setBusy(true);
+    const done = await markFiles(client, project, shown, [{ file: file.path, side, seen: diff?.change ?? null }], reviewed);
+    setBusy(false);
+    if (!done) {
+      // It may have changed while it was on screen.
+      setReads((count) => count + 1);
+    } else if (reviewed) {
+      next.current?.();
+    }
+  };
   const view = useMemo<DiffView>(() => {
     if (shown.type === 'uncommitted') return { file: file.path, about: { type: 'uncommitted' }, listed: side };
     const about: api.CommentAbout =
@@ -393,7 +506,7 @@ function DiffSheet({
     return () => {
       live = false;
     };
-  }, [client, project, file.path, side, shown]);
+  }, [client, project, file.path, side, shown, reads]);
   return (
     <Sheet title={file.path} icon={<SettingIcon name="branch" />} onClose={onClose}>
       {shown.type !== 'uncommitted' && (
@@ -402,7 +515,7 @@ function DiffSheet({
       {available.length > 1 && (
         <div className="segmented" style={{ marginBottom: 10 }}>
           {available.map((entry) => (
-            <button key={entry} type="button" aria-pressed={side === entry} onClick={() => setSide(entry)}>
+            <button key={entry} type="button" aria-pressed={side === entry} onClick={() => onSide(entry)}>
               {entry}
             </button>
           ))}
@@ -429,6 +542,31 @@ function DiffSheet({
           </div>
           <ReviewDiff review={review} view={view} text={diff.text} />
         </>
+      )}
+      {marks !== null && diff !== null && (
+        <div className="line mark-actions">
+          {at === 'changed' && <span className="chip warn">Changed since you reviewed it</span>}
+          <span className="grow" />
+          {at === 'reviewed' ? (
+            <>
+              <button type="button" className="button" disabled={busy} onClick={() => void mark(false)}>
+                Take mark back
+              </button>
+              <button type="button" className="button primary" disabled={busy} onClick={onNext}>
+                Next file
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" className="button" disabled={busy} onClick={onNext}>
+                Skip
+              </button>
+              <button type="button" className="button primary" disabled={busy} onClick={() => void mark(true)}>
+                Mark reviewed
+              </button>
+            </>
+          )}
+        </div>
       )}
     </Sheet>
   );

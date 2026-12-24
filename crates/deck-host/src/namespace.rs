@@ -122,6 +122,30 @@ impl Namespace {
         names
     }
 
+    /// The details of every session, sorted by name and asked for at the same time. One that is
+    /// there but does not give them within `patience` (it is too busy, stuck or of another
+    /// protocol) has an error: it may well run.
+    pub fn infos(&self, patience: Duration) -> Result<Vec<(String, Result<HostInfo>)>> {
+        let mut names = transport::list_names(self)?;
+        names.retain(|n| valid_session_name(n));
+        names.sort();
+        let infos: Vec<Result<HostInfo>> = std::thread::scope(|scope| {
+            let asked: Vec<_> = names
+                .iter()
+                .map(|name| scope.spawn(move || self.info_within(name, patience)))
+                .collect();
+            let failed = |_| Err(Error::Protocol("asking for the details failed".to_owned()));
+            asked
+                .into_iter()
+                .map(|info| info.join().unwrap_or_else(failed))
+                .collect()
+        });
+        let mut all: Vec<_> = names.into_iter().zip(infos).collect();
+        // What a daemon that is gone left behind.
+        all.retain(|(_, info)| !matches!(info, Err(Error::NotRunning(_))));
+        Ok(all)
+    }
+
     /// Whether `name` is alive.
     pub fn has(&self, name: &str) -> bool {
         self.hello(name).is_some()
@@ -134,7 +158,11 @@ impl Namespace {
 
     /// Session details.
     pub fn info(&self, name: &str) -> Result<HostInfo> {
-        let mut conn = self.connect(name, CONTROL_TIMEOUT)?;
+        self.info_within(name, CONTROL_TIMEOUT)
+    }
+
+    fn info_within(&self, name: &str, patience: Duration) -> Result<HostInfo> {
+        let mut conn = self.connect(name, patience)?;
         conn.check_protocol()?;
         conn.send(Kind::Info, &[])?;
         loop {

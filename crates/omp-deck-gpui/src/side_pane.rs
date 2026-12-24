@@ -1,5 +1,5 @@
-//! The place beside the conversation, for the Changes panel or the agent's browser: one at a time,
-//! docked at a width the user sets or filling the window.
+//! The place beside the conversation, for the Changes panel, the agent's browser or the project's
+//! files: one at a time, docked at a width the user sets or filling the window.
 
 use gpui::{prelude::*, *};
 
@@ -9,6 +9,8 @@ use crate::{
 };
 
 const NARROWEST: Pixels = px(476.);
+/// Windows narrower than this have the docked panel over the conversation, not beside it.
+pub(super) const DRAWER: Pixels = px(950.);
 pub(super) const CANVAS: u32 = 0x0e1724;
 
 #[derive(Default)]

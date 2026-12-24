@@ -238,6 +238,16 @@ impl ActivityState {
         offset
     }
 
+    /// Another session starts empty, with a reader of its own: whatever is still being read for
+    /// the one before it can never show up here.
+    pub fn show(&mut self, session: PathBuf) {
+        if self.session.as_ref() != Some(&session) {
+            self.stop();
+            self.session = Some(session);
+            self.scope = Scope::All;
+        }
+    }
+
     /// Stops reading the transcripts (the tab is not shown) and drops what was read.
     pub fn stop(&mut self) {
         self.watcher = None;
@@ -330,11 +340,7 @@ pub(crate) fn prepare(
         st.activity.stop();
         return None;
     };
-    if st.activity.session.as_ref() != Some(&session) {
-        st.activity.session = Some(session.clone());
-        st.activity.scope = Scope::All;
-        st.activity.to_top = true;
-    }
+    st.activity.show(session.clone());
     let agents = st.sessions.get(&session)?.view.agents();
     let watch: Vec<(String, PathBuf)> = agents
         .iter()
@@ -391,6 +397,8 @@ mod tests {
             error: None,
             current: None,
             current_intent: false,
+            waiting: false,
+            turn_over: false,
             created: None,
             last_activity: None,
             duration: None,
@@ -413,6 +421,22 @@ mod tests {
             row("4", "B", Lifecycle, Aborted),
             row("5", "A", Irc, Success),
         ]
+    }
+
+    #[test]
+    fn another_session_lists_nothing_of_the_one_before() {
+        let mut st = ActivityState::default();
+        st.show(PathBuf::from("/a.jsonl"));
+        st.rows = Arc::new(rows());
+        st.rev = Some(3);
+        st.relist(&[]);
+        assert_eq!(st.listing.counts[0], 5);
+        // The same session again keeps everything.
+        st.show(PathBuf::from("/a.jsonl"));
+        assert_eq!(st.listing.counts[0], 5);
+        st.show(PathBuf::from("/b.jsonl"));
+        st.relist(&[]);
+        assert!(st.rows.is_empty() && st.listing.rows.is_empty() && st.rev.is_none());
     }
 
     #[test]

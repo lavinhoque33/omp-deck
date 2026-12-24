@@ -143,6 +143,17 @@ impl Sandbox {
         self.root.join("home/proj")
     }
 
+    /// A program to launch in place of omp: takes any arguments and does nothing until it is ended.
+    #[cfg(unix)]
+    pub fn idle_program(&self) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let program = self.root.join("idle");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 600\n").expect("program");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        program.display().to_string()
+    }
+
     /// A session of the sandbox project in the store, so the project has an id.
     pub fn seed_session(&self, id: &str) {
         self.seed_session_in(id, &self.proj());

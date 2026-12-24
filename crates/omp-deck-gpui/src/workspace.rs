@@ -418,7 +418,7 @@ impl Deck {
                     self.awaiting_open.clone_from(&tab.path);
                 }
             }
-            self.agent_folds.clear();
+            self.agent_list.reset(cx);
         }
         self.sweep_readers(false);
         let raw = active.is_some_and(|i| {
@@ -439,8 +439,11 @@ impl Deck {
         if let Some(i) = active
             && let Some(handle) = self.desktop.tsp(self.tabs[i].uid)
         {
-            self.live
-                .sync(&handle, self.desktop.preferences().fold_work);
+            self.live.sync(
+                &handle,
+                self.desktop.preferences().fold_work,
+                &self.tabs[i].cwd,
+            );
             self.sync_handoff(self.tabs[i].uid, cx);
             self.desktop.focus_agent(&self.live.snap);
             let caught = match &self.live.page {
@@ -456,6 +459,7 @@ impl Deck {
                 self.open_models(cx);
             }
         }
+        self.reach_step();
         // A restored host usually has its live document already. Only start a
         // disk indexer if the pane will actually need the fallback transcript.
         if changed || transitioned || (self.reader.is_some() && self.live.ready() && !raw) {
@@ -470,9 +474,29 @@ impl Deck {
 
     pub(super) fn command(&mut self, action: NativeAction, cx: &mut Context<Self>) {
         self.tools = None;
+        let behind = match action {
+            NativeAction::Changes => self.desktop.changes().is_some(),
+            NativeAction::Browser => self.desktop.browser().is_some(),
+            NativeAction::Files => self.desktop.files().is_some(),
+            _ => false,
+        };
+        // Already open behind the recorded review: closing that one shows it.
+        if behind && self.recorded_on_screen() {
+            self.close_recorded(cx);
+            return;
+        }
         let id = match action {
             NativeAction::NeedsYou => {
                 self.questions.open = true;
+                cx.notify();
+                return;
+            }
+            NativeAction::NextWaiting => {
+                // The question of a session that comes on screen opens with it.
+                if let Some(open) = self.desktop.next_waiting() {
+                    self.questions.open = open;
+                    self.request_focus = true;
+                }
                 cx.notify();
                 return;
             }
@@ -496,6 +520,7 @@ impl Deck {
             NativeAction::Shell => return self.toggle_shell(cx),
             NativeAction::Changes => "view.changes",
             NativeAction::Browser => "view.browser",
+            NativeAction::Files => "files.search",
             NativeAction::Sessions => "view.sessions",
             NativeAction::Tree => "session.tree",
         };
@@ -781,6 +806,17 @@ impl Deck {
             editor.update(cx, |e, cx| e.focus(window, cx));
         }
         self.chat_input(uid, width, actions, body, cx)
+    }
+
+    /// The picture being edited for the message of the tab in front, and the composer it is for.
+    pub(super) fn markup(
+        &self,
+        cx: &App,
+    ) -> Option<(Entity<Composer>, Entity<crate::composer::Annotation>)> {
+        let tab = self.tabs.get(self.active?).filter(|tab| !tab.terminal)?;
+        let field = self.drafts.get(&tab.uid)?;
+        let editor = field.read(cx).annotation()?.clone();
+        Some((field.clone(), editor))
     }
 
     fn new_editor(

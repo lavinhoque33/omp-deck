@@ -27,6 +27,9 @@ export interface GatewayOptions {
   version: string | null;
 }
 
+/** What a listing is compared with, as one word. */
+const comparison = (what: api.CompareWith | null): string => (what === null ? 'uncommitted' : what.type === 'commit' ? what.id : 'branch');
+
 export const DEFAULT_OPTIONS: GatewayOptions = {
   s4: true,
   png: new Uint8Array(0),
@@ -74,6 +77,14 @@ export class SmokeGateway {
   reviewSupported = true;
   /** Saved review comments (of the one project that has any). */
   comments: api.SavedComment[] = [];
+  /** Whether the gateway lists `review_marks`. */
+  marksSupported = true;
+  /** Files marked as reviewed, by {@link comparison}. */
+  readonly marks = new Map<string, api.FileMark[]>();
+  /** The change ids the marks were sent with. */
+  readonly marksSeen: (string | null)[] = [];
+  /** While set, the answer to a `review_mark` waits for it. */
+  marksHold: Promise<void> | null = null;
   /** Compared diffs asked for, as `<file> <with>`. */
   readonly comparedDiffs: string[] = [];
   /** Whether the gateway lists `session_index` (a desktop without it rejects the feed). */
@@ -200,13 +211,14 @@ export class SmokeGateway {
             ...(this.workspaceSupported ? [api.FEATURE_WORKSPACE] : []),
             ...(this.teamSupported ? [api.FEATURE_TEAM] : []),
             ...(this.recoverySupported ? [api.FEATURE_RECOVERY] : []),
-            ...(this.adminSupported ? [api.FEATURE_ADMIN, api.FEATURE_RUNS, api.FEATURE_PUSH_ANSWERS] : []),
+            ...(this.adminSupported ? [api.FEATURE_ADMIN, api.FEATURE_RUNS, api.FEATURE_PUSH_ANSWERS, api.FEATURE_ONGOING] : []),
             ...(this.sessionIndexSupported ? [api.FEATURE_SESSION_INDEX] : []),
             ...(this.editorDraft ? [api.FEATURE_EDITOR_DRAFT] : []),
             ...(this.audio ? [api.FEATURE_LIVE_AUDIO] : []),
             ...(this.treeNav ? [api.FEATURE_TREE_NAV] : []),
             ...(this.prose ? [api.FEATURE_PROSE] : []),
             ...(this.reviewSupported ? [api.FEATURE_REVIEW] : []),
+            ...(this.reviewSupported && this.marksSupported ? [api.FEATURE_REVIEW_MARKS] : []),
           ]
         : [],
     };
@@ -323,6 +335,8 @@ export class SmokeGateway {
         return fx.compared(feed.with);
       case 'review':
         return { feed: 'review', comments: this.comments, truncated: false };
+      case 'marks':
+        return { feed: 'marks', files: this.marks.get(comparison(feed.with)) ?? [], truncated: false };
       case 'running': {
         if (this.holdRunning) return null;
         const value = fx.running(now);
@@ -544,10 +558,10 @@ export class SmokeConnection {
       case 'models':
         return { ok: { type: 'models', models: fx.models(), truncated: false, favorites: gw.modelFavorites, provider: gw.modelProvider } };
       case 'diff':
-        return { ok: { type: 'diff', diff: fx.diff() } };
+        return { ok: { type: 'diff', diff: { ...fx.diff(), change: `${op.file}#1` } } };
       case 'compared_diff':
-        gw.comparedDiffs.push(`${op.file} ${op.with.type === 'commit' ? op.with.id : 'branch'}`);
-        return { ok: { type: 'diff', diff: fx.diff() } };
+        gw.comparedDiffs.push(`${op.file} ${comparison(op.with)}`);
+        return { ok: { type: 'diff', diff: { ...fx.diff(), change: `${op.file}#1` } } };
       case 'review_history':
         return { ok: fx.history(gw.now()) };
       case 'attach': {
@@ -716,7 +730,9 @@ export class SmokeConnection {
     };
     const finish = () => {
       try {
-        done(this.#apply(op));
+        const outcome = this.#apply(op);
+        if (op.op === 'review_mark' && gw.marksHold !== null) void gw.marksHold.then(() => done(outcome));
+        else done(outcome);
       } catch (error) {
         done({ state: 'failed', message: error instanceof Error ? error.message : String(error) });
       }
@@ -767,6 +783,14 @@ export class SmokeConnection {
       }
       case 'worktree_create':
         return op.open ? ok(someLive('s-exited')) : unit;
+      case 'review_mark': {
+        const key = comparison(op.with);
+        const others = (gw.marks.get(key) ?? []).filter((mark) => !op.files.some((file) => file.file === mark.path && file.side === mark.side));
+        gw.marks.set(key, op.reviewed ? [...others, ...op.files.map((file) => ({ path: file.file, side: file.side, changed: false }))] : others);
+        gw.marksSeen.push(...op.files.map((file) => file.seen));
+        gw.changed('marks');
+        return unit;
+      }
       case 'review_add':
         gw.comments = [...gw.comments, { id: ++gw.nextComment, at: op.at, place: 'exact', text: op.text }];
         gw.changed('review');

@@ -288,7 +288,7 @@ impl App {
             need(self.tabs.len() > 1, "Only one tab is open"),
         );
         let split_ok = need(session_tab.is_some(), "Open a session tab first");
-        let in_split = need(self.split_shown(), "No split is open");
+        let in_split = need(self.split_open(), "No split is open");
         add(
             "split.right",
             "Split: Split right",
@@ -315,6 +315,18 @@ impl App {
             "Split: Unsplit (keep focused pane)",
             None,
             ICON_SQUARE,
+            in_split,
+        );
+        let zoomed = self.split_open() && self.split.zoomed();
+        add(
+            "pane.zoom",
+            if zoomed {
+                "Split: Show all panes again"
+            } else {
+                "Split: Zoom pane"
+            },
+            Some("Ctrl+Shift+M"),
+            if zoomed { ICON_MINIMIZE } else { ICON_MAXIMIZE },
             in_split,
         );
         add(
@@ -536,6 +548,13 @@ impl App {
             "Session: Copy session path",
             None,
             ICON_FILE_TEXT,
+            entry_why,
+        );
+        add(
+            "session.copy_link",
+            "Session: Copy session link",
+            None,
+            ICON_LINK,
             entry_why,
         );
         add(
@@ -778,6 +797,13 @@ impl App {
             None,
         );
         add(
+            "agents.timeline",
+            "Agents: Timeline",
+            None,
+            ICON_NETWORK,
+            None,
+        );
+        add(
             "agents.orchestration",
             "Agents: Orchestration",
             None,
@@ -798,6 +824,53 @@ impl App {
             ICON_GLOBE,
             need(self.cfg.browser_view, "Turned off in Settings")
                 .or(need(self.changes_available(), NEED_TAB)),
+        );
+        add(
+            "files.search",
+            "Files: Search in the project",
+            Some("Ctrl+Shift+F"),
+            ICON_SEARCH,
+            need(self.changes_available(), NEED_TAB),
+        );
+        add(
+            "files.names",
+            "Files: Go to a file",
+            None,
+            ICON_FILE_TEXT,
+            need(self.changes_available(), NEED_TAB),
+        );
+        let failed = self.runs().is_some_and(|r| {
+            r.repo
+                .runs
+                .iter()
+                .any(|r| r.state == deck_core::ci::RunState::Failed)
+        });
+        add(
+            "ci.failures",
+            "GitHub: Show what failed",
+            None,
+            ICON_CIRCLE_X,
+            need(failed, "No failed run for this branch's pushed commit"),
+        );
+        let chat_why = need(
+            self.tabs
+                .get(self.active)
+                .is_some_and(|t| t.pane_uid().is_some() && t.view() == SessionView::Chat),
+            "Open a tab in the chat view first",
+        );
+        add(
+            "chat.answer_up",
+            "Conversation: Start of this answer, then earlier ones",
+            Some("Ctrl+Shift+Up"),
+            ICON_CHEVRON_UP,
+            chat_why,
+        );
+        add(
+            "chat.answer_down",
+            "Conversation: Next answer",
+            Some("Ctrl+Shift+Down"),
+            ICON_CHEVRON_DOWN,
+            chat_why,
         );
         let shell_why = self.shell_blocked();
         add(
@@ -1041,6 +1114,15 @@ impl App {
             ICON_CIRCLE_ARROW_UP,
             self.app_update_blocked(),
         );
+        if let Some(version) = &self.app_update.tracker.previous {
+            add(
+                "app.go_back",
+                &format!("Updates: Go back to OmpDeck {version}"),
+                None,
+                ICON_HISTORY,
+                self.go_back_blocked(),
+            );
+        }
         if self.app_update.tracker.relay.is_some() {
             add(
                 "relay.update",
@@ -1065,6 +1147,13 @@ impl App {
             "needs_you.open",
             "Needs you: Open",
             Some("Ctrl+Shift+I"),
+            ICON_MESSAGE_CIRCLE_QUESTION,
+            None,
+        );
+        add(
+            "needs_you.next",
+            "Needs you: Next waiting session",
+            Some("Ctrl+Shift+N"),
             ICON_MESSAGE_CIRCLE_QUESTION,
             None,
         );
@@ -1283,8 +1372,12 @@ impl App {
             "tab.kill" => self.kill_tab(active),
             "tab.next" => self.activate(tabs::wrap_index(active, self.tabs.len(), 1)),
             "tab.prev" => self.activate(tabs::wrap_index(active, self.tabs.len(), -1)),
-            "split.right" | "split.down" | "split.grid" | "split.unsplit" | "pane.next"
-            | "pane.prev" => {
+            "ci.failures" => self.read_newest_failure(),
+            "chat.answer_up" | "chat.answer_down" => self
+                .ctx
+                .emit(crate::WindowEffect::Answer(id == "chat.answer_up")),
+            "split.right" | "split.down" | "split.grid" | "split.unsplit" | "pane.zoom"
+            | "pane.next" | "pane.prev" => {
                 self.run_split_command(id);
             }
             "view.chat" | "view.terminal" => {
@@ -1367,6 +1460,11 @@ impl App {
                 if let Some(e) = entry {
                     let text = e.path.to_string_lossy().into_owned();
                     self.copy_text(&text, "session path");
+                }
+            }
+            "session.copy_link" => {
+                if let Some(e) = entry {
+                    self.copy_session_link(&e.id);
                 }
             }
             "session.copy_id" => {
@@ -1453,11 +1551,15 @@ impl App {
                 self.sessions.model.set_bookmark_filter(true);
             }
             "view.dashboard" => self.toggle_dashboard(false),
+            "agents.timeline" => self.open_dashboard(false, crate::dashboard::DashTab::Timeline),
             "agents.orchestration" => {
                 self.open_dashboard(false, crate::dashboard::DashTab::Orchestration)
             }
             "view.changes" => self.toggle_changes_panel(),
             "view.browser" => self.toggle_browser_panel(),
+            "view.files" => self.toggle_files_panel(),
+            "files.search" => self.search_files(false),
+            "files.names" => self.search_files(true),
             "shell.toggle" => self.open_shell_panel(),
             "shell.new" => self.new_shell(),
             "shell.search" => self.shell.search(),
@@ -1520,6 +1622,7 @@ impl App {
             "omp.models" => self.reload_models(),
             "app.check_update" => self.check_app_update_manually(),
             "app.start_update" => self.start_app_update(),
+            "app.go_back" => self.ask_go_back(),
             "relay.update" => self.start_relay_update(),
             "notify.toggle" => {
                 self.apply_notify_action(NotifyAction::Desktop(!self.cfg.notify.desktop))

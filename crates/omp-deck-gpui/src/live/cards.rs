@@ -2470,7 +2470,7 @@ impl Conversation {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(local_control(p, &self.snap, n, |d, _, id, cx| {
                             if let Some(url) = d.live.snap.get(id).and_then(menu::target_link) {
-                                cx.open_url(url);
+                                crate::links::open(url, cx);
                             }
                         }))
                 })
@@ -3153,6 +3153,33 @@ pub(super) mod tests {
         let doc = mirror.document();
         live.snap.sync(doc, doc.revision(), 0);
         live
+    }
+
+    #[test]
+    fn a_call_is_found_by_its_card_or_by_when_its_reads_returned() {
+        let live = conversation(json!([
+            ["add","r1","main",null,{"id":"r1","k":"tool","p":{"name":"read","at":10_000}}],
+            ["add","b1","main",null,{"id":"b1","k":"tool","p":{"name":"bash","key":"c1","at":12_000}}],
+            ["add","r2","main",null,{"id":"r2","k":"tool","p":{"name":"read","at":20_000}}],
+            ["add","b2","main",null,{"id":"b2","k":"tool","p":{"name":"bash","key":"c2","at":22_000}}]
+        ]));
+        let card = |id: &str, tool: &str, end: Option<u64>| {
+            let call = desktop::fleet::Call {
+                id: id.into(),
+                tool: tool.into(),
+                end: end.map(|ms| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms)),
+            };
+            find_source::card_of(&live.snap, &call).map(|n| n.id.as_str())
+        };
+        assert_eq!(card("c1", "bash", None), Some("b1"));
+        assert_eq!(card("gone", "bash", Some(22_000)), None);
+        // Written to the file just before its neighbour, which the card is dated by.
+        assert_eq!(card("x", "read", Some(9_990)), Some("r1"));
+        // One the first card took up later.
+        assert_eq!(card("x", "read", Some(15_000)), Some("r1"));
+        assert_eq!(card("x", "read", Some(20_010)), Some("r2"));
+        assert_eq!(card("x", "read", None), Some("r2"));
+        assert_eq!(card("x", "read", Some(2_000)), None);
     }
 
     #[test]

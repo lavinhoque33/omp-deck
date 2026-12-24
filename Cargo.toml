@@ -38,6 +38,7 @@ rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
 getrandom = "0.4"

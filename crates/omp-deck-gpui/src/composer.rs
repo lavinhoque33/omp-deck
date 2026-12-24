@@ -8,11 +8,13 @@
 use crate::chrome::ink as rgb;
 mod area;
 mod attachment;
+mod markup;
 pub(crate) mod paste;
 mod recall;
 mod storage;
 mod text;
 
+pub(crate) use attachment::Annotation;
 pub(crate) use storage::DraftKey;
 
 use std::{
@@ -162,6 +164,8 @@ pub(super) struct Composer {
     actions_focus: FocusHandle,
     actions_available: bool,
     field: bool,
+    /// What an empty field asks for.
+    hint: Option<&'static str>,
     on_field_submit: Option<FieldSubmit>,
     expanded: bool,
     text: SharedString,
@@ -183,6 +187,8 @@ pub(super) struct Composer {
     attachment_work: std::collections::VecDeque<Option<attachment::Loaded>>,
     attachment_head: usize,
     annotation: Option<Entity<attachment::Annotation>>,
+    /// The attachment with edits that are not in a file yet.
+    unfinished: Option<PathBuf>,
     clipboard: Vec<paste::Part>,
     preparing_clipboard: bool,
     picking: bool,
@@ -235,6 +241,7 @@ impl Composer {
             attachment_work: Default::default(),
             attachment_head: 0,
             annotation: None,
+            unfinished: None,
             clipboard: Vec::new(),
             preparing_clipboard: false,
             picking: false,
@@ -256,6 +263,7 @@ impl Composer {
             busy: false,
             enabled: false,
             field: false,
+            hint: None,
             on_field_submit: None,
             expanded: false,
             model: None,
@@ -840,6 +848,11 @@ impl Composer {
         field
     }
 
+    pub(super) fn with_hint(mut self, hint: &'static str) -> Self {
+        self.hint = Some(hint);
+        self
+    }
+
     pub(super) fn single_line(
         value: &str,
         on_submit: impl Fn(&mut Window, &mut App) + 'static,
@@ -859,7 +872,7 @@ impl Composer {
             let hint = if self.loading {
                 "Restoring draft…"
             } else if self.field {
-                "Type here…"
+                self.hint.unwrap_or("Type here…")
             } else if !self.enabled {
                 "Session unavailable"
             } else if self.busy {
@@ -1735,8 +1748,8 @@ impl Composer {
                         .size(px(20.))
                         .p_0()
                         .justify_center()
-                        .tooltip(tip("Annotate image"))
-                        .child(icon("\u{e109}").text_size(px(13.)))
+                        .tooltip(tip("Draw on, crop or redact this image"))
+                        .child(icon("\u{e4f0}").text_size(px(13.)))
                         .on_click(cx.listener(move |composer, _, _, cx| {
                             composer.annotate_attachment(ix, cx)
                         })),
@@ -2153,9 +2166,6 @@ impl Render for Composer {
                                 )
                             }),
                     )
-                })
-                .when_some(self.annotation.as_ref(), |card, annotation| {
-                    card.child(self.annotation_card(annotation, cx))
                 })
                 .when(!self.attachments.is_empty(), |card| {
                     card.child(

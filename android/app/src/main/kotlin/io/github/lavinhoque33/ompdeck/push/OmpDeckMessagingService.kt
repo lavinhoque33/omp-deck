@@ -24,7 +24,7 @@ open class OmpDeckMessagingService : FirebaseMessagingService() {
         when (outcome) {
             is PushOutcome.Rejected -> Log.i(TAG, "push dropped: ${outcome.reason}")
             is PushOutcome.Suppressed -> Log.i(TAG, "push suppressed: ${outcome.reason}")
-            is PushOutcome.Shown -> Unit
+            is PushOutcome.Shown, PushOutcome.Ended -> Unit
         }
     }
 

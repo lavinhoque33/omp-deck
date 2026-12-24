@@ -69,8 +69,10 @@ mod bar;
 pub(crate) mod browser;
 mod changes;
 mod chat_focus;
+pub mod ci;
 mod ctl;
 mod desktop;
+pub mod files;
 mod login;
 mod mobile;
 pub use mobile::native as phone;
@@ -119,6 +121,8 @@ pub struct AppInit {
     pub folder: Option<Result<PathBuf, String>>,
     /// Process working directory at startup: base of relative typed scope paths.
     pub start_dir: PathBuf,
+    /// The session of the clicked notification this window was started for.
+    pub notified: Option<SessionTarget>,
 }
 
 /// Results from native worker threads, delivered through a channel and drained each frame.
@@ -133,6 +137,8 @@ enum PendingConfirm {
         label: String,
     },
     SwitchChannel(UpdateKind),
+    /// Install the kept release of this version over the current one.
+    GoBack(String),
     MoveSession {
         entry: SessionEntry,
         dest: PathBuf,
@@ -508,7 +514,10 @@ pub struct App {
     /// Changes panel.
     changes: changes::ChangesUi,
     browser: browser::BrowserUi,
+    files: files::FilesUi,
     shell: shell::ShellUi,
+    /// The failed GitHub run whose log is shown.
+    failed_run: Option<ci::FailedRun>,
     /// Agent → OmpDeck tools: pending review requests and `show_changes` answers.
     agent_tools: agent_tools::AgentToolsUi,
     /// Health → "Restart all idle": its queue and result.
@@ -540,6 +549,7 @@ impl App {
             profile,
             folder,
             start_dir,
+            notified,
         } = init;
 
         if !cfg.font_size.is_finite() {
@@ -688,7 +698,9 @@ impl App {
             mobile: mobile::MobileUi::new(),
             changes: changes::ChangesUi::default(),
             browser: browser::BrowserUi::default(),
+            files: files::FilesUi::default(),
             shell,
+            failed_run: None,
             agent_tools: agent_tools::AgentToolsUi::default(),
             restart_idle: restart_idle::RestartIdle::default(),
             app_update: app_update::AppUpdateUi::new(),
@@ -697,13 +709,21 @@ impl App {
         if let Some(e) = startup_error {
             app.toasts.error(&app.ctx, format!("Folder ignored: {e}"));
         }
-        // The gateway started this window for a session or a link: show it as soon as it can.
+        // The gateway started this window for a session, a link or a notification: show it as
+        // soon as it can.
         if let Some(file) = cli.open {
             app.desktop_opens.push(desktop::DesktopOpen::new(
                 file,
                 cli.split
                     .unwrap_or(deck_service::gateway::protocol::Split::None),
             ));
+        }
+        if let Some(id) = cli.open_session {
+            app.desktop_opens.push(desktop::DesktopOpen::session(id));
+        }
+        if let Some(target) = notified {
+            app.desktop_opens
+                .push(desktop::DesktopOpen::notified(target));
         }
         if let Some(url) = cli.open_url {
             app.open_external(url);
@@ -773,6 +793,9 @@ impl App {
             ClientEvent::ModelUnconfirmed { switch, .. } => self.on_model_unconfirmed(&switch),
             ClientEvent::CopyResult { target, result } => self.on_copy_result(&target, result),
             ClientEvent::OpenSession { file, split } => self.on_open_session(file, split),
+            ClientEvent::OpenSessionLink { session, token } => {
+                self.open_session_link(session, token.as_deref())
+            }
             ClientEvent::CloseSession { file } => self.on_close_session(&file),
             ClientEvent::OpenUrl { url } => self.open_external(url),
             ClientEvent::AgentOpenSession {
@@ -1590,7 +1613,11 @@ impl App {
     }
 
     /// Chat nodes may activate local files; ordinary terminal URLs retain their scheme policy.
-    fn open_chat_link(&self, url: String) {
+    fn open_chat_link(&mut self, url: String) {
+        if let Some(id) = deck_core::links::session_of(&url) {
+            self.open_session_link(id.to_owned(), None);
+            return;
+        }
         let Some(path) = chat_file_path(&url) else {
             self.open_external(url);
             return;
@@ -1743,6 +1770,7 @@ impl App {
             SidebarAction::Refresh => self.refresh_sessions(),
             SidebarAction::ManageSessions(scope) => self.open_sessions(scope),
             SidebarAction::CopyText { text, what } => self.copy_text(&text, what),
+            SidebarAction::CopyLink(id) => self.copy_session_link(&id),
             SidebarAction::OpenFolder(dir) => self.open_folder(dir),
             SidebarAction::Stop(entry) => self.request_stop(&entry),
             SidebarAction::AttachRunning { name, title } => self.attach_running(name, title),
@@ -1980,6 +2008,7 @@ impl App {
                 self.kill_session(mux_name, label);
             }
             PendingConfirm::SwitchChannel(kind) => self.open_update_tab(kind),
+            PendingConfirm::GoBack(version) => self.go_back(&version),
             PendingConfirm::MoveSession { entry, dest } => self.execute_move(entry, dest),
             PendingConfirm::KillAgent {
                 id,
@@ -2957,6 +2986,7 @@ impl App {
         self.drive_dashboard();
         self.drive_changes(ctx);
         self.drive_browser();
+        self.drive_files();
         self.drive_shell();
         self.drive_agent_tools();
     }
@@ -3024,22 +3054,7 @@ fn chat_file_path(url: &str) -> Option<PathBuf> {
     }
     // File links target this machine: ignore the authority (including localhost).
     let slash = rest.find('/')?;
-    let path = rest[slash..].split(['?', '#']).next()?;
-    let mut bytes = Vec::with_capacity(path.len());
-    let mut input = path.bytes();
-    while let Some(byte) = input.next() {
-        let byte = if byte == b'%' {
-            let hi = (input.next()? as char).to_digit(16)?;
-            let lo = (input.next()? as char).to_digit(16)?;
-            (hi * 16 + lo) as u8
-        } else {
-            byte
-        };
-        if byte == 0 {
-            return None;
-        }
-        bytes.push(byte);
-    }
+    let bytes = percent_decoded(rest[slash..].split(['?', '#']).next()?)?;
     #[cfg(unix)]
     let path = {
         use std::os::unix::ffi::OsStringExt;
@@ -3056,6 +3071,26 @@ fn chat_file_path(url: &str) -> Option<PathBuf> {
         PathBuf::from(text)
     };
     path.is_absolute().then_some(path)
+}
+
+/// The bytes of a path as a link writes it (`%20`); `None` when it cannot be one.
+fn percent_decoded(path: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut input = path.bytes();
+    while let Some(byte) = input.next() {
+        let byte = if byte == b'%' {
+            let hi = (input.next()? as char).to_digit(16)?;
+            let lo = (input.next()? as char).to_digit(16)?;
+            (hi * 16 + lo) as u8
+        } else {
+            byte
+        };
+        if byte == 0 {
+            return None;
+        }
+        bytes.push(byte);
+    }
+    Some(bytes)
 }
 
 /// Only `http`, `https`, `mailto` (scheme matched case-insensitively) may reach the desktop's

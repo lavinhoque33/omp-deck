@@ -17,11 +17,11 @@ use super::lane::{BackupLane, Cancelled};
 use super::mutate::Reporter;
 use super::relay_update::{Probe, RelayUpdates};
 use super::{Engine, Sched};
-use crate::gateway::GATEWAY_VERSION;
 use crate::gateway::protocol::{
     AppUpdateView, BackupView, GatewayError, LaneJob, LaneKind, LaneOrigin, OmpUpdateView,
     Progress, ServerView, UpdatePhase, UsageView,
 };
+use crate::gateway::{GATEWAY_VERSION, go_back};
 
 /// First usage fetch after start (or after omp turned up).
 const USAGE_FIRST: Duration = Duration::from_secs(3);
@@ -39,6 +39,16 @@ pub(crate) struct Staged {
     pub(crate) dir: PathBuf,
     pub(crate) file: PathBuf,
     pub(crate) version: String,
+}
+
+/// A verified download about to be installed.
+pub(super) struct ApplyPlan {
+    pub(super) kind: InstallKind,
+    pub(super) version: String,
+    /// What it replaces.
+    pub(super) installed: String,
+    pub(super) file: PathBuf,
+    pub(super) dir: PathBuf,
 }
 
 /// What the destinations' local records say (read on a worker).
@@ -67,6 +77,10 @@ pub(super) struct Schedules {
     downloaded: Option<Staged>,
     /// The release the last successful install put on disk.
     applied_version: Option<String>,
+    /// The release kept for this installation, whatever its version.
+    kept: Option<String>,
+    /// The version this owner went back from.
+    rolled_back_from: Option<String>,
     downloading: bool,
     applying: bool,
     pub(super) relay: RelayUpdates,
@@ -110,6 +124,8 @@ impl Schedules {
             phase: UpdatePhase::Idle,
             downloaded: None,
             applied_version: None,
+            kept: None,
+            rolled_back_from: None,
             downloading: false,
             applying: false,
             relay: RelayUpdates::default(),
@@ -192,8 +208,22 @@ impl Schedules {
             phase: self.phase.clone(),
             applied_version: self.applied_version.clone(),
             installing: self.applying,
+            previous: self.previous().map(str::to_owned),
+            rolled_back_from: self.rolled_back_from.clone(),
             relay: self.relay.view(self.release_version()),
         }
+    }
+
+    /// The version on disk: the running gateway may not have handed over to it yet.
+    fn installed_version(&self) -> &str {
+        self.applied_version.as_deref().unwrap_or(GATEWAY_VERSION)
+    }
+
+    /// The kept release, when it is older than what is installed.
+    fn previous(&self) -> Option<&str> {
+        self.kept
+            .as_deref()
+            .filter(|kept| selfupdate::is_newer(self.installed_version(), kept))
     }
 
     pub(super) fn release_version(&self) -> Option<&str> {
@@ -317,6 +347,32 @@ impl Schedules {
         None
     }
 
+    pub(super) fn rollback_refusal(&self) -> Option<GatewayError> {
+        let refused = |s: &str| Some(GatewayError::Refused(s.to_owned()));
+        if let Err(e) = self.updatable() {
+            return Some(GatewayError::Refused(e));
+        }
+        if self.downloading || self.applying {
+            return refused("an update is already being installed");
+        }
+        if self.previous().is_none() {
+            return refused("no earlier release is kept on this computer");
+        }
+        None
+    }
+
+    /// The install kind and the version to go back from; marks the installation busy.
+    pub(super) fn begin_rollback(&mut self) -> Option<(InstallKind, String)> {
+        if self.rollback_refusal().is_some() {
+            return None;
+        }
+        let kind = self.install.clone()?;
+        self.applying = true;
+        // A failure or a leftover command of an earlier installation is not this one's.
+        self.phase = UpdatePhase::Idle;
+        Some((kind, self.installed_version().to_owned()))
+    }
+
     pub(super) fn download_plan(&self) -> Option<(Release, String)> {
         self.download_refusal()
             .is_none()
@@ -347,24 +403,27 @@ impl Schedules {
         }
     }
 
-    pub(super) fn install_plan(
-        &mut self,
-        staged: Staged,
-    ) -> Option<(InstallKind, PathBuf, PathBuf)> {
+    pub(super) fn install_plan(&mut self, staged: Staged) -> Option<ApplyPlan> {
         self.downloading = false;
         self.stage_download(staged);
         self.apply_plan()
     }
 
-    /// The install kind, the downloaded file and its directory; marks the update applying.
-    pub(super) fn apply_plan(&mut self) -> Option<(InstallKind, PathBuf, PathBuf)> {
+    /// The downloaded release to install; marks the update applying.
+    pub(super) fn apply_plan(&mut self) -> Option<ApplyPlan> {
         if self.apply_refusal().is_some() {
             return None;
         }
         let kind = self.install.clone()?;
         let staged = self.downloaded.as_ref()?;
         self.applying = true;
-        Some((kind, staged.file.clone(), staged.dir.clone()))
+        Some(ApplyPlan {
+            kind,
+            version: staged.version.clone(),
+            installed: self.installed_version().to_owned(),
+            file: staged.file.clone(),
+            dir: staged.dir.clone(),
+        })
     }
 }
 
@@ -455,7 +514,9 @@ impl Engine {
         self.reset_relay_update();
         self.spawn_worker("app-detect", || {
             selfupdate::sweep_leftovers();
-            Sched::AppDetected(selfupdate::detect()).into()
+            let kind = selfupdate::detect();
+            let kept = go_back::kept_version(&kind, GATEWAY_VERSION);
+            Sched::AppDetected(kind, kept).into()
         });
         self.refresh_omp_version();
         self.load_accounts();
@@ -755,7 +816,8 @@ impl Engine {
                 }
                 self.dirty.usage = true;
             }
-            Sched::AppDetected(kind) => {
+            Sched::AppDetected(kind, kept) => {
+                self.sched.kept = kept;
                 self.sched.asset = self
                     .sched
                     .release_version()
@@ -792,19 +854,45 @@ impl Engine {
                 self.dirty.app = true;
             }
             Sched::AppInstallDownloaded { key, result } => self.continue_app_install(key, result),
-            Sched::AppApplied(r) => {
+            Sched::AppApplied { result, kept } => {
                 let s = &mut self.sched;
                 s.applying = false;
-                match r {
+                s.kept = kept;
+                match result {
                     Ok(applied) => {
                         // The worker removed the installed download.
                         s.applied_version = s.downloaded.take().map(|staged| staged.version);
+                        s.rolled_back_from = None;
                         s.phase = UpdatePhase::Applied(applied);
                         // The installed version takes over once nothing runs any more; the grace
                         // lets every client see the outcome first (a desktop restarts into it).
                         self.update_retire = Some(now + super::RETIRE_GRACE);
                     }
                     Err(phase) => s.phase = phase,
+                }
+                self.dirty.app = true;
+            }
+            Sched::AppWentBack(result) => {
+                let s = &mut self.sched;
+                s.applying = false;
+                match result {
+                    Ok((applied, version)) => {
+                        s.rolled_back_from = Some(s.installed_version().to_owned());
+                        s.applied_version = Some(version);
+                        s.kept = None;
+                        // A download of the release just left is of no use any more.
+                        if let Some(old) = s.downloaded.take() {
+                            let _ = std::fs::remove_dir_all(old.dir);
+                        }
+                        s.phase = UpdatePhase::Applied(applied);
+                        // As after an update: the installed version takes over. New work stays
+                        // out until it did.
+                        self.update_retire = Some(now + super::RETIRE_GRACE);
+                    }
+                    Err(phase) => {
+                        s.phase = phase;
+                        self.admit_new_work();
+                    }
                 }
                 self.dirty.app = true;
             }

@@ -1,4 +1,4 @@
-use super::{A, Load, Page, PageKey, UsageUi, action, button, group, page_link};
+use super::{A, Load, Page, PageKey, UsageUi, action, button, forecast, group, page_link};
 use crate::{
     Deck,
     chrome::{ink as rgb, *},
@@ -409,7 +409,10 @@ fn quotas(
                         .when_some(q.remaining, |r, fraction| {
                             r.child(meter(fraction, tone, px(5.)))
                         })
-                        .when_some(q.reset.as_ref(), |r, reset| r.child(label(reset.clone()))),
+                        .when_some(q.reset.as_ref(), |r, reset| r.child(label(reset.clone())))
+                        .when_some(q.forecast.as_ref(), |r, line| {
+                            r.child(forecast(line).id("forecast").tooltip(tip(&line.basis)))
+                        }),
                 );
             }
             if page.rows.len() > MAX_OVERVIEW_WINDOWS || page.reset_credits.is_some() {
@@ -502,7 +505,7 @@ fn pager(provider: &str, to: Option<&str>, delta: i8, cx: &Context<Deck>) -> Div
     )
 }
 
-const LIMIT_COLS: [f32; 4] = [0.32, 0.24, 0.22, 0.22];
+const LIMIT_COLS: [f32; 4] = [0.28, 0.23, 0.18, 0.31];
 const MODEL_COLS: [f32; 5] = [0.34, 0.20, 0.14, 0.16, 0.16];
 
 fn cell(width: f32, element: impl IntoElement) -> Div {
@@ -598,16 +601,21 @@ pub(super) fn details(usage: &Usage, ui: &UsageUi, width: Pixels, cx: &Context<D
                 .when(wide, |c| {
                     c.child(table_header(
                         LIMIT_COLS,
-                        ["Limit", "Account", "Remaining", "Resets"],
+                        ["Limit", "Account", "Remaining", "Resets and forecast"],
                         4,
                     ))
                 })
                 .children(block.rows.iter().enumerate().map(|(i, q)| {
                     let tone = status_tone(q.status);
-                    let limit = table_row(i).tooltip(tip(&format!(
+                    let mut hint = format!(
                         "{} · {}\nRemaining: {}\nResets: {}",
                         q.limit, q.account, q.left, q.resets
-                    )));
+                    );
+                    if let Some(line) = &q.forecast {
+                        hint.push_str(&format!("\n{}\n{}", line.text, line.basis));
+                    }
+                    let limit = table_row(i).tooltip(tip(&hint));
+                    let lasts = q.forecast.as_ref().map(forecast);
                     let remaining = column()
                         .gap_1()
                         .child(
@@ -621,7 +629,13 @@ pub(super) fn details(usage: &Usage, ui: &UsageUi, width: Pixels, cx: &Context<D
                             .child(cell(LIMIT_COLS[0], div().truncate().child(q.limit.clone())))
                             .child(cell(LIMIT_COLS[1], label(q.account.clone()).truncate()))
                             .child(cell(LIMIT_COLS[2], remaining))
-                            .child(cell(LIMIT_COLS[3], label(q.resets.clone())))
+                            .child(cell(
+                                LIMIT_COLS[3],
+                                column()
+                                    .gap_1()
+                                    .child(label(q.resets.clone()))
+                                    .children(lasts),
+                            ))
                     } else {
                         limit
                             .flex_col()
@@ -643,6 +657,7 @@ pub(super) fn details(usage: &Usage, ui: &UsageUi, width: Pixels, cx: &Context<D
                                     )
                                     .child(metric("Resets", &q.resets, MUTED)),
                             )
+                            .children(lasts)
                     }
                 }))
             });

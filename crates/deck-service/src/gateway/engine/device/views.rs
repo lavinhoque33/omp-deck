@@ -11,7 +11,8 @@ use deck_core::backup::{BackupFile, Destination, ProjectBackup, ProjectRestorePl
 use deck_core::ctl::{ContextBreakdown, LiveAgent, LiveStatus, PendingUi, PendingUiKind};
 use deck_core::inventory::{InventoryEntry, SessionStats};
 use deck_core::omp::SettingsCatalog;
-use deck_core::usage::{LimitStatus, UsageSnapshot, parse_iso_ms};
+use deck_core::usage::forecast::{Forecast, Pace};
+use deck_core::usage::{LimitStatus, UsageLimit, UsageSnapshot, parse_iso_ms};
 use deck_remote::api::{self, ReplyResult, Resp};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -564,6 +565,21 @@ fn limit_status(s: LimitStatus) -> &'static str {
     }
 }
 
+fn pace(l: &UsageLimit, measured_at_ms: i64) -> Option<api::UsagePaceView> {
+    let f = Forecast::of(l, measured_at_ms)?;
+    Some(api::UsagePaceView {
+        stage: match f.pace {
+            Pace::Early => api::UsageStage::Early,
+            Pace::Under => api::UsageStage::Under,
+            Pace::On => api::UsageStage::On,
+            Pace::Ahead => api::UsageStage::Ahead,
+        },
+        runs_out_unix_ms: f.runs_out_at_ms.and_then(ms),
+        left_at_reset: finite_opt(f.left_at_reset),
+        current_until_unix_ms: ms(f.current_until_ms)?,
+    })
+}
+
 pub(super) fn usage(s: &UsageSnapshot) -> api::UsageView {
     let reports: Vec<api::UsageReportView> = s
         .reports
@@ -596,6 +612,7 @@ pub(super) fn usage(s: &UsageSnapshot) -> api::UsageView {
                     remaining_fraction: finite_opt(l.amount.remaining_fraction),
                     unit: l.amount.unit.clone(),
                     status: limit_status(l.status).to_owned(),
+                    pace: pace(l, r.fetched_at_ms),
                 })
                 .collect(),
             notes: r.notes.clone(),
@@ -1016,7 +1033,12 @@ pub(super) fn apply_allowed(install: &deck_core::selfupdate::InstallKind) -> boo
     )
 }
 
-pub(super) fn app_update(v: &protocol::AppUpdateView, canon: &Canon) -> api::AppUpdateView {
+/// `skipped` = the release the user does not want to be offered.
+pub(super) fn app_update(
+    v: &protocol::AppUpdateView,
+    skipped: Option<&str>,
+    canon: &Canon,
+) -> api::AppUpdateView {
     use deck_core::selfupdate::InstallKind as K;
     use protocol::UpdatePhase as P;
     // Phones update the gateway, while desktop clients compare their own executable version. A
@@ -1026,7 +1048,8 @@ pub(super) fn app_update(v: &protocol::AppUpdateView, canon: &Canon) -> api::App
         .as_ref()
         .filter(|version| deck_core::selfupdate::is_newer(version, &v.current));
     let latest = v.latest.as_ref().filter(|release| {
-        deck_core::selfupdate::is_newer(&release.version, &v.current)
+        skipped != Some(release.version.as_str())
+            && deck_core::selfupdate::is_newer(&release.version, &v.current)
             && installed
                 .is_none_or(|applied| deck_core::selfupdate::is_newer(&release.version, applied))
     });
@@ -1053,6 +1076,8 @@ pub(super) fn app_update(v: &protocol::AppUpdateView, canon: &Canon) -> api::App
                 done: *done,
                 total: *total,
             },
+            // Went back to an older release: nothing newer was installed.
+            P::Applied(_) if v.rolled_back_from.is_some() => api::UpdatePhase::Idle {},
             P::Applied(_) => api::UpdatePhase::Applied {},
             P::NeedsManual { .. } => api::UpdatePhase::NeedsManual {},
             P::Failed(m) => api::UpdatePhase::Failed {
@@ -1111,13 +1136,16 @@ mod tests {
         use deck_core::selfupdate::{InstallKind, Release};
 
         // A release already installed (the owner has not handed over yet) is not offered again.
-        for (version, applied, offered) in [
-            ("0.99.0", None, false),
-            ("1.0.0", None, false),
-            ("1.1.0", Some("1.0.0"), true),
-            ("1.1.0", None, true),
-            ("1.1.0", Some("1.1.0"), false),
-            ("1.2.0", Some("1.1.0"), true),
+        // Neither is one the user skipped or went back from.
+        for (version, applied, skipped, offered) in [
+            ("0.99.0", None, None, false),
+            ("1.0.0", None, None, false),
+            ("1.1.0", Some("1.0.0"), None, true),
+            ("1.1.0", None, None, true),
+            ("1.1.0", None, Some("1.1.0"), false),
+            ("1.2.0", None, Some("1.1.0"), true),
+            ("1.1.0", Some("1.1.0"), None, false),
+            ("1.2.0", Some("1.1.0"), None, true),
         ] {
             let view = protocol::AppUpdateView {
                 install: InstallKind::WindowsDir {
@@ -1134,9 +1162,11 @@ mod tests {
                 phase: protocol::UpdatePhase::Idle,
                 applied_version: applied.map(str::to_owned),
                 installing: false,
+                previous: None,
+                rolled_back_from: None,
                 relay: None,
             };
-            let shown = app_update(&view, &Canon::default());
+            let shown = app_update(&view, skipped, &Canon::default());
             assert_eq!(shown.latest.as_deref(), offered.then_some(version));
             assert_eq!(shown.asset.as_deref(), offered.then_some("release.zip"));
             assert_eq!(
@@ -1564,6 +1594,8 @@ mod tests {
             error: None,
             current: None,
             current_intent: false,
+            waiting: false,
+            turn_over: false,
             created: at(created),
             last_activity: None,
             duration: None,

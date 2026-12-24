@@ -4,12 +4,15 @@
 //! with old/new line numbers) are unit-tested; `show` only paints them. The app glue (workers,
 //! refresh rules, confirmations) lives in `app/changes.rs`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
-use deck_core::changes::{BranchBase, Change, ChangedFile, Changes, DiffSide, History, Scope};
+use deck_core::changes::{
+    BranchBase, Change, ChangedFile, Changes, DiffSide, History, Picked, Scope,
+};
 use deck_service::gateway::protocol::Compared;
+use deck_service::review::saved::marks::{FileMark, MarkFile, Standing};
 
 use crate::review::{About, MAX_QUOTE_LINES, Place, Saved, Side, Span};
 
@@ -509,6 +512,31 @@ impl DiffModel {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
+
+    /// The rows below the hunk header at `row`, up to the next one.
+    pub fn hunk(&self, row: usize) -> std::ops::Range<usize> {
+        let start = row + 1;
+        let rest = self.rows.get(start..).unwrap_or_default();
+        let ends = |r: &Row| matches!(r.kind, RowKind::Hunk | RowKind::Meta);
+        start
+            ..rest
+                .iter()
+                .position(ends)
+                .map_or(self.rows.len(), |i| start + i)
+    }
+
+    /// The changed lines among `rows`, which are in order.
+    pub fn picked(&self, rows: impl Iterator<Item = usize>) -> Picked {
+        let mut picked = Picked::default();
+        for r in rows.filter_map(|i| self.rows.get(i)) {
+            match (r.kind, r.old, r.new) {
+                (RowKind::Del, Some(line), _) => picked.remove(line),
+                (RowKind::Add, _, Some(line)) => picked.add(line),
+                _ => {}
+            }
+        }
+        picked
+    }
 }
 
 // ------------------------------------------------------------------ view state
@@ -532,6 +560,10 @@ pub struct ShownDiff {
     pub truncated: bool,
     pub added: u32,
     pub removed: u32,
+    /// Which change it shows, when the gateway said.
+    pub change: Option<String>,
+    /// [`FileDiff::exact`](deck_core::changes::FileDiff::exact).
+    pub exact: Option<String>,
 }
 
 pub enum DiffPane {
@@ -565,11 +597,38 @@ pub struct ViewState {
     /// The saved review comments of `root`, and a number that changes with them.
     pub review: Vec<Saved>,
     pub review_revision: u64,
+    /// The listed files with a mark, by path.
+    marks: HashMap<String, Vec<(DiffSide, Standing)>>,
+    /// A number that changes with the marks.
+    pub marks_revision: u64,
+    /// Rows of the listing that are reviewed.
+    pub reviewed: usize,
+    /// Files that are reviewed are left out of the list.
+    pub hide_reviewed: bool,
+    /// The gateway said it keeps marks. One of an older version, still at work, does not.
+    pub can_mark: bool,
+    /// The gateway said it moves single lines and commits.
+    pub can_commit: bool,
+    /// Names what the listing shows as staged ([`Changes::index`]).
+    pub index: Option<String>,
+    /// The mark of the shown file the gateway has not answered.
+    marking: Option<Marking>,
+    marks_asked: u64,
+    /// The shown file is reviewed and the user wants to go on: see [`Self::take_advance`].
+    advance: bool,
     /// An agent's pending review request on this session: the banner and the answer buttons.
     pub ask: Option<ReviewAsk>,
     /// The Checkpoints section replaces the file list and diff.
     pub show_checkpoints: bool,
     pub checkpoints: crate::checkpoints_view::State,
+}
+
+/// A mark of the shown file on its way.
+struct Marking {
+    key: FileKey,
+    nr: u64,
+    /// Go on to the next file once it is saved.
+    advance: bool,
 }
 
 impl Default for ViewState {
@@ -592,6 +651,16 @@ impl Default for ViewState {
             notice: None,
             review: Vec::new(),
             review_revision: 0,
+            marks: HashMap::new(),
+            marks_revision: 0,
+            reviewed: 0,
+            hide_reviewed: false,
+            can_mark: false,
+            can_commit: false,
+            index: None,
+            marking: None,
+            marks_asked: 0,
+            advance: false,
             ask: None,
             show_checkpoints: false,
             checkpoints: crate::checkpoints_view::State::default(),
@@ -609,6 +678,7 @@ impl ViewState {
             }
             Some(c) => {
                 (self.root, self.branch) = (Some(c.root), c.branch);
+                self.index = Some(c.index).filter(|i| !i.is_empty());
                 (self.scope, self.base) = (None, None);
                 self.groups = group(&c.files);
                 self.listed(c.files);
@@ -631,10 +701,260 @@ impl ViewState {
         self.listing_revision = self.listing_revision.wrapping_add(1);
         self.load = LoadState::Ready;
         self.files = files;
+        self.count_reviewed();
         self.selected = follow_selection(&self.groups, &self.files, self.selected.as_ref());
         if self.selected.is_none() {
             self.diff = DiffPane::Idle;
         }
+    }
+
+    /// Takes the marks the gateway published for this listing; whether the shown file stands
+    /// differently now.
+    pub fn set_marks(&mut self, marks: Vec<FileMark>) -> bool {
+        let mut by_path = HashMap::<String, Vec<_>>::with_capacity(marks.len());
+        for m in marks {
+            let sides = by_path.entry(m.path).or_default();
+            sides.push((m.side, m.standing));
+        }
+        if by_path == self.marks {
+            return false;
+        }
+        let shown = |st: &ViewState| Some(st.standing(st.selected.as_ref()?));
+        let before = shown(self);
+        self.marks = by_path;
+        self.count_reviewed();
+        before != shown(self)
+    }
+
+    fn count_reviewed(&mut self) {
+        self.marks_revision = self.marks_revision.wrapping_add(1);
+        self.reviewed = self
+            .groups
+            .iter()
+            .flat_map(|g| g.files.iter().map(|&i| (g.section, i)))
+            .filter(|&(section, i)| self.is_reviewed(section, i))
+            .count();
+    }
+
+    /// Rows of the listing; a file with staged and unstaged edits has two.
+    pub fn rows(&self) -> usize {
+        self.groups.iter().map(|g| g.files.len()).sum()
+    }
+
+    fn mark(&self, path: &str, section: Section) -> Option<Standing> {
+        let side = section.side();
+        let marks = self.marks.get(path)?;
+        marks.iter().find(|(s, _)| *s == side).map(|(_, m)| *m)
+    }
+
+    /// Whether the file was reviewed, and as it is now; `None` when it never was.
+    pub fn standing(&self, key: &FileKey) -> Option<Standing> {
+        self.mark(&key.path, key.section)
+    }
+
+    /// The change `file` of `section` shows is reviewed.
+    pub fn is_reviewed(&self, section: Section, file: usize) -> bool {
+        self.mark(&self.files[file].path, section) == Some(Standing::Reviewed)
+    }
+
+    /// The first file after the selected one that is not reviewed, in the list's order and from
+    /// the top again after its end. Only files `among` the ones asked for count.
+    pub fn next_unreviewed(&self, among: impl Fn(&ChangedFile) -> bool) -> Option<FileKey> {
+        let rows = || (self.groups.iter()).flat_map(|g| g.files.iter().map(|&i| (g.section, i)));
+        let selected = self.selected.as_ref();
+        let is_selected = |(section, i): (Section, usize)| {
+            selected.is_some_and(|k| k.section == section && k.path == self.files[i].path)
+        };
+        let after = rows().position(is_selected).map_or(0, |at| at + 1);
+        rows()
+            .skip(after)
+            .chain(rows().take(after))
+            .find(|&row @ (section, i)| {
+                !is_selected(row) && !self.is_reviewed(section, i) && among(&self.files[i])
+            })
+            .map(|(section, i)| FileKey {
+                path: self.files[i].path.clone(),
+                section,
+            })
+    }
+
+    /// How many files of `section` the list leaves out because they are reviewed.
+    pub fn hidden(&self, section: Section) -> usize {
+        if !self.hide_reviewed {
+            return 0;
+        }
+        let mut groups = self.groups.iter().filter(|g| g.section == section);
+        groups.next().map_or(0, |g| {
+            let files = g.files.iter();
+            files.filter(|&&i| self.is_reviewed(section, i)).count()
+        })
+    }
+
+    /// What the button for a whole section does: the `destructive` one, or the other. `None`
+    /// where there is none, and while the list leaves files of the section out: the button would
+    /// act on them too.
+    pub fn group_action(&self, section: Section, destructive: bool) -> Option<ChangesAction> {
+        if self.hidden(section) > 0 {
+            return None;
+        }
+        let act = match (section, destructive) {
+            (Section::Staged, false) => ChangesAction::Unstage,
+            (Section::Conflicted | Section::Changes | Section::Untracked, false) => {
+                ChangesAction::Stage
+            }
+            (Section::Changes, true) => ChangesAction::Discard,
+            (Section::Untracked, true) => ChangesAction::DeleteUntracked,
+            _ => return None,
+        };
+        let group = self.groups.iter().find(|g| g.section == section)?;
+        Some(act(group.files.clone()))
+    }
+
+    /// Why the shown file cannot be marked as reviewed. Only a change that is on screen can.
+    pub fn unmarkable(&self) -> Option<&'static str> {
+        match &self.diff {
+            DiffPane::Ready(d) if Some(&d.key) == self.selected.as_ref() => (d.change.is_none())
+                .then_some(
+                    "Too large to tell a later change apart, so it cannot be marked as reviewed",
+                ),
+            DiffPane::Failed(_) => {
+                Some("Its changes could not be read, so there is nothing to mark")
+            }
+            DiffPane::Idle => Some("Select a file first"),
+            _ => Some("Its changes are still loading"),
+        }
+    }
+
+    /// The verb for moving single lines of the shown diff into or out of the index; `None` where
+    /// only the whole file can be, or nothing at all.
+    pub fn moves_lines(&self) -> Option<&'static str> {
+        let DiffPane::Ready(shown) = &self.diff else {
+            return None;
+        };
+        let file = self.selected_file().filter(|_| {
+            self.can_commit
+                && self.busy.is_none()
+                && self.selected.as_ref() == Some(&shown.key)
+                && !shown.binary
+                && !shown.truncated
+        })?;
+        match shown.key.section {
+            Section::Staged => Some("Unstage"),
+            Section::Changes => Some("Stage"),
+            Section::Untracked if !file.is_dir => Some("Stage"),
+            _ => None,
+        }
+    }
+
+    /// Files a commit made now would have.
+    pub fn staged_files(&self) -> usize {
+        let staged = |g: &&Group| g.section == Section::Staged;
+        self.groups.iter().find(staged).map_or(0, |g| g.files.len())
+    }
+
+    /// Why nothing can be committed right now.
+    pub fn uncommittable(&self) -> Option<&'static str> {
+        if self.groups.iter().any(|g| g.section == Section::Conflicted) {
+            Some("Resolve the conflicts first, then stage those files")
+        } else if self.staged_files() == 0 {
+            Some("Nothing is staged")
+        } else if self.busy.is_some() {
+            Some("Another operation is running")
+        } else {
+            None
+        }
+    }
+
+    /// Marks the shown file or takes its mark back, before the gateway has saved it. Returns what
+    /// to ask it for and the number to report its answer with ([`Self::marked`]); nothing while
+    /// the last mark of this file is on its way or when it stands like that already. With
+    /// `advance` the window goes on to the next file once it is saved.
+    pub fn mark_shown(
+        &mut self,
+        reviewed: bool,
+        advance: bool,
+    ) -> Result<Option<(u64, Vec<MarkFile>)>, &'static str> {
+        let Some(key) = self.selected.clone() else {
+            return Ok(None);
+        };
+        if self.marking.as_ref().is_some_and(|m| m.key == key) {
+            return Ok(None);
+        }
+        if (self.standing(&key) == Some(Standing::Reviewed)) == reviewed {
+            self.advance |= advance;
+            return Ok(None);
+        }
+        if reviewed && let Some(why) = self.unmarkable() {
+            return Err(why);
+        }
+        let files = self.mark_files(std::slice::from_ref(&key), reviewed);
+        if files.is_empty() {
+            return Ok(None);
+        }
+        self.marks_asked += 1;
+        self.marking = Some(Marking {
+            key,
+            nr: self.marks_asked,
+            advance,
+        });
+        Ok(Some((self.marks_asked, files)))
+    }
+
+    /// The gateway answered mark `nr`. One the user has left behind moves nothing any more.
+    pub fn marked(&mut self, nr: u64, saved: bool) {
+        if let Some(mark) = self.marking.take_if(|m| m.nr == nr) {
+            self.advance |= saved && mark.advance && self.selected.as_ref() == Some(&mark.key);
+        }
+    }
+
+    /// Whether to go on to the next file now.
+    pub fn take_advance(&mut self) -> bool {
+        std::mem::take(&mut self.advance)
+    }
+
+    /// Whatever is still on its way does not move the selection.
+    pub fn stay(&mut self) {
+        self.marking = None;
+        self.advance = false;
+    }
+
+    /// The user goes to `key`; false when it is the shown one.
+    pub fn select(&mut self, key: FileKey) -> bool {
+        self.stay();
+        if self.selected.as_ref() == Some(&key) {
+            return false;
+        }
+        self.selected = Some(key);
+        self.diff = DiffPane::Loading;
+        true
+    }
+
+    /// Shows `keys` as marked before the gateway has saved it, and returns what to ask it for.
+    pub fn mark_files(&mut self, keys: &[FileKey], reviewed: bool) -> Vec<MarkFile> {
+        let mut asked = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(i) = find(&self.groups, &self.files, key) else {
+                continue;
+            };
+            self.marking.take_if(|m| m.key == *key);
+            let seen = match &self.diff {
+                DiffPane::Ready(d) if d.key == *key => d.change.clone(),
+                _ => None,
+            };
+            let side = key.section.side();
+            asked.push(MarkFile {
+                file: self.files[i].clone(),
+                side,
+                seen,
+            });
+            let marks = self.marks.entry(key.path.clone()).or_default();
+            marks.retain(|(s, _)| *s != side);
+            if reviewed {
+                marks.push((side, Standing::Reviewed));
+            }
+        }
+        self.count_reviewed();
+        asked
     }
 
     pub fn clear_listing(&mut self) {
@@ -647,10 +967,14 @@ impl ViewState {
     }
 
     fn clear_files(&mut self) {
+        self.stay();
         self.listing_revision = self.listing_revision.wrapping_add(1);
         (self.scope, self.base) = (None, None);
+        self.index = None;
         self.files.clear();
         self.groups.clear();
+        self.marks.clear();
+        self.count_reviewed();
     }
 
     /// The same repository is about to be listed differently: the selected file stays.
@@ -720,10 +1044,7 @@ impl ViewState {
             return false;
         };
         self.collapsed.remove(&key.section);
-        if self.selected.as_ref() != Some(&key) {
-            self.selected = Some(key);
-            self.diff = DiffPane::Loading;
-        }
+        self.select(key);
         true
     }
 }
@@ -738,12 +1059,26 @@ pub enum ChangesAction {
     Unstage(Vec<usize>),
     Discard(Vec<usize>),
     DeleteUntracked(Vec<usize>),
+    /// Stage these lines of the shown diff, or unstage them when it is a staged one.
+    MoveLines(Picked),
+    /// Read the file as it is now in the Files panel, at a line.
+    OpenFile(usize, Option<u32>),
     OpenFolder(usize),
     CopyPath(usize),
     CopyDiff,
     Refresh,
     /// Show other changes: a branch's, a commit's, the uncommitted ones.
     Compare(Compare),
+    /// Mark these files of the list as reviewed, or take their marks back.
+    Mark(Vec<FileKey>, bool),
+    /// Mark the shown file, or take its mark back. With `advance` the next file follows once the
+    /// mark is saved.
+    MarkShown {
+        reviewed: bool,
+        advance: bool,
+    },
+    /// Leave reviewed files out of the list, or show them again.
+    ToggleReviewed,
     /// Read the commits to choose from.
     LoadCommits,
     /// Paste the review into omp's composer (keeps a draft, never submits).
@@ -794,7 +1129,233 @@ mod tests {
             root: PathBuf::from("/repo"),
             branch: Some("main".into()),
             files,
+            index: "i".into(),
         }
+    }
+
+    fn key(path: &str, section: Section) -> FileKey {
+        FileKey {
+            path: path.into(),
+            section,
+        }
+    }
+
+    fn reviewed(path: &str, section: Section) -> FileMark {
+        FileMark {
+            path: path.into(),
+            side: section.side(),
+            standing: Standing::Reviewed,
+        }
+    }
+
+    fn shown(key: &FileKey, change: Option<&str>) -> DiffPane {
+        DiffPane::Ready(Box::new(ShownDiff {
+            key: key.clone(),
+            model: DiffModel::parse(String::new()),
+            binary: true,
+            truncated: false,
+            added: 0,
+            removed: 0,
+            change: change.map(str::to_owned),
+            exact: None,
+        }))
+    }
+
+    #[test]
+    fn a_hunk_ends_at_the_next_and_only_changed_lines_are_picked() {
+        let text = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,3 +1,3 @@\n 1\n-2\n+two\n 3\n\
+                    @@ -9,2 +9,3 @@\n 9\n+9b\n 10\n\\ No newline at end of file\n";
+        let model = DiffModel::parse(text.to_owned());
+        let heads: Vec<usize> = (0..model.rows().len())
+            .filter(|&i| model.rows()[i].kind == RowKind::Hunk)
+            .collect();
+        let lines = |rows: std::ops::Range<usize>| {
+            let p = model.picked(rows);
+            let list = |v: &[(u32, u32)]| v.to_vec();
+            (list(&p.removed), list(&p.added))
+        };
+        assert_eq!(lines(model.hunk(heads[0])), (vec![(2, 2)], vec![(2, 2)]));
+        assert_eq!(lines(model.hunk(heads[1])), (vec![], vec![(10, 10)]));
+        assert_eq!(
+            lines(0..model.rows().len()),
+            (vec![(2, 2)], vec![(2, 2), (10, 10)])
+        );
+        assert!(model.picked(heads[0]..heads[0] + 2).is_empty());
+    }
+
+    #[test]
+    fn single_lines_move_only_where_the_diff_on_screen_is_whole_and_current() {
+        let m = Some(Change::Modified);
+        let mut st = ViewState {
+            can_commit: true,
+            ..Default::default()
+        };
+        st.apply_listing(Some(listing(vec![
+            file("both", m, m, false, false),
+            file("clash", m, m, false, true),
+            file("new", None, None, true, false),
+        ])));
+        assert_eq!(st.staged_files(), 1);
+        assert!(st.uncommittable().is_some());
+        let mut verb = |section, path| {
+            let key = key(path, section);
+            let DiffPane::Ready(mut d) = shown(&key, None) else {
+                unreachable!()
+            };
+            d.binary = false;
+            st.selected = Some(key);
+            st.diff = DiffPane::Ready(d);
+            st.moves_lines()
+        };
+        assert_eq!(verb(Section::Staged, "both"), Some("Unstage"));
+        assert_eq!(verb(Section::Changes, "both"), Some("Stage"));
+        assert_eq!(verb(Section::Untracked, "new"), Some("Stage"));
+        assert_eq!(verb(Section::Conflicted, "clash"), None);
+        assert_eq!(verb(Section::Changes, "both"), Some("Stage"));
+        // Another file is selected and its diff has not arrived.
+        st.selected = Some(key("both", Section::Staged));
+        assert_eq!(st.moves_lines(), None);
+        st.selected = Some(key("both", Section::Changes));
+        if let DiffPane::Ready(d) = &mut st.diff {
+            d.truncated = true;
+        }
+        assert_eq!(st.moves_lines(), None);
+    }
+
+    #[test]
+    fn a_group_button_never_acts_on_files_the_list_leaves_out() {
+        let (m, a) = (Some(Change::Modified), Some(Change::Added));
+        let mut st = ViewState::default();
+        st.apply_listing(Some(listing(vec![
+            file("clash", m, m, false, true),
+            file("clash2", m, m, false, true),
+            file("s1", a, None, false, false),
+            file("s2", a, None, false, false),
+            file("w1", None, m, false, false),
+            file("w2", None, m, false, false),
+            file("n1", None, None, true, false),
+            file("n2", None, None, true, false),
+        ])));
+        type Act = fn(Vec<usize>) -> ChangesAction;
+        let actions: [(Section, bool, Act, [usize; 2], &str); 6] = [
+            (
+                Section::Conflicted,
+                false,
+                ChangesAction::Stage,
+                [0, 1],
+                "clash",
+            ),
+            (Section::Staged, false, ChangesAction::Unstage, [2, 3], "s1"),
+            (Section::Changes, false, ChangesAction::Stage, [4, 5], "w1"),
+            (Section::Changes, true, ChangesAction::Discard, [4, 5], "w1"),
+            (
+                Section::Untracked,
+                false,
+                ChangesAction::Stage,
+                [6, 7],
+                "n1",
+            ),
+            (
+                Section::Untracked,
+                true,
+                ChangesAction::DeleteUntracked,
+                [6, 7],
+                "n1",
+            ),
+        ];
+        for (section, destructive, act, files, name) in actions {
+            let whole = Some(act(files.to_vec()));
+            st.set_marks(vec![reviewed(name, section)]);
+            st.hide_reviewed = false;
+            assert_eq!(st.group_action(section, destructive), whole);
+            assert_eq!(st.hidden(section), 0);
+            st.hide_reviewed = true;
+            assert_eq!(st.group_action(section, destructive), None);
+            assert_eq!(st.hidden(section), 1);
+            // Nothing of this section is left out.
+            st.set_marks(vec![]);
+            assert_eq!(st.group_action(section, destructive), whole);
+        }
+        assert_eq!(st.group_action(Section::Staged, true), None);
+        assert_eq!(st.group_action(Section::Conflicted, true), None);
+    }
+
+    /// Two changed files, the first one shown.
+    fn reviewing() -> (ViewState, FileKey, FileKey) {
+        let m = Some(Change::Modified);
+        let mut st = ViewState::default();
+        st.apply_listing(Some(listing(vec![
+            file("a", None, m, false, false),
+            file("b", None, m, false, false),
+        ])));
+        let (a, b) = (key("a", Section::Changes), key("b", Section::Changes));
+        assert!(st.select(a.clone()));
+        (st, a, b)
+    }
+
+    #[test]
+    fn only_a_change_on_screen_is_marked() {
+        let (mut st, a, b) = reviewing();
+        for diff in [
+            DiffPane::Loading,
+            DiffPane::Failed("gone".into()),
+            shown(&a, None),
+            shown(&b, Some("other")),
+        ] {
+            st.diff = diff;
+            assert!(st.mark_shown(true, true).is_err());
+            assert_eq!((st.standing(&a), st.take_advance()), (None, false));
+        }
+        st.diff = shown(&a, Some("id"));
+        let (_, files) = st.mark_shown(true, true).unwrap().unwrap();
+        assert_eq!(files[0].seen.as_deref(), Some("id"));
+        assert_eq!(st.standing(&a), Some(Standing::Reviewed));
+        // A mark can be taken back without its diff.
+        let (mut st, a, _) = reviewing();
+        st.set_marks(vec![reviewed("a", Section::Changes)]);
+        assert!(st.mark_shown(false, false).unwrap().is_some());
+        assert_eq!(st.standing(&a), None);
+    }
+
+    #[test]
+    fn the_next_file_follows_a_saved_mark_only() {
+        let start = || {
+            let (mut st, a, b) = reviewing();
+            st.diff = shown(&a, Some("id"));
+            let (nr, _) = st.mark_shown(true, true).unwrap().unwrap();
+            assert!(!st.take_advance(), "not saved yet");
+            // Pressed again meanwhile.
+            assert!(st.mark_shown(true, true).unwrap().is_none());
+            assert!(!st.take_advance());
+            (st, nr, a, b)
+        };
+        let (mut st, nr, _, b) = start();
+        st.marked(nr, true);
+        assert!(st.take_advance() && !st.take_advance());
+        assert_eq!(st.next_unreviewed(|_| true), Some(b));
+        // On a reviewed file there is nothing to save.
+        assert!(st.mark_shown(true, true).unwrap().is_none());
+        assert!(st.take_advance());
+
+        let (mut st, nr, ..) = start();
+        st.marked(nr, false);
+        assert!(!st.take_advance(), "refused");
+
+        // The user went elsewhere, also when they came back since.
+        let (mut st, nr, a, b) = start();
+        st.select(b);
+        st.select(a.clone());
+        st.marked(nr, true);
+        assert!(!st.take_advance());
+        // Took the mark back in the list, or looks at another comparison.
+        let (mut st, nr, a, _) = start();
+        st.mark_files(&[a], false);
+        st.marked(nr, true);
+        assert!(!st.take_advance());
+        let (mut st, nr, ..) = start();
+        st.relist(Compare::Branch);
+        st.marked(nr, true);
+        assert!(!st.take_advance());
     }
 
     #[test]

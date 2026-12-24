@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 use crate::backup::transfer_http;
 use crate::usage::run_bounded;
 
+pub mod previous;
+
 /// Where releases live; `OMP_DECK_UPDATE_BASE` replaces it (tests, sandboxes).
 const DEFAULT_BASE: &str = "https://github.com/lavinhoque33/omp-deck";
 const BASE_ENV: &str = "OMP_DECK_UPDATE_BASE";
@@ -570,7 +572,7 @@ pub fn apply(kind: &InstallKind, downloaded: &Path) -> Result<Applied, UpdateErr
             dir.join(WINDOWS_GUI)
         }
         InstallKind::Deb | InstallKind::Rpm => {
-            install_package(kind, downloaded)?;
+            install_package(kind, downloaded, false)?;
             package_executable()
         }
         InstallKind::Dev => {
@@ -670,23 +672,59 @@ fn apply_tarball(dir: &Path, tarball: &Path) -> Result<(), UpdateError> {
         make_executable(tmp.path())?;
         staged[slot] = Some(tmp);
     }
-    for (name, tmp) in UNIX_BINARIES.iter().zip(&staged) {
-        if tmp.is_none() {
-            return Err(invalid(format!("the archive has no {name}")));
-        }
-    }
-    for (name, tmp) in UNIX_BINARIES.iter().zip(staged) {
-        if let Some(tmp) = tmp {
-            tmp.persist(dir.join(name))
-                .map_err(|e| UpdateError::Io(e.error))?;
+    let staged = UNIX_BINARIES
+        .iter()
+        .zip(staged)
+        .map(|(name, tmp)| {
+            tmp.map(|tmp| (*name, tmp))
+                .ok_or_else(|| invalid(format!("the archive has no {name}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    swap_in(dir, staged)
+}
+
+/// Renames `staged` (temp files in `dir`) over the files of those names, in that order. A
+/// failure puts back what was already replaced, so the installed files always belong together.
+fn swap_in(dir: &Path, staged: Vec<(&str, tempfile::NamedTempFile)>) -> Result<(), UpdateError> {
+    let mut replaced: Vec<(PathBuf, Option<tempfile::TempPath>)> = Vec::new();
+    for (name, tmp) in staged {
+        let target = dir.join(name);
+        let swapped = second_name(dir, &target)
+            .and_then(|old| tmp.persist(&target).map(|_| old).map_err(|e| e.error));
+        match swapped {
+            Ok(old) => replaced.push((target, old)),
+            Err(e) => {
+                for (target, old) in replaced.into_iter().rev() {
+                    let undone = match old {
+                        Some(old) => old.persist(&target).map_err(|e| e.error),
+                        None => std::fs::remove_file(&target),
+                    };
+                    if let Err(err) = undone {
+                        log::error!("rollback: cannot restore {}: {err}", target.display());
+                    }
+                }
+                return Err(e.into());
+            }
         }
     }
     Ok(())
 }
 
-/// Windows layout: for each file of the zip, rename the installed one to `<name>.old-<stamp>`
-/// (a running executable can be renamed, not overwritten) and write the new one. Any failure
-/// puts every renamed file back and removes what was written.
+/// The installed `target` under a second, temporary name in `dir` (a copy where the file system
+/// has no hard links); `None` when nothing is installed there. Removed when dropped.
+fn second_name(dir: &Path, target: &Path) -> std::io::Result<Option<tempfile::TempPath>> {
+    if std::fs::symlink_metadata(target).is_err() {
+        return Ok(None);
+    }
+    let name = new_temp_in(dir)?.into_temp_path();
+    std::fs::remove_file(&name)?;
+    if std::fs::hard_link(target, &name).is_err() {
+        std::fs::copy(target, &name)?;
+    }
+    Ok(Some(name))
+}
+
+/// Installs the files of the release zip in a Windows folder ([`swap_windows`]).
 fn apply_windows_zip(dir: &Path, zip_path: &Path, stamp: &str) -> Result<(), UpdateError> {
     let mut archive =
         zip::ZipArchive::new(File::open(zip_path)?).map_err(|e| invalid(e.to_string()))?;
@@ -712,25 +750,40 @@ fn apply_windows_zip(dir: &Path, zip_path: &Path, stamp: &str) -> Result<(), Upd
         }
     }
 
+    swap_windows(dir, stamp, |slot, out| {
+        if let Some(idx) = index[slot] {
+            let mut file = archive.by_index(idx).map_err(|e| invalid(e.to_string()))?;
+            std::io::copy(&mut file, out)?;
+        }
+        Ok(())
+    })
+}
+
+/// Windows layout: renames each installed file to `<name>.old-<stamp>` (a running executable can
+/// be renamed, not overwritten) and lets `write` fill the new one, given its index in
+/// [`WINDOWS_FILES`]. Any failure puts every renamed file back and removes what was written.
+fn swap_windows(
+    dir: &Path,
+    stamp: &str,
+    mut write: impl FnMut(usize, &mut File) -> Result<(), UpdateError>,
+) -> Result<(), UpdateError> {
     // (installed path, aside path) of every file renamed so far, and files written so far.
     let mut asides: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut written: Vec<PathBuf> = Vec::new();
     let mut run = || -> Result<(), UpdateError> {
-        for (name, idx) in WINDOWS_FILES.iter().zip(&index) {
-            let Some(idx) = *idx else { continue };
+        for (slot, name) in WINDOWS_FILES.iter().enumerate() {
             let target = dir.join(name);
             if target.exists() {
                 let aside = dir.join(format!("{name}.old-{stamp}"));
                 std::fs::rename(&target, &aside)?;
                 asides.push((target.clone(), aside));
             }
-            let mut file = archive.by_index(idx).map_err(|e| invalid(e.to_string()))?;
             let mut out = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&target)?;
             written.push(target);
-            std::io::copy(&mut file, &mut out)?;
+            write(slot, &mut out)?;
             out.sync_all()?;
         }
         Ok(())
@@ -793,13 +846,19 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-/// dnf/apt-get when present, else rpm/dpkg. `has` tells whether a program is on `PATH`.
+/// dnf/apt-get when present, else rpm/dpkg. `older` = `file` is older than what is installed
+/// (rpm and apt-get refuse one unless told). `has` tells whether a program is on `PATH`.
 fn plan_package_install(
     kind: &InstallKind,
     file: &Path,
+    older: bool,
     has: &dyn Fn(&str) -> bool,
 ) -> Result<PackagePlan, UpdateError> {
     let words: Vec<&str> = match kind {
+        InstallKind::Deb if older && has("apt-get") => {
+            vec!["apt-get", "install", "-y", "--allow-downgrades"]
+        }
+        InstallKind::Rpm if older => vec!["rpm", "-U", "--oldpackage"],
         InstallKind::Deb if has("apt-get") => vec!["apt-get", "install", "-y"],
         InstallKind::Deb => vec!["dpkg", "-i"],
         InstallKind::Rpm if has("dnf") => vec!["dnf", "install", "-y"],
@@ -816,15 +875,21 @@ fn plan_package_install(
     Ok(PackagePlan { command, manual })
 }
 
-fn install_package(kind: &InstallKind, downloaded: &Path) -> Result<(), UpdateError> {
+fn install_package(kind: &InstallKind, downloaded: &Path, older: bool) -> Result<(), UpdateError> {
     let file = downloaded
         .canonicalize()
         .unwrap_or_else(|_| downloaded.to_path_buf());
-    let plan = plan_package_install(kind, &file, &|p| crate::platform::find_on_path(p).is_some())?;
+    let plan = plan_package_install(kind, &file, older, &|p| {
+        crate::platform::find_on_path(p).is_some()
+    })?;
+    run_package_install(&plan, crate::platform::find_on_path("pkexec"))
+}
+
+fn run_package_install(plan: &PackagePlan, pkexec: Option<PathBuf>) -> Result<(), UpdateError> {
     let manual = || UpdateError::NeedsManual {
         command: plan.manual.clone(),
     };
-    let Some(pkexec) = crate::platform::find_on_path("pkexec") else {
+    let Some(pkexec) = pkexec else {
         return Err(manual());
     };
     let mut cmd = std::process::Command::new(pkexec);

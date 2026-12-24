@@ -2,6 +2,7 @@ use super::Desktop;
 pub use crate::login_view::LoginUi;
 pub use crate::{
     login_view::{LoginAction, Step, browser_url, device_code, origin_badge, step},
+    usage_fmt::{ForecastLine, ForecastTone},
     usage_resets::{empty_message, rows},
     usage_state::{
         AccountGroup, AccountRow, CredentialIssue, DraftRow, KeyGroup, Load, QuotaPill, Summary,

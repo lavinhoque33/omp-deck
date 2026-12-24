@@ -282,18 +282,7 @@ impl Engine {
                 _ => {}
             }
         }
-        let presence = self
-            .notify
-            .phone
-            .presence
-            .as_ref()
-            .map_or(State::Unknown, Presence::state);
-        // A pop-up, or the window's own bell in front of them.
-        let tells = self.cfg.notify.desktop && !self.notify.unavailable
-            || self
-                .conns
-                .values()
-                .any(|c| c.is(Role::Gui) && c.state.focused);
+        let (presence, tells) = self.at_computer();
         match judge(&h, now, presence, tells, self.in_view(&h.target)) {
             Verdict::Drop => None,
             Verdict::Send(who) => {
@@ -309,6 +298,23 @@ impl Engine {
                     .then_some(h)
             }
         }
+    }
+
+    /// Whether the user is at this computer, and whether it can tell them itself: with a pop-up,
+    /// or the window's own bell in front of them.
+    pub(super) fn at_computer(&self) -> (State, bool) {
+        let presence = self
+            .notify
+            .phone
+            .presence
+            .as_ref()
+            .map_or(State::Unknown, Presence::state);
+        let tells = self.cfg.notify.desktop && !self.notify.unavailable
+            || self
+                .conns
+                .values()
+                .any(|c| c.is(Role::Gui) && c.state.focused);
+        (presence, tells)
     }
 
     /// The oldest dialog session `i` waits on.

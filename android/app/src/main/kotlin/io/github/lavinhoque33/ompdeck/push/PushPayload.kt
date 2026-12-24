@@ -21,11 +21,34 @@ class PushNotification(
     val actions: List<PushAction>,
 )
 
+/**
+ * What a desktop is working on, for its one ongoing notification: [working] sessions, [waiting] for the user, the
+ * longest-running session's [current] work (only when the user lets titles through) and when its turn began. The
+ * links are paths of the app like [PushNotification.navigate]. [untilMs], the payload's expiry, is how long this is
+ * believed; it rises with every message of a desktop, so it orders them too.
+ */
+class PushWork(
+    val desktop: String,
+    val working: Int,
+    val waiting: Int,
+    val current: String,
+    val sinceMs: Long?,
+    val navigate: String,
+    val needs: String?,
+    val untilMs: Long,
+) {
+    val ended get() = working == 0 && waiting == 0
+}
+
 enum class PayloadError { MALFORMED, EXPIRED, TOO_FAR_IN_FUTURE }
 
 sealed interface ParsedPayload {
+    sealed interface Valid : ParsedPayload
+
     /** [expiresAtMs] is the gateway's `expires_unix_ms`. */
-    class Ok(val notification: PushNotification, val expiresAtMs: Long) : ParsedPayload
+    class Ok(val notification: PushNotification, val expiresAtMs: Long) : Valid
+
+    class Work(val work: PushWork) : Valid
 
     class Rejected(val error: PayloadError) : ParsedPayload
 }
@@ -33,7 +56,8 @@ sealed interface ParsedPayload {
 /**
  * The decrypted declarative payload `{web_push: 8030, notification: {title, body, navigate, tag, silent,
  * actions: [{action, title, unlock}]}, expires_unix_ms}` (the Web Push payload plus the expiry the gateway adds for
- * FCM). It is authenticated by the envelope, but still validated: types, sizes and the expiry window.
+ * FCM), or `{web_push: 8030, ongoing: {working, waiting, current, since_unix_ms, navigate, needs}, expires_unix_ms}`
+ * for the ongoing notification, where both counts being 0 ends it. It is authenticated by the envelope, but still validated: types, sizes and the expiry window.
  */
 object PushPayload {
     const val WEB_PUSH_MARKER = 8030
@@ -52,6 +76,11 @@ object PushPayload {
     /** The gateway's FCM lifetime: `expires_unix_ms` is the enqueue time plus this. */
     const val TTL_MS = 3_600_000L
 
+    /** The same for the ongoing notification, which is believed for as long. */
+    const val WORK_TTL_MS = 12 * 3_600_000L
+    const val MAX_CURRENT = 200
+    private const val MAX_SESSIONS = 10_000L
+
     /** Tolerated difference between the phone's and the desktop's clocks, each way. */
     const val SKEW_MS = 5 * 60_000L
 
@@ -68,7 +97,13 @@ object PushPayload {
         val expires = integer(root.opt("expires_unix_ms")) ?: return ParsedPayload.Rejected(PayloadError.MALFORMED)
         if (expires <= 0) return ParsedPayload.Rejected(PayloadError.MALFORMED)
         if (nowMs > expires + SKEW_MS) return ParsedPayload.Rejected(PayloadError.EXPIRED)
-        if (expires > nowMs + TTL_MS + SKEW_MS) return ParsedPayload.Rejected(PayloadError.TOO_FAR_IN_FUTURE)
+        val ongoing = root.opt("ongoing")
+        val ttl = if (ongoing == null) TTL_MS else WORK_TTL_MS
+        if (expires > nowMs + ttl + SKEW_MS) return ParsedPayload.Rejected(PayloadError.TOO_FAR_IN_FUTURE)
+        if (ongoing != null) {
+            val work = work(ongoing as? JSONObject, desktop, expires) ?: return ParsedPayload.Rejected(PayloadError.MALFORMED)
+            return ParsedPayload.Work(work)
+        }
 
         val notification = root.opt("notification") as? JSONObject ?: return ParsedPayload.Rejected(PayloadError.MALFORMED)
         val title = notification.opt("title") as? String ?: return ParsedPayload.Rejected(PayloadError.MALFORMED)
@@ -96,6 +131,35 @@ object PushPayload {
         }
         return ParsedPayload.Ok(
             PushNotification(desktop, cleanTitle, body, navigate(notification.opt("navigate"), desktop), tag, silent, actions),
+            expires,
+        )
+    }
+
+    private fun work(value: JSONObject?, desktop: String, expires: Long): PushWork? {
+        val working = integer(value?.opt("working"))?.takeIf { it in 0..MAX_SESSIONS } ?: return null
+        val waiting = integer(value?.opt("waiting"))?.takeIf { it in 0..MAX_SESSIONS } ?: return null
+        val current = when (val text = value?.opt("current")) {
+            null -> ""
+            is String -> Text.clean(text, MAX_CURRENT, keepNewlines = false)
+            else -> return null
+        }
+        val since = when (val at = value?.opt("since_unix_ms")) {
+            null -> null
+            else -> integer(at)?.takeIf { it > 0 } ?: return null
+        }
+        val needs = when (val link = value?.opt("needs")) {
+            null -> null
+            is String -> navigate(link, desktop)
+            else -> return null
+        }
+        return PushWork(
+            desktop,
+            working.toInt(),
+            waiting.toInt(),
+            current,
+            since,
+            navigate(value?.opt("navigate"), desktop),
+            needs,
             expires,
         )
     }

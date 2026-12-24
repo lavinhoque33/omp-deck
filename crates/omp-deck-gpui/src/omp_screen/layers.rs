@@ -319,7 +319,10 @@ impl Surface<'_> {
         let end = n
             .str("end")
             .and_then(|id| s.kids(n).find(|child| child.id == id));
-        let content = if n.kind == "overlay" {
+        let review = self.plan_review(s, n, cx);
+        let content = if review.is_some() {
+            div()
+        } else if n.kind == "overlay" {
             column().gap_2().children(
                 s.kids(n)
                     .filter(|child| end.is_none_or(|end| end.id != child.id))
@@ -329,6 +332,7 @@ impl Surface<'_> {
             self.omp_node(s, n, cx)
         };
         let size = match n.str("size") {
+            _ if review.is_some() => rems(62.5),
             Some("sm") => rems(25.),
             Some("lg") => rems(47.5),
             Some("full" | "screen") => rems(62.5),
@@ -399,15 +403,17 @@ impl Surface<'_> {
                         ),
                 )
             })
-            .child(
-                column()
+            .child(match review {
+                Some(review) => review.into_any_element(),
+                None => column()
                     .id("omp-sheet-body")
                     .min_h_0()
                     .map(crate::scrollbar::vertical)
                     .when(caret.is_some(), |d| d.p_1())
                     .when(caret.is_none(), |d| d.p_3())
-                    .child(content),
-            );
+                    .child(content)
+                    .into_any_element(),
+            });
         canvas(
             move |_, w, cx| {
                 let mask = w.content_mask();

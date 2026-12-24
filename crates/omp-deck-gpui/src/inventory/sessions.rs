@@ -1291,6 +1291,7 @@ impl Deck {
     fn session_facts(&self, sess: &Row, view: &HubView<'_>, cx: &Context<Self>) -> Div {
         let e = &sess.entry;
         let id = e.id.clone();
+        let link = e.id.clone();
         let file = e.path.clone();
         let file_text = file.display().to_string();
         let reveal = file.clone();
@@ -1323,6 +1324,16 @@ impl Deck {
                                 )
                             }),
                         ),
+                    )
+                    .child(
+                        small_button(
+                            "inv-copy-link",
+                            desktop::chat_glyph("link"),
+                            "Copy a link to this session",
+                        )
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            d.inventory_do(SessionsAction::CopyLink(link.clone()), cx)
+                        })),
                     ),
             )
             .child(

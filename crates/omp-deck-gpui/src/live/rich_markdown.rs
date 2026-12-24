@@ -3,13 +3,19 @@
 use super::directives::{Kind, Part};
 use super::{
     math,
-    text::{Highlights, Links, parse_markdown},
+    text::{Highlights, Links, Origins, parse_markdown},
     *,
 };
 use crate::preview::{Drawing, Format, Input, MAX_SOURCE};
 use pulldown_cmark::Alignment;
 use serde_json::Value;
-use std::{cell::Cell, ops::Range, path::Path, sync::Mutex};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    ops::Range,
+    path::Path,
+    sync::Mutex,
+};
 
 #[derive(Default)]
 struct ChoiceState {
@@ -65,6 +71,14 @@ pub(crate) struct Controls<'a> {
     pub reveal: Option<usize>,
     project_root: Option<&'a Path>,
     change: Option<Change>,
+    /// What stands between the lines, by the shown offset it belongs to. Drawing takes each once.
+    cards: RefCell<Cards>,
+}
+
+type Cards = std::iter::Peekable<std::vec::IntoIter<(usize, AnyElement)>>;
+
+fn no_cards() -> Cards {
+    Vec::new().into_iter().peekable()
 }
 
 impl<'a> Controls<'a> {
@@ -80,6 +94,7 @@ impl<'a> Controls<'a> {
             reveal,
             project_root: None,
             change: Some(Rc::new(change)),
+            cards: RefCell::new(no_cards()),
         }
     }
 
@@ -91,7 +106,24 @@ impl<'a> Controls<'a> {
             reveal: None,
             project_root: None,
             change: None,
+            cards: RefCell::new(no_cards()),
         }
+    }
+
+    /// Draws each element under the line that holds its shown offset.
+    pub(crate) fn cards(mut self, mut cards: Vec<(usize, AnyElement)>) -> Self {
+        cards.sort_by_key(|(at, _)| *at);
+        self.cards = RefCell::new(cards.into_iter().peekable());
+        self
+    }
+
+    fn card_before(&self, end: usize) -> Option<(usize, AnyElement)> {
+        self.cards.borrow_mut().next_if(|(at, _)| *at < end)
+    }
+
+    fn next_card(&self, end: usize) -> Option<usize> {
+        let mut cards = self.cards.borrow_mut();
+        cards.peek().map(|(at, _)| *at).filter(|at| *at < end)
     }
 
     pub(crate) fn project_root(mut self, root: Option<&'a Path>) -> Self {
@@ -206,6 +238,11 @@ pub(crate) struct Markdown {
     palette: Option<Palette>,
     /// Math or color commands were drawn.
     math: bool,
+    /// Where the text comes from, for a reader that comments on the source ([`Self::mapped`]).
+    origins: Option<Origins>,
+    /// Shown text whose source the projection rewrote (steps, stats and trees), which
+    /// `origins` therefore can't place.
+    rewritten: Vec<Range<usize>>,
     pub text: String,
     pub spans: Highlights,
     pub links: Links,
@@ -307,7 +344,7 @@ impl Markdown {
         let prose = &source[prefix..];
         if let Some(parts) = directives::parse(prose) {
             doc.palette = Some(palette());
-            doc.blocks = doc.project(parts, schemes, &mut 0);
+            doc.blocks = doc.project(source, parts, schemes, &mut 0);
         } else {
             doc.math = text::append_markdown(
                 prose,
@@ -316,9 +353,111 @@ impl Markdown {
                 &mut doc.text,
                 &mut doc.spans,
                 &mut doc.links,
+                doc.origins.as_mut(),
             );
         }
         doc
+    }
+
+    /// A projection that knows where its text stands in `source`.
+    pub(crate) fn mapped(source: &str) -> Self {
+        let mut doc = Self {
+            text: String::with_capacity(source.len()),
+            palette: Some(palette()),
+            origins: Some(Vec::new()),
+            ..Default::default()
+        };
+        match directives::parse(source) {
+            Some(parts) => doc.blocks = doc.project(source, parts, &[], &mut 0),
+            None => {
+                doc.math = text::append_markdown(
+                    source,
+                    &[],
+                    Some(&mut doc.blocks),
+                    &mut doc.text,
+                    &mut doc.spans,
+                    &mut doc.links,
+                    doc.origins.as_mut(),
+                );
+            }
+        }
+        doc
+    }
+
+    /// The source bytes behind the shown bytes `range`, from its first to its last character with
+    /// the markup in between. `None` when the selection has no single place in the source.
+    pub(crate) fn source_of(&self, source: &str, range: Range<usize>) -> Option<Range<usize>> {
+        let picked = &self.text[range.clone()];
+        let once = |within: Range<usize>| {
+            let text = &source[within.clone()];
+            let at = text.find(picked)?;
+            let next = at + picked.chars().next().map_or(1, char::len_utf8);
+            text[next..]
+                .find(picked)
+                .is_none()
+                .then(|| within.start + at..within.start + at + picked.len())
+        };
+        let origins = self.origins.as_deref().unwrap_or_default();
+        let over = |r: &Range<usize>| r.start < range.end && range.start < r.end;
+        if self.rewritten.iter().any(over) {
+            return once(0..source.len());
+        }
+        let first = origins.partition_point(|(shown, _)| shown.end <= range.start);
+        let end = origins.partition_point(|(shown, _)| shown.start < range.end);
+        let parts = origins.get(first..end)?;
+        let ((a, from), (b, to)) = (parts.first()?, parts.last()?);
+        if parts.len() == 1 && a.len() != from.len() {
+            let whole = range.start <= a.start && a.end <= range.end;
+            return once(from.clone())
+                .filter(|_| !whole)
+                .or_else(|| Some(from.clone()));
+        }
+        let start = if a.len() == from.len() {
+            from.start + range.start.saturating_sub(a.start)
+        } else {
+            from.start
+        };
+        let end = if b.len() == to.len() {
+            to.end - b.end.saturating_sub(range.end)
+        } else {
+            to.end
+        };
+        (start < end && source.is_char_boundary(start) && source.is_char_boundary(end))
+            .then_some(start..end)
+    }
+
+    /// The shown bytes that stand for the source bytes `range`.
+    pub(crate) fn shown_at(&self, source: &str, range: Range<usize>) -> Option<Range<usize>> {
+        let origins = self.origins.as_deref().unwrap_or_default();
+        let first = origins.partition_point(|(_, from)| from.end <= range.start);
+        let end = origins.partition_point(|(_, from)| from.start < range.end);
+        if let Some(parts) = origins.get(first..end)
+            && let (Some((a, from)), Some((b, to))) = (parts.first(), parts.last())
+        {
+            let start = if a.len() == from.len() {
+                a.start + range.start.saturating_sub(from.start)
+            } else {
+                a.start
+            };
+            let end = if b.len() == to.len() {
+                b.end - to.end.saturating_sub(range.end)
+            } else {
+                b.end
+            };
+            return Some(start..end);
+        }
+        // Rewritten text: only a passage found once in it is surely the same one.
+        let quote = source[range].trim();
+        let mut found = self
+            .rewritten
+            .iter()
+            .filter(|_| !quote.is_empty())
+            .flat_map(|r| {
+                self.text[r.clone()]
+                    .match_indices(quote)
+                    .map(|(i, _)| r.start + i..r.start + i + quote.len())
+            });
+        found.next().filter(|_| found.next().is_none())
     }
 
     pub(crate) fn parse_rich(source: &str) -> Option<Self> {
@@ -345,7 +484,7 @@ impl Markdown {
             palette: Some(palette()),
             ..Default::default()
         };
-        doc.blocks = doc.project(parts, &[], &mut 0);
+        doc.blocks = doc.project(source, parts, &[], &mut 0);
         doc
     }
 
@@ -353,6 +492,7 @@ impl Markdown {
     /// the same text regardless of which tab the reader happens to be viewing.
     fn project(
         &mut self,
+        source: &str,
         parts: Vec<Part<'_>>,
         schemes: &[Value],
         serial: &mut usize,
@@ -369,16 +509,7 @@ impl Markdown {
             }
             let start = self.text.len();
             match part {
-                Part::Markdown(s) => {
-                    text::append_markdown(
-                        &s,
-                        schemes,
-                        Some(&mut blocks),
-                        &mut self.text,
-                        &mut self.spans,
-                        &mut self.links,
-                    );
-                }
+                Part::Markdown(s) => self.part(source, s, schemes, Some(&mut blocks)),
                 Part::Block {
                     kind,
                     title,
@@ -387,17 +518,10 @@ impl Markdown {
                     let id = *serial;
                     *serial += 1;
                     if !title.is_empty() {
-                        text::append_markdown(
-                            &title,
-                            schemes,
-                            None,
-                            &mut self.text,
-                            &mut self.spans,
-                            &mut self.links,
-                        );
+                        self.part(source, title, schemes, None);
                     }
                     let title = start..self.text.len();
-                    let children = self.project(children, schemes, serial);
+                    let children = self.project(source, children, schemes, serial);
                     blocks.push(Block::Directive {
                         id,
                         range: start..self.text.len(),
@@ -409,6 +533,43 @@ impl Markdown {
             }
         }
         blocks
+    }
+
+    /// Projects one fragment. A borrowed one is a slice of `source`; its place there is its
+    /// address. An owned one was rewritten and has none.
+    fn part(
+        &mut self,
+        source: &str,
+        text: Cow<'_, str>,
+        schemes: &[Value],
+        blocks: Option<&mut Vec<Block>>,
+    ) {
+        let at = match &text {
+            Cow::Borrowed(s) => (s.as_ptr() as usize)
+                .checked_sub(source.as_ptr() as usize)
+                .filter(|at| source.get(*at..at + s.len()) == Some(*s)),
+            Cow::Owned(_) => None,
+        };
+        let start = self.text.len();
+        let known = self.origins.as_ref().map_or(0, Vec::len);
+        text::append_markdown(
+            &text,
+            schemes,
+            blocks,
+            &mut self.text,
+            &mut self.spans,
+            &mut self.links,
+            self.origins.as_mut().filter(|_| at.is_some()),
+        );
+        if let Some(origins) = &mut self.origins {
+            let Some(at) = at else {
+                self.rewritten.push(start..self.text.len());
+                return;
+            };
+            for (_, from) in &mut origins[known..] {
+                *from = from.start + at..from.end + at;
+            }
+        }
     }
 
     /// Only these text fragments live inside a clickable disclosure or tab.
@@ -510,6 +671,8 @@ impl Markdown {
     }
 }
 
+type Fragment<'a> = dyn FnMut(Div, Range<usize>) -> (Div, TextLayout) + 'a;
+
 fn section(
     mut body: Div,
     text: &str,
@@ -517,7 +680,7 @@ fn section(
     blocks: &[Block],
     controls: &Controls<'_>,
     inset: Pixels,
-    fragment: &mut dyn FnMut(Div, Range<usize>) -> (Div, TextLayout),
+    fragment: &mut Fragment<'_>,
 ) -> Div {
     let node = controls.node;
     let prose = |range: Range<usize>| {
@@ -526,22 +689,50 @@ fn section(
         let start = range.start + section.len() - section.trim_start_matches('\n').len();
         start..start + trimmed.len()
     };
+    // Prose, cut under each line that has cards.
+    let flow = |mut body: Div, mut range: Range<usize>, fragment: &mut Fragment<'_>| {
+        let line = |body: Div, range, fragment: &mut Fragment<'_>| {
+            let shown = prose(range);
+            if shown.is_empty() {
+                return body;
+            }
+            body.child(fragment(div().min_w_0().whitespace_normal().px(inset), shown).0)
+        };
+        while let Some(at) = controls.next_card(range.end) {
+            let stop = if at < range.start {
+                range.start
+            } else {
+                text[at..range.end]
+                    .find('\n')
+                    .map_or(range.end, |i| at + i + 1)
+            };
+            body = line(body, range.start..stop, fragment);
+            while let Some((_, card)) = controls.card_before(stop) {
+                body = body.child(card);
+            }
+            range.start = stop;
+        }
+        line(body, range, fragment)
+    };
     let mut next = range.start;
     for block in blocks {
         let i = block.range().start;
-        let before = prose(next..i.min(range.end));
-        if !before.is_empty() {
-            body = body.child(fragment(div().min_w_0().whitespace_normal().px(inset), before).0);
-        }
+        body = flow(body, next..i.min(range.end), fragment);
         next = block.range().end.min(range.end);
         match block {
-            Block::Directive { .. } => {
+            Block::Directive { title, .. } => {
                 body = body.child(rich_widgets::directive(
                     block,
                     text,
                     controls,
                     &mut |base, r, children| {
-                        section(base, text, r, children, controls, px(0.), fragment)
+                        // A title is a control of its own: its cards go under the whole block.
+                        let held = (r == *title).then(|| controls.cards.replace(no_cards()));
+                        let drawn = section(base, text, r, children, controls, px(0.), fragment);
+                        if let Some(held) = held {
+                            *controls.cards.borrow_mut() = held;
+                        }
+                        drawn
                     },
                 ));
             }
@@ -698,23 +889,26 @@ fn section(
                 );
             }
         }
+        while let Some((_, card)) = controls.card_before(next) {
+            body = body.child(card);
+        }
     }
-    let after = prose(next..range.end);
-    if after.is_empty() {
-        body
-    } else {
-        body.child(fragment(div().min_w_0().whitespace_normal().px(inset), after).0)
-    }
+    flow(body, next..range.end.max(next), fragment)
 }
 
 pub(super) fn web_link(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
+    crate::links::opens(url) || url.starts_with("mailto:")
 }
 
-/// Whether a Markdown link to `url` opens: a web address, or one of the schemes extensions
-/// registered with omp, whose links omp follows.
+/// Whether OmpDeck opens `url` itself: a web address or a file here.
+pub(super) fn own_link(url: &str) -> bool {
+    web_link(url) || crate::links::file(url)
+}
+
+/// Whether a Markdown link to `url` opens: a web address, a file here, or one of the schemes
+/// extensions registered with omp, whose links omp follows.
 pub(super) fn link_target(url: &str, schemes: &[Value]) -> bool {
-    web_link(url)
+    own_link(url)
         || !schemes.is_empty()
             && url.split_once(':').is_some_and(|(scheme, _)| {
                 schemes
@@ -765,7 +959,7 @@ pub(crate) fn hosted(source: &str, controls: Controls<'_>) -> Div {
 
 /// Open the link under a click that starts and ends on it. The press stays with the link, so a
 /// button around the text does not also act.
-fn link_clicks(line: Div, layout: TextLayout, links: text::Links) -> Div {
+pub(crate) fn link_clicks(line: Div, layout: TextLayout, links: text::Links) -> Div {
     let links = Rc::new(links);
     let line = link_cursor(line, layout.clone(), links.clone());
     let down = Rc::new(Cell::new(None));
@@ -785,7 +979,7 @@ fn link_clicks(line: Div, layout: TextLayout, links: text::Links) -> Div {
                 .iter()
                 .find(|(range, _)| range.contains(&start) && range.contains(&end))
         {
-            cx.open_url(url);
+            crate::links::open(url, cx);
         }
     })
 }
@@ -888,6 +1082,69 @@ impl Markdown {
 mod tests {
     use super::{Block, Choices, Markdown};
     use std::{path::Path, sync::Arc};
+
+    fn commented<'a>(doc: &Markdown, source: &'a str, picked: &str) -> Option<&'a str> {
+        let at = doc.text.find(picked).expect(picked);
+        let from = doc.source_of(source, at..at + picked.len())?;
+        // The way back: the quote's place in the drawing covers what was picked.
+        let back = doc.shown_at(source, from.clone()).expect("shown again");
+        assert!(
+            back.start <= at && at + picked.len() <= back.end,
+            "{picked}: {back:?}"
+        );
+        Some(&source[from])
+    }
+
+    #[test]
+    fn a_selection_becomes_the_source_it_was_drawn_from() {
+        let source = "Intro 🦉 with **bold words** and `let x = 1`, then \
+                      [the docs](https://example.com) &amp; more.\nWrapped 猫 line.\n\n\
+                      - [x] first item\n- second *item*\n\n\
+                      | A | B |\n|---|---|\n| cell one | cell two |\n\n\
+                      ```rust\nfn main() {}\n```\n";
+        let doc = Markdown::mapped(source);
+        for exact in [
+            "Intro 🦉",
+            "old word",
+            "let x = 1",
+            "x = 1",
+            "docs",
+            "猫 line",
+        ] {
+            assert_eq!(commented(&doc, source, exact), Some(exact));
+        }
+        // Markup between the ends belongs to the quote, so omp finds it in the plan.
+        for (shown, quote) in [
+            ("with bold words and", "with **bold words** and"),
+            ("words and let x", "words** and `let x"),
+            ("more.\nWrapped", "more.\nWrapped"),
+            ("first item\n• second item", "first item\n- second *item"),
+            ("cell one\tcell two", "cell one | cell two"),
+            ("main() {}", "main() {}"),
+        ] {
+            assert_eq!(commented(&doc, source, shown), Some(quote));
+        }
+        // An entity is not its own source: the whole of it stands for the character.
+        assert_eq!(commented(&doc, source, "&"), Some("&amp;"));
+        // A drawn bullet alone has no source.
+        let bullet = doc.text.find("• ").unwrap();
+        assert_eq!(doc.source_of(source, bullet..bullet + "• ".len()), None);
+    }
+
+    #[test]
+    fn directives_keep_their_place_and_rewritten_lists_need_an_unambiguous_passage() {
+        let source = "Before.\n\n:::note Read this\nInner **text** here.\n:::\n\n\
+                      :::steps\n- Do one thing\n- Do more\n  and do more\n:::\n\nAfter one.\n";
+        let doc = Markdown::mapped(source);
+        for exact in ["Before.", "Read this", "Inner ", "After one."] {
+            assert_eq!(commented(&doc, source, exact), Some(exact));
+        }
+        assert_eq!(commented(&doc, source, "one thing"), Some("one thing"));
+        // A step's further lines lose their indent, so only the words can place them.
+        assert_eq!(commented(&doc, source, "and do"), Some("and do"));
+        let twice = doc.text.find("o more").unwrap();
+        assert_eq!(doc.source_of(source, twice..twice + "o more".len()), None);
+    }
 
     #[test]
     fn outside_image_approval_is_scoped_to_message_block_slot_and_path() {

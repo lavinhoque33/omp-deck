@@ -15,6 +15,7 @@ mod doc;
 mod editor;
 pub(crate) mod layers;
 mod picker;
+mod plan;
 
 use action::{Dismissal, Gesture, NodeFence, glyph};
 
@@ -27,6 +28,7 @@ pub(crate) struct HostedState {
     rewind: layers::Rewind,
     pub(crate) anchors: layers::Anchors,
     doc: Option<doc::DocEdit>,
+    plan: plan::Plan,
     clock_wake: std::cell::RefCell<Option<(std::time::Instant, Task<()>)>>,
 }
 
@@ -35,6 +37,7 @@ impl HostedState {
         if self.doc.as_ref().is_some_and(|doc| !doc.valid(snap)) {
             self.doc = None;
         }
+        self.plan.sync(snap);
     }
 
     pub(crate) fn hides(&self, n: &SNode) -> bool {
@@ -245,6 +248,8 @@ impl Deck {
         let Some(uid) = self.desktop.active() else {
             return div();
         };
+        self.settle_comment(cx);
+        let refocus = std::mem::take(&mut self.live.hosted.plan.refocus);
         let focus = self.live.remote_focus.get_or_insert_with(|| {
             let f = cx.focus_handle();
             if !self.was_modal {
@@ -252,7 +257,7 @@ impl Deck {
             }
             f
         });
-        if !self.was_modal && std::mem::take(&mut self.request_focus) {
+        if !self.was_modal && (std::mem::take(&mut self.request_focus) || refocus) {
             focus.focus(w, cx);
         }
         let focus = focus.clone();
@@ -396,6 +401,14 @@ impl Deck {
                     }
                     return;
                 }
+                if d.plan_comment_focused(w, cx) {
+                    if k.key == "escape" && !m.modified() && !e.is_held {
+                        d.close_plan_part(w, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
                 if !m.control && !m.alt && !m.platform {
                     if k.key == "f6" {
                         // Tab belongs to omp (completion, fields and page navigation).
@@ -440,6 +453,14 @@ impl Deck {
                     cx.notify();
                     return;
                 }
+                if at_omp
+                    && (k.key == "enter" && !m.modified() && d.plan_waits(cx)
+                        || k.key == "c" && m.control && !m.alt && d.copy_plan_selection(cx))
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if at_omp && d.field_key(uid, k, cx) {
                     cx.stop_propagation();
                     cx.notify();
@@ -452,7 +473,7 @@ impl Deck {
                     && !m.shift
                     && !m.function
                 {
-                    if !e.is_held {
+                    if !e.is_held && !d.close_plan_part(w, cx) {
                         d.dismiss_omp(uid);
                     }
                     cx.stop_propagation();
@@ -699,6 +720,9 @@ impl Surface<'_> {
         if n.kind == "doc" {
             return self.document(s, n, cx);
         }
+        if n.kind == "menu" && !n.arr("items").is_empty() {
+            return self.menu(s, n, cx);
+        }
         if n.kind == "list" {
             let list = self.grouped_list(s, n, cx);
             // The command to approve, character for character.
@@ -934,7 +958,7 @@ impl Surface<'_> {
         let collapsed = fold && n.flag("collapsed");
         let selected = n.flag("selected") || s.focus.as_deref() == Some(&n.id);
         let picked = n.str("mark") == Some("pick");
-        let across = matches!(n.kind.as_str(), "row" | "status");
+        let across = matches!(n.kind.as_str(), "row" | "status" | "buttons");
         let mut body = if across { row().flex_wrap() } else { column() };
         // Capped so that long text in a row wraps; shrinking would squeeze columns' heights too.
         body = body

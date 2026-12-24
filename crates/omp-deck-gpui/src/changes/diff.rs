@@ -1,9 +1,14 @@
 use super::diff_document::{
-    Document, Lane, Mark, Offsets, Selection, SplitRow, line_content, syntax_side, syntax_source,
-    token_color,
+    Document, Hit, Lane, Mark, Offsets, Selection, SplitRow, line_content, syntax_side,
+    syntax_source, token_color, word_bytes,
 };
-use super::*;
-use desktop::{DiffKind, DiffLine, DiffModel, DiffModelRow, Quote, Quoted};
+use super::{
+    recorded::{self, shown},
+    *,
+};
+use desktop::{
+    DiffKind, DiffLine, DiffModel, DiffModelRow, Quote, Quoted, ShownDiff, recorded::Recorded,
+};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -19,6 +24,24 @@ const GLYPH: Pixels = px(7.4);
 fn content<'a>(model: &'a DiffModel, row: &DiffModelRow) -> &'a str {
     let numbered = row.old.is_some() || row.new.is_some();
     line_content(row.kind, numbered, model.text_of(row))
+}
+
+fn quoted_line<'a>(model: &'a DiffModel, row: &DiffModelRow, selected: bool) -> DiffLine<'a> {
+    DiffLine {
+        kind: match row.kind {
+            RowKind::Add => DiffKind::Add,
+            RowKind::Del => DiffKind::Del,
+            // A combined diff's rows have no numbers to place them by.
+            RowKind::Context if row.new.is_some() => DiffKind::Ctx,
+            RowKind::NoNewline => DiffKind::NoEol,
+            RowKind::Hunk => DiffKind::Hunk,
+            RowKind::Context | RowKind::Meta => DiffKind::Meta,
+        },
+        old: row.old,
+        new: row.new,
+        text: content(model, row),
+        selected,
+    }
 }
 
 /// The rows of the shown diff a comment covers, on its side.
@@ -55,7 +78,8 @@ pub(super) struct Diff {
     epoch: u64,
     doc: Document,
     split: bool,
-    syntax: desktop::SyntaxCache,
+    /// One of every shown file.
+    syntax: Vec<desktop::SyntaxCache>,
     syntax_generation: u64,
     selection: Option<Selection>,
     /// The selection bar's name for a selection in the document of an epoch.
@@ -109,6 +133,34 @@ impl Diff {
     pub(super) fn end_drag(&mut self) -> bool {
         self.seeking = false;
         std::mem::take(&mut self.dragging)
+    }
+    /// Whatever is shown next is another document, although the place in it is kept.
+    pub(super) fn forget(&mut self) {
+        self.model = None;
+    }
+    /// The row at the top of the view.
+    pub(super) fn top_row(&self) -> usize {
+        let top = self.list.logical_scroll_top().item_ix;
+        [Lane::After, Lane::Before]
+            .into_iter()
+            .find_map(|lane| {
+                self.doc
+                    .row(top, if self.split { lane } else { Lane::Unified })
+            })
+            .unwrap_or_default()
+    }
+    pub(super) fn show_row(&mut self, row: usize) {
+        self.list.scroll_to(ListOffset {
+            item_ix: self.doc.slot(row, self.split),
+            offset_in_item: px(0.),
+        });
+    }
+    /// The rows that name files are taller than lines.
+    fn measure_files(&self, recorded: Option<&Recorded>) {
+        for file in recorded.into_iter().flat_map(|r| &r.files) {
+            let slot = self.doc.slot(file.rows.start, self.split);
+            self.list.remeasure_items(slot..slot + 1);
+        }
     }
     pub(super) fn reset_document(&mut self) {
         self.model = None;
@@ -228,28 +280,41 @@ impl Diff {
     }
 }
 
-struct Hit {
-    layout: TextLayout,
-    offsets: Offsets,
-}
-impl Hit {
-    fn byte_at(&self, x: Pixels) -> usize {
-        let byte = self
-            .layout
-            .index_for_position(point(x, self.layout.bounds().center().y))
-            .unwrap_or_else(|i| i);
-        self.offsets.source(byte)
-    }
+/// The action at the end of a hunk's header row.
+fn hunk_button(
+    verb: &'static str,
+    row: usize,
+    epoch: u64,
+    deck: &WeakEntity<Deck>,
+) -> Stateful<Div> {
+    crate::chrome::raised_button(("move-hunk", row))
+        .map(crate::chrome::compact)
+        .flex_none()
+        .mr(px(6.))
+        .child(format!("{verb} hunk"))
+        .tooltip(crate::inventory::tip(if verb == "Stage" {
+            "Stage only this part of the file"
+        } else {
+            "Take only this part out of the next commit"
+        }))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(listen(deck, move |d, _, _, cx| {
+            let Some((shown, None)) = shown(&d.review.recorded, &d.desktop) else {
+                return;
+            };
+            if d.review.diff.is_current(epoch, &shown.model) {
+                let picked = shown.model.picked(shown.model.hunk(row));
+                d.desktop.changes_action(Act::MoveLines(picked));
+                cx.notify();
+            }
+        }))
 }
 
 impl Deck {
     /// Brings the shown diff's rows, the comments on them and the draft up to date.
     pub(super) fn sync_diff(&mut self) {
-        let Some(v) = self.desktop.changes() else {
-            return;
-        };
         let state = &mut self.review.diff;
-        let DiffPane::Ready(shown) = &v.diff else {
+        let Some((shown, recorded)) = shown(&self.review.recorded, &self.desktop) else {
             if state.model.is_some() {
                 state.reset_document();
             }
@@ -259,12 +324,15 @@ impl Deck {
         let model = &shown.model;
         if Some(new_model) != state.model {
             let previous = state.list.logical_scroll_top();
-            let same_file = state.model.is_some() && state.file.as_ref() == Some(&shown.key);
+            let same_file = state.file.as_ref() == Some(&shown.key);
             state.model = Some(new_model);
             state.syntax_generation = state.syntax_generation.wrapping_add(1);
             state.doc = Document::new(
                 model.rows().len(),
                 model.display_columns().1,
+                recorded
+                    .into_iter()
+                    .flat_map(|r| r.files.iter().map(|f| f.rows.start)),
                 model
                     .rows()
                     .iter()
@@ -272,14 +340,21 @@ impl Deck {
             );
             state.placed = Placed::default();
             state.reset_layout();
+            state.measure_files(recorded);
+            let files = recorded.map_or(1, |r| r.files.len());
             if same_file {
                 state.list.scroll_to(previous);
             } else {
                 state.folded_threads.clear();
-                state.syntax = Default::default();
+                state.syntax.clear();
             }
+            state.syntax.resize_with(files, Default::default);
             state.file = Some(shown.key.clone());
         }
+        // Comments belong to git's changes.
+        let Some(v) = self.desktop.changes().filter(|_| recorded.is_none()) else {
+            return;
+        };
         let place = |loc: &Loc| {
             Some(Rows {
                 side: loc.span.side,
@@ -327,11 +402,58 @@ impl Deck {
         state.attach_threads(threads, editor);
     }
 
-    pub(super) fn file_diff(&mut self, compact: bool, width: Pixels, cx: &Context<Self>) -> Div {
-        let Some(v) = self.desktop.changes() else {
-            return div();
+    /// Highlighted lines of one side of `file`.
+    fn diff_syntax(
+        &self,
+        shown: &ShownDiff,
+        recorded: Option<&Recorded>,
+        file: usize,
+        side: usize,
+    ) -> Option<desktop::Hl> {
+        if shown.binary {
+            return None;
+        }
+        let state = &self.review.diff;
+        let model = &shown.model;
+        let (path, rows) = match recorded {
+            Some(r) => (&r.files.get(file)?.path, r.files[file].rows.clone()),
+            None => (&shown.key.path, 0..model.rows().len()),
         };
-        let DiffPane::Ready(shown) = &v.diff else {
+        self.desktop.syntax(
+            state.syntax.get(file)?,
+            ["diff-before", "diff-after"][side],
+            state.syntax_generation,
+            || {
+                syntax_source(
+                    path,
+                    model.rows()[rows].iter().map(|r| {
+                        (
+                            r.kind,
+                            if side == 0 {
+                                r.old.is_some()
+                            } else {
+                                r.new.is_some()
+                            },
+                            model.text_of(r),
+                        )
+                    }),
+                )
+            },
+        )
+    }
+
+    /// The line of the shown file, as it is now, at the top of its diff.
+    pub(super) fn line_in_view(&self) -> Option<u32> {
+        let (shown, _) = shown(&None, &self.desktop)?;
+        let rows = shown.model.rows().get(self.review.diff.top_row()..)?;
+        rows.iter().find_map(|row| row.new)
+    }
+
+    pub(super) fn file_diff(&mut self, compact: bool, width: Pixels, cx: &Context<Self>) -> Div {
+        let Some((shown, recorded)) = shown(&self.review.recorded, &self.desktop) else {
+            let Some(v) = self.desktop.changes() else {
+                return div();
+            };
             let message = match &v.diff {
                 DiffPane::Idle => "Select a file to review its changes.",
                 DiffPane::Loading => "Loading diff…",
@@ -353,29 +475,16 @@ impl Deck {
         state.width = width;
         state.offset = state.offset.min(state.max_offset());
         let split = state.split;
-        let highlight = |side: usize, key: &'static str| {
-            self.desktop
-                .syntax(&state.syntax, key, state.syntax_generation, || {
-                    syntax_source(
-                        &shown.key.path,
-                        model.rows().iter().map(|r| {
-                            (
-                                r.kind,
-                                if side == 0 {
-                                    r.old.is_some()
-                                } else {
-                                    r.new.is_some()
-                                },
-                                model.text_of(r),
-                            )
-                        }),
-                    )
-                })
-        };
-        let highlights = if shown.binary || model.rows().is_empty() {
-            [None, None]
-        } else {
-            [highlight(0, "diff-before"), highlight(1, "diff-after")]
+        let hint = match (compact, recorded.is_some()) {
+            (_, true) => format!(
+                "Drag to select lines · {} adds them to your message · Ctrl+C copies",
+                crate::selection_bar::KEYS
+            ),
+            (true, _) => "Gutter: comment · Shift: extend".to_owned(),
+            (false, _) => {
+                "Click gutter to comment · Shift+click extends · Drag code to select · Ctrl+C copies"
+                    .to_owned()
+            }
         };
         let mut header = row()
             .flex_wrap()
@@ -385,8 +494,14 @@ impl Deck {
             .flex_shrink_0()
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(crate::chrome::info_badge(format!("+{}", shown.added)).text_color(rgb(TEAL)))
-            .child(crate::chrome::info_badge(format!("−{}", shown.removed)).text_color(rgb(RED)))
+            .when(recorded.is_none(), |r| {
+                r.child(
+                    crate::chrome::info_badge(format!("+{}", shown.added)).text_color(rgb(TEAL)),
+                )
+                .child(
+                    crate::chrome::info_badge(format!("−{}", shown.removed)).text_color(rgb(RED)),
+                )
+            })
             .when(shown.binary, |r| r.child(label("Binary file")))
             .when(shown.truncated, |r| r.child(pill("Truncated diff", GOLD)))
             .child(div().flex_1());
@@ -405,11 +520,6 @@ impl Deck {
         }
         let mut editor = card_surface().flex_1().child(header);
         if !shown.binary && !model.rows().is_empty() {
-            let hint = if compact {
-                "Gutter: comment · Shift: extend"
-            } else {
-                "Click gutter to comment · Shift+click extends · Drag code to select · Ctrl+C copies"
-            };
             editor = editor.child(
                 row()
                     .gap_1()
@@ -447,7 +557,7 @@ impl Deck {
                 };
                 deck_entity
                     .read(app)
-                    .diff_row(slot, epoch, &highlights, &deck)
+                    .diff_row(slot, epoch, &deck)
                     .into_any_element()
             })
             .w_full()
@@ -510,17 +620,8 @@ impl Deck {
         editor
     }
 
-    fn diff_row(
-        &self,
-        slot: usize,
-        epoch: u64,
-        highlights: &[Option<desktop::Hl>; 2],
-        deck: &WeakEntity<Deck>,
-    ) -> Div {
-        let Some(view) = self.desktop.changes() else {
-            return div();
-        };
-        let DiffPane::Ready(shown) = &view.diff else {
+    fn diff_row(&self, slot: usize, epoch: u64, deck: &WeakEntity<Deck>) -> Div {
+        let Some((shown, recorded)) = shown(&self.review.recorded, &self.desktop) else {
             return div();
         };
         let state = &self.review.diff;
@@ -528,10 +629,47 @@ impl Deck {
             return div();
         }
         let model = &shown.model;
+        let moves = (self.desktop.changes())
+            .filter(|_| recorded.is_none())
+            .and_then(|v| v.moves_lines());
+        let head = recorded
+            .zip(state.doc.row(
+                slot,
+                if state.split {
+                    Lane::After
+                } else {
+                    Lane::Unified
+                },
+            ))
+            .and_then(|(r, i)| Some((r, i, r.head(i)?)));
+        if let Some((recorded, i, head)) = head {
+            let height = if matches!(head, recorded::Head::File(_)) {
+                recorded::FILE_ROW
+            } else {
+                LINE_HEIGHT
+            };
+            let marked = state.selection.is_some_and(|s| {
+                let (a, b) = s.bounds();
+                a.slot < slot && slot < b.slot
+            });
+            return div().child(
+                div()
+                    .id(("diff-line", slot))
+                    .h(height)
+                    .w_full()
+                    .min_w_0()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(12.))
+                    .line_height(px(17.))
+                    .when(marked, |d| d.bg(selection_fill()))
+                    .child(self.recorded_head(recorded, i, head, deck)),
+            );
+        }
         let cell = |i: usize, lane: Lane, wide: bool| {
             let r = &model.rows()[i];
             let text = content(model, r);
-            let source = &highlights[syntax_side(lane, r.kind)];
+            let file = recorded.map_or(0, |r| r.file_at(i));
+            let source = self.diff_syntax(shown, recorded, file, syntax_side(lane, r.kind));
             let mut spans = Vec::new();
             let (display, offsets) = Offsets::show(text, model.display_columns().1);
             if let Some(tokens) = source
@@ -569,12 +707,10 @@ impl Deck {
                 }
             }
             let styled = StyledText::new(display).with_highlights(spans);
-            let hit = Rc::new(Hit {
-                layout: styled.layout().clone(),
-                offsets,
-            });
+            let hit = Rc::new(Hit::new(styled.layout().clone(), offsets));
             let commentable = model
                 .commentable(i)
+                .filter(|_| recorded.is_none())
                 .filter(|(s, _)| wide || (*s == Side::Old) == (lane == Lane::Before));
             let comment_key = commentable.map(|(s, n)| (s, n, i, epoch));
             let marked = commentable
@@ -709,7 +845,12 @@ impl Deck {
                         .text_color(rgb(if r.kind == RowKind::Add { TEAL } else { RED }))
                         .child(extra),
                 )
-                .child(code);
+                .child(code)
+                .children(
+                    moves
+                        .filter(|_| r.kind == RowKind::Hunk)
+                        .map(|verb| hunk_button(verb, i, epoch, deck)),
+                );
             (band.into_any_element(), Some(hit))
         };
         let blank = || {
@@ -812,7 +953,9 @@ impl Deck {
                     cx.stop_propagation();
                 }))
                 .child(content)
-                .when_some(self.inline_review(slot, deck), |r, thread| r.child(thread)),
+                .when(recorded.is_none(), |r| {
+                    r.children(self.inline_review(slot, deck))
+                }),
         )
     }
 
@@ -825,10 +968,7 @@ impl Deck {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(v) = self.desktop.changes() else {
-            return;
-        };
-        let DiffPane::Ready(shown) = &v.diff else {
+        let Some((shown, _)) = shown(&self.review.recorded, &self.desktop) else {
             return;
         };
         let state = &mut self.review.diff;
@@ -859,22 +999,7 @@ impl Deck {
                         .char_indices()
                         .nth(shown.model.display_columns().1)
                         .map_or(text, |(end, _)| &text[..end]);
-                    let (a, b) = desktop::word_at(
-                        visible,
-                        visible[..visible.floor_char_boundary(at.byte)]
-                            .chars()
-                            .count(),
-                    );
-                    (
-                        visible
-                            .char_indices()
-                            .nth(a)
-                            .map_or(visible.len(), |(p, _)| p),
-                        visible
-                            .char_indices()
-                            .nth(b)
-                            .map_or(visible.len(), |(p, _)| p),
-                    )
+                    word_bytes(visible, at.byte)
                 }
                 _ => (0, text.len()),
             };
@@ -927,9 +1052,11 @@ impl Deck {
     }
 
     fn diff_drag_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hidden =
+            !self.recorded_on_screen() && self.desktop.changes().is_none_or(|v| v.show_checkpoints);
         let state = &mut self.review.diff;
         state.autoscroll = false;
-        if !state.dragging || self.desktop.changes().is_none_or(|v| v.show_checkpoints) {
+        if !state.dragging || hidden {
             return;
         }
         let list = &state.list;
@@ -1014,13 +1141,8 @@ impl Deck {
     /// The selected rows of the shown diff in order: `(row, its content, the part selected)`.
     fn selected_diff(&self) -> impl Iterator<Item = (usize, &str, Range<usize>)> {
         let state = &self.review.diff;
-        let shown = self
-            .desktop
-            .changes()
-            .and_then(|v| match &v.diff {
-                DiffPane::Ready(shown) => Some(shown),
-                _ => None,
-            })
+        let shown = shown(&self.review.recorded, &self.desktop)
+            .map(|(shown, _)| shown)
             .filter(|shown| state.is_current(state.epoch, &shown.model));
         let selection = state.selection.zip(shown);
         selection.into_iter().flat_map(move |(selection, shown)| {
@@ -1031,6 +1153,33 @@ impl Deck {
                 Some((i, text, selection.range(slot, text)?))
             })
         })
+    }
+
+    /// Stages the changed lines of the selection, or unstages them. Side by side, a selected line
+    /// stands for the one across from it too.
+    pub(crate) fn move_selected_lines(&mut self, cx: &mut Context<Self>) {
+        let state = &self.review.diff;
+        let Some((shown, None)) = shown(&self.review.recorded, &self.desktop) else {
+            return;
+        };
+        let mut rows: Vec<usize> = Vec::new();
+        for (i, text, range) in self.selected_diff() {
+            if range.is_empty() && !text.is_empty() {
+                continue;
+            }
+            match state
+                .doc
+                .pair(state.doc.slot(i, true))
+                .filter(|_| state.split)
+            {
+                Some(SplitRow::Pair(a, b)) => rows.extend([a, b].into_iter().flatten()),
+                _ => rows.push(i),
+            }
+        }
+        rows.sort_unstable();
+        let picked = shown.model.picked(rows.into_iter());
+        self.desktop.changes_action(Act::MoveLines(picked));
+        cx.notify();
     }
 
     pub(crate) fn copy_diff_selection(&self, cx: &mut Context<Self>) {
@@ -1054,31 +1203,29 @@ impl Deck {
             .filter(|(_, text, range)| !range.is_empty() || text.is_empty())
             .map(|(i, ..)| i)
             .collect();
-        let v = self.desktop.changes()?;
-        let DiffPane::Ready(shown) = &v.diff else {
-            return None;
-        };
+        let (shown, _) = shown(&self.review.recorded, &self.desktop)?;
         let model = &shown.model;
+        let line = |i: usize| quoted_line(model, &model.rows()[i], selected.contains(&i));
         let mut quote = Quote::new(cwd);
-        quote.diff(
-            Some(&v.root.as_ref()?.join(&shown.key.path).to_string_lossy()),
-            &v.about()?,
-            model.rows().iter().enumerate().map(|(i, row)| DiffLine {
-                kind: match row.kind {
-                    RowKind::Add => DiffKind::Add,
-                    RowKind::Del => DiffKind::Del,
-                    // A combined diff's rows have no numbers to place them by.
-                    RowKind::Context if row.new.is_some() => DiffKind::Ctx,
-                    RowKind::NoNewline => DiffKind::NoEol,
-                    RowKind::Hunk => DiffKind::Hunk,
-                    RowKind::Context | RowKind::Meta => DiffKind::Meta,
-                },
-                old: row.old,
-                new: row.new,
-                text: content(model, row),
-                selected: selected.contains(&i),
-            }),
-        );
+        if let Some(open) = self.review.recorded.as_ref().filter(|o| o.on_screen()) {
+            for (path, by, rows) in open.patches() {
+                if !rows.clone().any(|i| selected.contains(&i)) {
+                    continue;
+                }
+                let note = |side| match side {
+                    Side::Old => format!(" (removed; recorded by {by})"),
+                    Side::New => format!(" (recorded by {by}; may have changed since)"),
+                };
+                quote.noted_diff(Some(&path.to_string_lossy()), note, rows.map(line));
+            }
+        } else {
+            let v = self.desktop.changes()?;
+            quote.diff(
+                Some(&v.root.as_ref()?.join(&shown.key.path).to_string_lossy()),
+                &v.about()?,
+                (0..model.rows().len()).map(line),
+            );
+        }
         quote.finish()
     }
 

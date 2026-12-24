@@ -1029,21 +1029,55 @@ fn read_tail(path: &Path) -> io::Result<Vec<u8>> {
 /// killed on timeout or when `cancel` becomes true; stdout is drained on its own thread so a
 /// large output can never block the child.
 pub(crate) fn run_capture(
-    mut cmd: Command,
+    cmd: Command,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Option<Vec<u8>> {
+    run_read(cmd, Stdio::null(), timeout, cancel, |mut stdout| {
+        let mut data = Vec::new();
+        stdout.read_to_end(&mut data).map(|_| data)
+    })
+    .ok()
+}
+
+/// Why a command has no output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoOutput {
+    NotStarted,
+    /// It took too long, was called off, or its output broke off.
+    Stopped,
+    /// It ended with an error, and this is the start of what it said on a piped stderr.
+    Failed(String),
+}
+
+/// [`run_capture`] for output that is not kept whole: `read` gets it, on its own thread.
+pub(crate) fn run_read<T: Send + 'static>(
+    mut cmd: Command,
+    stderr: Stdio,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    read: impl FnOnce(std::process::ChildStdout) -> io::Result<T> + Send + 'static,
+) -> Result<T, NoOutput> {
     let mut child = platform::no_window(&mut cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
+        .map_err(|_| NoOutput::NotStarted)?;
+    let stdout = child.stdout.take().ok_or(NoOutput::NotStarted)?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut data = Vec::new();
-        let _ = tx.send(stdout.read_to_end(&mut data).map(|_| data));
+        let _ = tx.send(read(stdout));
+    });
+    let said = child.stderr.take().map(|mut stderr| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            let _ = (&mut stderr).take(4096).read_to_end(&mut said);
+            let _ = tx.send(said);
+            let _ = io::copy(&mut stderr, &mut io::sink());
+        });
+        rx
     });
     let deadline = Instant::now() + timeout;
     let data = loop {
@@ -1057,14 +1091,19 @@ pub(crate) fn run_capture(
                     // The reader thread ends when the pipe closes; it is not joined here.
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return Err(NoOutput::Stopped);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break None,
         }
     };
-    let status = child.wait().ok()?;
-    status.success().then_some(data?)
+    if child.wait().map_err(|_| NoOutput::Stopped)?.success() {
+        return data.ok_or(NoOutput::Stopped);
+    }
+    // The pipe may outlive the command, in the hands of something it started.
+    let said = said.and_then(|rx| rx.recv_timeout(Duration::from_secs(1)).ok());
+    let said = String::from_utf8_lossy(&said.unwrap_or_default()).into_owned();
+    Err(NoOutput::Failed(said))
 }
 
 // ---------------------------------------------------------------------------------------------

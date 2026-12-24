@@ -15,17 +15,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use serde::Deserialize;
 
+use super::follow::{Feed, Follower};
 use super::scan::{strip_preamble, task_gist};
-use super::tail::{self, LineTail, from_epoch_ms, line_timestamp, line_type, simple_str};
-use crate::status::lock;
+use super::tail::{
+    self, LineTail, from_epoch_ms, line_timestamp, line_type, result_end, simple_str,
+};
 
 /// Tail starts at most this far back; the first (partial) line is skipped.
 const START_WINDOW: u64 = 256 * 1024;
@@ -33,12 +32,10 @@ const START_WINDOW: u64 = 256 * 1024;
 const MAX_PER_AGENT: usize = 256;
 /// Rows kept in the merged view.
 const MAX_MERGED: usize = 2000;
-/// Watcher poll cadence.
-const POLL: Duration = Duration::from_millis(500);
 /// `ActivityRow::summary` cap (chars).
 const MAX_SUMMARY_CHARS: usize = 240;
 /// A `message` line states its role / ids within this many leading bytes.
-const ROLE_PEEK: usize = 600;
+pub(super) const ROLE_PEEK: usize = 600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ActivityKind {
@@ -76,7 +73,7 @@ pub struct ActivityRow {
 }
 
 /// Collapse whitespace runs to one space and cut to [`MAX_SUMMARY_CHARS`] chars.
-fn summarize(text: &str) -> String {
+pub(super) fn summarize(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(256));
     let mut gap = true;
     for c in text.chars() {
@@ -103,47 +100,50 @@ struct SessionInit {
 }
 
 #[derive(Deserialize)]
-struct MessageEntry<'a> {
-    id: Option<String>,
+pub(super) struct MessageEntry<'a> {
+    pub(super) id: Option<String>,
     #[serde(borrow)]
-    message: Message<'a>,
+    pub(super) message: Message<'a>,
 }
 
 #[derive(Deserialize)]
-struct Message<'a> {
+pub(super) struct Message<'a> {
     #[serde(borrow, default)]
-    content: Option<Content<'a>>,
+    pub(super) content: Option<Content<'a>>,
     #[serde(default)]
-    timestamp: Option<f64>,
+    pub(super) timestamp: Option<f64>,
+    /// How long the model took, in milliseconds.
+    #[serde(default)]
+    pub(super) duration: Option<f64>,
     #[serde(rename = "stopReason", default)]
-    stop_reason: Option<String>,
+    pub(super) stop_reason: Option<String>,
     #[serde(rename = "errorMessage", default)]
-    error_message: Option<String>,
+    pub(super) error_message: Option<String>,
     #[serde(rename = "isError", default)]
     is_error: Option<bool>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Content<'a> {
+pub(super) enum Content<'a> {
     Text(String),
     Parts(#[serde(borrow)] Vec<Part<'a>>),
 }
 
 #[derive(Deserialize)]
-struct Part<'a> {
+pub(super) struct Part<'a> {
     #[serde(rename = "type", borrow, default)]
-    kind: Option<std::borrow::Cow<'a, str>>,
+    pub(super) kind: Option<std::borrow::Cow<'a, str>>,
     #[serde(default)]
-    text: Option<String>,
+    pub(super) text: Option<String>,
     #[serde(default)]
-    id: Option<String>,
+    pub(super) id: Option<String>,
     #[serde(default)]
-    name: Option<String>,
+    pub(super) name: Option<String>,
     #[serde(default)]
-    arguments: Option<serde_json::Value>,
+    pub(super) arguments: Option<serde_json::Value>,
     #[serde(default)]
-    intent: Option<String>,
+    pub(super) intent: Option<String>,
 }
 #[derive(Deserialize)]
 struct CustomMessage {
@@ -170,7 +170,7 @@ struct ExitData {
     reason: Option<String>,
 }
 
-fn parse<'a, T: Deserialize<'a>>(line: &'a [u8], what: &str) -> Option<T> {
+pub(super) fn parse<'a, T: Deserialize<'a>>(line: &'a [u8], what: &str) -> Option<T> {
     match serde_json::from_slice(line) {
         Ok(v) => Some(v),
         Err(e) => {
@@ -183,25 +183,36 @@ fn parse<'a, T: Deserialize<'a>>(line: &'a [u8], what: &str) -> Option<T> {
     }
 }
 
-/// omp's tool summary rule (`agent-activity.ts` `F(name, args)`): `args.i` / `args.intent`
-/// first, then per-tool fields (read→path, grep→`pattern · path`, glob→path, bash→command,
-/// write/edit→path, `wait` gets its fixed text), else path/query/name/task/title, else compact
-/// JSON.
-fn tool_summary(name: &str, args: &serde_json::Value, intent: Option<&str>) -> String {
-    if let Some(i) = intent.filter(|i| !i.trim().is_empty()) {
-        return summarize(i);
-    }
+/// omp's tool summary rule (`agent-activity.ts` `F(name, args)`): why the agent makes the call
+/// when it said so, else [`argument_summary`].
+pub(super) fn tool_summary(name: &str, args: &serde_json::Value, intent: Option<&str>) -> String {
+    tool_intent(args, intent)
+        .or_else(|| argument_summary(name, args))
+        .unwrap_or_else(|| match name {
+            "wait" => "Waiting for background work or a peer".to_owned(),
+            _ => serde_json::to_string(args).map_or_else(|_| String::new(), |s| summarize(&s)),
+        })
+}
+
+/// `intent`, else `args.i` / `args.intent`.
+pub(super) fn tool_intent(args: &serde_json::Value, intent: Option<&str>) -> Option<String> {
+    let field = |k: &str| args.get(k).and_then(serde_json::Value::as_str);
+    [intent, field("i"), field("intent")]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.trim().is_empty())
+        .map(summarize)
+}
+
+/// Per-tool fields (read→path, grep→`pattern · path`, glob→path, bash→command, write/edit→path),
+/// else path/query/name/task/title. (Without any of them omp shows compact JSON, and a fixed text
+/// for `wait`.)
+pub(super) fn argument_summary(name: &str, args: &serde_json::Value) -> Option<String> {
     let field = |k: &str| {
         args.get(k)
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.trim().is_empty())
     };
-    if let Some(i) = field("i") {
-        return summarize(i);
-    }
-    if let Some(i) = field("intent") {
-        return summarize(i);
-    }
     let summary = match name {
         "read" | "glob" | "write" | "edit" => field("path").map(str::to_owned),
         "grep" => match (field("pattern"), field("path")) {
@@ -211,20 +222,14 @@ fn tool_summary(name: &str, args: &serde_json::Value, intent: Option<&str>) -> S
             (None, None) => None,
         },
         "bash" => field("command").map(str::to_owned),
-        "wait" => Some("Waiting for background work or a peer".to_owned()),
         _ => None,
     };
-    if let Some(s) = summary {
-        return summarize(&s);
-    }
-    for k in ["path", "query", "name", "task", "title"] {
-        if let Some(s) = field(k) {
-            return summarize(s);
-        }
-    }
-    match serde_json::to_string(args) {
-        Ok(s) => summarize(&s),
-        Err(_) => String::new(),
+    match summary {
+        Some(s) => Some(summarize(&s)),
+        None => ["path", "query", "name", "task", "title"]
+            .into_iter()
+            .find_map(field)
+            .map(summarize),
     }
 }
 
@@ -377,11 +382,7 @@ impl AgentFeed {
         let Some(call) = simple_str(line, "toolCallId", ROLE_PEEK + 200) else {
             return;
         };
-        let error = memchr::memmem::find(
-            &line[..line.len().min(ROLE_PEEK + 800)],
-            b"\"isError\":true",
-        )
-        .is_some();
+        let (error, _) = result_end(line);
         let at = line_timestamp(line);
         let idx = self.pending.remove(call).or_else(|| {
             // Fall back to a linear scan: the row may predate the watcher's start window.
@@ -645,9 +646,9 @@ impl Watched {
     }
 
     /// Reads whatever was appended; `Ok(true)` when the feed changed.
-    fn refresh(&mut self) -> io::Result<bool> {
+    fn refresh(&mut self, stop: &AtomicBool) -> io::Result<bool> {
         let mut changed = false;
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             let chunk = self.tail.poll()?;
             if chunk.reset {
                 let tombstone = self.feed.tombstone.clone();
@@ -713,13 +714,17 @@ impl AgentActivity {
 
     /// Reads whatever was appended; `Ok(true)` when any feed changed.
     pub fn refresh(&mut self) -> io::Result<bool> {
+        self.refresh_until(&AtomicBool::new(false))
+    }
+
+    fn refresh_until(&mut self, stop: &AtomicBool) -> io::Result<bool> {
         let mut changed = false;
         let mut missing = Vec::new();
         for path in self.order.clone() {
             let Some(w) = self.watched.get_mut(&path) else {
                 continue;
             };
-            match w.refresh() {
+            match w.refresh(stop) {
                 Ok(c) => changed |= c,
                 Err(e)
                     if e.kind() == io::ErrorKind::NotFound
@@ -761,131 +766,38 @@ impl Default for AgentActivity {
     }
 }
 
-struct Shared {
-    latest: Mutex<Arc<Vec<ActivityRow>>>,
-    revision: AtomicU64,
-    agents: Mutex<Vec<(String, PathBuf)>>,
-    tombstones: Mutex<HashMap<PathBuf, PathBuf>>,
-    stop: Mutex<bool>,
-    wake: Condvar,
+/// `<transcript>.tombstone`: omp writes it next to the transcript of an agent it killed.
+pub(super) fn tombstone_of(transcript: &Path) -> PathBuf {
+    let mut t = transcript.as_os_str().to_owned();
+    t.push(".tombstone");
+    PathBuf::from(t)
 }
 
-/// Follows a set of transcripts every 500 ms; `latest()` is newest first (≤ 2000 rows).
-/// `set_agents` replaces the watched set; drop stops the thread. Does no work when no agents
-/// are set.
-pub struct ActivityWatcher {
-    shared: Arc<Shared>,
-    handle: Option<JoinHandle<()>>,
-}
+impl Feed for AgentActivity {
+    type View = Vec<ActivityRow>;
+    const THREAD: &'static str = "deck-activity";
 
-impl ActivityWatcher {
-    pub fn spawn(agents: Vec<(String, PathBuf)>, on_update: impl Fn() + Send + 'static) -> Self {
-        let shared = Arc::new(Shared {
-            latest: Mutex::new(Arc::new(Vec::new())),
-            revision: AtomicU64::new(0),
-            agents: Mutex::new(agents),
-            tombstones: Mutex::new(HashMap::new()),
-            stop: Mutex::new(false),
-            wake: Condvar::new(),
-        });
-        let worker = Arc::clone(&shared);
-        let handle = std::thread::Builder::new()
-            .name("deck-activity".into())
-            .spawn(move || run(&worker, &on_update));
-        let handle = match handle {
-            Ok(h) => Some(h),
-            Err(e) => {
-                log::error!("cannot spawn activity watcher thread: {e}");
-                None
-            }
-        };
-        ActivityWatcher { shared, handle }
-    }
-
-    /// Replaces the watched `(id, transcript)` set (and their tombstone sidecars, derived as
-    /// `<transcript>.tombstone`).
-    pub fn set_agents(&self, agents: Vec<(String, PathBuf)>) {
-        *lock(&self.shared.agents) = agents;
-        self.shared.wake.notify_all();
-    }
-
-    /// Merged rows, newest first (≤ 2000).
-    pub fn latest(&self) -> Arc<Vec<ActivityRow>> {
-        lock(&self.shared.latest).clone()
-    }
-
-    /// Bumps on every change.
-    pub fn revision(&self) -> u64 {
-        self.shared.revision.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for ActivityWatcher {
-    fn drop(&mut self) {
-        *lock(&self.shared.stop) = true;
-        self.shared.wake.notify_all();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-fn run(shared: &Shared, on_update: &dyn Fn()) {
-    let mut core = AgentActivity::new();
-    let mut warned = false;
-    loop {
-        let agents = lock(&shared.agents).clone();
-        // Tombstones ride next to their transcripts (`<id>.jsonl.tombstone`).
-        let tombstones: HashMap<PathBuf, PathBuf> = agents
+    fn follow(&mut self, agents: Vec<(String, PathBuf)>) -> bool {
+        let before = self.order.clone();
+        let tombstones = agents
             .iter()
-            .map(|(_, p)| {
-                let mut t = p.as_os_str().to_owned();
-                t.push(".tombstone");
-                (p.clone(), PathBuf::from(t))
-            })
+            .map(|(_, p)| (p.clone(), tombstone_of(p)))
             .collect();
-        *lock(&shared.tombstones) = tombstones.clone();
-        core.set_agents(agents, &tombstones);
-        if !core.watched.is_empty() {
-            match core.refresh() {
-                Ok(changed) => {
-                    warned = false;
-                    if changed {
-                        let rows = core.rows();
-                        let mut latest = lock(&shared.latest);
-                        if latest.as_slice() != rows.as_slice() {
-                            *latest = Arc::new(rows);
-                            shared.revision.fetch_add(1, Ordering::Release);
-                            drop(latest);
-                            on_update();
-                        }
-                    }
-                }
-                Err(e) => {
-                    if !warned {
-                        log::debug!("agents: cannot read activity transcripts: {e}");
-                        warned = true;
-                    }
-                }
-            }
-        }
-        let mut stop = lock(&shared.stop);
-        let deadline = std::time::Instant::now() + POLL;
-        while !*stop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            stop = shared
-                .wake
-                .wait_timeout(stop, left)
-                .map_or_else(|e| e.into_inner().0, |(g, _)| g);
-        }
-        if *stop {
-            return;
-        }
+        self.set_agents(agents, &tombstones);
+        self.order != before
+    }
+
+    fn refresh(&mut self, stop: &AtomicBool) -> io::Result<bool> {
+        self.refresh_until(stop)
+    }
+
+    fn view(&self) -> Vec<ActivityRow> {
+        self.rows()
     }
 }
+
+/// Follows a set of transcripts; `latest()` is newest first (≤ 2000 rows).
+pub type ActivityWatcher = Follower<AgentActivity>;
 
 #[cfg(test)]
 mod tests {

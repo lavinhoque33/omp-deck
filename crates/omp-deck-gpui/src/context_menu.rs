@@ -67,6 +67,7 @@ fn sidebar_glyph(action: &A) -> &'static str {
             ..
         }
         | A::CopyText { .. } => "copy",
+        A::CopyLink(_) => "link",
         A::Transfer { .. } | A::ContinueInMain(_) => "arrow-right",
         A::Restart(_) | A::SwitchMainBack(_) => "refresh",
         A::Delete(_) | A::RemoveWorktree(_) => "trash",
@@ -377,6 +378,7 @@ impl Deck {
                     what: "Resume command",
                 },
             ),
+            ("Copy session link", A::CopyLink(s.id.clone())),
             (
                 "Copy session ID",
                 A::CopyText {

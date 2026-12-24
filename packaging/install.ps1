@@ -137,6 +137,13 @@ function Invoke-Gateway([string]$exe, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { throw "omp-deck-gateway $($arguments -join ' ') failed (exit $LASTEXITCODE). Finish or stop the listed jobs and retry." }
 }
 
+# Copies the installed release so Settings > Updates can go back to it once the new one is in place. One that
+# cannot answer whether it still fits is not kept; the installation goes on.
+function Keep-Previous([string]$exe, [string]$dir) {
+    $ErrorActionPreference = 'Continue'
+    & $exe keep $dir 2>$null
+}
+
 if ($Uninstall) {
     Step 'Uninstalling OmpDeck'
     # The gateway drains accepted jobs and removes only OmpDeck's own logon task; sessions keep running.
@@ -152,6 +159,12 @@ if ($Uninstall) {
     if (Test-Path -LiteralPath $Shortcut) {
         Remove-Item -LiteralPath $Shortcut -Force
         Say "Removed $Shortcut"
+    }
+    # OmpDeck registers itself for omp-deck:// session links when one is copied.
+    $links = 'HKCU:\Software\Classes\omp-deck'
+    if (Test-Path -LiteralPath $links) {
+        Remove-Item -LiteralPath $links -Recurse -Force
+        Say 'Removed the handler of OmpDeck session links'
     }
     if (Test-Path -LiteralPath $InstallDir) {
         try {
@@ -269,6 +282,7 @@ try {
     # Ask the running gateway to stop taking work and drain accepted jobs before any file is replaced.
     $gatewayExe = Join-Path $InstallDir 'omp-deck-gateway.exe'
     if (Test-Path -LiteralPath $gatewayExe) {
+        Keep-Previous (Join-Path $payload 'omp-deck-gateway.exe') $InstallDir
         Invoke-Gateway $gatewayExe @('drain', '--purpose', 'update')
     }
     $stamp = Get-Date -Format 'yyyyMMddHHmmss'

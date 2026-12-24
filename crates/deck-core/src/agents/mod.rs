@@ -10,14 +10,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 pub mod activity;
+mod follow;
 pub mod markup;
 mod scan;
 pub(crate) mod tail;
+pub mod timeline;
 mod transcript;
 mod watcher;
 
 pub use activity::{ActivityKind, ActivityRow, ActivityStatus, ActivityWatcher, AgentActivity};
 pub use scan::AgentsScanner;
+pub use timeline::{Span, SpanKind, SpanState, TimelineWatcher, Track};
 pub use transcript::{
     LeafAnchor, TranscriptReader, TranscriptUpdate, TranscriptWatcher, TranscriptWindow,
     entry_items, read_blob, read_prose,
@@ -67,6 +70,13 @@ pub struct AgentRow {
     pub current: Option<String>,
     /// True only for an explicit tool intent, never a command or argument fallback.
     pub current_intent: bool,
+    /// Running, but every pending tool only waits for other agents, jobs or messages.
+    #[serde(default)]
+    pub waiting: bool,
+    /// Its last turn ended by itself: while it runs on, it does so for agents or jobs it left
+    /// behind, until one of them wakes it.
+    #[serde(default)]
+    pub turn_over: bool,
     pub created: Option<SystemTime>,
     pub last_activity: Option<SystemTime>,
     /// Last entry − header timestamp.

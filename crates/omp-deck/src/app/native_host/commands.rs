@@ -15,7 +15,7 @@ use crate::icons::{
 };
 use crate::notify_panel::PanelAction;
 use crate::palette::{Mode, PaletteState, Target};
-use crate::sidebar::format_age;
+use crate::sidebar::format_ago;
 
 /// An open palette or switcher: its rows, the query's ranking and the highlighted row.
 pub struct NativePalette {
@@ -196,6 +196,8 @@ fn effect(id: &str) -> Option<&'static str> {
         "worktree.cancel" => "Cancel the pending finish for this checkout.",
         "view.changes" => "Inspect diffs, leave review comments or browse rollback checkpoints.",
         "view.browser" => "Watch the page the agent's browser has open, and click or type in it.",
+        "files.search" => "Find text in this project's files and read them here.",
+        "files.names" => "Open a file of this project by its name, at a line if you add one.",
         "shell.toggle" => {
             "Work in a shell of your own in this folder. It keeps running when you hide the panel or quit."
         }
@@ -208,6 +210,7 @@ fn effect(id: &str) -> Option<&'static str> {
         "view.switcher" => "Jump to an open tab, saved session or project.",
         "notify.panel" => "Review recent events and open the related sessions.",
         "needs_you.open" => "Answer pending questions and approvals across sessions.",
+        "needs_you.next" => "Go through the sessions that wait for you, longest wait first.",
         "mobile.settings" => "Manage the relay, pair a phone or change device permissions.",
         "model.switch" => "Choose a model and thinking level for this session.",
         "app.settings" => "Configure this desktop and access the full omp settings catalog.",
@@ -224,7 +227,11 @@ fn effect(id: &str) -> Option<&'static str> {
         }
         "view.bookmarks" => "Browse pinned sessions across projects.",
         "agents.orchestration" => "Inspect dependencies, child sessions and merge risks.",
+        "agents.timeline" => "See when agents and background jobs worked, waited and failed.",
         "app.start_update" => "Download and verify the release, then install and restart OmpDeck.",
+        "app.go_back" => {
+            "Put the release from before the last update back and restart, after a confirmation."
+        }
         "app.check_update" => "Check for a newer OmpDeck release without installing it.",
         "relay.update" => "Ask the relay host to install its available update and restart.",
         "omp.update" | "omp.update_plugins" => {
@@ -307,7 +314,8 @@ impl Desktop {
                 p.summary = effect(id);
                 match id.as_str() {
                     "tab.reopen" | "project.unfocus" => return Some(p),
-                    "view.changes" | "view.browser" | "view.chat" | "view.terminal" => {}
+                    "view.changes" | "view.browser" | "files.search" | "files.names"
+                    | "view.chat" | "view.terminal" => {}
                     _ if matches!(
                         id.split('.').next(),
                         Some("session" | "project" | "tab" | "worktree" | "model" | "thinking")
@@ -398,12 +406,14 @@ fn screen_of(id: &str) -> Option<NativeAction> {
         "view.dashboard" => NativeAction::Agents,
         "view.changes" => NativeAction::Changes,
         "view.browser" => NativeAction::Browser,
+        "files.search" => NativeAction::Files,
         "shell.toggle" => NativeAction::Shell,
         "view.sessions" => NativeAction::Sessions,
         "view.switcher" => NativeAction::Switcher,
         "session.tree" => NativeAction::Tree,
         "notify.panel" => NativeAction::Notifications,
         "needs_you.open" => NativeAction::NeedsYou,
+        "needs_you.next" => NativeAction::NextWaiting,
         _ => return None,
     })
 }
@@ -481,10 +491,7 @@ fn look(kind: &Kind) -> (&'static str, InboxTone) {
 
 fn age(now: SystemTime, at_unix_ms: u64) -> String {
     let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(at_unix_ms);
-    match format_age(now, at).as_str() {
-        "now" => "just now".to_owned(),
-        age => format!("{age} ago"),
-    }
+    format_ago(now, at)
 }
 
 impl Desktop {

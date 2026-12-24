@@ -239,6 +239,26 @@ pub(crate) fn line_timestamp(line: &[u8]) -> Option<SystemTime> {
     parse_iso(line.get(at + KEY.len()..)?)
 }
 
+/// Whether a `toolResult` line failed and when the call returned (the entry's own time waits for
+/// the calls before it).
+///
+/// omp writes `isError` after the content and the details, and only plain facts behind it
+/// (`useless`, `noop`, `timestamp`, `prunedAt`). So the last one in the line is the result's own,
+/// whatever its details hold; inside a text the quotes are escaped and do not match.
+pub(crate) fn result_end(line: &[u8]) -> (bool, Option<SystemTime>) {
+    const ERROR: &[u8] = b"\"isError\":";
+    const TIME: &[u8] = b"\"timestamp\":";
+    let flag = memmem::rfind(line, ERROR).map(|i| i + ERROR.len());
+    let error = flag.is_some_and(|i| line[i..].starts_with(b"true"));
+    let rest = &line[flag.unwrap_or(line.len().saturating_sub(160))..];
+    let at = memmem::find(rest, TIME).and_then(|i| {
+        let digits = &rest[i + TIME.len()..];
+        let end = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+        from_epoch_ms(std::str::from_utf8(&digits[..end]).ok()?.parse().ok()?)
+    });
+    (error, at)
+}
+
 /// `2026-10-21T14:19:13.489Z` (prefix of `s`) → `SystemTime`.
 pub(crate) fn parse_iso(s: &[u8]) -> Option<SystemTime> {
     fn num(b: &[u8]) -> Option<i64> {

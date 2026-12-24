@@ -121,6 +121,16 @@ impl Entry {
     }
 }
 
+/// A shell on its way to the screen.
+struct Start {
+    name: String,
+    dir: PathBuf,
+    /// [`ShellUi::steps`] when it was asked for.
+    step: u64,
+    /// Another shell of its folder was picked since.
+    passed: bool,
+}
+
 struct Folder {
     dir: PathBuf,
     /// The tab it belongs to.
@@ -147,7 +157,11 @@ pub(super) struct ShellUi {
     epoch: u64,
     /// The panel was opened here: start a shell unless the next list has one.
     wanted: Option<PathBuf>,
-    starting: bool,
+    /// At most one for a folder.
+    starting: Vec<Start>,
+    /// Counts what the user did that leaves a shell asked for before out of sight: another tab,
+    /// another shell, the panel hidden.
+    steps: u64,
     problem: Option<String>,
     /// The panel was open when the app was last closed.
     restore: bool,
@@ -171,7 +185,8 @@ impl ShellUi {
             listed_at: None,
             epoch: 0,
             wanted: None,
-            starting: false,
+            starting: Vec::new(),
+            steps: 0,
             problem: None,
             restore: saved.open,
             wish: None,
@@ -220,6 +235,89 @@ impl ShellUi {
             .or_else(|| self.here().last())
     }
 
+    /// The user goes to shell `name`.
+    fn pick(&mut self, name: &str) {
+        self.steps += 1;
+        if let Some(e) = self.entries.iter().find(|e| e.name == name) {
+            for start in self.starting.iter_mut().filter(|s| e.is_in(&s.dir)) {
+                start.passed = true;
+            }
+        }
+        self.select(name);
+    }
+
+    /// Notes that shell `name` is asked for in `dir`. False when one is on its way there already:
+    /// that one is what the user gets.
+    fn begin(&mut self, name: &str, dir: &Path) -> bool {
+        self.wanted = None;
+        self.problem = None;
+        if self.wait_again(dir) {
+            return false;
+        }
+        self.starting.push(Start {
+            name: name.to_owned(),
+            dir: dir.to_path_buf(),
+            step: self.steps,
+            passed: false,
+        });
+        true
+    }
+
+    /// The user is back at a folder whose shell is still on its way. False without one.
+    fn wait_again(&mut self, dir: &Path) -> bool {
+        let Some(start) = self.starting.iter_mut().find(|s| s.dir == dir) else {
+            return false;
+        };
+        start.step = self.steps;
+        true
+    }
+
+    /// Whether the user still waits for `start` where it was asked for.
+    fn awaits(&self, start: &Start) -> bool {
+        self.open && start.step == self.steps
+    }
+
+    /// Whether the next shell on screen is on its way.
+    fn waits(&self) -> bool {
+        let dir = self.dir();
+        let mut starting = self.starting.iter();
+        self.wanted.is_some() || starting.any(|s| self.awaits(s) || dir == Some(&*s.dir))
+    }
+
+    fn end_start(&mut self, name: &str) -> Option<Start> {
+        let i = self.starting.iter().position(|s| s.name == name)?;
+        Some(self.starting.remove(i))
+    }
+
+    /// The shell asked for with [`Self::begin`] is there. It comes on screen only when the user
+    /// did not go on to something else; its own folder shows it the next time.
+    fn arrive(&mut self, entry: Entry) {
+        let name = entry.name.clone();
+        self.entries.push(entry);
+        let Some(start) = self.end_start(&name) else {
+            return;
+        };
+        if self.awaits(&start) {
+            self.select(&name);
+        }
+        if !start.passed {
+            self.picked.insert(start.dir, name);
+        }
+    }
+
+    /// It could not be started. The reason, unless the panel can show it where the user waits.
+    fn fail(&mut self, name: &str, why: String) -> Option<String> {
+        let start = self.end_start(name)?;
+        if self.awaits(&start) {
+            self.problem = Some(why);
+            return None;
+        }
+        Some(format!(
+            "The shell in {} could not be started: {why}",
+            abbreviate_home(&start.dir)
+        ))
+    }
+
     fn select(&mut self, name: &str) {
         self.elsewhere = None;
         let dir = self.dir().map(Path::to_path_buf);
@@ -238,7 +336,7 @@ impl ShellUi {
     /// on (its agent moved into a worktree), the shell on screen stays there too.
     fn follow(&mut self, folder: Option<(Option<u64>, PathBuf)>, now: Instant) {
         let Some((uid, dir)) = folder else {
-            self.folder = None;
+            self.steps += u64::from(self.folder.take().is_some());
             self.elsewhere = None;
             return;
         };
@@ -247,6 +345,9 @@ impl ShellUi {
         let same_tab = before.is_some_and(|f| f.uid == uid);
         if !moved && same_tab {
             return;
+        }
+        if !same_tab || uid.is_none() {
+            self.steps += 1;
         }
         let settled = before.is_some_and(|f| now.duration_since(f.since) >= SETTLED);
         let stays = (moved && same_tab && settled)
@@ -298,7 +399,7 @@ impl ShellUi {
     }
 
     /// Forgets a shell that is over. True when it was the one on screen and its folder has no
-    /// other: then there is nothing left to show.
+    /// other, nor one on its way: then there is nothing left to show.
     fn remove(&mut self, name: &str) -> bool {
         let shown = self.current().is_some_and(|e| e.name == name);
         let before = self.entries.len();
@@ -309,7 +410,7 @@ impl ShellUi {
         self.epoch += 1;
         self.picked.retain(|_, picked| picked != name);
         self.elsewhere.take_if(|e| e == name);
-        shown && self.current().is_none()
+        shown && self.current().is_none() && !self.waits()
     }
 
     fn tabs(&self) -> (Vec<ShellTab>, Vec<ShellTab>) {
@@ -362,6 +463,24 @@ impl ShellUi {
     }
 }
 
+/// What is lost with a shell, as its host answered just now; `None` when it only waits at its
+/// prompt or is over.
+fn end_warning(info: deck_host::Result<Option<ShellInfo>>) -> Option<String> {
+    match info {
+        Ok(info) => {
+            let info = info?;
+            Some(format!(
+                "This is still running in {} and is stopped with it:\n\n{}",
+                abbreviate_home(&info.dir),
+                info.job?.command
+            ))
+        }
+        Err(e) => Some(format!(
+            "OmpDeck cannot tell whether something still runs in it ({e}). Whatever does is stopped with it."
+        )),
+    }
+}
+
 fn job_of(e: &Entry) -> Option<&ShellJob> {
     e.info.as_ref()?.job.as_ref()
 }
@@ -403,7 +522,7 @@ impl App {
         self.shell.follow(folder, Instant::now());
         self.show_shell_panel(true);
         self.shell.wish = Some(ShellWish::Focus);
-        if self.shell.current().is_none() && !self.shell.starting {
+        if !self.shell.wait_again(&dir) && self.shell.current().is_none() {
             self.shell.wanted = Some(dir);
             self.list_shells();
         }
@@ -412,6 +531,7 @@ impl App {
     pub(super) fn show_shell_panel(&mut self, open: bool) {
         self.shell.restore = false;
         if !open {
+            self.shell.steps += 1;
             self.shell.wanted = None;
             self.shell.wish = None;
         }
@@ -441,29 +561,34 @@ impl App {
         self.close_dashboard();
         self.shell.follow(folder, Instant::now());
         self.show_shell_panel(true);
+        // The panel has the keyboard while the shell is on its way. It is not asked for again
+        // when the shell is there: the user may be typing elsewhere by then.
+        self.shell.wish = Some(ShellWish::Focus);
         self.start_shell(dir);
     }
 
     fn start_shell(&mut self, dir: PathBuf) {
-        if self.shell.starting {
+        let name = shell::new_name(SystemTime::now());
+        if !self.shell.begin(&name, &dir) {
             return;
         }
-        self.shell.starting = true;
-        self.shell.wanted = None;
-        self.shell.problem = None;
-        let name = shell::new_name(SystemTime::now());
         self.gw.native(
             move || {
-                if deck_host::daemon_exe().is_none() {
-                    return Err(NO_HOST.to_owned());
-                }
-                shell::spec(&name, &dir).map_err(|e| e.to_string())
+                let spec = if deck_host::daemon_exe().is_none() {
+                    Err(NO_HOST.to_owned())
+                } else {
+                    shell::spec(&name, &dir).map_err(|e| e.to_string())
+                };
+                (name, spec)
             },
-            |app, spec| {
-                app.shell.starting = false;
+            |app, (name, spec)| {
                 match spec {
                     Ok(spec) => app.on_shell_spec(spec),
-                    Err(why) => app.shell.problem = Some(why),
+                    Err(why) => {
+                        if let Some(why) = app.shell.fail(&name, why) {
+                            app.toasts.error(&app.ctx, why);
+                        }
+                    }
                 }
                 app.ctx.request_repaint();
             },
@@ -488,15 +613,13 @@ impl App {
         let name = spec.name.clone();
         let remote = HostRemote::new_shell(shells.namespace().clone(), spec);
         let view = self.shell_view(remote);
-        self.shell.entries.push(Entry {
-            name: name.clone(),
+        self.shell.arrive(Entry {
+            name,
             info: Some(info),
             view: Some(view),
             started: Some(Instant::now()),
             listed: false,
         });
-        self.shell.select(&name);
-        self.shell.wish = Some(ShellWish::Focus);
     }
 
     fn shell_view(&mut self, remote: HostRemote) -> View {
@@ -528,10 +651,24 @@ impl App {
                     return;
                 }
                 app.shell.listed_at = Some(Instant::now());
+                let wanted = app.shell.wanted.take();
+                let list = match list {
+                    Ok(list) => list,
+                    Err(e) => {
+                        // What was known stands; another shell may be running in the folder.
+                        log::warn!("looking up the running shells: {e}");
+                        if wanted.is_some() {
+                            app.shell.problem =
+                                Some(format!("The running shells could not be looked up: {e}"));
+                            app.ctx.request_repaint();
+                        }
+                        return;
+                    }
+                };
                 for name in app.shell.merge(list) {
                     app.shell_gone(&name);
                 }
-                if let Some(dir) = app.shell.wanted.take()
+                if let Some(dir) = wanted
                     && app.shell.open
                     && app.shell.dir() == Some(&*dir)
                     && app.shell.current().is_none()
@@ -565,24 +702,21 @@ impl App {
         // What it runs right now, not at the last look.
         self.gw.native(
             move || (shells.get(&name), name),
-            |app, (info, name)| match info.and_then(|i| Some((i.job?, i.dir))) {
-                Some((job, dir)) => {
-                    app.confirm = Some((
-                        Confirm {
-                            title: "End this shell?".to_owned(),
-                            body: format!(
-                                "This is still running in {} and is stopped with it:\n\n{}",
-                                abbreviate_home(&dir),
-                                job.command
-                            ),
-                            confirm_label: "End shell".to_owned(),
-                            danger: true,
-                        },
-                        PendingConfirm::EndShell { name },
-                    ));
-                    app.ctx.request_repaint();
-                }
-                None => app.end_shell(name),
+            |app, (info, name)| {
+                let Some(body) = end_warning(info) else {
+                    app.end_shell(name);
+                    return;
+                };
+                app.confirm = Some((
+                    Confirm {
+                        title: "End this shell?".to_owned(),
+                        body,
+                        confirm_label: "End shell".to_owned(),
+                        danger: true,
+                    },
+                    PendingConfirm::EndShell { name },
+                ));
+                app.ctx.request_repaint();
             },
         );
     }
@@ -756,7 +890,7 @@ impl Desktop {
             shown: ui
                 .current()
                 .and_then(|e| Some((e.view.as_ref()?.id, e.state()))),
-            waiting: ui.starting || ui.wanted.is_some(),
+            waiting: ui.waits(),
             problem: ui.problem.as_deref(),
         })
     }
@@ -783,7 +917,7 @@ impl Desktop {
     }
 
     pub fn shell_pick(&mut self, name: &str) {
-        self.app.shell.select(name);
+        self.app.shell.pick(name);
         // One another window took is taken back by picking it.
         self.shell_take(name);
     }
@@ -864,6 +998,109 @@ mod tests {
 
     fn current(ui: &ShellUi) -> Option<&str> {
         ui.current().map(|e| &*e.name)
+    }
+
+    fn arrive(ui: &mut ShellUi, name: &str, dir: &str) {
+        let (name, info) = info(name, dir, None);
+        ui.arrive(Entry {
+            name,
+            info,
+            view: None,
+            started: None,
+            listed: true,
+        });
+    }
+
+    /// The panel open on tab 1 in `/a`, which has a shell, while it starts another there.
+    fn starting() -> ShellUi {
+        let mut ui = ui(vec![info("a1", "/a", None), info("b1", "/b", None)]);
+        ui.open = true;
+        ui.follow(at(1, "/a"), Instant::now());
+        assert!(ui.begin("a2", Path::new("/a")));
+        assert!(ui.waits());
+        ui
+    }
+
+    #[test]
+    fn a_shell_that_was_waited_for_comes_on_screen() {
+        let mut ui = starting();
+        assert!(!ui.begin("a3", Path::new("/a")), "one at a time");
+        arrive(&mut ui, "a2", "/a");
+        assert_eq!(current(&ui), Some("a2"));
+        assert!(!ui.waits());
+        // Also when the agent of the same tab moved on meanwhile.
+        assert!(ui.begin("a3", Path::new("/a")));
+        ui.follow(at(1, "/b"), Instant::now() + SETTLED);
+        assert!(ui.waits());
+        arrive(&mut ui, "a3", "/a");
+        assert_eq!(current(&ui), Some("a3"));
+    }
+
+    #[test]
+    fn a_late_shell_waits_in_its_folder() {
+        let now = Instant::now();
+        let mut ui = starting();
+        ui.follow(at(2, "/b"), now);
+        assert!(!ui.waits(), "nothing is started in this folder");
+        assert!(
+            ui.begin("b2", Path::new("/b")),
+            "another folder has its own"
+        );
+        arrive(&mut ui, "a2", "/a");
+        assert_eq!(current(&ui), Some("b1"));
+        arrive(&mut ui, "b2", "/b");
+        assert_eq!(current(&ui), Some("b2"));
+        ui.follow(at(1, "/a"), now);
+        assert_eq!(current(&ui), Some("a2"));
+    }
+
+    #[test]
+    fn a_late_shell_leaves_the_one_picked_meanwhile() {
+        let mut same = starting();
+        same.pick("a1");
+        arrive(&mut same, "a2", "/a");
+        assert_eq!(current(&same), Some("a1"));
+        let mut other = starting();
+        other.pick("b1");
+        arrive(&mut other, "a2", "/a");
+        assert_eq!(current(&other), Some("b1"));
+        // Asked for again, it is what the user waits for again.
+        let mut again = starting();
+        again.pick("b1");
+        assert!(!again.begin("a3", Path::new("/a")));
+        arrive(&mut again, "a2", "/a");
+        assert_eq!(current(&again), Some("a2"));
+    }
+
+    #[test]
+    fn a_failed_start_is_told_where_the_user_is() {
+        let mut here = starting();
+        assert_eq!(here.fail("a2", "no such folder".to_owned()), None);
+        assert_eq!(here.problem.as_deref(), Some("no such folder"));
+        let mut away = starting();
+        away.follow(at(2, "/b"), Instant::now());
+        let told = away.fail("a2", "no such folder".to_owned()).unwrap();
+        assert!(told.contains("/a") && told.contains("no such folder"));
+        assert_eq!(away.problem, None);
+        assert!(!away.waits());
+    }
+
+    #[test]
+    fn the_panel_stays_for_a_shell_on_its_way() {
+        let mut ui = starting();
+        assert!(!ui.remove("a1"), "the next one is coming");
+        arrive(&mut ui, "a2", "/a");
+        assert!(ui.remove("a2"));
+    }
+
+    #[test]
+    fn ending_asks_unless_the_shell_is_known_to_be_idle() {
+        let facts = |job| Ok(info("a1", "/a", job).1);
+        assert_eq!(end_warning(facts(None)), None);
+        assert_eq!(end_warning(Ok(None)), None);
+        assert!(end_warning(facts(Some("make"))).unwrap().contains("make"));
+        let silent = deck_host::Error::Timeout("waiting for the session daemon's Hello");
+        assert!(end_warning(Err(silent)).unwrap().contains("cannot tell"));
     }
 
     #[test]

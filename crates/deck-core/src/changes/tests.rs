@@ -6,7 +6,7 @@ use tempfile::TempDir;
 
 use super::*;
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -23,7 +23,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn init() -> TempDir {
+pub(crate) fn init() -> TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     git(dir.path(), &["init", "-q", "-b", "main"]);
     // The library's own git runs (restore, add, …) must see LF-only checkouts whatever the
@@ -32,7 +32,7 @@ fn init() -> TempDir {
     dir
 }
 
-fn write(dir: &Path, name: &str, text: &str) {
+pub(crate) fn write(dir: &Path, name: &str, text: &str) {
     let p = dir.join(name);
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).expect("mkdir");
@@ -40,16 +40,16 @@ fn write(dir: &Path, name: &str, text: &str) {
     fs::write(p, text).expect("write");
 }
 
-fn commit_all(dir: &Path) {
+pub(crate) fn commit_all(dir: &Path) {
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", "c"]);
 }
 
-fn listed(dir: &Path) -> Changes {
+pub(crate) fn listed(dir: &Path) -> Changes {
     list(dir).expect("list").expect("inside a work tree")
 }
 
-fn find<'a>(c: &'a Changes, path: &str) -> &'a ChangedFile {
+pub(crate) fn find<'a>(c: &'a Changes, path: &str) -> &'a ChangedFile {
     c.files
         .iter()
         .find(|f| f.path == path)
@@ -656,7 +656,7 @@ fn status_parser_handles_all_record_kinds() {
 2 R. N... 100644 100644 100644 aaa bbb R100 new name.txt\0old name.txt\0\
 u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
 ? plain.txt\0? untracked dir/\0garbage\0";
-    let (branch, files) = parse_status(raw);
+    let (branch, files, _) = parse_status(raw);
     assert_eq!(branch.as_deref(), Some("feature/x y"));
     assert_eq!(files.len(), 5);
     assert_eq!(files[0].path, "dir/with space.txt");
@@ -665,7 +665,7 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
     assert!(files[2].conflicted);
     assert!(files[3].untracked && !files[3].is_dir);
     assert!(files[4].is_dir && files[4].untracked);
-    let (detached, _) = parse_status(b"# branch.head (detached)\0");
+    let (detached, ..) = parse_status(b"# branch.head (detached)\0");
     assert_eq!(detached, None);
 }
 
@@ -956,4 +956,142 @@ fn a_stale_local_base_counts_from_its_upstream() {
     assert_eq!((base.base.as_str(), &base.from), ("main", &theirs));
     let files = scoped_list(d, &Scope::Since(base.from)).expect("list");
     assert_eq!(paths(&files), [("mine.txt", Some(Change::Added), false)]);
+}
+
+/// The sides and change ids of `path` as listed right now.
+fn ids_of(dir: &Path, path: &str) -> Vec<(DiffSide, String)> {
+    let c = listed(dir);
+    let mut ids = change_ids(&c.root, None, &[find(&c, path)], &mut Hashes::default()).unwrap();
+    ids.remove(path).unwrap_or_default()
+}
+
+#[test]
+fn a_change_keeps_its_id_until_it_is_another_change() {
+    let repo = init();
+    let dir = repo.path();
+    write(dir, "a.txt", "one\ntwo\n");
+    write(dir, "b.txt", "b\n");
+    commit_all(dir);
+    write(dir, "a.txt", "one\n2\n");
+    let edited = ids_of(dir, "a.txt");
+    assert_eq!(edited.len(), 1);
+    assert_eq!(edited[0].0, DiffSide::Unstaged);
+
+    // Another file, a rewrite with the same text and staging it whole are not a new change.
+    write(dir, "b.txt", "other\n");
+    write(dir, "a.txt", "one\n2\n");
+    assert_eq!(ids_of(dir, "a.txt"), edited);
+    git(dir, &["add", "a.txt"]);
+    let staged = ids_of(dir, "a.txt");
+    assert_eq!(staged, [(DiffSide::Staged, edited[0].1.clone())]);
+
+    // More on top of what is staged: that side stays, the rest is new.
+    write(dir, "a.txt", "one\n2\n3\n");
+    let both = ids_of(dir, "a.txt");
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&staged[0]));
+    let on_top = both.iter().find(|(s, _)| *s == DiffSide::Unstaged).unwrap();
+    assert_ne!(on_top.1, edited[0].1);
+
+    // Back to the reviewed text: the same change again.
+    git(dir, &["reset", "-q"]);
+    write(dir, "a.txt", "one\n2\n");
+    assert_eq!(ids_of(dir, "a.txt"), edited);
+
+    // The mode is part of the change.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.join("a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(ids_of(dir, "a.txt"), edited);
+    }
+}
+
+#[test]
+fn an_untracked_folder_is_one_change_of_all_its_files() {
+    let repo = init();
+    let dir = repo.path();
+    write(dir, "a.txt", "a\n");
+    commit_all(dir);
+    write(dir, "new/x.txt", "x\n");
+    write(dir, "new/deep/y.txt", "y\n");
+    let path = listed(dir).files[0].path.clone();
+    let before = ids_of(dir, &path);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].0, DiffSide::Untracked);
+    assert_eq!(ids_of(dir, &path), before);
+    write(dir, "new/deep/y.txt", "z\n");
+    let edited = ids_of(dir, &path);
+    assert_ne!(edited, before);
+    write(dir, "new/more.txt", "");
+    assert_ne!(ids_of(dir, &path), edited);
+}
+
+#[test]
+fn a_branch_change_covers_commits_and_edits_together() {
+    let repo = init();
+    let dir = repo.path();
+    write(dir, "a.txt", "one\n");
+    commit_all(dir);
+    let base = git(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+    let scope = Scope::Since(base);
+    let id = || {
+        let files = scoped_list(dir, &scope).unwrap();
+        let file = files.iter().find(|f| f.path == "a.txt").unwrap();
+        let mut ids = change_ids(dir, Some(&scope), &[file], &mut Hashes::default()).unwrap();
+        let sides = ids.remove("a.txt").unwrap();
+        assert_eq!(sides.len(), 1);
+        assert_eq!(sides[0].0, DiffSide::Unstaged);
+        sides[0].1.clone()
+    };
+    write(dir, "a.txt", "two\n");
+    let edited = id();
+    commit_all(dir);
+    assert_eq!(id(), edited, "committing the reviewed text keeps the mark");
+    write(dir, "a.txt", "three\n");
+    assert_ne!(id(), edited);
+}
+
+#[cfg(unix)]
+#[test]
+fn staging_a_link_keeps_its_id_in_either_kind_of_repository() {
+    use std::os::unix::fs::symlink;
+    for format in ["sha1", "sha256"] {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let dir = repo.path();
+        git(dir, &["init", "-q", "--object-format", format]);
+        write(dir, "a.txt", "a\n");
+        symlink("a.txt", dir.join("old")).unwrap();
+        commit_all(dir);
+        fs::remove_file(dir.join("old")).unwrap();
+        symlink("b.txt", dir.join("old")).unwrap();
+        symlink("somewhere/else", dir.join("new")).unwrap();
+        for (path, side) in [("old", DiffSide::Unstaged), ("new", DiffSide::Untracked)] {
+            let before = ids_of(dir, path);
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].0, side);
+            git(dir, &["add", path]);
+            let staged = [(DiffSide::Staged, before[0].1.clone())];
+            assert_eq!(ids_of(dir, path), staged, "{path} in {format}");
+        }
+    }
+}
+
+#[test]
+fn what_is_too_large_to_read_has_no_id() {
+    let repo = init();
+    let dir = repo.path();
+    write(dir, "a.txt", "a\n");
+    commit_all(dir);
+    write(dir, "small.txt", "x\n");
+    write(dir, "new/x.txt", "x\n");
+    // No blocks on disk: only the length counts.
+    for name in ["large", "new/large"] {
+        let file = fs::File::create(dir.join(name)).unwrap();
+        file.set_len((1 << 30) + 1).unwrap();
+    }
+    assert_eq!(ids_of(dir, "small.txt").len(), 1);
+    assert!(ids_of(dir, "large").is_empty());
+    assert!(ids_of(dir, "new/").is_empty());
+    assert!(too_large(dir, "large".as_ref()) && !too_large(dir, "small.txt".as_ref()));
 }

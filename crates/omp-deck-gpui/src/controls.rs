@@ -9,6 +9,7 @@ use desktop::{LoadState, ModelRow, PickerAction};
 use gpui::{prelude::*, *};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+mod failed_run;
 mod limits;
 mod models;
 mod runs;
@@ -200,6 +201,13 @@ const DOCK_ACTIONS: &[DockAction] = &[
         kind: None,
         pick: DockPick::Command("view.browser"),
         hint: "Watch and use the page the agent has open (Ctrl+Shift+O).",
+    },
+    DockAction {
+        title: "Files",
+        glyph: "\u{e0cb}",
+        kind: None,
+        pick: DockPick::Command("view.files"),
+        hint: "Read and search this project's files (Ctrl+Shift+F).",
     },
     DockAction {
         title: "Shell",
@@ -1174,6 +1182,12 @@ impl Deck {
             cx.stop_propagation();
             return;
         }
+        if let Some((field, _)) = self.markup(cx) {
+            if field.update(cx, |c, cx| c.annotation_key(ev, window, cx)) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.desktop.login_open() {
             if k.key == "escape" {
                 self.close_provider_login(window, cx);
@@ -1186,6 +1200,14 @@ impl Deck {
                 self.questions.open = false;
                 self.request_focus = true;
                 cx.notify();
+                cx.stop_propagation();
+            } else if matches!(
+                shortcuts::workspace(ev),
+                Some(Shortcut::Open(NativeAction::NextWaiting))
+            ) {
+                if !ev.is_held {
+                    self.command(NativeAction::NextWaiting, cx);
+                }
                 cx.stop_propagation();
             }
             return;
@@ -1203,6 +1225,13 @@ impl Deck {
         }
         if self.updates.is_some() {
             self.updates_key(ev, window, cx);
+            return;
+        }
+        if self.desktop.failed_run().is_some() {
+            if k.key == "escape" {
+                self.close_failed_run(cx);
+                cx.stop_propagation();
+            }
             return;
         }
         if self.desktop.backups_open() {
@@ -1273,6 +1302,43 @@ impl Deck {
             self.inventory_key(ev, window, cx);
             return;
         }
+        if self.recorded_on_screen() && self.picker.is_none() {
+            // What a shortcut opens takes the place of the review, or comes back from behind it.
+            let behind = match chord {
+                Some(Shortcut::Open(NativeAction::Changes)) => {
+                    Some(self.desktop.changes().is_some())
+                }
+                Some(Shortcut::Open(NativeAction::Browser)) => {
+                    Some(self.desktop.browser().is_some())
+                }
+                Some(Shortcut::Open(NativeAction::Files)) => Some(self.desktop.files().is_some()),
+                _ => None,
+            };
+            if let Some(open) = behind {
+                if !ev.is_held {
+                    self.close_recorded(cx);
+                }
+                if open || ev.is_held {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+            let agent = self.recorded_agent();
+            if (agent
+                && matches!(chord, Some(Shortcut::Quote))
+                && (ev.is_held || self.quote_selection(None, window, cx)))
+                || (chord.is_none()
+                    && self.recorded_has_keys(window, cx)
+                    && self.recorded_key(k, cx))
+            {
+                cx.stop_propagation();
+                return;
+            }
+            // The transcript behind it does not see the keys.
+            if agent && chord.is_none() {
+                return;
+            }
+        }
         if matches!(chord, Some(Shortcut::Quote))
             && self.picker.is_none()
             && !self.desktop.detail_open()
@@ -1282,7 +1348,10 @@ impl Deck {
             cx.stop_propagation();
             return;
         }
-        if self.desktop.changes().is_some() && self.picker.is_none() && !self.desktop.detail_open()
+        if self.desktop.changes().is_some()
+            && self.picker.is_none()
+            && !self.desktop.detail_open()
+            && !self.recorded_on_screen()
         {
             if matches!(chord, Some(Shortcut::Open(NativeAction::Changes))) {
                 if !ev.is_held {
@@ -1292,11 +1361,14 @@ impl Deck {
                 return;
             }
             if self.side.expanded || (chord.is_none() && self.review_has_keys(window, cx)) {
-                self.review_key(k, window, cx);
+                self.review_key(k, ev.is_held, window, cx);
                 return;
             }
         }
-        if self.desktop.browser().is_some() && self.picker.is_none() && !self.desktop.detail_open()
+        if self.desktop.browser().is_some()
+            && self.picker.is_none()
+            && !self.desktop.detail_open()
+            && !self.recorded_on_screen()
         {
             if matches!(chord, Some(Shortcut::Open(NativeAction::Browser))) {
                 if !ev.is_held {
@@ -1310,7 +1382,26 @@ impl Deck {
                 return;
             }
         }
-        if self.explorer_key(k, window, cx) {
+        if self.desktop.files().is_some()
+            && self.picker.is_none()
+            && !self.desktop.detail_open()
+            && !self.recorded_on_screen()
+        {
+            if matches!(chord, Some(Shortcut::Open(NativeAction::Files)))
+                && !self.shell.has_keys(window, cx)
+            {
+                if !ev.is_held {
+                    self.press_files(window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if self.side.expanded || (chord.is_none() && self.files_have_keys(window, cx)) {
+                self.files_key(k, window, cx);
+                return;
+            }
+        }
+        if !self.shell.has_keys(window, cx) && self.explorer_key(k, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -1390,9 +1481,15 @@ impl Deck {
                     cx,
                 );
             }
-            Some(Shortcut::MovePane(dir)) if self.desktop.split().is_some() => {
+            Some(Shortcut::MovePane(dir)) if self.desktop.panes().is_some() => {
                 self.desktop.move_focus(dir);
                 self.request_focus = true;
+            }
+            Some(Shortcut::ZoomPane) if self.desktop.panes().is_some() => {
+                if !ev.is_held {
+                    self.desktop.run_command_id("pane.zoom");
+                    self.request_focus = true;
+                }
             }
             Some(Shortcut::ResizeFont(step)) => self.desktop.resize_font(step),
             Some(Shortcut::Reopen) => {
@@ -1400,7 +1497,9 @@ impl Deck {
                     self.desktop.reopen();
                 }
             }
-            Some(Shortcut::Open(Tree | Changes | Browser)) if self.active.is_none() => return,
+            Some(Shortcut::Open(Tree | Changes | Browser | Files)) if self.active.is_none() => {
+                return;
+            }
             Some(Shortcut::Open(Models))
                 if self.raw_fallback || self.active.is_none_or(|i| self.tabs[i].terminal) =>
             {

@@ -2,11 +2,15 @@
 //! refreshed under the mirror lock; shaping and image decoding happen outside it.
 use super::{Deck, chrome::*};
 use crate::chrome::ink as rgb;
-use desktop::snap::{self, SNode, Snap};
+use desktop::{
+    recorded::{Recorded, Recorder},
+    snap::{self, SNode, Snap},
+};
 use gpui::{prelude::*, *};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    path::Path,
     rc::Rc,
     sync::Arc,
 };
@@ -409,8 +413,20 @@ impl Conversation {
             .collect()
     }
 
-    /// `fold`: finished work folds into one line.
-    pub(super) fn sync(&mut self, handle: &deck_term::TspHandle, fold: bool) {
+    /// What the finished work above row `start` changed.
+    fn record(&self, start: usize, dir: &Path) -> Option<Recorded> {
+        let (rows, sum) = self.work.run(start)?;
+        let mut recorder = Recorder::new(dir);
+        for (id, _) in self.rows.get(rows)? {
+            if let Some(n) = self.snap.get(id) {
+                recorder.node(&self.snap, n);
+            }
+        }
+        (!recorder.is_empty()).then(|| recorder.finish(sum.title()))
+    }
+
+    /// `fold`: finished work folds into one line. `dir`: the folder the session works in.
+    pub(super) fn sync(&mut self, handle: &deck_term::TspHandle, fold: bool, dir: &Path) {
         self.last_visible = Some(std::time::Instant::now());
         if self.snap.is_current(handle.revision(), handle.epoch()) {
             if self.work.folds() != fold
@@ -546,7 +562,7 @@ impl Conversation {
                     *stamp = n.sub;
                     self.finder.get_mut().invalidate(count..count + 1);
                     state.remeasure_items(count..count + 1);
-                    reworked |= self.work.set(count, work::part_of(&self.snap, n));
+                    reworked |= self.work.set(count, work::part_of(&self.snap, n, dir));
                 }
             } else {
                 stable = stable.min(count);
@@ -556,7 +572,7 @@ impl Conversation {
                     self.work.truncate(count);
                 }
                 self.rows.push((n.id.clone(), n.sub));
-                self.work.set(count, work::part_of(&self.snap, n));
+                self.work.set(count, work::part_of(&self.snap, n, dir));
             }
             count += 1;
         }
@@ -714,7 +730,18 @@ impl Conversation {
                             cx.notify();
                         }
                     },
-                );
+                )
+                .children(uid.and_then(|uid| {
+                    let id = n.id.clone();
+                    work::review(("live-review", i), sum, weak.clone(), move |d, w, cx| {
+                        if d.desktop.active() == Some(uid)
+                            && d.live.snap.resets == reset
+                            && d.live.rows.get(i).is_some_and(|(row, _)| *row == id)
+                        {
+                            d.review_work(uid, i, w, cx);
+                        }
+                    })
+                }));
                 return crate::workspace::chat_row(
                     column()
                         .gap(px(8.))

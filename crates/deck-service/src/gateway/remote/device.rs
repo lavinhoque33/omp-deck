@@ -1100,6 +1100,7 @@ mod tests {
                 truncated: false,
                 added: 0,
                 removed: 0,
+                change: None,
             },
         };
         let body = reply_body(5, ReplyResult::Ok(huge)).expect("body");
@@ -1302,6 +1303,7 @@ mod tests {
                         truncated: false,
                         added: 0,
                         removed: 0,
+                        change: None,
                     },
                 }),
             );
@@ -1432,6 +1434,7 @@ mod tests {
                         truncated: false,
                         added: 0,
                         removed: 0,
+                        change: None,
                     },
                 }),
             );

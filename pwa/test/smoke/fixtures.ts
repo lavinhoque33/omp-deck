@@ -763,7 +763,10 @@ export function browse(dir: string | null): Extract<api.Resp, { type: 'dir' }> {
 // ---- usage --------------------------------------------------------------------------------------
 
 export function usage(now: number): Extract<api.FeedValue, { feed: 'usage' }> {
-  const limit = (id: string, label: string, window: string | null, resetsIn: number | null, used: number, max: number, unit = 'percent'): api.UsageLimitView => ({
+  const limit = (
+    id: string, label: string, window: string | null, resetsIn: number | null, used: number, max: number, unit = 'percent',
+    pace?: Omit<api.UsagePaceView, 'current_until_unix_ms'>,
+  ): api.UsageLimitView => ({
     id,
     label,
     window,
@@ -775,6 +778,7 @@ export function usage(now: number): Extract<api.FeedValue, { feed: 'usage' }> {
     remaining_fraction: (max - used) / max,
     unit,
     status: (max - used) / max < 0.1 ? 'critical' : (max - used) / max < 0.35 ? 'warning' : 'ok',
+    ...(pace && { pace: { ...pace, current_until_unix_ms: now + 15 * MIN } }),
   });
   return {
     feed: 'usage',
@@ -785,7 +789,11 @@ export function usage(now: number): Extract<api.FeedValue, { feed: 'usage' }> {
           account: 'axel@example.com',
           plan: 'Max 20×',
           fetched_unix_ms: now - 2 * MIN,
-          limits: [limit('five_hour', '5-hour session', '5h', 2 * HOUR + 14 * MIN, 18, 100), limit('seven_day', 'Weekly', '7d', 3 * DAY + 5 * HOUR, 69, 100), limit('seven_day_opus', 'Weekly Opus', '7d', 3 * DAY + 5 * HOUR, 93, 100)],
+          limits: [
+            limit('five_hour', '5-hour session', '5h', 2 * HOUR + 14 * MIN, 18, 100, 'percent', { stage: 'under', runs_out_unix_ms: null, left_at_reset: 0.67 }),
+            limit('seven_day', 'Weekly', '7d', 3 * DAY + 5 * HOUR, 69, 100, 'percent', { stage: 'ahead', runs_out_unix_ms: now + 41 * HOUR, left_at_reset: 0 }),
+            limit('seven_day_opus', 'Weekly Opus', '7d', 3 * DAY + 5 * HOUR, 93, 100),
+          ],
           notes: ['Opus usage counts against both weekly limits.'],
         },
         {

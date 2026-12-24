@@ -164,6 +164,30 @@ Desktop rules: contract "Phone answers, lasting reviews, folded work, selections
 - **Android:** see `docs/android.md` "Answers on a notification".
 - iOS shows no buttons on web notifications; the text of the question still arrives.
 
+### Ongoing work notification (`ongoing`; Android only)
+
+Desktop: `gateway/engine/phone_work.rs`. Phone: `push/Notifier.kt`, `PushWork` in `push/PushPayload.kt`, channel `ompdeck_work`. User rules in `docs/android.md`.
+
+- `push_prefs` adds optional `ongoing` (absent: off; an older client neither receives nor overwrites it). The card is shown only in the
+  Android app with an `android_push` registration. Browsers have no notification that stays without alerting.
+- The payload is `ongoing {working, waiting, since_unix_ms?, current?, navigate, needs?}`; zero of both takes the notification
+  down. It travels in the same encrypted FCM envelope and passes the same authentication, expiry and replay checks as every
+  other message.
+- It is a status, never an alert: silent, low importance, only alerting once. Questions, finished turns and answers stay with
+  their own notifications and their rules.
+- Order comes from `expires_unix_ms`: a message with an earlier one than shown is dropped, so a delayed state cannot replace a newer.
+  Its lifetime of twelve hours is also how long the phone believes a state.
+- **Allowance:** ten messages, three of them reserved, one more per three minutes: below what FCM delivers at once for one
+  collapse key. A change of the waiting count and the end pass it. Never send one to refresh the clock.
+- `current` (title and plan step) only with `show_titles`; `waiting` and `needs` only with the phone's `attention` and the desktop's
+  `notify.attention`. Revoking the device, turning `ongoing` or push off and a gateway that stops without a successor send the end.
+- **Only the newest state is worth sending:** a newer one replaces the queued one (`push/queue.rs`) and an attempt in flight is not repeated.
+- **Hiding goes at once:** when a setting now hides something the phone may still show, the next state is sent without waiting, allowance
+  or regard for the open app. `may_show` counts everything Google may have, not only the last message.
+- A state counts as shown when Google took it. After a failure the same state is tried again after 2 min, then twice as long, up to an hour;
+  a changed one at once. The end after turning it off is tried six times. A revoked phone gets one attempt, since its registration goes with
+  it; what it shows ends by itself after twelve hours.
+
 ### Saved review (`saved_review`)
 
 - Feed `review {project}` = the comments the desktop keeps for that repository; feed `compared {project, with}` = the
@@ -171,6 +195,26 @@ Desktop rules: contract "Phone answers, lasting reviews, folded work, selections
   `review_remove`, `review_send`.
 - The comments are the desktop's own list: both show the same ones, and they leave it once omp has them.
 - With an older desktop the phone keeps its comments in the tab (`sessionStorage`) and sends them with `review`.
+
+### Reviewed files (`review_marks`)
+
+- Feed `marks {project, with}` = the listed files that were marked at some point; `changed` = the file is another change since, so
+  the mark does not count. Op `review_mark {project, with, files: [{file, side, seen}], reviewed}` (Control, numbered, at most 200
+  files). `diff` answers gain `change`; the phone sends it back as `seen` from an open diff, and the desktop refuses a
+  mark for a file that changed meanwhile. From the list `seen` is null.
+- After "Mark reviewed" the next file opens when the answer is there, by the marks of that moment, and only if that diff is still
+  open: not after it was closed or another side, comparison or project was chosen.
+- A file with staged and unstaged edits has two diffs and counts as reviewed once both are. Untracked folders have no diff on
+  the phone, so "Next" passes them by and says at the end that they are ticked in the list. The marks are the desktop's own; the
+  phone keeps nothing.
+- Stage, unstage, discard and delete reach only selected files the list shows: "Hide reviewed" takes a hidden one out.
+- With an older desktop the boxes are absent.
+
+### Quota forecast
+
+- A usage limit gains `pace {stage, runs_out_unix_ms, left_at_reset, current_until_unix_ms}`, left out when nothing can be told.
+  Additive, no feature: an older phone ignores it, an older desktop does not send it. The phone compares
+  `current_until_unix_ms` with its own clock and then says that there is no estimate.
 
 ### New ops
 

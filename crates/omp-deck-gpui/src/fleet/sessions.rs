@@ -15,8 +15,15 @@ fn fill_color(frac: f32) -> u32 {
     }
 }
 
-fn agent_state(live: Option<LiveStatus>, status: AgentStatus) -> (&'static str, u32) {
-    match live {
+fn agent_state(
+    live: Option<LiveStatus>,
+    status: AgentStatus,
+    doing: fleet::Doing,
+) -> (SharedString, u32) {
+    if let fleet::Doing::Waiting(_) = doing {
+        return (doing.label().into(), BLUE);
+    }
+    let (label, color) = match live {
         Some(LiveStatus::Running) => ("Running", BLUE),
         Some(LiveStatus::Idle) => ("Idle", MUTED),
         Some(LiveStatus::Parked) => ("Parked", GOLD),
@@ -30,7 +37,8 @@ fn agent_state(live: Option<LiveStatus>, status: AgentStatus) -> (&'static str, 
                 AgentStatus::Aborted | AgentStatus::Interrupted => GOLD,
             },
         ),
-    }
+    };
+    (label.into(), color)
 }
 
 fn todo_look(s: &TodoStatus) -> (&'static str, u32) {
@@ -437,10 +445,14 @@ impl Deck {
             .and_then(|p| dash.sessions.get(p))
             .map(|s| &s.view);
         let agents = view.map_or(&[][..], |view| view.agents());
+        let waiting = view.map_or(0, |v| {
+            let waits = |c: &&fleet::AgentCard| c.doing.show() == fleet::Show::Waiting;
+            v.cards.iter().filter(waits).count()
+        });
         let (running, done, failed, stopped, parked) = view.map_or((0, 0, 0, 0, 0), |v| {
             let n = &v.counts;
             (
-                n.running,
+                n.running - waiting,
                 n.done,
                 n.failed,
                 n.aborted + n.interrupted,
@@ -472,6 +484,15 @@ impl Deck {
                 })
                 .when(running > 0, |r| {
                     r.child(tag(format!("{running} running"), BLUE))
+                })
+                .when(waiting > 0, |r| {
+                    r.child(
+                        tag(format!("{waiting} waiting"), BLUE)
+                            .id("waiting")
+                            .tooltip(crate::inventory::tip(
+                                "Running, but waiting for other agents, jobs or messages",
+                            )),
+                    )
                 })
                 .when(done > 0, |r| r.child(tag(format!("{done} done"), MUTED)))
                 .when(parked > 0, |r| {
@@ -752,7 +773,7 @@ impl Deck {
         let view = &dash.sessions[&path].view;
         let a = &view.agents()[j];
         let v = &view.cards[j];
-        let (state, scolor) = agent_state(v.live, a.status);
+        let (state, scolor) = agent_state(v.live, a.status, v.doing);
         let ctl = self.desktop.agent_controls();
         let pending = c.active && ctl.pending(&a.id).is_some();
         let tree_indent = if dash.tree {

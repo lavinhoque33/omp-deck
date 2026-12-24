@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::go_back;
 use super::lifetime::{self, ProfileArgs, exit};
 use super::server::{self, ServeOptions};
 use super::{
@@ -28,6 +29,11 @@ commands:
                                 (exit 4: timeout, 6: a direct program still runs)
   resume                        lower the barrier, repair startup contexts, restart supervision
   uninstall [--timeout-secs N]  drain for removal and remove the autostart registration
+  rollback [--timeout-secs N]   go back to the release the last update replaced: drain, put
+                                its files back, resume (sessions keep running)
+  keep <dir>                    for installers: keep the release installed in <dir> before
+                                this bundle replaces it
+  check [--json]                say whether this release can work with the profile's files
   --version
 
 profile options (every command):
@@ -150,14 +156,15 @@ fn run(a: Args) -> i32 {
     let shape = match cmd.as_str() {
         "serve" => only(&a, true, false, false, false, 0),
         "supervise" | "watch" | "resume" => only(&a, false, false, false, false, 0),
-        "status" => only(&a, false, true, false, false, 0),
+        "status" | "check" => only(&a, false, true, false, false, 0),
+        "keep" => only(&a, false, false, false, false, 1),
         "request" => only(&a, false, false, true, false, 1),
         "drain" => only(&a, false, false, true, true, 0).and_then(|()| {
             a.purpose
                 .map(|_| ())
                 .ok_or_else(|| "drain needs --purpose update|uninstall".into())
         }),
-        "uninstall" => only(&a, false, false, true, false, 0),
+        "uninstall" | "rollback" => only(&a, false, false, true, false, 0),
         other => Err(format!("unknown command {other:?}")),
     };
     if let Err(e) = shape {
@@ -197,7 +204,23 @@ fn run(a: Args) -> i32 {
         }
         "uninstall" => {
             lifetime::init_stderr_log();
-            lifetime::uninstall(&profile, timeout(600))
+            let code = lifetime::uninstall(&profile, timeout(600));
+            if code == exit::OK {
+                go_back::forget();
+            }
+            code
+        }
+        "check" => {
+            lifetime::init_stderr_log();
+            go_back::print_check(&profile, a.json)
+        }
+        "keep" => {
+            lifetime::init_stderr_log();
+            go_back::keep(std::path::Path::new(&a.positional[0]), &profile)
+        }
+        "rollback" => {
+            lifetime::init_stderr_log();
+            go_back::rollback(&profile, timeout(600))
         }
         _ => unreachable!("validated above"),
     }

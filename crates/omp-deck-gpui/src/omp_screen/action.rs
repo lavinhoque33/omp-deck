@@ -53,6 +53,10 @@ impl NodeFence {
         self.doc.matches(s) && self.id == n.id
     }
 
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub(super) fn matches(&self, s: &Snap, n: &SNode) -> bool {
         self.same_node(s, n) && self.generation == n.gen_
     }
@@ -273,7 +277,7 @@ impl Surface<'_> {
         let owner = cx.weak_entity();
         move |e, w, cx| {
             let _ = owner.update(cx, |d, cx| {
-                if !d.hosted_input(uid) {
+                if !d.hosted_input(uid) || d.plan_waits_for(&fence.id, cx) {
                     return;
                 }
                 let doc = d.remote_doc();
@@ -358,9 +362,9 @@ impl Surface<'_> {
                         if let Some(url) = n
                             .str("href")
                             .or_else(|| n.str("text"))
-                            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                            .filter(|url| crate::links::opens(url))
                         {
-                            cx.open_url(url);
+                            crate::links::open(url, cx);
                         }
                     }
                     Click::Zoom => {

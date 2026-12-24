@@ -1651,6 +1651,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
                                     remaining_fraction: Some(0.75),
                                     unit: s("percent"),
                                     status: s("ok"),
+                                    pace: None,
                                 },
                                 UsageLimitView {
                                     id: s("weekly"),
@@ -1664,6 +1665,7 @@ fn feeds() -> Vec<(&'static str, Event)> {
                                     remaining_fraction: None,
                                     unit: s("unknown"),
                                     status: s("unknown"),
+                                    pace: None,
                                 },
                             ],
                             notes: vec![s("estimated")],

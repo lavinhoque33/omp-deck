@@ -44,8 +44,10 @@ export const DEVICE_FEATURES: readonly string[] = [
   api.FEATURE_ADMIN,
   api.FEATURE_RUNS,
   api.FEATURE_PUSH_ANSWERS,
+  api.FEATURE_ONGOING,
   api.FEATURE_SESSION_INDEX,
   api.FEATURE_REVIEW,
+  api.FEATURE_REVIEW_MARKS,
 ];
 
 /** Feeds of protocol v1; every other feed needs a gateway announcing `s4`. */
@@ -132,6 +134,11 @@ export function hasSavedReview(welcome: api.Welcome | null): boolean {
   return hasS4(welcome) && welcome?.features.includes(api.FEATURE_REVIEW) === true;
 }
 
+/** Whether the gateway keeps which files are reviewed. */
+export function hasReviewMarks(welcome: api.Welcome | null): boolean {
+  return hasSavedReview(welcome) && welcome?.features.includes(api.FEATURE_REVIEW_MARKS) === true;
+}
+
 /** Whether the gateway answers `editor_draft` (the on-demand copy of omp's unsent desktop editor text). */
 export function hasEditorDraft(welcome: api.Welcome | null): boolean {
   return welcome?.features.includes(api.FEATURE_EDITOR_DRAFT) === true;
@@ -145,6 +152,7 @@ function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
     || ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'admin')
   )) return false;
   if (op.op === 'push_prefs' && op.prefs.github_runs !== undefined && !welcome?.features.includes(api.FEATURE_RUNS)) return false;
+  if (op.op === 'push_prefs' && op.prefs.ongoing !== undefined && !welcome?.features.includes(api.FEATURE_ONGOING)) return false;
   if ((op.op === 'answer_push' || (op.op === 'push_prefs' && (op.prefs.answers !== undefined || op.prefs.quiet !== undefined)))
     && !welcome?.features.includes(api.FEATURE_PUSH_ANSWERS)) return false;
   if ((op.op === 'workspace_set' || ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'workspace'))
@@ -162,6 +170,9 @@ function supportsOp(welcome: api.Welcome | null, op: api.Op): boolean {
     op.op === 'review_history' || op.op === 'compared_diff' || op.op === 'review_add' ||
     op.op === 'review_text' || op.op === 'review_remove' || op.op === 'review_send' ||
     ((op.op === 'subscribe' || op.op === 'unsubscribe') && (op.feed.feed === 'compared' || op.feed.feed === 'review'))
+  )) return false;
+  if (!hasReviewMarks(welcome) && (
+    op.op === 'review_mark' || ((op.op === 'subscribe' || op.op === 'unsubscribe') && op.feed.feed === 'marks')
   )) return false;
   if (op.op === 'set_bookmark' && !hasBookmarks(welcome)) return false;
   if (op.op === 'editor_draft' && !hasEditorDraft(welcome)) return false;
@@ -380,6 +391,8 @@ export function feedKey(feed: api.Feed): string {
       return `compared:${feed.project}:${feed.with.type === 'commit' ? feed.with.id : 'branch'}`;
     case 'review':
       return `review:${feed.project}`;
+    case 'marks':
+      return `marks:${feed.project}:${feed.with === null ? '' : feed.with.type === 'commit' ? feed.with.id : 'branch'}`;
     case 'inventory':
       return `inventory:${feed.project ?? ''}:${feed.limit}`;
     case 'context':

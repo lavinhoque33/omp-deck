@@ -186,6 +186,7 @@ impl App {
             self.browser.open = true;
             // One panel beside the conversation at a time, and none under the dashboard.
             self.changes.open = false;
+            self.files.open = false;
             self.close_dashboard();
         }
         self.ctx.request_repaint();

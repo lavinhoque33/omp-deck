@@ -465,6 +465,9 @@ html .settings button.desktop-chip { box-shadow: none; }
 .quota-left {
   font: 13px var(--mono);
 }
+.quota-pace { margin: 5px 0 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.quota-pace.ok { color: var(--ok-text); }
+.quota-pace.warn { color: var(--warn); }
 .quota-meta {
   display: flex;
   flex-wrap: wrap;

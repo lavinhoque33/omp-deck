@@ -403,6 +403,7 @@ pub fn set_prefs(registry: &mut Registry, id: &str, mut prefs: PushPrefs) -> Res
         prefs.github_runs = prefs.github_runs.or(previous.github_runs);
         prefs.answers = prefs.answers.or(previous.answers);
         prefs.quiet = prefs.quiet.or(previous.quiet);
+        prefs.ongoing = prefs.ongoing.or(previous.ongoing);
     }
     match current(device) {
         None => Err(PushError::NotSubscribed),
@@ -486,7 +487,7 @@ pub(crate) fn wants(prefs: &PushPrefs, kind: MobileKind) -> bool {
     }
 }
 
-fn cut(s: &str, max: usize) -> &str {
+pub(super) fn cut(s: &str, max: usize) -> &str {
     s.char_indices().nth(max).map_or(s, |(i, _)| &s[..i])
 }
 
@@ -556,7 +557,7 @@ pub fn payload(
         .or_else(|| encode_notification(&navigate, tag, &body(kind, None), &[]))
 }
 
-fn navigate(origin: &str, opens: Option<&Opens>) -> String {
+pub(super) fn navigate(origin: &str, opens: Option<&Opens>) -> String {
     let origin = origin.trim_end_matches('/');
     match opens {
         Some(Opens::Session(id)) => format!("{origin}/#s={}", encode_component(id)),
@@ -613,6 +614,36 @@ fn encode_notification(
     .filter(|p| p.len() <= MAX_PAYLOAD)
 }
 
+/// What the ongoing notification of an Android phone shows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Work {
+    pub working: u32,
+    pub waiting: u32,
+    /// The longest-running session and what it is doing; only with `show_titles`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    /// When its turn began: the phone runs the clock. `None`: nothing works, some only wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since_unix_ms: Option<u64>,
+    /// What it opens.
+    pub navigate: String,
+    /// The session that has waited for the user the longest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
+}
+
+/// The payload of `work` (`None`: the notification goes). An app that does not know it finds no
+/// `notification` and shows nothing.
+fn work_payload(work: Option<&Work>) -> Option<Vec<u8>> {
+    let ongoing = match work {
+        Some(w) => serde_json::to_value(w).ok()?,
+        None => serde_json::json!({ "working": 0, "waiting": 0 }),
+    };
+    serde_json::to_vec(&serde_json::json!({ "web_push": 8030, "ongoing": ongoing }))
+        .ok()
+        .filter(|p| p.len() <= MAX_PAYLOAD)
+}
+
 /// One canonical event, as the engine offers it.
 #[derive(Clone, Copy, Debug)]
 pub struct Offer<'a> {
@@ -644,6 +675,7 @@ pub struct Push {
     android_config: Option<String>,
     android: Option<fcm::Sender>,
     android_gone: Arc<Mutex<Vec<fcm::Gone>>>,
+    works: Works,
     last_test: std::collections::HashMap<String, std::time::Instant>,
     wake: Wake,
 }
@@ -659,6 +691,25 @@ fn contact_from(text: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The messages for the ongoing notifications.
+#[derive(Default)]
+struct Works {
+    /// How many were queued.
+    count: u64,
+    /// The expiry of the last one: a phone takes only a later one.
+    until_unix_ms: u64,
+    ended: Arc<Mutex<Vec<WorkEnd>>>,
+}
+
+/// What became of the message `number` for the ongoing notification of `device`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkEnd {
+    pub device: String,
+    pub number: u64,
+    /// Google has it; else it was given up.
+    pub sent: bool,
 }
 
 impl Push {
@@ -702,6 +753,7 @@ impl Push {
             android_config: None,
             android: None,
             android_gone: Arc::new(Mutex::new(Vec::new())),
+            works: Works::default(),
             last_test: Default::default(),
             wake,
         }
@@ -777,7 +829,8 @@ impl Push {
                     matches!(offer.kind, MobileKind::Attention | MobileKind::AgentMessage),
                 );
             } else if let Some(a) = android {
-                self.offer_android(d, a, &payload, offer.desktop, Duration::ZERO);
+                let kind = fcm::Kind::Event;
+                self.offer_android(d, a, &payload, offer.desktop, kind, Duration::ZERO);
             }
         }
     }
@@ -807,7 +860,8 @@ impl Push {
             self.offer_web(d, sub, data, tag, origin, true)
         } else if let Some(reg) = &d.android_push {
             // The native receiver suppresses foreground notifications. Allow time to press Home.
-            self.offer_android(d, reg, &data, desktop, Duration::from_secs(10))
+            let kind = fcm::Kind::Event;
+            self.offer_android(d, reg, &data, desktop, kind, Duration::from_secs(10))
         } else {
             return Err("Enable push on this phone first");
         };
@@ -817,6 +871,26 @@ impl Push {
         self.last_test
             .insert(d.id.clone(), std::time::Instant::now());
         Ok(())
+    }
+
+    /// Queues the state of the ongoing notification of `d`: the number under which
+    /// [`Push::take_work_ends`] tells what became of it. `None`: it cannot be sent.
+    pub(super) fn work(&mut self, d: &Device, desktop: &str, work: Option<&Work>) -> Option<u64> {
+        let (Some(reg), Some(payload)) = (&d.android_push, work_payload(work)) else {
+            return None;
+        };
+        self.works.count += 1;
+        let number = self.works.count;
+        let kind = fcm::Kind::Work(number);
+        self.offer_android(d, reg, &payload, desktop, kind, Duration::ZERO)
+            .then_some(number)
+    }
+
+    /// Waits until the queued Android pushes are delivered or given up, `max` at most.
+    pub(super) fn flush(&self, max: Duration) {
+        if let Some(s) = &self.android {
+            s.flush(max);
+        }
     }
 
     fn offer_web(
@@ -868,6 +942,7 @@ impl Push {
         reg: &AndroidPush,
         payload: &[u8],
         desktop: &str,
+        kind: fcm::Kind,
         delay: Duration,
     ) -> bool {
         let Some(config) = &self.fcm else {
@@ -880,8 +955,12 @@ impl Push {
             log::warn!("push to {}: its stored Android key is unusable", d.id);
             return false;
         };
-        let expires_unix_ms =
-            now_ms().saturating_add(u64::try_from(fcm::TTL.as_millis()).unwrap_or(u64::MAX));
+        let mut expires_unix_ms =
+            now_ms().saturating_add(u64::try_from(kind.ttl().as_millis()).unwrap_or(u64::MAX));
+        if let fcm::Kind::Work(_) = kind {
+            expires_unix_ms = expires_unix_ms.max(self.works.until_unix_ms + 1);
+            self.works.until_unix_ms = expires_unix_ms;
+        }
         let Some(plaintext) = fcm::plaintext(payload, expires_unix_ms) else {
             log::warn!("push to {}: the payload does not fit", d.id);
             return false;
@@ -889,8 +968,20 @@ impl Push {
         if self.android.is_none() {
             let gone = self.android_gone.clone();
             let wake = self.wake.clone();
-            let report = move |g: fcm::Gone| {
-                lock(&gone).push(g);
+            let ended = self.works.ended.clone();
+            let report = move |f: fcm::Fate| {
+                match f {
+                    fcm::Fate::Gone(g) => lock(&gone).push(g),
+                    fcm::Fate::Work {
+                        device,
+                        number,
+                        sent,
+                    } => lock(&ended).push(WorkEnd {
+                        device,
+                        number,
+                        sent,
+                    }),
+                }
                 wake();
             };
             match fcm::Sender::start(config.clone(), Arc::new(report)) {
@@ -910,6 +1001,7 @@ impl Push {
                     desktop: desktop.to_owned(),
                     plaintext,
                     expires_unix_ms,
+                    kind,
                 },
                 delay,
             );
@@ -936,6 +1028,11 @@ impl Push {
     /// Android registrations FCM reported unregistered since the last call.
     pub fn take_gone_android(&self) -> Vec<fcm::Gone> {
         std::mem::take(&mut *lock(&self.android_gone))
+    }
+
+    /// What became of the messages for the ongoing notifications since the last call.
+    pub(super) fn take_work_ends(&self) -> Vec<WorkEnd> {
+        std::mem::take(&mut *lock(&self.works.ended))
     }
 }
 

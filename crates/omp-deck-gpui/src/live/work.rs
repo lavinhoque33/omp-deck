@@ -1,10 +1,17 @@
 //! Folds an agent's finished steps into one line. Hidden rows keep their list ordinals, so
 //! selection, cached heights and search work the same with a run open or closed.
 use super::{SNode, Snap, blank, cards, find_source::is_tool};
-use crate::{Deck, chrome::*};
-use desktop::prop_value;
+use crate::{Deck, changes::recorded::Origin, chrome::*};
+use desktop::{
+    prop_value,
+    recorded::{Recorder, words},
+};
 use gpui::{prelude::*, *};
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    path::Path,
+};
 
 /// What one transcript row is to the work around it.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +41,8 @@ pub(crate) struct Step {
     pub took: Option<f64>,
     /// Lines added and removed; `None` when an edit does not say.
     pub edits: Option<(u32, u32)>,
+    /// The files it changed, with the names they had when it renamed them.
+    pub files: Vec<(String, Option<String>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,9 +51,28 @@ pub(crate) struct Summary {
     pub tools: usize,
     pub failed: usize,
     pub edits: Option<(u32, u32)>,
+    /// How many files changed.
+    pub files: usize,
     pub ms: Option<f64>,
     /// The run's first tool row, which names a run of one.
     pub first: usize,
+}
+
+impl Summary {
+    fn worked(&self) -> Option<String> {
+        let ms = self.ms.filter(|_| self.done)?;
+        Some(format!("Worked for {}", cards::fmt_ms(ms)))
+    }
+
+    /// What a review of the run's changes is called.
+    pub fn title(&self) -> String {
+        let steps = if self.tools == 1 { "step" } else { "steps" };
+        let steps = format!("{} {steps}", self.tools);
+        match self.worked() {
+            Some(worked) => format!("{worked} · {steps}"),
+            None => steps,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -241,6 +269,38 @@ impl WorkRuns {
         }
     }
 
+    /// The run whose line is above row `start`.
+    pub fn run(&self, start: usize) -> Option<(Range<usize>, &Summary)> {
+        let run = self.at(start).filter(|run| run.range.start == start)?;
+        Some((run.range.clone(), &run.sum))
+    }
+
+    /// Where each turn's answer starts: the last stretch of the agent's own words in it.
+    /// `prompt` says which rows begin a turn.
+    pub fn answers(&self, prompt: impl Fn(usize) -> bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        let (mut last, mut within) = (None, false);
+        for (row, part) in self.parts.iter().enumerate() {
+            match part {
+                Part::Break { reply: true, .. } => {
+                    if !within {
+                        last = Some(row);
+                    }
+                    within = true;
+                }
+                Part::Carried => {}
+                _ => {
+                    within = false;
+                    if prompt(row) {
+                        out.extend(last.take());
+                    }
+                }
+            }
+        }
+        out.extend(last);
+        out
+    }
+
     /// Whether `row` belongs to a run that has a line.
     pub fn lined(&self, row: usize) -> bool {
         self.at(row).is_some()
@@ -296,9 +356,11 @@ fn runs(parts: &[Part], fold: bool) -> Vec<Run> {
             tools: 0,
             failed: 0,
             edits: Some((0, 0)),
+            files: 0,
             ms: None,
             first: i,
         };
+        let mut files = BTreeSet::<&str>::new();
         let mut live = false;
         let mut took = 0.;
         let (mut from, mut until) = (None, None::<f64>);
@@ -316,6 +378,12 @@ fn runs(parts: &[Part], fold: bool) -> Vec<Run> {
                         .edits
                         .zip(step.edits)
                         .map(|((a, r), (x, y))| (a.saturating_add(x), r.saturating_add(y)));
+                    for (path, from) in &step.files {
+                        if let Some(from) = from {
+                            files.remove(from.as_str());
+                        }
+                        files.insert(path);
+                    }
                     live |= step.live;
                     took += step.took.unwrap_or(0.);
                     if let Some(at) = step.at {
@@ -342,6 +410,7 @@ fn runs(parts: &[Part], fold: bool) -> Vec<Run> {
             .map(|(from, until)| until - from)
             .or(Some(took))
             .filter(|ms| *ms > 0.);
+        sum.files = files.len();
         if sum.tools > 0 {
             out.push(Run {
                 range: start..end,
@@ -359,31 +428,8 @@ fn runs(parts: &[Part], fold: bool) -> Vec<Run> {
     out
 }
 
-/// Lines added and removed as a tool's facts say them: `+8 −1`.
-fn words(text: &str) -> (u32, u32) {
-    let number = |w: &str| {
-        w.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| w.parse::<u32>().ok())
-            .flatten()
-    };
-    text.split(' ').fold((0, 0), |(added, removed), word| {
-        if let Some(n) = word.strip_prefix('+').and_then(number) {
-            (added + n, removed)
-        } else if let Some(n) = word
-            .strip_prefix('\u{2212}')
-            .or_else(|| word.strip_prefix('-'))
-            .and_then(number)
-        {
-            (added, removed + n)
-        } else {
-            (added, removed)
-        }
-    })
-}
-
-/// What a top-level row of omp's transcript is.
-pub(super) fn part_of(snap: &Snap, n: &SNode) -> Part {
+/// What a top-level row of omp's transcript is. Files below `dir` are named relative to it.
+pub(super) fn part_of(snap: &Snap, n: &SNode, dir: &Path) -> Part {
     let settled = Part::Break {
         settled: true,
         at: None,
@@ -391,6 +437,14 @@ pub(super) fn part_of(snap: &Snap, n: &SNode) -> Part {
     };
     let role = n.role();
     if is_tool(n) || role == "omp.reads" {
+        // How a subagent hands in its result.
+        if n.str("name") == Some("yield") {
+            return Part::Break {
+                settled: true,
+                at: None,
+                reply: true,
+            };
+        }
         // Questions and embedded views are for the reader, not steps on the way to an answer.
         if n.str("name") == Some("ask")
             || snap
@@ -410,6 +464,11 @@ pub(super) fn part_of(snap: &Snap, n: &SNode) -> Part {
             ..Default::default()
         };
         visit(snap, n, &mut step);
+        let mut recorder = Recorder::counting(dir);
+        recorder.node(snap, n);
+        let written = recorder.written();
+        step.edits = step.edits.map(|(a, r)| (a.saturating_add(written), r));
+        step.files = recorder.into_paths();
         return Part::Step(step);
     }
     if role == "omp.assistant" {
@@ -532,10 +591,7 @@ pub(crate) fn line(
         format!("{} steps", sum.tools)
     };
     let fact = |text: String, tone: u32| label(text).flex_none().text_color(ink(tone));
-    let worked = sum
-        .done
-        .then(|| sum.ms.map(|ms| format!("Worked for {}", cards::fmt_ms(ms))))
-        .flatten();
+    let worked = sum.worked();
     let lead = worked.is_none();
     line_base(id, closed, deck, action)
         .children(worked.map(|text| fact(text, INK)))
@@ -559,6 +615,60 @@ pub(crate) fn line(
         .when(sum.failed > 0, |line| {
             line.child(fact(format!("{} failed", sum.failed), super::DANGER))
         })
+}
+
+impl Deck {
+    /// Reviews what the finished work above row `start` of tab `uid`'s conversation changed.
+    pub(super) fn review_work(
+        &mut self,
+        uid: u64,
+        start: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.uid == uid) else {
+            return;
+        };
+        let dir = tab.cwd.clone();
+        if let Some(data) = self.live.record(start, &dir) {
+            let resets = self.live.snap.resets;
+            self.open_recorded(data, dir, Origin::Chat { uid, resets }, w, cx);
+        }
+    }
+}
+
+/// Opens the changes of a finished run, from its line. `None` when it changed no file.
+pub(crate) fn review(
+    id: impl Into<ElementId>,
+    sum: &Summary,
+    deck: WeakEntity<Deck>,
+    action: impl Fn(&mut Deck, &mut Window, &mut Context<Deck>) + 'static,
+) -> Option<Stateful<Div>> {
+    let files = Some(sum.files).filter(|files| sum.done && *files > 0)?;
+    let count = if files == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{files} files")
+    };
+    Some(
+        raised_button(id)
+            .flex_none()
+            .py(px(1.))
+            .px(px(7.))
+            .gap_1()
+            .text_size(rems(0.8))
+            .child(icon("\u{e0e4}").flex_none())
+            .child("Review changes")
+            .child(label(count).text_size(rems(0.8)))
+            .tooltip(crate::inventory::tip(
+                "What these steps changed, as their tools recorded it",
+            ))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, w, cx| {
+                cx.stop_propagation();
+                let _ = deck.update(cx, |d, cx| action(d, w, cx));
+            }),
+    )
 }
 
 #[cfg(test)]
@@ -822,17 +932,86 @@ mod tests {
     }
 
     #[test]
-    fn change_words_read_both_minus_signs_and_ignore_other_facts() {
-        assert_eq!(words("+184 \u{2212}41 · 11m24s · $0.58"), (184, 41));
-        assert_eq!(words("+3 -1"), (3, 1));
-        assert_eq!(words("4 lines -v +x"), (0, 0));
+    fn a_turns_last_words_are_its_answer() {
+        let reader = Reader::new(&[
+            answer(0., true), // before the first prompt
+            user(),
+            answer(1., true), // says what it will do
+            tool(2., 1.),
+            answer(4., true),
+            Part::Carried,
+            answer(5., true),
+            user(),
+            tool(6., 1.), // stopped without a word
+            user(),
+            answer(8., true),
+            user(), // a notice, not a prompt
+            answer(9., false),
+        ]);
+        assert_eq!(
+            reader.work.answers(|row| [1, 7, 9].contains(&row)),
+            [0, 4, 12]
+        );
+        assert_eq!(
+            Reader::new(&[user(), tool(0., 1.)])
+                .work
+                .answers(|row| row == 0),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn answers_stay_in_sight_beside_long_folded_work() {
+        let mut parts = vec![user(), answer(0., true)];
+        parts.extend((1..60).map(|at| tool(f64::from(at), 1.)));
+        parts.extend([answer(70., true), user(), answer(71., true)]);
+        // Stopped in the middle of its steps, then taken up again.
+        parts.extend((72..90).map(|at| tool(f64::from(at), 1.)));
+        parts.extend([user(), tool(91., 1.), answer(92., false)]);
+        let mut reader = Reader::new(&[]);
+        reader.show(&parts, |_| false);
+        let prompts: Vec<_> = (0..parts.len())
+            .filter(|row| parts[*row] == user())
+            .collect();
+        let stops = reader.work.answers(|row| prompts.contains(&row));
+        assert_eq!(stops, [61, 63, 84]);
+        let shown = reader.bodies();
+        assert!(shown.len() < 30, "the long work is folded: {shown:?}");
+        assert!(stops.iter().all(|row| shown.contains(row)), "{shown:?}");
+    }
+
+    #[test]
+    fn a_renamed_file_counts_once() {
+        let step = |files: &[(&str, Option<&str>)]| {
+            Part::Step(Step {
+                tool: true,
+                edits: Some((1, 0)),
+                files: files
+                    .iter()
+                    .map(|(path, from)| ((*path).into(), from.map(Into::into)))
+                    .collect(),
+                ..Default::default()
+            })
+        };
+        let reader = Reader::new(&[
+            step(&[("a.rs", None), ("b.rs", None)]),
+            step(&[("c.rs", Some("a.rs"))]),
+            step(&[("b.rs", None)]),
+            answer(0., true),
+        ]);
+        assert_eq!(reader.line(0).unwrap().files, 2);
+        assert_eq!(reader.work.run(0).unwrap().0, 0..3);
     }
 
     fn part(node: serde_json::Value) -> Part {
         let id = node["id"].clone();
         let live = cards::tests::conversation(serde_json::json!([["add", id, "main", null, node]]));
         let main = live.snap.region("main").unwrap();
-        part_of(&live.snap, live.snap.kids(main).next().unwrap())
+        part_of(
+            &live.snap,
+            live.snap.kids(main).next().unwrap(),
+            Path::new("/work"),
+        )
     }
 
     #[test]
@@ -878,6 +1057,10 @@ mod tests {
         assert!(settled(&reply(json!({}))));
         assert!(!settled(&reply(json!({"s":1}))));
         assert!(!settled(&reply(json!({"interrupted":true}))));
+
+        // A subagent hands in its result with a tool: that is its answer.
+        assert!(settled(&part(json!({"id":"y","k":"tool","p":{
+            "role":"omp.tool.yield","name":"yield","title":"Submit Result","status":"done"}}))));
 
         // A question stays on screen, whatever tool asks it.
         assert!(matches!(

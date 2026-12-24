@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import io.github.lavinhoque33.ompdeck.MainActivity
@@ -20,6 +21,7 @@ import java.util.concurrent.ConcurrentHashMap
  * shown instead), a tap opens the app's own activity through an explicit, immutable PendingIntent, and tags are
  * namespaced per desktop (`<desktop>:<tag>`) so two desktops' notifications never replace each other. A question's
  * answers are buttons that [AnswerService] sends to its desktop; the notification then says what became of them.
+ * What a desktop is working on is one more notification per desktop, silent and on a channel of its own.
  */
 class Notifier(private val context: Context, private val store: PushStore) : NotificationSink {
     /**
@@ -95,6 +97,103 @@ class Notifier(private val context: Context, private val store: PushStore) : Not
             .build()
     }
 
+    /**
+     * One notification per desktop that follows its state in place, silently, with a clock Android runs by itself. A
+     * user who swiped it away is not shown it again until the desktop's work has ended once.
+     */
+    override fun work(work: PushWork, label: String?): PushOutcome {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val tag = "${work.desktop}:work"
+        if (work.ended) {
+            manager.cancel(tag, WORK_ID)
+            store.setWorkLeft(work.desktop, null)
+            return PushOutcome.Ended
+        }
+        ensureWorkChannel(manager)
+        val blocked = manager.getNotificationChannel(WORK_CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE
+        if (blocked || !NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            return PushOutcome.Suppressed(SuppressReason.NOTIFICATIONS_DISABLED)
+        }
+        val boot = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0)
+        val now = System.currentTimeMillis()
+        val expected = store.workLeft(work.desktop)?.let { it.boot == boot && it.untilMs > now } == true
+        if (expected && manager.activeNotifications.none { it.tag == tag && it.id == WORK_ID }) {
+            return PushOutcome.Suppressed(SuppressReason.DISMISSED)
+        }
+        manager.notify(tag, WORK_ID, workNotification(work, label, now))
+        store.setWorkLeft(work.desktop, WorkLeft(boot, work.untilMs))
+        return PushOutcome.Shown(tag)
+    }
+
+    private fun workNotification(work: PushWork, label: String?, now: Long): Notification {
+        val resources = context.resources
+        val counts = listOfNotNull(
+            work.working.takeIf { it > 0 }?.let { resources.getQuantityString(R.plurals.work_working, it, it) },
+            work.waiting.takeIf { it > 0 }?.let { resources.getQuantityString(R.plurals.work_waiting, it, it) },
+        ).joinToString(" · ")
+        val open = workLink(work, "open", work.navigate)
+        val publicVersion = NotificationCompat.Builder(context, WORK_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_ompdeck)
+            .setContentTitle(context.getString(R.string.app_name))
+            .setContentText(context.getString(R.string.work_public_text))
+            .build()
+        val built = NotificationCompat.Builder(context, WORK_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_ompdeck)
+            .setColor(context.getColor(R.color.ompdeck_accent))
+            .setContentTitle(counts)
+            .setSubText(label)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setShowWhen(work.sinceMs != null)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
+            // A desktop that vanished can not end it.
+            .setTimeoutAfter((work.untilMs - now).coerceIn(1, PushPayload.WORK_TTL_MS))
+            .addAction(0, context.getString(R.string.work_open), open)
+        if (work.current.isNotEmpty()) {
+            built.setContentText(work.current).setStyle(NotificationCompat.BigTextStyle().bigText(work.current))
+        }
+        // The desktop's clock may be ahead of the phone's.
+        work.sinceMs?.let { built.setWhen(it.coerceAtMost(now)).setUsesChronometer(true) }
+        work.needs?.let { built.addAction(0, context.getString(R.string.work_needs), workLink(work, "needs", it)) }
+        return built.build()
+    }
+
+    private fun workLink(work: PushWork, button: String, url: String): PendingIntent =
+        opening(work.desktop, url, Uri.Builder().scheme("ompdeck").authority("work").appendPath(work.desktop).appendPath(button).build())
+
+    private fun ensureWorkChannel(manager: NotificationManager) {
+        if (manager.getNotificationChannel(WORK_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            WORK_CHANNEL_ID,
+            context.getString(R.string.work_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        )
+        channel.description = context.getString(R.string.work_channel_description)
+        channel.setShowBadge(false)
+        manager.createNotificationChannel(channel)
+    }
+
+    /** Opens [url] of [desktop] in the app. A distinct [data] URI keeps the PendingIntents (and extras) apart. */
+    private fun opening(desktop: String, url: String, data: Uri): PendingIntent {
+        val open = Intent(context, MainActivity::class.java)
+            .setAction(OpenRequest.ACTION)
+            .setData(data)
+            .putExtra(OpenRequest.EXTRA_URL, url)
+            .putExtra(OpenRequest.EXTRA_DESKTOP, desktop)
+            .putExtra(OpenRequest.EXTRA_SECRET, store.openSecret())
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        return PendingIntent.getActivity(
+            context,
+            data.hashCode(),
+            open,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
     private fun said(text: String, shown: Shown) = "$text\n${shown.notification.body}"
 
     @SuppressLint("MissingPermission") // Without the permission Android drops it; show() has checked, the rest updates.
@@ -126,19 +225,10 @@ class Notifier(private val context: Context, private val store: PushStore) : Not
     private fun builder(shown: Shown, body: String): NotificationCompat.Builder {
         val notification = shown.notification
         val tag = shown.tag
-        val open = Intent(context, MainActivity::class.java)
-            .setAction(OpenRequest.ACTION)
-            // A distinct data URI per notification keeps their PendingIntents (and extras) apart.
-            .setData(Uri.Builder().scheme("ompdeck").authority("notification").appendPath(digest(tag)).build())
-            .putExtra(OpenRequest.EXTRA_URL, notification.navigate)
-            .putExtra(OpenRequest.EXTRA_DESKTOP, notification.desktop)
-            .putExtra(OpenRequest.EXTRA_SECRET, store.openSecret())
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        val pending = PendingIntent.getActivity(
-            context,
-            tag.hashCode(),
-            open,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        val pending = opening(
+            notification.desktop,
+            notification.navigate,
+            Uri.Builder().scheme("ompdeck").authority("notification").appendPath(digest(tag)).build(),
         )
         val publicVersion = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_ompdeck)
@@ -173,6 +263,9 @@ class Notifier(private val context: Context, private val store: PushStore) : Not
 
         /** [AnswerService]'s own notification. */
         const val ANSWERING_ID = 2
+
+        const val WORK_CHANNEL_ID = "ompdeck_work"
+        const val WORK_ID = 3
 
         /** How long "answered" stays. */
         private const val SETTLED_MS = 6_000L

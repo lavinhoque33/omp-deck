@@ -42,6 +42,8 @@ pub enum WindowEffect {
     Close(bool),
     Copy(String),
     NeedsYou,
+    /// Go to the start of an answer in the conversation: up (`true`) or down.
+    Answer(bool),
 }
 
 /// One open tab as the native tab strip shows it.
@@ -77,6 +79,7 @@ pub enum NativeAction {
     Agents,
     Changes,
     Browser,
+    Files,
     Shell,
     Palette,
     Switcher,
@@ -84,6 +87,7 @@ pub enum NativeAction {
     Tree,
     Notifications,
     NeedsYou,
+    NextWaiting,
 }
 
 /// Offsets refer to the current tab strip and gateway sessions snapshot.
@@ -379,16 +383,7 @@ impl Desktop {
     }
     /// The GitHub runs of the active session's branch, if it has any.
     pub fn runs(&self) -> Option<SessionRuns> {
-        let target = self.app.active_target()?;
-        let state = self.app.gw.ci()?;
-        let session = state.sessions.iter().find(|s| s.key == target.key)?.clone();
-        let repo = state.repos.get(session.repo)?;
-        (!repo.runs.is_empty()).then(|| SessionRuns {
-            target,
-            repo: repo.clone(),
-            tell: session.tell,
-            can_tell: session.can_tell,
-        })
+        self.app.runs()
     }
 
     /// Whether the session's agent gets a message when the runs end.
@@ -582,6 +577,10 @@ impl Desktop {
     pub fn split(&self) -> Option<&crate::panes::Split> {
         self.app.split_shown().then_some(&self.app.split)
     }
+    /// The same, or the split behind the pane that fills the area for now.
+    pub fn panes(&self) -> Option<&crate::panes::Split> {
+        self.app.split_open().then_some(&self.app.split)
+    }
     pub fn split_tab(&mut self, uid: u64, side: crate::Side) {
         if let Some(index) = self.app.tab_index(uid) {
             self.app.split_tab(index, side);
@@ -629,7 +628,7 @@ impl Desktop {
     }
 
     pub fn move_focus(&mut self, dir: crate::Dir) {
-        if self.app.split_shown() && self.app.split.move_focus(dir) {
+        if self.app.split_open() && self.app.split.move_focus(dir) {
             self.app.follow_pane_focus();
         }
     }
@@ -640,7 +639,7 @@ impl Desktop {
         }
     }
     pub fn pane(&mut self, slot: usize, close: bool) {
-        if self.app.split_shown() && slot < self.app.split.slots().len() {
+        if self.app.split_open() && slot < self.app.split.slots().len() {
             if close {
                 self.app.close_pane(slot);
             } else {
@@ -690,6 +689,16 @@ impl Desktop {
         source: impl FnOnce() -> crate::Source,
     ) -> Option<crate::Hl> {
         cache.get(&self.app.ctx, key, generation, source)
+    }
+
+    /// [`Self::syntax`] of a whole file, which may take several generations of the same text.
+    pub fn file_syntax(
+        &self,
+        cache: &crate::SyntaxCache,
+        generation: u64,
+        source: impl FnOnce() -> crate::Source,
+    ) -> Option<crate::Hl> {
+        cache.file(&self.app.ctx, "file", generation, source)
     }
 
     /// A typed command that opens a local screen is not an injected user prompt.
@@ -749,13 +758,20 @@ impl Desktop {
         Some(false)
     }
 
-    pub fn chat_event(&mut self, uid: u64, event: deck_tsp::wire::Event) {
-        if let Some(term) = self.terminal_mut(uid)
-            && !term.input_held()
-            && term.tsp().live()
-            && let Err(error) = term.send_tsp(&event)
-        {
-            self.app.toasts.error(&self.app.ctx, error.to_string());
+    /// Whether the event was written to omp.
+    pub fn chat_event(&mut self, uid: u64, event: deck_tsp::wire::Event) -> bool {
+        let Some(term) = self
+            .terminal_mut(uid)
+            .filter(|term| !term.input_held() && term.tsp().live())
+        else {
+            return false;
+        };
+        match term.send_tsp(&event) {
+            Ok(()) => true,
+            Err(error) => {
+                self.app.toasts.error(&self.app.ctx, error.to_string());
+                false
+            }
         }
     }
 
@@ -774,9 +790,73 @@ impl Desktop {
         self.app.browser_panel()
     }
 
-    /// No pictures are needed while the window is not on screen.
-    pub fn browser_hidden(&mut self, hidden: bool) {
+    /// `None` while the Files panel is closed.
+    pub fn files(&self) -> Option<&crate::files::FilesView> {
+        self.app.files_view()
+    }
+
+    pub fn files_query(&mut self, query: crate::files::FilesQuery) {
+        self.app.files_query(query);
+    }
+
+    /// Shows a file of the panel's folder at a line (from 1).
+    pub fn files_show(&mut self, path: &str, line: Option<u32>) {
+        self.app.files_show(path, line);
+    }
+
+    /// Shows any file in the Files panel.
+    pub fn show_file(&mut self, path: std::path::PathBuf, line: Option<u32>) {
+        self.app.show_file(path, line);
+    }
+
+    /// Shows the file a link names: `file:///p/x.rs`, or a name like `docs/guide.md` seen from the
+    /// active tab's folder.
+    pub fn show_file_link(&mut self, url: &str) {
+        self.app.show_file_link(url);
+    }
+
+    /// Opens a typed place like `src/app.rs:12`; false when there is no such file.
+    pub fn files_go(&mut self, text: &str) -> bool {
+        self.app.files_go(text)
+    }
+
+    /// The open file (`true`) or the results.
+    pub fn files_reading(&mut self, reading: bool) {
+        self.app.files_reading(reading);
+    }
+
+    /// The first line on screen of the open file, for the way back to it.
+    pub fn files_at(&mut self, line: u32) {
+        self.app.files_at(line);
+    }
+
+    pub fn files_pin(&mut self, pinned: bool) {
+        self.app.files_pin(pinned);
+    }
+
+    /// Opens the shown file with the desktop's program for it.
+    pub fn files_external(&mut self) {
+        self.app.files_external();
+    }
+
+    /// Shows the open file in the file manager.
+    pub fn files_reveal(&mut self) {
+        self.app.files_reveal();
+    }
+
+    pub fn files_copy_path(&mut self) {
+        self.app.files_copy_path();
+    }
+
+    /// Goes to the open file's diff in the Changes panel.
+    pub fn files_changes(&mut self) {
+        self.app.files_changes();
+    }
+
+    /// Neither pictures nor file changes are needed while no side panel is on screen.
+    pub fn side_hidden(&mut self, hidden: bool) {
         self.app.browser_hidden(hidden);
+        self.app.files_hidden(hidden);
     }
 
     /// The newest picture of the shown page (JPEG as base64), once.
@@ -817,6 +897,11 @@ impl Desktop {
         }
     }
 
+    /// The shown file is marked and the user wants to go on: true once.
+    pub fn take_changes_advance(&mut self) -> bool {
+        self.changes().is_some() && self.app.changes.view.take_advance()
+    }
+
     /// Saves a new comment at `loc`, or the text of comment `id`, in the review of `root`.
     pub fn save_comment(
         &mut self,
@@ -831,6 +916,11 @@ impl Desktop {
             None => ReviewEdit::Add { loc, body },
         };
         self.app.save_comment(root, edit)
+    }
+
+    /// Commits what the Changes panel shows as staged.
+    pub fn commit_staged(&mut self, message: String) -> SaveSlot {
+        self.app.commit_staged(message)
     }
 
     pub fn remove_comment(&mut self, id: u64) {
@@ -892,8 +982,17 @@ impl Desktop {
         self.app.answer_confirm(approved);
     }
 
-    pub fn open_terminal_link(&self, url: &str) {
-        self.app.open_external(url.to_owned());
+    /// Opens a link out of a session: a session link here, any other one with the desktop.
+    pub fn open_terminal_link(&mut self, url: &str) {
+        match deck_core::links::session_of(url) {
+            Some(id) => self.open_session_link(id.to_owned()),
+            None => self.app.open_external(url.to_owned()),
+        }
+    }
+
+    /// Shows the session with this id, if it is on this computer.
+    pub fn open_session_link(&mut self, id: String) {
+        self.app.open_session_link(id, None);
     }
 
     pub fn terminal_link_copied(&mut self) {
@@ -997,6 +1096,30 @@ impl Desktop {
                 request,
                 answer,
             });
+    }
+
+    /// Go to the next session that waits for the user, longest wait first. `None` when there is
+    /// none; `true` when it is the one on screen, with a question for the Decision center.
+    pub fn next_waiting(&mut self) -> Option<bool> {
+        let controllers = self.app.gw.controllers();
+        let rows = crate::needs_you_model::waiting(
+            controllers
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
+        let current = self.app.tabs.get(self.app.active).map(|t| t.target());
+        let Some(next) = crate::needs_you_model::next_waiting(&rows, current) else {
+            self.note("No session is waiting for you");
+            return None;
+        };
+        if Some(&next.controller.target) == current {
+            self.note("Only this session is waiting for you");
+            return Some(next.ui.is_some());
+        }
+        let target = next.controller.target.clone();
+        self.show_target(target);
+        Some(false)
     }
 
     pub fn show_target(&mut self, target: SessionTarget) {

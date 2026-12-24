@@ -482,7 +482,7 @@ fn asset_names_cannot_escape_the_download_folder() {
 
 // ---- apply ----------------------------------------------------------------------------------
 
-fn make_tar_gz(path: &Path, entries: &[(&str, &[u8])]) {
+pub(super) fn make_tar_gz(path: &Path, entries: &[(&str, &[u8])]) {
     let gz = flate2::write::GzEncoder::new(
         File::create(path).expect("create"),
         flate2::Compression::fast(),
@@ -809,7 +809,7 @@ fn package_installs_prefer_the_package_manager_and_quote_for_the_terminal() {
     let both = |p: &str| matches!(p, "apt-get" | "dnf");
     let none = |_: &str| false;
 
-    let plan = plan_package_install(&InstallKind::Deb, file, &both).expect("plan");
+    let plan = plan_package_install(&InstallKind::Deb, file, false, &both).expect("plan");
     assert_eq!(
         plan.command,
         [
@@ -824,24 +824,95 @@ fn package_installs_prefer_the_package_manager_and_quote_for_the_terminal() {
         plan.manual,
         "sudo apt-get install -y '/tmp/up date/omp-deck_0.9.0_amd64.deb'"
     );
-    let plan = plan_package_install(&InstallKind::Deb, file, &none).expect("plan");
+    let plan = plan_package_install(&InstallKind::Deb, file, false, &none).expect("plan");
     assert_eq!(
         plan.manual,
         "sudo dpkg -i '/tmp/up date/omp-deck_0.9.0_amd64.deb'"
     );
 
     let rpm = Path::new("/tmp/omp-deck-0.9.0-1.x86_64.rpm");
-    let plan = plan_package_install(&InstallKind::Rpm, rpm, &both).expect("plan");
+    let plan = plan_package_install(&InstallKind::Rpm, rpm, false, &both).expect("plan");
     assert_eq!(
         plan.manual,
         "sudo dnf install -y /tmp/omp-deck-0.9.0-1.x86_64.rpm"
     );
-    let plan = plan_package_install(&InstallKind::Rpm, rpm, &none).expect("plan");
+    let plan = plan_package_install(&InstallKind::Rpm, rpm, false, &none).expect("plan");
     assert_eq!(plan.manual, "sudo rpm -U /tmp/omp-deck-0.9.0-1.x86_64.rpm");
     assert_eq!(plan.command[0], OsString::from("rpm"));
 
-    assert!(plan_package_install(&InstallKind::Dev, rpm, &both).is_err());
+    // Going back: the package managers refuse an older package unless told.
+    let older = |kind, file, has| {
+        plan_package_install(kind, file, true, has)
+            .expect("plan")
+            .manual
+    };
+    assert_eq!(
+        older(&InstallKind::Rpm, rpm, &both),
+        "sudo rpm -U --oldpackage /tmp/omp-deck-0.9.0-1.x86_64.rpm"
+    );
+    let deb = Path::new("/tmp/omp-deck_0.9.0_amd64.deb");
+    assert_eq!(
+        older(&InstallKind::Deb, deb, &both),
+        "sudo apt-get install -y --allow-downgrades /tmp/omp-deck_0.9.0_amd64.deb"
+    );
+    assert_eq!(
+        older(&InstallKind::Deb, deb, &none),
+        "sudo dpkg -i /tmp/omp-deck_0.9.0_amd64.deb"
+    );
+
+    assert!(plan_package_install(&InstallKind::Dev, rpm, false, &both).is_err());
     assert_eq!(shell_quote("it's"), "'it'\\''s'");
+}
+
+/// What the user hears for each way the system's password dialog and installer can end.
+#[cfg(unix)]
+#[test]
+fn a_declined_package_install_hands_over_the_command() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("omp-deck-0.9.0-1.x86_64.rpm");
+    let plan = plan_package_install(&InstallKind::Rpm, &file, true, &|_: &str| true).expect("plan");
+    let run = |body: &str| {
+        // Another process makes the copy that runs: a sibling test's fork could hold ours open for
+        // writing (ETXTBSY).
+        let (script, pkexec) = (dir.path().join("script"), dir.path().join("pkexec"));
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("script");
+        let copied = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .args([&script, &pkexec])
+            .status();
+        assert!(copied.expect("install").success());
+        run_package_install(&plan, Some(pkexec))
+    };
+
+    let args = dir.path().join("args");
+    run(&format!("printf '%s\\n' \"$@\" > '{}'", args.display())).expect("installed");
+    assert_eq!(
+        std::fs::read_to_string(&args).expect("args"),
+        format!("rpm\n-U\n--oldpackage\n{}\n", file.display())
+    );
+
+    // Dismissed, not authorized, killed, and no dialog at all.
+    for ended in [
+        run("exit 126"),
+        run("exit 127"),
+        run("kill -9 $$"),
+        run_package_install(&plan, None),
+    ] {
+        let Err(UpdateError::NeedsManual { command }) = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(
+            command,
+            format!("sudo rpm -U --oldpackage {}", file.display())
+        );
+    }
+
+    let failed = run("echo progress; echo 'package is damaged' >&2; exit 1").expect_err("failed");
+    let failed = failed.to_string();
+    assert!(
+        failed.contains("exit 1") && failed.contains("package is damaged"),
+        "{failed}"
+    );
 }
 
 #[test]

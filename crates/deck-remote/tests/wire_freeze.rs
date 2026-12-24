@@ -47,6 +47,10 @@ const PINNED: &[(&str, &str)] = &[
         "d16806c7cff85a2bf34210283151e4e1cb7e7525a3896f555b7829b75e041478",
     ),
     (
+        "api-ongoing.json",
+        "f103394f89b478f75e14e952cc79f2f91d1e62c544400f79926507f2b776d738",
+    ),
+    (
         "api-progress.json",
         "4b9e0049cd3ac7a5d37328807c48b315dc3e70adc281de197baa79f2e79682a9",
     ),
@@ -61,6 +65,10 @@ const PINNED: &[(&str, &str)] = &[
     (
         "api-recovery.json",
         "3ba002359355d3c4dd8ac3af0eaaf6c21803a769dbd03d9ec72e42deae8c64ef",
+    ),
+    (
+        "api-review-marks.json",
+        "89865396f16d7d2c7d19dff78a2885f1a8624885f4fe2917f3df7d447760a11b",
     ),
     (
         "api-review.json",

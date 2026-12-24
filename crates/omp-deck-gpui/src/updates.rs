@@ -23,14 +23,15 @@ fn focusable(button: Stateful<Div>) -> Stateful<Div> {
         .focus_visible(|s| s.border_color(rgb(BLUE)))
 }
 
-fn key(name: &'static str, primary: bool) -> Stateful<Div> {
+fn key(name: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
+    let name = name.into();
     let key = if primary {
-        accent_button(name)
+        accent_button(name.clone())
             .role(Role::Button)
             .tab_index(0)
             .focus_visible(|s| s.border_color(rgb(INK)))
     } else {
-        focusable(raised_button(name))
+        focusable(raised_button(name.clone()))
     };
     key.child(name).text_size(rems(0.86)).flex_shrink_0()
 }
@@ -257,6 +258,13 @@ impl Deck {
                 ));
             }
         }
+        if let Some(version) = st.app_previous {
+            items.push(Item::new(
+                pick(UpdatePick::App(Action::GoBack)),
+                format!("Go back to {version}…"),
+                "history",
+            ));
+        }
         items.push(
             Item::new(
                 pick(UpdatePick::Manager),
@@ -277,6 +285,15 @@ impl Deck {
         }
     }
 
+    fn update_action(&mut self, action: Action) {
+        if action == Action::GoBack {
+            // Its confirmation takes the place of this window.
+            self.updates = None;
+            self.request_focus = true;
+        }
+        self.desktop.update_action(action);
+    }
+
     pub(super) fn apply_update_pick(
         &mut self,
         pick: UpdatePick,
@@ -285,7 +302,7 @@ impl Deck {
     ) {
         match pick {
             UpdatePick::Command(id) => self.run_update_command(id),
-            UpdatePick::App(action) => self.desktop.update_action(action),
+            UpdatePick::App(action) => self.update_action(action),
             UpdatePick::Manager => self.open_updates(window, cx),
         }
     }
@@ -325,9 +342,9 @@ impl Deck {
         let has_omp = st.omp_found;
         let has_relay = card.relay.is_some();
         let app_checkable = st.app_checkable;
-        let action = |name, a: Action, primary| {
-            key(name, primary).on_click(cx.listener(move |d, _, _, cx| {
-                d.desktop.update_action(a.clone());
+        let action = |name: &str, a: Action, primary| {
+            key(name.to_owned(), primary).on_click(cx.listener(move |d, _, _, cx| {
+                d.update_action(a.clone());
                 cx.notify();
             }))
         };
@@ -343,6 +360,7 @@ impl Deck {
             Phase::Downloading { .. } => ("Downloading", BLUE),
             Phase::Applying => ("Installing", BLUE),
             Phase::Restarting => ("Restarting", TEAL),
+            Phase::Failed(_) if card.going_back => ("Going back failed", DANGER),
             Phase::Failed(_) => ("Install failed", DANGER),
             Phase::NeedsManual { .. } => ("Action needed", GOLD),
             Phase::Idle => match card.state {
@@ -370,7 +388,7 @@ impl Deck {
                 Phase::Applying => content = content.child(note(if card.kind.is_some_and(updates::is_package) { "Waiting for the system installer. Approve its password prompt to continue." } else { "Installing verified files. OmpDeck will restart automatically." },BLUE)),
                 Phase::Restarting => content = content.child(note("Restarting OmpDeck and reconnecting to your sessions…",TEAL)),
                 Phase::NeedsManual {command} => {
-                    content = content.child(note("Run this command to finish installing the downloaded update:",GOLD))
+                    content = content.child(note(if card.going_back { "Run this command to finish going back to the previous version:" } else { "Run this command to finish installing the downloaded update:" },GOLD))
                         .child(div().rounded_md().bg(rgb(SELECT)).p_2().font_family("JetBrains Mono").text_size(px(12.)).child(command.clone()));
                     actions = actions.child(action("Copy command", Action::CopyCommand(command.clone()),true));
                 }
@@ -387,6 +405,10 @@ impl Deck {
                         if st.link_up && !st.app_busy { actions = actions.child(action("Update and restart",Action::Install,true)); }
                     } else { content = content.child(note("Desktop, gateway and session host · See Health for running component versions.",MUTED)); }
                     if app_checkable { actions = actions.child(action("Check now",Action::Check,false)); }
+                    if let Some(version) = st.app_previous {
+                        content = content.child(note(format!("OmpDeck {version}, the version from before the last update, is kept on this computer."), MUTED));
+                        actions = actions.child(action(&format!("Go back to {version}…"), Action::GoBack, false));
+                    }
                 }
             }
             if let Some(release) = card.available {

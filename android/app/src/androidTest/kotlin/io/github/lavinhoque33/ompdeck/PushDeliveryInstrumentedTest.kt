@@ -276,6 +276,53 @@ class PushDeliveryInstrumentedTest {
         assertEquals("OmpDeck — Home PC", byTag.getValue("$otherDesktop:same").notification.extras.getString(Notification.EXTRA_TITLE))
     }
 
+    private fun work(sent: Long, state: String) =
+        message("""{"web_push":8030,"ongoing":{$state},"expires_unix_ms":${sent + 12 * 3_600_000}}""")
+
+    @Test
+    fun theOngoingNotificationFollowsTheDesktopSilentlyAndGoesWhenItIsDone() {
+        val now = System.currentTimeMillis()
+        val since = now - 90_000
+        val busy = """"working":2,"waiting":1,"current":"Fix the parser: Write tests","since_unix_ms":$since,"navigate":"https://r.example/#s=a","needs":"https://r.example/#s=b""""
+        service.onMessageReceived(work(now, busy))
+        val posted = ours().single()
+        assertEquals("$desktop:work", posted.tag)
+        val n = posted.notification
+        assertEquals("2 sessions working · 1 waiting for you", n.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertEquals("Fix the parser: Write tests", textOf(posted))
+        assertTrue(n.flags and Notification.FLAG_ONGOING_EVENT != 0)
+        assertTrue("Android runs the clock", n.extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER))
+        assertEquals(since, n.`when`)
+        assertEquals(listOf("Open", "Needs you"), n.actions.map { it.title.toString() })
+        assertTrue("two destinations", n.actions[0].actionIntent != n.actions[1].actionIntent)
+        assertEquals(NotificationManager.IMPORTANCE_LOW, manager.getNotificationChannel(n.channelId).importance)
+        assertEquals(Notification.VISIBILITY_PRIVATE, n.visibility)
+        assertTrue(n.publicVersion.extras.getCharSequence(Notification.EXTRA_TEXT).toString() != textOf(posted))
+        calmDown()
+
+        // The desktop on screen keeps it true, and an event has its own notification beside it.
+        Presence.shared.setStarted(true)
+        Presence.shared.set(desktop, true)
+        service.onMessageReceived(work(now + 1, """"working":1,"waiting":0,"navigate":"https://r.example/#s=a""""))
+        assertEquals("1 session working", ours().single().notification.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        Presence.shared.set(null, false)
+        service.onMessageReceived(message())
+        assertEquals(2, ours().size)
+        calmDown()
+
+        // Swiped away: it stays away until the work has ended once.
+        manager.cancel("$desktop:work", Notifier.WORK_ID)
+        service.onMessageReceived(work(now + 2, busy))
+        assertEquals(listOf("$desktop:turn-1"), ours().map { it.tag })
+        service.onMessageReceived(work(now + 3, """"working":0,"waiting":0"""))
+        service.onMessageReceived(work(now + 4, busy))
+        assertEquals(2, ours().size)
+        // An older state arrives last.
+        service.onMessageReceived(work(now + 6, """"working":0,"waiting":0"""))
+        service.onMessageReceived(work(now + 5, busy))
+        assertEquals(listOf("$desktop:turn-1"), ours().map { it.tag })
+    }
+
     @Test
     fun forgettingADesktopDismissesItsNotificationsAndStopsNewOnes() {
         val otherKey = runtime.store.getOrCreateKey(otherDesktop)!!

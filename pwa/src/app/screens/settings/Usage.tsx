@@ -9,7 +9,7 @@ import { age, dollars, tokens } from '../../ui/format.ts';
 import { useClient, useFeed, useNow, useOnline } from '../../ui/hooks.ts';
 import { Card, Empty, NeedsS4 } from '../../ui/kit.tsx';
 import { Bar, SectionScreen, SettingIcon, ask } from './common.tsx';
-import { ACTIVITY_DAYS, type HeatCell, type Heatmap, buildHeatmap, localDay, percent, remainingTone, untilText } from './logic.ts';
+import { ACTIVITY_DAYS, type HeatCell, type Heatmap, buildHeatmap, localDay, paceText, percent, remainingTone, untilText } from './logic.ts';
 
 export function UsageSection(): ReactNode {
   return (
@@ -102,7 +102,7 @@ function ReportCard({ report, now }: { report: api.UsageReportView; now: number 
       {report.limits.length === 0 && <p className="muted small">No limits reported.</p>}
       <div className="quota-list">
         {report.limits.map((limit) => (
-          <Quota key={limit.id} limit={limit} now={now} />
+          <Quota key={limit.id} limit={limit} fetched={report.fetched_unix_ms} now={now} />
         ))}
       </div>
       {report.notes.map(note => <p key={note} className="muted small note">{note}</p>)}
@@ -110,8 +110,9 @@ function ReportCard({ report, now }: { report: api.UsageReportView; now: number 
   );
 }
 
-function Quota({ limit, now }: { limit: api.UsageLimitView; now: number }): ReactNode {
+function Quota({ limit, fetched, now }: { limit: api.UsageLimitView; fetched: number | null; now: number }): ReactNode {
   const remaining = remainingFraction(limit);
+  const pace = paceText(limit, fetched, now);
   const tone = remainingTone(remaining);
   const amount =
     limit.used !== null && limit.limit !== null
@@ -131,6 +132,7 @@ function Quota({ limit, now }: { limit: api.UsageLimitView; now: number }): Reac
         <span className={`quota-left ${tone}`}>{remaining === null ? '—' : `${percent(remaining)} left`}</span>
       </div>
       {remaining !== null && <Bar fraction={remaining} tone={tone} />}
+      {pace !== null && <p className={`quota-pace ${pace.tone}`}>{pace.text}</p>}
       <div className="quota-meta">
         {limit.window !== null && <span className="chip">{limit.window}</span>}
         {amount !== null && <span className="muted">{amount}</span>}

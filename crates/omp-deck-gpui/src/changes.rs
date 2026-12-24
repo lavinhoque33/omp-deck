@@ -7,7 +7,7 @@ use crate::{
 };
 use deck_service::review::Side;
 use desktop::{
-    ChangesAction as Act, ChangesLoad, Compare, DiffPane, FileKey, Loc, RowKind, Section,
+    ChangesAction as Act, ChangesLoad, Compare, DiffPane, FileKey, Loc, RowKind, Section, Standing,
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -17,10 +17,12 @@ use std::{
 
 mod checkpoints;
 mod comments;
+mod commit;
 mod compare;
 mod diff;
-mod diff_document;
+pub(crate) mod diff_document;
 mod files;
+pub(crate) mod recorded;
 
 use compare::compare_label;
 
@@ -34,12 +36,17 @@ pub(super) struct ReviewPanel {
     pub(super) menu: Option<FileMenu>,
     compare_menu: Option<crate::context_menu::Popup>,
     drafts: HashMap<PathBuf, Draft>,
+    commits: HashMap<PathBuf, commit::CommitForm>,
     focus: Option<FocusHandle>,
     scope: Option<(Option<u64>, Option<PathBuf>)>,
     ask_expanded: Option<(Option<u64>, u64)>,
     checkpoint_hidden: Option<(Option<u64>, u32)>,
     tree: files::Tree,
+    /// Of the diff on screen.
     diff: diff::Diff,
+    recorded: Option<recorded::Open>,
+    /// R is down. On X11, GPUI reports a held key as pressed again and again.
+    pub(super) r_down: bool,
     hide_comments: bool,
     jump: Option<comments::Jump>,
 }
@@ -124,6 +131,9 @@ impl ReviewPanel {
 impl Deck {
     /// Whether keys without an app command belong to the open panel.
     pub(super) fn review_has_keys(&self, w: &Window, cx: &App) -> bool {
+        if self.recorded_on_screen() {
+            return self.recorded_has_keys(w, cx);
+        }
         self.desktop.changes().is_some()
             && (self.side.expanded
                 || self
@@ -148,16 +158,19 @@ impl Deck {
     pub(super) fn review_key(
         &mut self,
         k: &Keystroke,
+        held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(view) = self.desktop.changes() else {
             return;
         };
-        let editing = view
-            .root
-            .as_ref()
-            .is_some_and(|root| self.review.drafts.contains_key(root));
+        let committing = self.commit_focused(window, cx);
+        let editing = committing
+            || view
+                .root
+                .as_ref()
+                .is_some_and(|root| self.review.drafts.contains_key(root));
         let search = self.review.tree.search.clone();
         let searching = search
             .as_ref()
@@ -173,6 +186,11 @@ impl Deck {
             {
                 if let Some(search) = search {
                     search.update(cx, |s, cx| s.clear(cx));
+                }
+            }
+            "escape" if committing && !view.show_checkpoints => {
+                if let Some(focus) = &self.review.focus {
+                    focus.focus(window, cx);
                 }
             }
             "escape" if editing && !view.show_checkpoints => self.review_save(false, cx),
@@ -194,6 +212,30 @@ impl Deck {
                 if (searching || !editing) && !view.show_checkpoints && !primary && plain =>
             {
                 self.select_tree_file(&k.key, window, cx);
+            }
+            "r" | "n"
+                if !searching
+                    && !editing
+                    && !view.show_checkpoints
+                    && view.can_mark
+                    && !primary
+                    && !k.modifiers.alt =>
+            {
+                let held = held || k.key == "r" && std::mem::replace(&mut self.review.r_down, true);
+                match (k.key.as_str(), k.modifiers.shift) {
+                    // A key that is held marks one file, not one after the other.
+                    ("r", _) if held => {}
+                    ("r", false) => self.mark_shown(true, true, cx),
+                    ("r", true) => {
+                        let key = view.selected.as_ref();
+                        let standing = key.and_then(|key| view.standing(key));
+                        self.mark_shown(standing != Some(Standing::Reviewed), false, cx);
+                    }
+                    (_, false) => {
+                        self.next_unreviewed(cx);
+                    }
+                    _ => return,
+                }
             }
             "c" | "a"
                 if primary
@@ -374,9 +416,56 @@ impl Deck {
                 }
             }))
         };
+        let standing = v.standing(key);
+        let reviewed = standing == Some(Standing::Reviewed);
+        let blocked = (!reviewed).then(|| v.unmarkable()).flatten();
+        let shown = key.clone();
+        let mark = v.can_mark.then(|| {
+            crate::chrome::choice("Reviewed", reviewed)
+                .flex_none()
+                .py_1()
+                .px_2()
+                .gap_1()
+                .child(icon("\u{e06c}"))
+                .child(match standing {
+                    None => "Mark reviewed",
+                    Some(Standing::Reviewed) => "Reviewed",
+                    Some(Standing::Changed) => "Changed since reviewed",
+                })
+                .when(standing == Some(Standing::Changed), |b| {
+                    b.text_color(rgb(GOLD))
+                })
+                .when(blocked.is_some(), |b| b.opacity(0.5))
+                .tooltip(crate::inventory::tip(blocked.unwrap_or(
+                    "R marks this file and goes to the next · Shift+R only marks it",
+                )))
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    if uid == d.desktop.active()
+                        && (d.desktop.changes())
+                            .is_some_and(|v| v.selected.as_ref() == Some(&shown))
+                    {
+                        d.mark_shown(!reviewed, false, cx);
+                    }
+                }))
+        });
         let mut ops = row()
             .flex_wrap()
             .gap_1()
+            .children(mark)
+            .when(!file.is_dir && !files::gone(file), |r| {
+                r.child(
+                    control("Open file")
+                        .child("Open file")
+                        .tooltip(crate::inventory::tip(
+                            "Read the whole file, at the lines shown here",
+                        ))
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            let line = d.line_in_view();
+                            d.desktop.changes_action(Act::OpenFile(i, line));
+                            cx.notify();
+                        })),
+                )
+            })
             .child(op("Copy path", Act::CopyPath(i)))
             .child(op("Open folder", Act::OpenFolder(i)));
         if v.busy.is_none() {
@@ -408,6 +497,8 @@ impl Deck {
         cx: &mut Context<Self>,
     ) -> Div {
         self.settle_drafts();
+        self.ready_commit(window, cx);
+        self.advance_review(cx);
         let Some(v) = self.desktop.changes() else {
             return div();
         };
@@ -562,12 +653,19 @@ impl Deck {
                     .child(self.file_divider(available, cx))
                     .child(content),
             );
+            shell = shell.children(self.commit_strip(tight, cx));
             if let Some(root) = self.desktop.changes().and_then(|v| v.root.as_deref()) {
                 shell = shell.child(self.comment_list(root, short, cx));
             }
         }
-        self.side
-            .frame(width, cx)
+        self.diff_drag_area(self.side.frame(width, cx), cx)
+            .child(shell)
+            .children(self.side.grip(width, cx))
+    }
+
+    /// `frame` following drags in the diff and the file list inside it.
+    fn diff_drag_area(&self, frame: Div, cx: &Context<Self>) -> Div {
+        frame
             .capture_any_mouse_down(cx.listener(|d, e: &MouseDownEvent, _, cx| {
                 if e.button == MouseButton::Left
                     && !e.modifiers.shift
@@ -605,7 +703,5 @@ impl Deck {
                     }
                 }),
             )
-            .child(shell)
-            .children(self.side.grip(width, cx))
     }
 }

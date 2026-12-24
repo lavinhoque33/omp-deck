@@ -251,10 +251,7 @@ pub(super) fn target_link(n: &SNode) -> Option<&str> {
 }
 
 fn openable(url: &str) -> bool {
-    url.starts_with("https://")
-        || url.starts_with("http://")
-        || url.starts_with("mailto:")
-        || url.starts_with("file:///")
+    crate::links::opens(url) || url.starts_with("mailto:") || url.starts_with("file:///")
 }
 
 fn card_items(snap: &Snap, n: &SNode, connected: bool) -> Vec<Item<Pick>> {
@@ -722,7 +719,7 @@ impl Deck {
             Pick::Output => Some(output(snap, n)),
             Pick::Open => {
                 if let Some(url) = target_link(n) {
-                    cx.open_url(url);
+                    crate::links::open(url, cx);
                 }
                 return;
             }

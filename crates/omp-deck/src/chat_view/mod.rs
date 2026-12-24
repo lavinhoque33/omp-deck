@@ -21,7 +21,7 @@ pub use code::{Kind as DiffKind, classify as classify_diff, parse_hunk as parse_
 pub(crate) use ctx::AgentMeta;
 pub use ctx::Toast as ChatToast;
 pub use glyphs::lucide as chat_glyph;
-pub use highlight::{Cache as SyntaxCache, Hl, Source, Tok};
+pub use highlight::{Cache as SyntaxCache, Hl, Lines as SourceLines, Source, Tok};
 pub use layer::{
     Entry as PickerEntry, PickerItems, merge_toasts, ordered, refresh_items, toast_of,
 };

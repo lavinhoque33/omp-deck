@@ -3,10 +3,12 @@
 use super::{Entry, Item, agent::parsed, document::Document};
 use crate::live::work::{Part, Step};
 use deck_core::agents::ImageRef;
+use desktop::recorded::Recorder;
 use serde_json::Value;
 use std::{
     collections::HashMap,
     fmt::Write,
+    path::Path,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -96,7 +98,7 @@ impl<'a> Entry<'a> {
             }),
             // What the agent says to its reader: a question, its final report, a mid-turn reply.
             Item::ToolCall { name, .. } if matches!(name.as_str(), "ask" | "yield") => {
-                row(&None, false)
+                row(&None, name == "yield")
             }
             Item::ToolCall {
                 name, args_value, ..
@@ -109,31 +111,23 @@ impl<'a> Entry<'a> {
                 row(&None, false)
             }
             // A call without its result is only still running at the end, where work stays open.
-            Item::ToolCall { name, .. } => {
+            Item::ToolCall { .. } => {
                 let mut step = Step {
                     tool: true,
                     edits: Some((0, 0)),
                     ..Step::default()
                 };
                 if let Some(Item::ToolResult {
-                    is_error,
-                    details,
-                    images,
-                    ..
+                    is_error, images, ..
                 }) = self.result
                 {
                     step.failed = *is_error;
                     step.picture = pictures(images);
-                    if crate::live::edits(name) {
-                        let diff = details.as_ref().and_then(|d| d.get("diff")?.as_str());
-                        let lines = |diff: &str, sign: char| {
-                            diff.lines().filter(|l| l.starts_with(sign)).count() as u32
-                        };
-                        step.edits = match diff {
-                            Some(diff) => Some((lines(diff, '+'), lines(diff, '-'))),
-                            None => is_error.then_some((0, 0)),
-                        };
-                    }
+                    // Transcripts name changed files in full.
+                    let mut recorder = Recorder::counting(Path::new(""));
+                    recorder.call(self.item, self.result);
+                    step.edits = recorder.lines();
+                    step.files = recorder.into_paths();
                 }
                 Part::Step(step)
             }
@@ -375,6 +369,53 @@ mod tests {
                 Part::Break { settled: true, .. }
             ));
         }
+    }
+
+    #[test]
+    fn a_subagents_answer_is_the_result_it_hands_in() {
+        let user = || Item::User {
+            text: "go".into(),
+            from_agent: true,
+            at: None,
+            images: vec![],
+        };
+        let says = |text: &str| Item::Assistant {
+            text: text.into(),
+            model: None,
+            at: None,
+        };
+        let mut report = call("r");
+        if let Item::ToolCall { name, .. } = &mut report {
+            *name = "yield".into();
+        }
+        let items = [
+            user(),
+            says("I will look"),
+            call("a"),
+            result("a", "ok"),
+            report,
+            result("r", "ok"),
+            // Asked again, stopped before it had a result.
+            user(),
+            says("Once more"),
+            call("b"),
+        ];
+        let cards = Cards::new(Arc::new(items.to_vec()));
+        let mut work = crate::live::work::WorkRuns::default();
+        for row in 0..cards.len() {
+            work.set(row, cards.entry(row).unwrap().part());
+        }
+        let prompt = |row: usize| matches!(cards.entry(row).unwrap().item, Item::User { .. });
+        let bodies: Vec<_> = work
+            .answers(prompt)
+            .into_iter()
+            .map(|row| match cards.entry(row).unwrap().item {
+                Item::ToolCall { name, .. } => name.clone(),
+                Item::Assistant { text, .. } => text.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(bodies, ["yield", "Once more"]);
     }
 
     #[test]

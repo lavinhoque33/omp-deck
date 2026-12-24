@@ -571,6 +571,127 @@ try {
     await page.locator('.review-pill', { hasText: /^Review$/ }).waitFor();
   });
 
+  await scenario('review: mark files as reviewed, one after the other', changesRoute, async page => {
+    const dialog = page.getByRole('dialog');
+    const box = (file: string) => page.getByRole('checkbox', { name: `Reviewed ${file}`, exact: true });
+    const checked = async (file: string, value: string) => {
+      await page.locator(`[aria-label="Reviewed ${file}"][aria-checked="${value}"]`).waitFor();
+    };
+    await page.getByText('0 of 9 reviewed').waitFor();
+    // A file with staged and unstaged edits is two diffs; the first is marked with what was on screen.
+    await page.getByRole('button', { name: 'Start review' }).tap();
+    await dialog.getByRole('heading', { name: 'pwa/src/app/client.ts' }).waitFor();
+    await dialog.getByRole('button', { name: 'Mark reviewed' }).tap();
+    await dialog.locator('.segmented button[aria-pressed="true"]', { hasText: 'staged' }).waitFor();
+    await dialog.locator('.drow').first().waitFor();
+    await page.screenshot({ path: join(OUT, 'review-mark-diff.png'), scale: 'css' });
+    await dialog.getByRole('button', { name: 'Mark reviewed' }).tap();
+    await dialog.getByRole('heading', { name: 'pwa/src/app/transfer.ts' }).waitFor();
+    if (reviewGateway.marksSeen.join() !== 'pwa/src/app/client.ts#1,pwa/src/app/client.ts#1') throw new Error(`marked without saying what was seen: ${JSON.stringify(reviewGateway.marksSeen)}`);
+    await dialog.getByRole('button', { name: 'Close', exact: true }).tap();
+    await checked('pwa/src/app/client.ts', 'true');
+    // The desktop takes its time to answer. Whoever left the diff meanwhile is not taken to the next one.
+    const late = async (leave: () => Promise<void>) => {
+      let answer = () => {};
+      reviewGateway.marksHold = new Promise(resolve => {
+        answer = resolve;
+      });
+      const asked = reviewGateway.marksSeen.length;
+      try {
+        await dialog.getByRole('button', { name: 'Mark reviewed' }).tap();
+        const until = Date.now() + TIMEOUT;
+        while (reviewGateway.marksSeen.length === asked) {
+          if (Date.now() > until) throw new Error('the mark did not reach the desktop');
+          await page.waitForTimeout(20);
+        }
+        await leave();
+      } finally {
+        reviewGateway.marksHold = null;
+        answer();
+      }
+      // Long enough for the answer to arrive and be acted on.
+      await page.waitForTimeout(400);
+    };
+    const clear = async () => {
+      reviewGateway.marks.clear();
+      reviewGateway.changed('marks');
+      await page.getByText('0 of 9 reviewed').waitFor();
+    };
+    await clear();
+    await page.getByRole('button', { name: 'Start review' }).tap();
+    await late(() => dialog.getByRole('button', { name: 'Close', exact: true }).tap());
+    if (await dialog.count()) throw new Error('a late answer opened the next diff');
+    await clear();
+    await page.getByRole('button', { name: 'Start review' }).tap();
+    const show = async (side: string) => {
+      await dialog.getByRole('button', { name: side, exact: true }).tap();
+      await dialog.locator('.segmented button[aria-pressed="true"]').getByText(side, { exact: true }).waitFor();
+      await dialog.locator('.drow').first().waitFor();
+    };
+    // After the staged side comes another file.
+    await show('staged');
+    await late(() => show('unstaged'));
+    await dialog.getByRole('heading', { name: 'pwa/src/app/client.ts' }).waitFor();
+    await dialog.locator('.segmented button[aria-pressed="true"]').getByText('unstaged', { exact: true }).waitFor();
+    // Whoever stays goes on, by the marks as they are when the answer comes.
+    await late(async () => {
+      const others = (['unstaged', 'staged', 'untracked'] as const).map(side => ({ path: 'pwa/src/app/transfer.ts', side, changed: false }));
+      reviewGateway.marks.set('uncommitted', [...(reviewGateway.marks.get('uncommitted') ?? []), ...others]);
+      reviewGateway.changed('marks');
+      await checked('pwa/src/app/transfer.ts', 'true');
+    });
+    await dialog.getByRole('heading', { name: 'pwa/src/app/transfer.ts' }).waitFor({ state: 'detached' });
+    await dialog.getByRole('heading', { name: 'pwa/src/app/client.ts' }).waitFor({ state: 'detached' });
+    await dialog.getByRole('button', { name: 'Close', exact: true }).tap();
+    await clear();
+    reviewGateway.marks.set('uncommitted', (['unstaged', 'staged'] as const).map(side => ({ path: 'pwa/src/app/client.ts', side, changed: false })));
+    reviewGateway.changed('marks');
+    await checked('pwa/src/app/client.ts', 'true');
+    await box('Cargo.lock').tap();
+    await page.getByText('2 of 9 reviewed').waitFor();
+    // It changes on the desktop afterwards.
+    const marks = reviewGateway.marks.get('uncommitted') ?? [];
+    reviewGateway.marks.set('uncommitted', marks.map(mark => mark.path === 'Cargo.lock' ? { ...mark, changed: true } : mark));
+    reviewGateway.changed('marks');
+    await checked('Cargo.lock', 'mixed');
+    await page.getByText('1 of 9 reviewed').waitFor();
+    await page.screenshot({ path: join(OUT, 'review-marks.png'), scale: 'css' });
+    // Actions never reach a file the list hides.
+    const actions = page.getByRole('toolbar', { name: 'Selected files' });
+    await page.getByRole('button', { name: 'Select pwa/src/app/client.ts' }).tap();
+    await actions.getByText('1 selected').waitFor();
+    await page.screenshot({ path: join(OUT, 'review-mark-selected.png'), scale: 'css' });
+    await page.getByRole('button', { name: 'Hide reviewed' }).tap();
+    await box('pwa/src/app/client.ts').waitFor({ state: 'detached' });
+    await actions.waitFor({ state: 'detached' });
+    await page.reload();
+    await checked('pwa/src/app/client.ts', 'true');
+    await box('pwa/src/app/client.ts').tap();
+    await page.getByText('0 of 9 reviewed').waitFor();
+    // A folder has no diff to walk to: the end of the walk says so.
+    reviewGateway.marks.set('uncommitted', ['unstaged', 'staged', 'untracked'].flatMap(side =>
+      ['src/app/client.ts', 'src/app/transfer.ts', 'src/app/nav.ts', 'src/app/push-client.ts', 'legacy/old-pairing.tsx'].map(file => `pwa/${file}`)
+        .concat('crates/deck-remote/src/api.rs', 'docs/notes/mobile-pwa.md')
+        .map(path => ({ path, side: side as 'staged', changed: false }))));
+    reviewGateway.changed('marks');
+    await page.getByText('7 of 9 reviewed').waitFor();
+    await page.getByRole('button', { name: 'Next', exact: true }).tap();
+    await dialog.getByRole('heading', { name: 'Cargo.lock' }).waitFor();
+    await dialog.getByRole('button', { name: 'Mark reviewed' }).tap();
+    await page.getByText('Only folders are left: tick them in the list').waitFor();
+    await box('pwa/test/smoke/').tap();
+    await page.getByText('9 of 9 reviewed').waitFor();
+    reviewGateway.marks.clear();
+    reviewGateway.changed('marks');
+    await page.getByText('0 of 9 reviewed').waitFor();
+    // A comparison has its own marks.
+    await box('Cargo.lock').tap();
+    await page.locator('.scope-pill').tap();
+    await dialog.getByText('Everything since main').tap();
+    await page.getByText('0 of 3 reviewed').waitFor();
+    reviewGateway.marks.clear();
+  });
+
   reviewGateway.comments = [];
   await scenario('review: a view-only phone reads comments', changesRoute, async page => {
     const dialog = page.getByRole('dialog');
@@ -586,6 +707,7 @@ try {
       await page.locator('.changes .session').getByText('pwa/src/app/client.ts', { exact: true }).tap();
       await dialog.locator('.drow').first().waitFor();
       if (await dialog.locator('button.drow').count()) throw new Error('a view-only phone can pick lines');
+      if (await dialog.getByRole('button', { name: 'Mark reviewed' }).count()) throw new Error('a view-only phone can mark files');
     } finally {
       reviewGateway.permissions = before;
       reviewGateway.comments = [];
@@ -596,7 +718,7 @@ try {
   await scenario('review: an older desktop still takes comments, kept on the phone', changesRoute, async page => {
     const dialog = page.getByRole('dialog');
     await page.locator('.changes .session').getByText('pwa/src/app/client.ts', { exact: true }).tap();
-    if (await page.locator('.scope-pill').count()) throw new Error('offers what the desktop cannot do');
+    if (await page.locator('.scope-pill, .mark-btn').count()) throw new Error('offers what the desktop cannot do');
     await dialog.locator('.drow', { hasText: '+    this.#sendPresence();' }).tap();
     await dialog.getByRole('button', { name: '✎ Comment' }).tap();
     await dialog.getByLabel('Comment', { exact: true }).fill('Only once?');

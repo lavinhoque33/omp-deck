@@ -63,17 +63,21 @@ pub enum DashTab {
     Agents,
     /// The events of one session's subagents (see `activity`).
     Activity,
+    /// The same session over time, with its background jobs (see `timeline`).
+    Timeline,
     /// Sessions that opened sessions, as trees (see `orchestration`).
     Orchestration,
 }
 
 pub mod activity;
 pub mod orchestration;
+pub mod timeline;
 
 /// Dashboard state owned by the app.
 pub struct DashState {
     pub tab: DashTab,
     pub activity: activity::ActivityState,
+    pub timeline: timeline::TimelineState,
     pub orch: orchestration::OrchState,
     pub open: bool,
     pub query: String,
@@ -102,6 +106,7 @@ impl Default for DashState {
         DashState {
             tab: DashTab::Agents,
             activity: activity::ActivityState::default(),
+            timeline: timeline::TimelineState::default(),
             orch: orchestration::OrchState::default(),
             open: false,
             query: String::new(),
@@ -130,7 +135,7 @@ fn hash_of(x: &impl Hash) -> u64 {
 impl DashState {
     /// Shows the dashboard on `tab`; `focus` = the card to expand and scroll into view.
     pub fn show_with(&mut self, focus: Option<CardKey>, tab: DashTab) {
-        self.tab = tab;
+        self.turn_to(tab);
         self.open = true;
 
         if let Some(key) = focus {
@@ -141,11 +146,23 @@ impl DashState {
         }
     }
 
-    /// Hides the dashboard and drops everything derived from the fleet, and the Activity tab's
-    /// watcher with what it read (it is only stopped while the dashboard paints another tab).
+    /// Another tab is on screen: the readers of the others stop and drop what they read.
+    pub fn turn_to(&mut self, tab: DashTab) {
+        self.tab = tab;
+        if tab != DashTab::Activity {
+            self.activity.stop();
+        }
+        if tab != DashTab::Timeline {
+            self.timeline.stop();
+        }
+    }
+
+    /// Hides the dashboard and drops everything derived from the fleet, and what the readers of
+    /// its tabs read.
     pub fn close(&mut self) {
         self.open = false;
         self.activity.stop();
+        self.timeline.stop();
         self.cards.clear();
         self.sessions.clear();
         self.fleet = None;

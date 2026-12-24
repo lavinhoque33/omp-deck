@@ -1117,6 +1117,74 @@ fn a_canonical_event_reaches_fcm_once_and_a_gateway_without_an_account_sends_not
 }
 
 #[test]
+fn the_ongoing_notification_waits_for_a_sleeping_phone_and_replaces_the_one_before() {
+    let server = google::Server::google(|_, _| google::Reply::ok());
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = registry(dir.path(), &["d-1", "d-web"]);
+    android(&mut reg, "d-1", "tok-1");
+    let mut push = android_push(&server);
+    let work = Work {
+        working: 2,
+        waiting: 1,
+        current: Some("Fix the parser: Write tests".to_owned()),
+        since_unix_ms: Some(1_800_000_000_000),
+        navigate: "https://relay.example/#s=a".to_owned(),
+        needs: Some("https://relay.example/#s=b".to_owned()),
+    };
+    let d = reg.get("d-1").unwrap().clone();
+    assert!(push.work(&d, DESKTOP, Some(&work)).is_some());
+    let body = server.next_message().json();
+    assert_eq!(
+        body["message"]["android"],
+        serde_json::json!({"priority": "NORMAL", "ttl": "43200s",
+            "collapse_key": format!("work-{}", &DESKTOP[..16])})
+    );
+    let plain = json(&google::open(&google::KEY, DESKTOP, &body["message"]["data"]).unwrap());
+    // No `notification`: an app that does not know it shows nothing.
+    assert_eq!(plain.as_object().unwrap().len(), 3, "{plain}");
+    assert_eq!(plain["ongoing"], serde_json::to_value(&work).unwrap());
+    let life = plain["expires_unix_ms"].as_u64().unwrap() - now_ms();
+    assert!(life > 43_100_000 && life <= 43_200_000, "{life}");
+
+    // The end; the last word is out before the gateway goes.
+    assert!(push.work(&d, DESKTOP, None).is_some());
+    push.flush(Duration::from_secs(5));
+    let body = server.next_message().json();
+    let plain = json(&google::open(&google::KEY, DESKTOP, &body["message"]["data"]).unwrap());
+    assert_eq!(
+        plain["ongoing"],
+        serde_json::json!({"working": 0, "waiting": 0})
+    );
+    // A browser has no such notification.
+    assert!(
+        push.work(reg.get("d-web").unwrap(), DESKTOP, Some(&work))
+            .is_none()
+    );
+}
+
+#[test]
+fn an_older_app_keeps_the_ongoing_notification_as_it_was_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = registry(dir.path(), &["d-1"]);
+    android(&mut reg, "d-1", "tok-1");
+    let set = |reg: &mut Registry, ongoing| {
+        let prefs = PushPrefs {
+            ongoing,
+            ..PushPrefs::default()
+        };
+        set_prefs(reg, "d-1", prefs).unwrap();
+        prefs_of(reg)
+    };
+    fn prefs_of(reg: &Registry) -> Option<bool> {
+        state_view(reg.get("d-1").unwrap(), None).prefs.ongoing
+    }
+    assert_eq!(prefs_of(&reg), None, "off until asked for");
+    assert_eq!(set(&mut reg, Some(true)), Some(true));
+    assert_eq!(set(&mut reg, None), Some(true));
+    assert_eq!(set(&mut reg, Some(false)), Some(false));
+}
+
+#[test]
 fn an_unregistered_token_is_deleted_exactly_and_never_a_newer_one() {
     let server =
         google::Server::google(|_, _| google::Reply::fcm_error(404, "NOT_FOUND", "UNREGISTERED"));

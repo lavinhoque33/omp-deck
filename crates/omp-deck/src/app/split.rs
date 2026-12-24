@@ -27,6 +27,11 @@ impl App {
     /// The split is on screen: more than one pane, and the active tab is a session tab (the
     /// update and installer tabs take the full width).
     pub(super) fn split_shown(&self) -> bool {
+        self.split_open() && !self.split.zoomed()
+    }
+
+    /// The same, or one of its panes fills the area for now.
+    pub(super) fn split_open(&self) -> bool {
         !self.dash.open
             && self.split.is_split()
             && self
@@ -241,6 +246,13 @@ impl App {
                 self.split.unsplit();
                 self.reconcile_panes();
                 self.follow_pane_focus();
+            }
+            "pane.zoom" => {
+                self.reconcile_panes();
+                if self.split_open() {
+                    self.split.toggle_zoom();
+                    self.ctx.request_repaint();
+                }
             }
             "pane.next" | "pane.prev" => {
                 self.split

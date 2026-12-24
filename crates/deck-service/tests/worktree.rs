@@ -44,7 +44,8 @@ struct Sandbox {
 impl Sandbox {
     fn new() -> Sandbox {
         let ns = format!("omp-deck-test-wt-{}", std::process::id());
-        let root = std::env::temp_dir().join(&ns);
+        // Short: the socket of a shell has to fit into the 107 characters a socket path may have.
+        let root = std::env::temp_dir().join(format!("odwt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for d in [
             "home",
@@ -169,7 +170,7 @@ impl Drop for Sandbox {
             }
         }
         if let Ok(shells) = Shells::new(&self.ns) {
-            for (name, _) in shells.list() {
+            for name in shells.namespace().list() {
                 let _ = shells.end(&name);
             }
         }
@@ -662,22 +663,37 @@ fn worktree_flows_run_in_the_gateway() {
     if cfg!(target_os = "linux") {
         let (busy, attached) = open_shell(&shells, &a.path);
         let (_rx, tx) = attached.split();
+        let runs = |name: &str| shells.get(name).ok()??.job;
+        let refused = || {
+            let why = failure(
+                &client,
+                Mutation::WorktreeRetire {
+                    worktree: a.clone(),
+                    park: false,
+                },
+            );
+            assert!(
+                why.starts_with("Cannot remove “feat-a”: a shell in it is still running “sleep”"),
+                "{why}"
+            );
+            assert!(a.path.is_dir() && branch_exists(&repo, "feat-a"));
+        };
         tx.input(b"sleep 300\n").expect("typed");
-        wait_for("the busy shell", WAIT, || shells.get(&busy)?.job);
-        let why = failure(
-            &client,
-            Mutation::WorktreeRetire {
-                worktree: a.clone(),
-                park: false,
-            },
-        );
-        assert!(
-            why.starts_with("Cannot remove “feat-a”: a shell in it is still running “sleep”"),
-            "{why}"
-        );
-        assert!(a.path.is_dir() && branch_exists(&repo, "feat-a"));
-        assert!(shells.get(&idle).is_some() && shells.get(&busy).is_some());
+        wait_for("the busy shell", WAIT, || runs(&busy));
+        refused();
+        assert!(shells.get(&idle).is_ok_and(|s| s.is_some()) && runs(&busy).is_some());
         shells.end(&busy).expect("ended");
+
+        // Nor under one that a shell of another folder runs there in the background.
+        let (away, attached) = open_shell(&shells, &repo);
+        let (_rx, tx) = attached.split();
+        let there = format!("(cd '{}' && exec sleep 300) &\n", a.path.display());
+        tx.input(there.as_bytes()).expect("typed");
+        wait_for("the command in the worktree", WAIT, || {
+            runs(&away).filter(|job| job.command == "sleep 300")
+        });
+        refused();
+        shells.end(&away).expect("ended");
     }
     let (_, moved, parked) = retired(done(
         &client,
@@ -690,7 +706,7 @@ fn worktree_flows_run_in_the_gateway() {
     assert!(!a.path.exists());
     assert!(!branch_exists(&repo, "feat-a"));
     // Its idle shell went with it, the one next to it did not.
-    let left: Vec<String> = shells.list().into_iter().map(|(name, _)| name).collect();
+    let left = shells.namespace().list();
     assert_eq!(left, [outside]);
     let cfg = config(&client);
     assert!(!cfg.worktree_bases.contains_key(&a.path));

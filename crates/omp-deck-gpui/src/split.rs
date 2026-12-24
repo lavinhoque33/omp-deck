@@ -32,7 +32,7 @@ impl PaneSlot {
     // Slot numbers describe a layout, not a tab. Recheck the displayed target
     // before acting if a session opened or a pane changed since the last paint.
     fn current(self, deck: &Deck) -> bool {
-        deck.desktop.split().is_some_and(|split| {
+        deck.desktop.panes().is_some_and(|split| {
             split.layout() == self.layout && split.slots().get(self.index) == Some(&self.uid)
         })
     }
@@ -157,7 +157,18 @@ impl Deck {
                         ))
                     },
                 );
-                area = area.child(self.single_drop_zones(surface, width, cx));
+                area = area.child(match self.desktop.panes() {
+                    Some(split) => {
+                        let slot = PaneSlot {
+                            layout: split.layout(),
+                            index: split.focused(),
+                            uid: split.focused_uid(),
+                        };
+                        let header = self.pane_header(slot, self.active, true, width, cx);
+                        column().flex_1().child(header).child(surface)
+                    }
+                    None => self.single_drop_zones(surface, width, cx),
+                });
             }
             return area.children(shell).when(self.active.is_some(), |p| {
                 p.child(self.status_strip(width, cx))
@@ -320,6 +331,11 @@ impl Deck {
         );
         let (status, tone) = tab.map_or(("Opening", BLUE), pane_status);
         let enabled = !focus && !opening;
+        let zoomed = self
+            .desktop
+            .panes()
+            .filter(|split| split.zoomed())
+            .map(|split| split.slots().len());
         row()
             .id(("pane-header", slot.index))
             .h(HEADER)
@@ -339,6 +355,16 @@ impl Deck {
                 h.cursor_pointer()
                     .hover(|s| s.bg(rgb(0x213a55)))
                     .on_navigate(cx.listener(move |d, _, _, cx| d.focus_split_slot(slot, cx)))
+            })
+            .when(tab.is_some(), |h| {
+                h.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |d, e: &MouseDownEvent, _, cx| {
+                        if e.click_count == 2 {
+                            d.zoom_slot(slot, cx);
+                        }
+                    }),
+                )
             })
             .when(width >= px(134.), |h| {
                 h.child(
@@ -374,6 +400,31 @@ impl Deck {
             .when(width >= px(235.) && (tab.is_some() || opening), |h| {
                 h.child(crate::chrome::info_badge(status).flex_none())
             })
+            .when_some(zoomed.filter(|_| width >= px(300.)), |h, panes| {
+                let at = format!("Pane {} of {panes}", slot.index + 1);
+                h.child(crate::chrome::info_badge(at).flex_none())
+            })
+            .when(tab.is_some() && width >= px(110.), |h| {
+                let (tip, glyph) = if zoomed.is_some() {
+                    ("Show all panes again · Ctrl+Shift+M", "\u{e11b}")
+                } else {
+                    ("Zoom this pane · Ctrl+Shift+M", "\u{e113}")
+                };
+                h.child(
+                    button(("pane-zoom", slot.index))
+                        .flex_none()
+                        .size(px(24.))
+                        .p_0()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .tooltip(crate::inventory::tip(tip))
+                        .child(icon(glyph).text_size(px(13.)))
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            cx.stop_propagation();
+                            d.zoom_slot(slot, cx);
+                        })),
+                )
+            })
             .child(
                 button(("pane-close", slot.index))
                     .flex_none()
@@ -396,6 +447,16 @@ impl Deck {
     fn focus_split_slot(&mut self, slot: PaneSlot, cx: &mut Context<Self>) {
         if slot.current(self) {
             self.desktop.pane(slot.index, false);
+            self.request_focus = true;
+            cx.notify();
+        }
+    }
+
+    /// Fills the area with this pane, or shows the layout again.
+    fn zoom_slot(&mut self, slot: PaneSlot, cx: &mut Context<Self>) {
+        if slot.current(self) {
+            self.desktop.pane(slot.index, false);
+            self.desktop.run_command_id("pane.zoom");
             self.request_focus = true;
             cx.notify();
         }
@@ -448,7 +509,11 @@ impl Deck {
                         &mut self.live
                     } else {
                         let reader = self.panes.others.entry(uid).or_default();
-                        reader.sync(&handle, self.desktop.preferences().fold_work);
+                        reader.sync(
+                            &handle,
+                            self.desktop.preferences().fold_work,
+                            &self.tabs[index].cwd,
+                        );
                         reader
                     };
                     if live

@@ -214,6 +214,11 @@ pub enum ClientEvent {
         file: PathBuf,
         split: crate::gateway::protocol::Split,
     },
+    /// Show the session a link named.
+    OpenSessionLink {
+        session: String,
+        token: Option<String>,
+    },
     AgentOpenSession {
         request: u64,
         opener: SessionTarget,
@@ -1066,6 +1071,9 @@ impl Shared {
             ServerEvent::Resync => {
                 self.fetch_all();
                 self.push_event(ClientEvent::Resync);
+            }
+            ServerEvent::OpenSessionLink { session, token } => {
+                self.push_event(ClientEvent::OpenSessionLink { session, token })
             }
             ServerEvent::OpenSession { file, split } => {
                 self.push_event(ClientEvent::OpenSession { file, split })

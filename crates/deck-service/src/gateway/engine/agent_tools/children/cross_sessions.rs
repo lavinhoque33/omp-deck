@@ -826,6 +826,8 @@ fn id_matches(id: &str, reference: &str) -> bool {
 }
 
 fn resolve(reference: &str, mut candidates: Vec<Endpoint>) -> Result<Endpoint, String> {
+    // A session link the user pasted names the session as well as its id does.
+    let reference = deck_core::links::session_of(reference).unwrap_or(reference);
     if reference.len() < 8 {
         return Err(format!(
             "Unknown session ref {reference:?}; use at least 8 characters of its id"
@@ -2873,7 +2875,10 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.contains("Ambiguous") && error.contains(A) && error.contains(other_id));
-        assert_eq!(resolve("aaaaaaaa-1111", vec![first, second]).unwrap().id, A);
+        let both = vec![first, second];
+        assert_eq!(resolve("aaaaaaaa-1111", both.clone()).unwrap().id, A);
+        let link = deck_core::links::session_link(A).unwrap();
+        assert_eq!(resolve(&link, both).unwrap().id, A);
         assert!(
             resolve("deadbeef", Vec::new())
                 .err()

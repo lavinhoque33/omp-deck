@@ -25,6 +25,7 @@ mod model_route;
 mod mutate;
 mod notify;
 mod phone_push;
+mod phone_work;
 mod relay_update;
 mod remote;
 mod reviews;
@@ -34,6 +35,7 @@ mod session_ops;
 mod sessions;
 mod spelling;
 mod steer_route;
+mod waits;
 pub(super) mod worktree;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -268,7 +270,8 @@ pub(crate) enum Fin {
 /// Results the schedules own ([`Engine::on_schedule_fin`]).
 pub(crate) enum Sched {
     Usage(Result<UsageSnapshot, String>),
-    AppDetected(InstallKind),
+    /// How this copy was installed and the release kept for it.
+    AppDetected(InstallKind, Option<String>),
     AppChecked {
         app: Result<Release, String>,
         relay: Option<relay_update::Checked>,
@@ -279,7 +282,13 @@ pub(crate) enum Sched {
         result: Result<schedules::Staged, String>,
     },
     /// The failure is the resulting phase (manual install needed, or failed).
-    AppApplied(Result<Applied, super::protocol::UpdatePhase>),
+    AppApplied {
+        result: Result<Applied, super::protocol::UpdatePhase>,
+        /// The release kept afterwards.
+        kept: Option<String>,
+    },
+    /// Went back to that version; the failure as above.
+    AppWentBack(Result<(Applied, String), super::protocol::UpdatePhase>),
     RelayChecked(relay_update::Checked),
     RelayRequested {
         generation: u64,
@@ -426,6 +435,8 @@ struct View {
     sub: Arc<OutputSubscription>,
     /// The device link whose view it is (`None`: a local frontend).
     owner: Option<u64>,
+    /// The client id of the window whose tab it is (`None`: a device's view).
+    window: Option<String>,
 }
 
 /// A journaled job that has not finished.
@@ -1272,6 +1283,25 @@ impl Engine {
         }
     }
 
+    /// Refuses new work for a change this gateway makes itself. In memory only: the owner that
+    /// takes over finds no marker file and works at once.
+    fn hold_new_work(&mut self) {
+        if self.barrier.is_none() {
+            self.barrier = Some(marker(MaintenancePurpose::Update));
+        }
+        self.cancel_pairing();
+        self.dirty.gateway = true;
+    }
+
+    /// The change behind [`hold_new_work`](Self::hold_new_work) did not happen. An installer that
+    /// started meanwhile keeps the barrier up.
+    fn admit_new_work(&mut self) {
+        if !self.exit_requested {
+            self.barrier = super::maintenance_active(&self.profile.app_root());
+        }
+        self.dirty.gateway = true;
+    }
+
     fn drain_state(&self) -> super::protocol::DrainState {
         let jobs = self.journal.running() + usize::from(self.sess.launch_pending());
         let controllers_busy = self.sess.busy_controllers();
@@ -1291,17 +1321,37 @@ impl Engine {
 
     /// No accepted or internal work is left (jobs, launches, closes, lanes, mode changes).
     fn idle_work(&self) -> bool {
-        self.journal.running() == 0
-            && self.jobs.is_empty()
-            && !self.sess.launch_pending()
-            && !self.sess.closing()
-            && self.sess.busy_controllers() == 0
-            && self.sess.direct_programs() == 0
-            && self.backup_lane.is_free()
-            && !self.auth.running()
-            && self.reviews.idle()
-            && !self.mode_busy
-            && self.mode_queue.is_empty()
+        self.unfinished().is_none()
+    }
+
+    /// What is accepted and not finished yet, as the start of a sentence.
+    fn unfinished(&self) -> Option<&'static str> {
+        let sess = &self.sess;
+        let work = [
+            (sess.launch_pending(), "A session is starting"),
+            (sess.closing(), "A session is closing"),
+            (
+                sess.busy_controllers() > 0,
+                "A message is on its way to a session",
+            ),
+            (
+                sess.direct_programs() > 0,
+                "A program runs without a session process, and would end",
+            ),
+            (!self.backup_lane.is_free(), "A backup job is running"),
+            (self.auth.running(), "A provider login is open"),
+            (!self.reviews.idle(), "Review comments are being saved"),
+            (
+                self.mode_busy || !self.mode_queue.is_empty(),
+                "The gateway is changing its mode",
+            ),
+            (
+                self.journal.running() > 0 || !self.jobs.is_empty(),
+                "OmpDeck is still working on something",
+            ),
+        ];
+        work.into_iter()
+            .find_map(|(unfinished, what)| unfinished.then_some(what))
     }
 
     fn mode(&self) -> GatewayMode {
@@ -1332,7 +1382,7 @@ impl Engine {
         let exit = if self.exit_requested {
             self.idle_work() && self.journal.running() == 0
         } else if self.update_retire.is_some_and(|at| now >= at) && self.idle_work() {
-            log::info!("a newer OmpDeck is installed and nothing runs: handing over to it");
+            log::info!("another OmpDeck version is installed and nothing runs: handing over to it");
             true
         } else {
             self.mode() != GatewayMode::Background
@@ -1474,6 +1524,10 @@ impl Engine {
         self.stopping = true;
         self.flush_finish_state();
         self.stop_agent_tools();
+        // A gateway that is replaced leaves them to its successor.
+        if !self.exit_requested {
+            self.stop_phone_work();
+        }
         self.stop_mobile();
         for (_, v) in self.views.drain() {
             v.side
@@ -1696,6 +1750,7 @@ impl Engine {
             Topic::Inventory
             | Topic::Changes(_)
             | Topic::Compared { .. }
+            | Topic::Marks { .. }
             | Topic::Browser { .. }
             | Topic::Tree(_)
             | Topic::Fleet
@@ -1744,6 +1799,43 @@ fn always_on(t: &Topic) -> bool {
             | Topic::Mobile
             | Topic::Ci
     )
+}
+
+/// The state files of `profile` that this version cannot read, and why. Only reads.
+pub(super) fn unreadable_state(profile: &Profile) -> Vec<(PathBuf, String)> {
+    type Read = fn(&[u8]) -> Result<(), String>;
+    let state = profile.state_dir();
+    let files: [(Option<PathBuf>, Read); 5] = [
+        (
+            Some(state.join(sessions::MANIFEST)),
+            sessions::readable_manifest,
+        ),
+        (
+            Some(state.join(agent_tools::children::plans::FILE)),
+            agent_tools::children::plans::readable,
+        ),
+        (
+            agent_tools::children::orchestration::storage(),
+            agent_tools::children::orchestration::readable,
+        ),
+        (
+            Some(state.join(worktree::FINISHES)),
+            worktree::readable_finishes,
+        ),
+        (reviews::storage(), reviews::readable),
+    ];
+    files
+        .into_iter()
+        .filter_map(|(path, read)| {
+            let path = path?;
+            let result = match std::fs::read(&path) {
+                Ok(bytes) => read(&bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+            result.err().map(|error| (path, error))
+        })
+        .collect()
 }
 
 /// A barrier raised over the link while no marker file exists (the CLI writes the file).

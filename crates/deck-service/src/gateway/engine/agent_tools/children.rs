@@ -15,7 +15,7 @@ use crate::controller::{
     Submission,
 };
 use crate::gateway::engine::sessions::omp_argv;
-use crate::gateway::protocol::{LaunchSpec, SessionRole};
+use crate::gateway::protocol::{GatewayError, LaunchSpec, SessionRole};
 use crate::inject::ComposeMode;
 use crate::statusfmt::Activity;
 
@@ -28,7 +28,7 @@ mod reports;
 use reports::{ReportDelivery, ReportRate};
 pub(in crate::gateway::engine) mod fanout;
 pub(in crate::gateway::engine) mod orchestration;
-mod plans;
+pub(in crate::gateway::engine) mod plans;
 mod worktrees;
 use worktrees::{ChildFinish, ChildRelocation};
 
@@ -884,6 +884,9 @@ impl Engine {
                 .get_mut(handle)
                 .expect("restored child");
             if !child.attaching {
+                if let Some(maintenance) = &self.barrier {
+                    return Err(GatewayError::Maintenance(maintenance.clone()).to_string());
+                }
                 let mux = self
                     .backends
                     .for_launch(None, child.attach.view)

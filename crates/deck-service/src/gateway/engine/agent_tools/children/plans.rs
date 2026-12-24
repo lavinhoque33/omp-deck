@@ -343,7 +343,7 @@ pub(super) struct Store {
     pub(super) acks: Vec<Ack>,
 }
 
-pub(super) const FILE: &str = "agent-plans.json";
+pub(in crate::gateway::engine) const FILE: &str = "agent-plans.json";
 
 /// Not persistent until `configure` names the profile's state file.
 impl Default for Store {
@@ -578,6 +578,20 @@ pub(super) fn prune(mut data: Persisted, now_unix_ms: u64) -> Persisted {
     data
 }
 
+/// Whether this version understands a [`FILE`]; [`read`] also puts a broken one aside.
+pub(in crate::gateway::engine) fn readable(bytes: &[u8]) -> Result<(), String> {
+    let data: Persisted = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    supported(&data)
+}
+
+fn supported(data: &Persisted) -> Result<(), String> {
+    if data.version == VERSION {
+        Ok(())
+    } else {
+        Err(format!("unsupported plan state version {}", data.version))
+    }
+}
+
 pub(super) fn read(path: &Path, now_unix_ms: u64) -> Result<Persisted, String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -585,9 +599,8 @@ pub(super) fn read(path: &Path, now_unix_ms: u64) -> Result<Persisted, String> {
         Err(e) => return Err(e.to_string()),
     };
     match serde_json::from_slice::<Persisted>(&bytes) {
-        Ok(data) if data.version == VERSION => Ok(prune(data, now_unix_ms)),
         // Never overwrite state a different OmpDeck version wrote.
-        Ok(data) => Err(format!("unsupported plan state version {}", data.version)),
+        Ok(data) => supported(&data).map(|()| prune(data, now_unix_ms)),
         Err(error) => {
             // Unreadable bytes cannot be trusted or repaired; keep them aside and start clean.
             let mut aside = path.as_os_str().to_owned();

@@ -116,6 +116,17 @@ impl<'a> Quote<'a> {
         about: &About,
         lines: impl IntoIterator<Item = DiffLine<'l>>,
     ) {
+        self.noted_diff(path, |side| note(about, side, Place::Exact), lines);
+    }
+
+    /// Like [`Quote::diff`] for changes git does not know. `note` follows the line numbers of
+    /// lines on a side.
+    pub fn noted_diff<'l>(
+        &mut self,
+        path: Option<&str>,
+        note: impl FnOnce(Side) -> String,
+        lines: impl IntoIterator<Item = DiffLine<'l>>,
+    ) {
         let mut body = String::new();
         let mut part: Option<Part> = None;
         // The numbers the next line has on either side.
@@ -182,7 +193,7 @@ impl<'a> Quote<'a> {
                 (after, Side::New)
             };
             let place = lines.after(self.name(path));
-            self.heading(place, &note(about, side, Place::Exact));
+            self.heading(place, &note(side));
         }
         body.pop();
         self.fence("diff", &body);
@@ -225,12 +236,16 @@ impl<'a> Quote<'a> {
         self.places.push(place);
     }
 
-    /// `body` in a fence it cannot close.
     fn fence(&mut self, lang: &str, body: &str) {
-        let ticks = "`".repeat((longest_run(body) + 1).max(3));
-        for part in [&*ticks, lang, "\n", body, "\n", &ticks, "\n"] {
-            self.text.push_str(part);
-        }
+        fence(&mut self.text, lang, body);
+    }
+}
+
+/// Adds `body` in a fence it cannot close.
+pub(crate) fn fence(text: &mut String, lang: &str, body: &str) {
+    let ticks = "`".repeat((longest_run(body) + 1).max(3));
+    for part in [&*ticks, lang, "\n", body, "\n", &ticks, "\n"] {
+        text.push_str(part);
     }
 }
 

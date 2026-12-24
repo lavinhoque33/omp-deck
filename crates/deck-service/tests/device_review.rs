@@ -57,6 +57,21 @@ fn comments(d: &mut Device, what: &str, f: impl Fn(&[SavedComment]) -> bool) -> 
     })
 }
 
+/// The files with marks in `feed`, as `<path>` and whether they changed since, once `f` accepts them.
+fn marked(d: &mut Device, feed: &Feed, what: &str, f: impl Fn(&[(&str, bool)]) -> bool) {
+    d.take(&mut [], what, STEP, |r| match event(r)? {
+        Event::Feed {
+            feed: of,
+            value: FeedValue::Marks { files, .. },
+            ..
+        } if of == *feed => {
+            let files: Vec<_> = files.iter().map(|m| (&*m.path, m.changed)).collect();
+            f(&files).then_some(())
+        }
+        _ => None,
+    });
+}
+
 /// The files of a compared listing, with the base it names.
 fn compared(d: &mut Device, project: &str, with: CompareWith) -> (Vec<String>, Option<String>) {
     let feed = Feed::Compared {
@@ -188,7 +203,15 @@ fn a_device_reviews_a_folder_of_a_repository() {
         control,
         manage: false,
     };
-    let features = &[api::FEATURE_S4, api::FEATURE_REVIEW];
+    let features = &[
+        api::FEATURE_S4,
+        api::FEATURE_REVIEW,
+        api::FEATURE_REVIEW_MARKS,
+    ];
+    let marks = |with: Option<CompareWith>| Feed::Marks {
+        project: project.clone(),
+        with,
+    };
     let review = Feed::Review {
         project: project.clone(),
     };
@@ -215,6 +238,7 @@ fn a_device_reviews_a_folder_of_a_repository() {
             },
         ),
         (Some(old.welcome.next_seq), general.clone()),
+        (None, Op::Subscribe { feed: marks(None) }),
     ] {
         assert_eq!(
             old.call(&mut [], seq, op),
@@ -401,6 +425,62 @@ fn a_device_reviews_a_folder_of_a_repository() {
         assert_eq!(ops.refused(&mut d, op), not_found);
     }
 
+    // Marking the file as reviewed: the change that was on screen, and only as long as it is that.
+    let (working, whole) = (marks(None), marks(Some(branch.clone())));
+    for feed in [&working, &whole] {
+        follow(&mut d, feed.clone());
+        marked(&mut d, feed, "no marks", |m| m.is_empty());
+    }
+    let change = |d: &mut Device| {
+        let op = Op::Diff {
+            project: project.clone(),
+            file: "app/code.txt".into(),
+            side: api::DiffSide::Unstaged,
+        };
+        match d.call(&mut [], None, op) {
+            ReplyResult::Ok(Resp::Diff { diff }) => diff.change.expect("which change it is"),
+            other => panic!("diff: {other:?}"),
+        }
+    };
+    let mark = |file: &str, seen: Option<&str>, reviewed| Op::ReviewMark {
+        project: project.clone(),
+        with: None,
+        files: vec![api::MarkFile {
+            file: file.into(),
+            side: api::DiffSide::Unstaged,
+            seen: seen.map(str::to_owned),
+        }],
+        reviewed,
+    };
+    let first = change(&mut d);
+    ops.done(&mut d, mark("app/code.txt", Some(&first), true));
+    marked(&mut d, &working, "the mark", |m| {
+        m == [("app/code.txt", false)]
+    });
+    lines.push("one more line".into());
+    write(&lines);
+    marked(&mut d, &working, "the mark to stop counting", |m| {
+        m == [("app/code.txt", true)]
+    });
+    // The phone still shows the change from before: not what is there now.
+    assert!(matches!(
+        ops.run(&mut d, mark("app/code.txt", Some(&first), true)),
+        OutcomeView::Failed { .. }
+    ));
+    assert_ne!(change(&mut d), first);
+    ops.done(&mut d, mark("app/code.txt", None, true));
+    marked(&mut d, &working, "the new mark", |m| {
+        m == [("app/code.txt", false)]
+    });
+    assert_eq!(
+        ops.refused(&mut d, mark("other.txt", None, true)),
+        ApiError::NotFound {
+            what: "changed file".into()
+        }
+    );
+    ops.done(&mut d, mark("app/code.txt", None, false));
+    marked(&mut d, &working, "the mark to go", |m| m.is_empty());
+
     // Into a real omp. Until it takes input nothing is sent and nothing is lost.
     let omp = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .any(|dir| dir.join("omp").is_file());
@@ -467,4 +547,88 @@ fn a_device_reviews_a_folder_of_a_repository() {
             assert!(!s.contains(&home), "absolute path sent to a device: {s}");
         }
     }
+}
+
+#[test]
+fn marks_of_one_repository_end_in_the_order_they_were_made() {
+    use deck_core::changes::{self, DiffSide};
+    use deck_service::gateway::protocol::{Topic, TopicValue};
+    use deck_service::review::saved::marks::{MarkFile, Standing};
+
+    if !support::isolated_device_test("marks_of_one_repository_end_in_the_order_they_were_made") {
+        return;
+    }
+    let _override = support::test_omp_override();
+    let sb = Sandbox::new("dmarks", OMP_CONFIG);
+    sb.report_failures();
+    let repo = sb.proj();
+    std::fs::write(repo.join("a.txt"), "one\n").expect("write");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "Start"]);
+    std::fs::write(repo.join("a.txt"), "two\n").expect("write");
+    // Reading this takes far longer than all of the rest.
+    std::fs::create_dir(repo.join("data")).expect("data");
+    for n in 0..3 {
+        let file = std::fs::File::create(repo.join(format!("data/{n}"))).expect("create");
+        file.set_len(100 << 20).expect("set_len");
+    }
+    let listed = changes::list(&repo).expect("list").expect("a repository");
+    let files = |paths: &[&str]| -> Vec<MarkFile> {
+        let of = |p: &&str| {
+            let file = listed.files.iter().find(|f| f.path == **p).expect("listed");
+            let side = match file.untracked {
+                true => DiffSide::Untracked,
+                false => DiffSide::Unstaged,
+            };
+            MarkFile {
+                file: file.clone(),
+                side,
+                seen: None,
+            }
+        };
+        paths.iter().map(of).collect()
+    };
+
+    let client = sb.client();
+    wait_for("gateway link", STEP, || {
+        matches!(client.link(), Link::Up(_)).then_some(())
+    });
+    let mark = |paths: &[&str], reviewed| {
+        client.mutate(Mutation::MarkReviewed {
+            root: listed.root.clone(),
+            scope: None,
+            files: files(paths),
+            reviewed,
+        })
+    };
+    let made = [
+        mark(&["data/", "a.txt"], true),
+        mark(&["a.txt"], false),
+        mark(&["data/"], true),
+    ];
+    for m in made {
+        let done = m.outcome.wait(STEP);
+        assert!(
+            matches!(
+                &done,
+                Some(Ok(deck_service::gateway::protocol::Outcome::Done(_)))
+            ),
+            "{done:?}"
+        );
+    }
+    let topic = Topic::Marks {
+        dir: listed.root.clone(),
+        with: None,
+    };
+    client.subscribe(Topic::Changes(listed.root.clone()));
+    client.subscribe(topic.clone());
+    let marks = wait_for("the marks", STEP, || {
+        match client.state().topic(&topic)? {
+            TopicValue::Marks(marks) if !marks.is_empty() => Some(marks),
+            _ => None,
+        }
+    });
+    let marks: Vec<_> = marks.iter().map(|m| (&*m.path, m.standing)).collect();
+    assert_eq!(marks, [("data/", Standing::Reviewed)]);
 }

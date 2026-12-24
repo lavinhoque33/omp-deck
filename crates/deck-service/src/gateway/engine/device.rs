@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deck_core::agents::{AgentStatus, TranscriptItem, TranscriptWindow};
-use deck_core::changes::{ChangedFile, Changes, DiffSide};
+use deck_core::changes::{ChangedFile, Changes};
 use deck_core::fleet::{FleetSession, FleetTarget};
 use deck_core::omp::DeleteTarget;
 use deck_core::sessions::{ProjectGroup, SessionEntry};
@@ -251,6 +251,7 @@ impl DeviceConn {
             admin: self.features.contains(api::FEATURE_ADMIN) && self.s4(),
             runs: self.features.contains(api::FEATURE_RUNS),
             push_answers: self.features.contains(api::FEATURE_PUSH_ANSWERS),
+            ongoing: self.features.contains(api::FEATURE_ONGOING),
         }
     }
 
@@ -282,6 +283,17 @@ impl DeviceConn {
                 | (Feed::Changes { .. } | Feed::Review { .. }, Topic::Changes(p)) => {
                     st.path.as_ref() == Some(p)
                 }
+                // Its marks are read with the listing, which may arrive without any.
+                (Feed::Marks { with: None, .. }, Topic::Changes(p)) => st.path.as_ref() == Some(p),
+                (Feed::Marks { with, .. }, Topic::Marks { dir, with: w }) => {
+                    st.path.as_ref() == Some(dir) && with.as_ref().map(review::scope) == *w
+                }
+                (
+                    Feed::Marks {
+                        with: Some(with), ..
+                    },
+                    Topic::Compared { dir, with: w },
+                ) => st.path.as_ref() == Some(dir) && review::scope(with) == *w,
                 (Feed::Review { .. }, Topic::Review(_)) => true,
                 (Feed::Compared { with, .. }, Topic::Compared { dir, with: w }) => {
                     st.path.as_ref() == Some(dir) && review::scope(with) == *w
@@ -432,6 +444,7 @@ pub(super) struct Gates {
     admin: bool,
     runs: bool,
     push_answers: bool,
+    ongoing: bool,
 }
 
 impl Gates {
@@ -445,6 +458,7 @@ impl Gates {
         admin: false,
         runs: false,
         push_answers: false,
+        ongoing: false,
     };
 }
 
@@ -970,6 +984,7 @@ fn project_changes(canon: &Canon, cwd: &Path, changes: &Changes) -> Option<Chang
             .filter(|f| below_prefix(&f.path, &prefix))
             .cloned()
             .collect(),
+        index: changes.index.clone(),
     })
 }
 
@@ -1188,7 +1203,7 @@ fn models_reply(
     })
 }
 
-fn diff(d: &deck_core::changes::FileDiff) -> api::Diff {
+fn diff(d: &deck_core::changes::FileDiff, marks: bool) -> api::Diff {
     let cut_text = d.text.len() > api::MAX_DIFF_TEXT;
     api::Diff {
         text: if cut_text {
@@ -1200,6 +1215,7 @@ fn diff(d: &deck_core::changes::FileDiff) -> api::Diff {
         truncated: d.truncated || cut_text,
         added: d.added,
         removed: d.removed,
+        change: d.change.clone().filter(|_| marks),
     }
 }
 
@@ -1265,7 +1281,9 @@ impl Engine {
             api::FEATURE_ADMIN.to_owned(),
             api::FEATURE_RUNS.to_owned(),
             api::FEATURE_PUSH_ANSWERS.to_owned(),
+            api::FEATURE_ONGOING.to_owned(),
             api::FEATURE_REVIEW.to_owned(),
+            api::FEATURE_REVIEW_MARKS.to_owned(),
         ];
         // Kept for the pushes it gets while it is not connected.
         let answers = features.iter().any(|f| f == api::FEATURE_PUSH_ANSWERS);
@@ -1407,7 +1425,10 @@ impl Engine {
                 for (feed, st) in &mut d.feeds {
                     st.dirty |= matches!(
                         feed,
-                        Feed::Changes { .. } | Feed::Compared { .. } | Feed::Review { .. }
+                        Feed::Changes { .. }
+                            | Feed::Compared { .. }
+                            | Feed::Review { .. }
+                            | Feed::Marks { .. }
                     );
                 }
             }
@@ -1539,7 +1560,7 @@ impl Engine {
         }
     }
 
-    fn groups(&self) -> Arc<Vec<ProjectGroup>> {
+    pub(super) fn groups(&self) -> Arc<Vec<ProjectGroup>> {
         self.sessions_watch.latest().unwrap_or_default()
     }
 
@@ -1588,6 +1609,23 @@ impl Engine {
                         subs.insert(Topic::Compared {
                             dir: p.clone(),
                             with: review::scope(with),
+                        });
+                    }
+                }
+                // Marks are told with the listing they belong to.
+                Feed::Marks { with, .. } => {
+                    if let Some(p) = &st.path {
+                        let with = with.as_ref().map(review::scope);
+                        subs.insert(match with.clone() {
+                            None => Topic::Changes(p.clone()),
+                            Some(with) => Topic::Compared {
+                                dir: p.clone(),
+                                with,
+                            },
+                        });
+                        subs.insert(Topic::Marks {
+                            dir: p.clone(),
+                            with,
                         });
                     }
                 }
@@ -1777,14 +1815,16 @@ impl Engine {
                 };
                 changes_feed(&self.devices.canon, feed, &value)
             }
-            Feed::Compared { .. } | Feed::Review { .. } => match self.review_feed(feed, st) {
-                Some(body) => body,
-                // Computed on a worker; its result marks the feed again.
-                None => {
-                    st.dirty = false;
-                    return;
+            Feed::Compared { .. } | Feed::Review { .. } | Feed::Marks { .. } => {
+                match self.review_feed(feed, st) {
+                    Some(body) => body,
+                    // Computed on a worker; its result marks the feed again.
+                    None => {
+                        st.dirty = false;
+                        return;
+                    }
                 }
-            },
+            }
             other => match self.s4_feed_value(device, gates, other, st) {
                 Some(body) => body,
                 None => {
@@ -1973,6 +2013,7 @@ impl Engine {
             ) && !link.features.contains(api::FEATURE_SESSION_INDEX)
             || recovery::requires_feature(&req.op) && !link.features.contains(api::FEATURE_RECOVERY)
             || review::requires_feature(&req.op) && !link.features.contains(api::FEATURE_REVIEW)
+            || review::marks_files(&req.op) && !link.features.contains(api::FEATURE_REVIEW_MARKS)
             || matches!(
                 req.op,
                 Op::AgentChange { .. }
@@ -1997,6 +2038,8 @@ impl Engine {
             || admin && !link.features.contains(api::FEATURE_ADMIN)
             || matches!(&req.op, Op::PushPrefs { prefs } if prefs.github_runs.is_some())
                 && !link.features.contains(api::FEATURE_RUNS)
+            || matches!(&req.op, Op::PushPrefs { prefs } if prefs.ongoing.is_some())
+                && !link.features.contains(api::FEATURE_ONGOING)
             || (matches!(req.op, Op::AnswerPush { .. })
                 || matches!(&req.op, Op::PushPrefs { prefs }
                     if prefs.answers.is_some() || prefs.quiet.is_some()))
@@ -2123,11 +2166,7 @@ impl Engine {
                             Err(bad("an untracked folder has no diff on a device")),
                         );
                     }
-                    let side = match side {
-                        api::DiffSide::Staged => DiffSide::Staged,
-                        api::DiffSide::Unstaged => DiffSide::Unstaged,
-                        api::DiffSide::Untracked => DiffSide::Untracked,
-                    };
+                    let side = review::diff_side(side);
                     self.on_query(conn, id, Query::Diff { root, file, side });
                 }
                 Err(e) => self.device_answer(conn, id, Err(e)),
@@ -2306,6 +2345,7 @@ impl Engine {
             }
             Feed::Changes { project }
             | Feed::Compared { project, .. }
+            | Feed::Marks { project, .. }
             | Feed::Review { project } => Some(resolve_project(&groups, project)?.to_path_buf()),
             other => self.s4_feed_path(&groups, other)?,
         };
@@ -2371,7 +2411,7 @@ impl Engine {
         let chat = managed.is_some_and(|m| m.view == deck_core::config::SessionView::Chat);
         let engine = next_id();
         let side = Arc::new(ViewSide::polled(out.link_waker()));
-        self.attach_view(engine, target, role, side.clone(), Some(conn))
+        self.attach_view(engine, target, role, side.clone(), Some(conn), None)
             .map_err(|current| ApiError::Stale {
                 current: current.as_ref().map(live_ref),
             })?;
@@ -2680,6 +2720,7 @@ impl Engine {
             op @ (Op::ReviewAdd { .. }
             | Op::ReviewText { .. }
             | Op::ReviewRemove { .. }
+            | Op::ReviewMark { .. }
             | Op::ReviewSend { .. }) => return self.review_mutation(key, op),
             other => return self.s4_mutation(conn, key, other),
         })
@@ -2831,7 +2872,9 @@ impl Engine {
                 outcome: self.outcome_view(&o, None, d),
             }),
             Ok(Answer::Models(list)) => models_reply(&list, &self.settings.snapshot().config),
-            Ok(Answer::Diff(d)) => ReplyResult::Ok(Resp::Diff { diff: diff(&d) }),
+            Ok(Answer::Diff(answer)) => ReplyResult::Ok(Resp::Diff {
+                diff: diff(&answer, d.features.contains(api::FEATURE_REVIEW_MARKS)),
+            }),
             Ok(Answer::History(h)) => ReplyResult::Ok(review::history(h)),
             Ok(_) => ReplyResult::Ok(Resp::Unit {}),
             Err(e) => ReplyResult::Err(api_error(&self.devices.canon, &e)),
@@ -3258,6 +3301,7 @@ mod tests {
         ControllerInfo {
             progress: None,
             pending_ui: Vec::new(),
+            waits: Vec::new(),
             current_thinking: None,
             browser_pages: Vec::new(),
             target: SessionTarget {
@@ -3525,6 +3569,7 @@ mod tests {
                 file("work/apple/x"),
                 file("work/app/README.md"),
             ],
+            index: String::new(),
         };
         let canon = Canon::default();
         let cut = project_changes(&canon, Path::new("/home/u/work/app"), &tree).expect("below");
@@ -3612,13 +3657,14 @@ mod tests {
         };
         assert!(text.len() <= api::MAX_ITEM_TEXT);
         assert!(text.ends_with(api::CUT_MARK));
-        let d = diff(&deck_core::changes::FileDiff {
+        let long = deck_core::changes::FileDiff {
             text: "x".repeat(api::MAX_DIFF_TEXT + 10),
             binary: false,
             truncated: false,
             added: 1,
-            removed: 0,
-        });
+            ..Default::default()
+        };
+        let d = diff(&long, false);
         assert!(d.truncated && d.text.len() <= api::MAX_DIFF_TEXT);
     }
 

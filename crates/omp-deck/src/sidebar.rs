@@ -34,6 +34,14 @@ pub fn format_age(now: SystemTime, modified: SystemTime) -> String {
     }
 }
 
+/// "just now", "5m ago".
+pub fn format_ago(now: SystemTime, at: SystemTime) -> String {
+    match format_age(now, at).as_str() {
+        "now" => "just now".to_owned(),
+        age => format!("{age} ago"),
+    }
+}
+
 /// `omp --resume '<path>'` for pasting into a shell.
 pub fn resume_command(path: &Path) -> String {
     format!(
@@ -62,6 +70,8 @@ pub enum SidebarAction {
         text: String,
         what: &'static str,
     },
+    /// Put the link of the session with this id on the clipboard.
+    CopyLink(String),
     /// Hand a directory to the desktop's opener.
     OpenFolder(PathBuf),
     /// Ask to stop the session running this omp session.

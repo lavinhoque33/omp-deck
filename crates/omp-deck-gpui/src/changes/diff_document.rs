@@ -11,20 +11,20 @@ pub(super) enum SplitRow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Lane {
+pub(crate) enum Lane {
     Unified,
     Before,
     After,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Mark {
+pub(crate) struct Mark {
     pub slot: usize,
     pub byte: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     pub lane: Lane,
     pub anchor: Mark,
     pub head: Mark,
@@ -63,11 +63,14 @@ pub(super) struct Document {
 }
 
 impl Document {
+    /// `starts`: the rows at which another file begins, in order. Each file's syntax is its own.
     pub fn new<'a>(
         count: usize,
         limit: usize,
+        starts: impl Iterator<Item = usize>,
         rows: impl Iterator<Item = (RowKind, Option<u32>, Option<u32>, &'a str)>,
     ) -> Self {
+        let mut starts = starts.peekable();
         let mut doc = Self {
             split: Vec::with_capacity(count),
             slots: vec![0; count],
@@ -79,6 +82,9 @@ impl Document {
         let mut previous = RowKind::Meta;
         let mut biggest = 0;
         for (i, (kind, before, after, text)) in rows.enumerate() {
+            if starts.next_if_eq(&i).is_some() {
+                syntax = [0; 2];
+            }
             let mut indices = [u16::MAX; 2];
             for (side, no) in [before, after].into_iter().enumerate() {
                 if let Some(no) = no {
@@ -205,12 +211,12 @@ pub(super) fn syntax_source<'a>(
     Source {
         path: path.to_owned(),
         lang: String::new(),
-        lines,
+        lines: desktop::SourceLines::Own(lines),
         resets,
     }
 }
 
-pub(super) fn token_color(token: Tok) -> Option<u32> {
+pub(crate) fn token_color(token: Tok) -> Option<u32> {
     match token {
         Tok::Comment | Tok::Punct => Some(MUTED),
         Tok::Keyword | Tok::Macro | Tok::Tag => Some(BLUE),
@@ -224,7 +230,7 @@ pub(super) fn token_color(token: Tok) -> Option<u32> {
 /// Byte offsets in the source survive tab expansion, escaped controls, and display truncation.
 /// Normal lines don't need an offset table at all.
 #[derive(Clone)]
-pub(super) struct Offsets {
+pub(crate) struct Offsets {
     edits: Vec<(usize, usize, usize, usize)>,
     limit: usize,
     len: usize,
@@ -296,6 +302,34 @@ impl Offsets {
     }
 }
 
+/// Where a drawn line is under the pointer, in bytes of its source.
+pub(crate) struct Hit {
+    layout: TextLayout,
+    offsets: Offsets,
+}
+
+impl Hit {
+    pub fn new(layout: TextLayout, offsets: Offsets) -> Self {
+        Self { layout, offsets }
+    }
+
+    pub fn byte_at(&self, x: Pixels) -> usize {
+        let byte = self
+            .layout
+            .index_for_position(point(x, self.layout.bounds().center().y))
+            .unwrap_or_else(|i| i);
+        self.offsets.source(byte)
+    }
+}
+
+/// The word of `text` at byte `at`, as bytes.
+pub(crate) fn word_bytes(text: &str, at: usize) -> (usize, usize) {
+    let chars = text[..text.floor_char_boundary(at)].chars().count();
+    let (a, b) = desktop::word_at(text, chars);
+    let byte = |n| text.char_indices().nth(n).map_or(text.len(), |(at, _)| at);
+    (byte(a), byte(b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Document, Lane, Offsets, RowKind};
@@ -316,7 +350,10 @@ mod tests {
             (RowKind::Hunk, None, None, "@@ -33 +34 @@"),
             (RowKind::Context, Some(33), Some(34), " shared"),
         ];
-        let doc = Document::new(rows.len(), 100, rows.into_iter());
+        let doc = Document::new(rows.len(), 100, [5].into_iter(), rows.into_iter());
+        // The last hunk is of another file, whose syntax starts at its own first line.
+        assert_eq!(doc.syntax_index(4, Lane::After, RowKind::Add), 1);
+        assert_eq!(doc.syntax_index(6, Lane::After, RowKind::Context), 0);
         assert_eq!(doc.row(1, Lane::Before), Some(1));
         assert_eq!(doc.row(1, Lane::After), Some(3));
         assert_eq!(doc.slot(4, true), 2);

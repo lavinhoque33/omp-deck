@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub mod gateway;
 
@@ -18,15 +18,20 @@ pub mod gateway;
 #[path = "unix.rs"]
 mod imp;
 #[cfg(windows)]
+pub(crate) use imp::set_user_registry;
+#[cfg(windows)]
 #[path = "windows.rs"]
 mod imp;
+#[cfg(target_os = "linux")]
+mod jobs;
 
 #[cfg(windows)]
 pub use imp::user_tag;
 #[cfg(unix)]
 pub use imp::{effective_uid, process_start_ticks};
 pub use imp::{
-    file_identity, file_mode, open_regular_file, root_dir, set_file_mode, tree_open_files,
+    file_identity, file_mode, file_stamp, open_regular_file, root_dir, set_file_mode,
+    tree_open_files,
 };
 
 // ---- process trees: memory ----------------------------------------------------------------------
@@ -134,13 +139,36 @@ pub struct ShellJob {
     pub background: bool,
 }
 
-/// What each shell of `pids` is running, in that order; `None` = nothing but itself. One pass
-/// over the process table at most. Blocking: call off the UI thread.
-pub fn shell_jobs(pids: &[u32]) -> Vec<Option<ShellJob>> {
-    if pids.is_empty() {
+/// A running shell to look into.
+#[derive(Clone, Copy, Debug)]
+pub struct ShellProcess<'a> {
+    pub pid: u32,
+    /// What it was started as. The process may be another program by now (`exec`).
+    pub program: &'a Path,
+}
+
+/// What each of `shells` is running, in that order; `None` = nothing but itself. One pass over
+/// the process table. Blocking: call off the UI thread.
+pub fn shell_jobs(shells: &[ShellProcess<'_>]) -> Vec<Option<ShellJob>> {
+    if shells.is_empty() {
         return Vec::new();
     }
-    imp::shell_jobs(pids)
+    imp::shell_jobs(shells)
+}
+
+/// A command `shell` runs in a folder `inside` says yes to, wherever the shell itself is. Always
+/// `None` where the OS does not tell another process's folder (Windows). Blocking.
+pub fn shell_command_in(
+    shell: &ShellProcess<'_>,
+    inside: &mut dyn FnMut(&Path) -> bool,
+) -> Option<String> {
+    imp::shell_command_in(shell, inside)
+}
+
+/// Ends a shell through `end` and then what it ran. Not every shell passes a hang-up on to its
+/// jobs (`dash`, the `/bin/sh` of Debian, does not), and a command may ignore one. Blocking.
+pub fn end_with_jobs<E>(shell: u32, end: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    imp::end_with_jobs(shell, end)
 }
 
 /// The folder process `pid` is in; `None` when it is gone or the OS does not tell (Windows).
@@ -290,6 +318,23 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Windows volume serial + file index).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileId(u64, u64);
+
+/// What no write to a file leaves as it is: equal stamps = the same file with the same contents,
+/// whatever its modification time was set to. The system alone sets `changed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    id: FileId,
+    len: u64,
+    changed: SystemTime,
+}
+
+impl FileStamp {
+    /// Whether the file was last changed more than `age` before `now`. A later write could still
+    /// get the same time otherwise.
+    pub fn settled(&self, now: SystemTime, age: Duration) -> bool {
+        now.duration_since(self.changed).is_ok_and(|a| a > age)
+    }
+}
 
 /// A symlink or junction at `meta` (from `symlink_metadata`).
 pub fn is_link(meta: &Metadata) -> bool {

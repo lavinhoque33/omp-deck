@@ -591,6 +591,7 @@ impl App {
             },
             SessionsAction::Stop(paths) => self.request_stop_sessions(paths),
             SessionsAction::CopyText { text, what } => self.copy_text(&text, what),
+            SessionsAction::CopyLink(id) => self.copy_session_link(&id),
             SessionsAction::OpenFolder(dir) => self.open_folder(dir),
             SessionsAction::Reveal(file) => {
                 if let Some(dir) = file.parent() {

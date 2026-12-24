@@ -74,7 +74,7 @@ pub(super) struct Layout {
 fn runs(text: &SharedString, marked: Option<&Range<usize>>, placeholder: bool) -> Vec<TextRun> {
     let run = TextRun {
         len: text.len(),
-        font: font(crate::chrome::family()),
+        font: crate::chrome::ui_face(),
         color: rgb(if placeholder { MUTED } else { INK }).into(),
         background_color: None,
         underline: None,

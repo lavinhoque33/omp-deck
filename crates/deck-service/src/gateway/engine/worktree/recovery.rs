@@ -5,7 +5,7 @@ use crate::gateway::protocol::{OrchInterrupted, Outcome};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
-const FILE: &str = "finish-state.json";
+pub(in crate::gateway::engine) const FILE: &str = "finish-state.json";
 const RETAIN_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 const HISTORY: usize = 128;
 
@@ -16,6 +16,13 @@ struct Record {
     handles: Vec<String>,
     phase: OrchFinish,
     at: u64,
+}
+
+/// Whether this version understands a [`FILE`].
+pub(in crate::gateway::engine) fn readable(bytes: &[u8]) -> Result<(), String> {
+    serde_json::from_slice::<Vec<Record>>(bytes)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 impl Record {

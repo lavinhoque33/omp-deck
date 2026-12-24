@@ -1,7 +1,7 @@
 //! Canonical notifications: the one notification center and inbox (they run with the GUI
 //! closed), the desktop adapter that shows the pop-ups, bells to the GUIs, notification clicks
 //! (routed to one GUI, or opening the app through a private activation ticket). Pushes to the
-//! paired phones: `phone_push.rs`.
+//! paired phones: `phone_push.rs`; their ongoing notification: `phone_work.rs`.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
 
 use super::phone_push::PhonePush;
+use super::phone_work::PhoneWork;
 use super::{Engine, Fin};
 use crate::controller::SessionTarget;
 use crate::gateway::desktop::{self, Notifier, Signal};
@@ -22,6 +23,7 @@ pub(super) struct Notify {
     /// The VAPID key and the push sender.
     pub(super) push: Push,
     pub(super) phone: PhonePush,
+    pub(super) work: PhoneWork,
     /// The inbox as last published.
     published: Option<InboxView>,
     /// This computer cannot show pop-ups.
@@ -36,6 +38,7 @@ impl Notify {
             notifier: Notifier::start(wake.clone()),
             push: Push::open(secrets, wake),
             phone: PhonePush::default(),
+            work: PhoneWork::default(),
             published: None,
             unavailable: false,
         }
@@ -102,6 +105,7 @@ impl Engine {
         }
         self.apply_effects(ticked.effects);
         self.step_phone_pushes(now);
+        self.step_phone_work(now);
         let view = self.inbox_view();
         if self.notify.published.as_ref() != Some(&view) {
             self.notify.published = Some(view);
@@ -147,6 +151,10 @@ impl Engine {
     fn forget_gone_pushes(&mut self) {
         let gone = self.notify.push.take_gone();
         let gone_android = self.notify.push.take_gone_android();
+        let ends = self.notify.push.take_work_ends();
+        if !ends.is_empty() {
+            self.notify.work.ended(ends, Instant::now());
+        }
         let Some(registry) = self.mobile.registry_mut() else {
             return;
         };

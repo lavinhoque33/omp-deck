@@ -6,8 +6,12 @@ use std::time::{Duration, Instant};
 
 use deck_core::changes::{self, BranchBase, Scope};
 
+use super::interest::Listed;
+use super::reviews::Marks;
 use super::{Engine, Fin};
 use crate::gateway::protocol::{CompareWith, Compared, Topic};
+use crate::review::saved::Store;
+use crate::review::saved::marks::{Among, FileMark};
 
 /// A followed branch's changes are recomputed this often.
 const EVERY: Duration = Duration::from_secs(3);
@@ -30,6 +34,7 @@ struct Watch {
     /// A mutation changed the repository: recompute as soon as the running pass ends.
     force: bool,
     base: Option<KnownBase>,
+    marks: Marks,
 }
 
 /// A branch's base as last looked up.
@@ -47,6 +52,52 @@ pub(crate) struct ComparedFin {
 }
 
 impl Watches {
+    pub(super) fn marks(&self, dir: &Path, with: &CompareWith) -> &[FileMark] {
+        self.0
+            .get(&(dir.to_path_buf(), with.clone()))
+            .map_or(&[], |w| w.marks.value())
+    }
+
+    /// The marks of a followed comparison and what it lists (`None`: nothing).
+    pub(super) fn listing(
+        &mut self,
+        dir: &Path,
+        with: &CompareWith,
+    ) -> Option<(&mut Marks, Option<Listed<'_>>)> {
+        let w = self.0.get_mut(&(dir.to_path_buf(), with.clone()))?;
+        let listed = match &w.value {
+            Some(Ok(c)) => Some(Listed {
+                root: &c.root,
+                scope: Some(&c.scope),
+                files: &c.files,
+            }),
+            _ => None,
+        };
+        Some((&mut w.marks, listed))
+    }
+
+    /// Files of `root` whose changes are `ids` were marked; the topics that show it.
+    pub(super) fn marks_saved(
+        &mut self,
+        store: &Store,
+        root: &Path,
+        among: &Among,
+        ids: &deck_core::changes::ChangeIds,
+    ) -> Vec<Topic> {
+        let mut topics = Vec::new();
+        for ((dir, with), w) in &mut self.0 {
+            let shows = matches!(&w.value, Some(Ok(c)) if c.root == root
+                && Among::of(Some(&c.scope)) == *among);
+            if shows && w.marks.add(ids, store, root, among) {
+                topics.push(Topic::Marks {
+                    dir: dir.clone(),
+                    with: Some(with.clone()),
+                });
+            }
+        }
+        topics
+    }
+
     pub(super) fn value(&self, dir: &Path, with: &CompareWith) -> Option<Outcome> {
         // Cloned keys only here: a handful of watches, asked about once per change.
         self.0
@@ -82,7 +133,7 @@ impl Engine {
                 with: with.clone(),
             })
         });
-        let mut due: Vec<(Key, Option<KnownBase>)> = Vec::new();
+        let mut due = Vec::new();
         let mut next: Option<Instant> = None;
         for topic in wanted {
             let Topic::Compared { dir, with } = topic else {
@@ -133,11 +184,18 @@ impl Engine {
             (CompareWith::Base, Ok(c)) => Some(c.root.clone()),
             _ => None,
         };
-        if w.value.as_ref() != Some(&value) {
+        let listing = w.value.as_ref() != Some(&value);
+        if listing {
             w.value = Some(value);
-            let (dir, with) = key;
-            self.changed(Topic::Compared { dir, with });
         }
+        let (dir, with) = key;
+        if listing {
+            self.changed(Topic::Compared {
+                dir: dir.clone(),
+                with: with.clone(),
+            });
+        }
+        self.look_at_marks(dir, Some(with), None);
         if let Some(root) = work_tree {
             self.follow_reviews(&root);
         }

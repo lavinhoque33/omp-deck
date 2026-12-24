@@ -10,7 +10,7 @@ mod backup_dialogs;
 mod backup_page;
 mod sync_dialogs;
 mod sync_page;
-mod widgets;
+pub(crate) mod widgets;
 
 use crate::{
     Deck,

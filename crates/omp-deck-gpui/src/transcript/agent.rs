@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     Composer, Deck,
+    changes::recorded::Origin,
     chrome::{ink as rgb, *},
     composer::Edit,
     inventory::tip,
@@ -19,7 +20,10 @@ use deck_core::{
     agents::{AgentStatus, AgentSummary, ImageRef},
     ctl::LiveStatus,
 };
-use desktop::fleet::{AgentDetail, Anchor, DashTab, DetailAction, PopupTab, roster, status_label};
+use desktop::{
+    fleet::{AgentDetail, Anchor, DashTab, DetailAction, PopupTab, roster, status_label},
+    recorded::{Recorded, Recorder},
+};
 use gpui::{prelude::*, *};
 use std::{
     cell::RefCell,
@@ -239,7 +243,14 @@ impl Detail {
             return;
         }
         let list = self.list().clone();
-        if let Some(at) = self
+        if let (PopupTab::Transcript, Action::Answer(up)) = (tab, action) {
+            let prompt = |row: usize| matches!(self.items.get(row), Some(Item::User { .. }));
+            let stops = self.work.answers(prompt);
+            self.transcript_find.get_mut().answer(&list, &stops, up);
+            // Do not let an older externally requested anchor steal the reader back.
+            self.anchor = None;
+            self.anchor_row = None;
+        } else if let Some(at) = self
             .explorer_finder_mut(tab)
             .and_then(|finder| finder.action(Scope::Agent(tab), action, &list, w, cx))
         {
@@ -347,6 +358,7 @@ impl Detail {
         Some(finder.render(
             scope,
             len,
+            tab == PopupTab::Transcript,
             |at, topic| match tab {
                 PopupTab::Transcript => index::transcript_excerpt(&self.items, at, topic),
                 PopupTab::Output => index::output_excerpt(&self.output.document, at),
@@ -418,8 +430,31 @@ impl Detail {
             self.anchor = anchor;
             self.anchor_row = None;
         }
-        if (changed || requested)
-            && self.anchor_row.is_none()
+        if changed || requested {
+            self.reach_anchor();
+        }
+    }
+
+    /// Shows the tool call `id`; false when the transcript does not have it.
+    pub(crate) fn show_call(&mut self, id: &str) -> bool {
+        self.anchor = Some(Anchor::Tool(id.to_owned()));
+        self.anchor_row = None;
+        self.reach_anchor();
+        self.anchor_row.is_some()
+    }
+
+    /// What the finished work above row `start` changed.
+    fn record(&self, start: usize, dir: &Path) -> Option<Recorded> {
+        let (rows, sum) = self.work.run(start)?;
+        let mut recorder = Recorder::new(dir);
+        for entry in rows.filter_map(|row| self.items.entry(row)) {
+            recorder.call(entry.item, entry.result);
+        }
+        (!recorder.is_empty()).then(|| recorder.finish(sum.title()))
+    }
+
+    fn reach_anchor(&mut self) {
+        if self.anchor_row.is_none()
             && let Some(anchor) = &self.anchor
             && let Some(row) = self.items.iter().position(|item| match (anchor, item) {
                 (Anchor::Tool(id), Item::ToolCall { call_id, .. }) => id == call_id,
@@ -885,13 +920,23 @@ fn reader_composer(state: &Detail, view: &AgentDetail<'_>, cx: &Context<Deck>) -
 }
 
 impl Deck {
-    fn close_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.desktop.close_detail();
         self.release_detail(cx);
         self.workspace_focus.focus(w, cx);
         self.restore_fleet_reader_focus();
         self.request_focus = true;
         cx.notify();
+    }
+
+    pub(crate) fn focus_detail(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = &self.fleet.detail else {
+            return;
+        };
+        match &detail.message {
+            Some(message) => message.edit.update(cx, |edit, cx| edit.focus(w, cx)),
+            None => detail.focus.focus(w, cx),
+        }
     }
 
     pub(crate) fn release_detail(&mut self, cx: &mut Context<Self>) {
@@ -1055,6 +1100,28 @@ impl Deck {
         }
         if detail.selection.autoscroll {
             cx.on_next_frame(window, Self::detail_drag_scroll);
+        }
+    }
+
+    fn review_agent_work(&mut self, start: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((session, agent)) = self.desktop.detail_of() else {
+            return;
+        };
+        let origin = Origin::Agent {
+            session: session.to_owned(),
+            agent: agent.to_owned(),
+        };
+        let dir = self
+            .preview_root(session)
+            .map(Path::to_owned)
+            .unwrap_or_default();
+        if let Some(data) = self
+            .fleet
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.record(start, &dir))
+        {
+            self.open_recorded(data, dir, origin, w, cx);
         }
     }
 
@@ -1548,7 +1615,21 @@ impl Deck {
                             cx.notify();
                         }
                     },
-                );
+                )
+                .children(work::review(
+                    ("agent-review", index),
+                    sum,
+                    view.clone(),
+                    move |d, w, cx| {
+                        if d.fleet
+                            .detail
+                            .as_ref()
+                            .is_some_and(|detail| detail.generation == generation)
+                        {
+                            d.review_agent_work(index, w, cx);
+                        }
+                    },
+                ));
                 column()
                     .w_full()
                     .child(paper(control).pt_2())

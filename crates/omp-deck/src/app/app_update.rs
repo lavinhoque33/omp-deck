@@ -7,11 +7,12 @@ use deck_core::selfupdate::{Applied, InstallKind};
 use deck_service::controller::RequestKey;
 use deck_service::gateway::protocol::{Mutation, Topic};
 
-use super::App;
+use super::{App, PendingConfirm};
 use crate::app_update::{
     self as au, Adopted, AppUpdateTracker, Checked, Phase, PillView, SettingsAction, SettingsCard,
     UpdateAction,
 };
+use crate::confirm::Confirm;
 
 pub(super) struct AppUpdateUi {
     pub(super) tracker: AppUpdateTracker,
@@ -132,6 +133,7 @@ impl App {
         }
         let t = &mut self.app_update.tracker;
         t.installing = true;
+        t.going_back = false;
         t.phase = Phase::Downloading {
             done: 0,
             total: None,
@@ -143,6 +145,74 @@ impl App {
                 Err(e) => app_install_failed(app, e),
             });
         self.app_update.install = Some(key);
+    }
+
+    /// Why "Go back to the previous version" cannot start right now (`None` =
+    /// [`App::ask_go_back`] works).
+    pub(super) fn go_back_blocked(&self) -> Option<&'static str> {
+        let t = &self.app_update.tracker;
+        if t.phase.is_busy() {
+            return Some("An OmpDeck update is already running");
+        }
+        if !self.gw.is_up() {
+            return Some("The gateway is not connected");
+        }
+        if t.previous.is_none() {
+            return Some("No earlier OmpDeck version is kept on this computer");
+        }
+        t.kind
+            .as_ref()
+            .is_none_or(|k| au::cannot_update(k).is_some())
+            .then_some("This copy of OmpDeck cannot replace itself")
+    }
+
+    /// "Go back to X…": the release from before the last update, after a confirmation.
+    pub(super) fn ask_go_back(&mut self) {
+        let previous = &self.app_update.tracker.previous;
+        let Some(version) = previous
+            .clone()
+            .filter(|_| self.go_back_blocked().is_none())
+        else {
+            return;
+        };
+        let current = au::CURRENT;
+        self.confirm = Some((
+            Confirm {
+                title: format!("Go back to OmpDeck {version}?"),
+                body: format!(
+                    "OmpDeck {version} is installed over {current} and OmpDeck restarts. Sessions \
+                     keep running; your tabs, drafts and settings stay, except settings that \
+                     only {current} knows.\n\n\
+                     OmpDeck {current} is not offered again until you check for updates."
+                ),
+                confirm_label: format!("Go back to {version}"),
+                danger: false,
+            },
+            PendingConfirm::GoBack(version),
+        ));
+    }
+
+    /// The confirmed way back to `version`: the gateway checks the kept release, puts its files
+    /// back, and this window restarts into it.
+    pub(super) fn go_back(&mut self, version: &str) {
+        if let Some(why) = self.go_back_blocked() {
+            self.toasts.error(&self.ctx, why);
+            return;
+        }
+        let t = &mut self.app_update.tracker;
+        if t.previous.as_deref() != Some(version) {
+            let text = format!("OmpDeck {version} is no longer kept on this computer");
+            self.toasts.error(&self.ctx, text);
+            return;
+        }
+        t.installing = true;
+        t.going_back = true;
+        t.phase = Phase::Applying;
+        self.gw.mutate(Mutation::AppRollback, |app, result| {
+            if let Err(e) = result {
+                app_install_failed(app, e);
+            }
+        });
     }
 
     /// "Check now" on the relay card: the app check refreshes the relay too. Unlike the OmpDeck
@@ -203,10 +273,14 @@ impl App {
     }
 
     fn on_app_update_failed(&mut self, text: String) {
-        log::warn!("OmpDeck update failed: {text}");
-        self.toasts
-            .error(&self.ctx, format!("OmpDeck update failed: {text}"));
         let t = &mut self.app_update.tracker;
+        let what = if t.going_back {
+            "Going back to the previous OmpDeck failed"
+        } else {
+            "OmpDeck update failed"
+        };
+        log::warn!("{what}: {text}");
+        self.toasts.error(&self.ctx, format!("{what}: {text}"));
         t.installing = false;
         t.phase = Phase::Failed(text);
         self.finish_deferred_close();
@@ -222,7 +296,7 @@ impl App {
             }
             Phase::Applying => {
                 if !self.app_update.close_after {
-                    self.toasts.info(ctx, "Finishing the OmpDeck update…");
+                    self.toasts.info(ctx, "Finishing the OmpDeck installation…");
                 }
             }
             _ => return,
@@ -274,6 +348,7 @@ impl App {
     pub(super) fn apply_app_update_action(&mut self, action: UpdateAction) {
         match action {
             UpdateAction::Install => self.start_app_update(),
+            UpdateAction::GoBack => self.ask_go_back(),
             UpdateAction::Cancel => self.cancel_app_download(),
             UpdateAction::OpenPage(url) => self.open_external(url),
             UpdateAction::Skip(version) => {
@@ -305,6 +380,7 @@ impl App {
         Some(PillView {
             release,
             phase: &t.phase,
+            going_back: t.going_back,
         })
     }
 }
@@ -330,6 +406,7 @@ impl AppUpdateUi {
             state: &t.check,
             available: t.available(),
             phase: &t.phase,
+            going_back: t.going_back,
             kind: t.kind.as_ref(),
             relay: t.relay.as_ref(),
             relay_request: self.relay_request,

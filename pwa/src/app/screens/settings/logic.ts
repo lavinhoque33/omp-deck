@@ -48,15 +48,49 @@ export const INTERVAL_LABEL: Record<api.SyncInterval, string> = {
   daily: 'Daily',
 };
 
+/** "45m", "3h 20m", "2d 4h"; "<1m" below a minute. */
+function span(ms: number): string {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes <= 0) return '<1m';
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 === 0 ? `${hours}h` : `${hours}h ${minutes % 60}m`;
+  const days = Math.floor(hours / 24);
+  return hours % 24 === 0 ? `${days}d` : `${days}d ${hours % 24}h`;
+}
+
 /** "in 45m", "in 3h 20m", "in 2d 4h"; "now" once passed. */
 export function untilText(unixMs: number, now: number): string {
-  const minutes = Math.round((unixMs - now) / 60_000);
-  if (minutes <= 0) return 'now';
-  if (minutes < 60) return `in ${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return minutes % 60 === 0 ? `in ${hours}h` : `in ${hours}h ${minutes % 60}m`;
-  const days = Math.floor(hours / 24);
-  return hours % 24 === 0 ? `in ${days}d` : `in ${days}d ${hours % 24}h`;
+  return Math.round((unixMs - now) / 60_000) <= 0 ? 'now' : `in ${span(unixMs - now)}`;
+}
+
+export interface PaceText {
+  text: string;
+  tone: 'quiet' | 'ok' | 'warn';
+}
+
+/** Whether a quota read at `fetched` lasts until its reset, in the desktop's words. `null`: nothing to tell. */
+export function paceText(limit: api.UsageLimitView, fetched: number | null, now: number): PaceText | null {
+  const pace = limit.pace;
+  if (pace === undefined) return null;
+  if (now >= pace.current_until_unix_ms) {
+    return { text: `No estimate · ${fetched === null ? 'the reading is too old' : `last read ${span(now - fetched)} ago`}`, tone: 'quiet' };
+  }
+  switch (pace.stage) {
+    case 'early':
+      return { text: 'Too early to estimate', tone: 'quiet' };
+    case 'under':
+      return { text: `Under pace · about ${Math.round(Math.min(Math.max(pace.left_at_reset ?? 0, 0), 1) * 100)}% left at the reset`, tone: 'ok' };
+    case 'on':
+      return { text: 'On pace · about enough until the reset', tone: 'ok' };
+    case 'ahead': {
+      const out = pace.runs_out_unix_ms;
+      if (out === null) return { text: 'Ahead of pace', tone: 'warn' };
+      if (out <= now) return { text: 'Ahead of pace · may have run out by now', tone: 'warn' };
+      const before = limit.resets_unix_ms === null ? '' : `, ${span(limit.resets_unix_ms - out)} before the reset`;
+      return { text: `Ahead of pace · runs out in about ${span(out - now)}${before}`, tone: 'warn' };
+    }
+  }
 }
 
 /** A date and time in the phone's locale ("—" when unknown). */

@@ -89,7 +89,7 @@ impl Surface<'_> {
         let start = move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
             cx.stop_propagation();
             let _ = owner.update(cx, |d, cx| {
-                if !d.hosted_input(uid) {
+                if !d.hosted_input(uid) || d.plan_waits(cx) {
                     return;
                 }
                 let Some(n) = fence
@@ -172,7 +172,11 @@ impl Surface<'_> {
                             }
                         })
                     })
-                    .child(crate::live::rich_markdown::hosted(n.text(), controls)),
+                    .child(if n.flag("comment") {
+                        self.commented(s, n, controls, cx)
+                    } else {
+                        crate::live::rich_markdown::hosted(n.text(), controls)
+                    }),
             )
     }
 }

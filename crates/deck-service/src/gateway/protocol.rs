@@ -27,7 +27,9 @@ use deck_core::backup::{
     ProjectBackupOutcome, ProjectRestorePlan, ProjectRestoreReport, ProjectSizes, ProjectSyncState,
     RestoreReport,
 };
-use deck_core::changes::{BranchBase, ChangedFile, Changes, DiffSide, FileDiff, History, Scope};
+use deck_core::changes::{
+    BranchBase, ChangedFile, Changes, DiffSide, FileDiff, History, Picked, Scope,
+};
 use deck_core::config::{GatewayMode, SessionView};
 use deck_core::ctl::browser::{BrowserAct, BrowserFrame, BrowserPage};
 use deck_core::ctl::{CtlCommand, LiveSnapshot};
@@ -57,6 +59,7 @@ use crate::controller::{
     SessionKey, SessionTarget, Submitted,
 };
 use crate::notifications::inbox::Kind as InboxKind;
+use crate::review::saved::marks::{FileMark, MarkFile};
 use crate::review::saved::{ReviewEdit, Saved};
 use crate::settings::{Edit, Setting, SettingsError, Snapshot};
 use crate::status::TabStatus;
@@ -73,8 +76,11 @@ pub const PROTOCOL: u32 = 1;
 /// [`ReviewReply::Saved`]) and changes of a branch or commit ([`Topic::Compared`],
 /// [`Query::History`], [`Query::ScopedDiff`], [`Query::ScopedPatch`]). 3: the pages of omp's
 /// browser ([`Topic::Browser`], [`Request::Browser`], [`Setting::BrowserView`]). 4:
-/// [`Setting::ShellPanel`].
-pub const LEVEL: u32 = 4;
+/// [`Setting::ShellPanel`]. 5: files marked as reviewed ([`Topic::Marks`],
+/// [`Mutation::MarkReviewed`]). 6: session links ([`Mutation::OpenSessionLink`]), single
+/// lines and commits ([`Mutation::MoveLines`], [`Mutation::Commit`]) and going back to the
+/// previous release ([`Mutation::AppRollback`]).
+pub const LEVEL: u32 = 6;
 
 /// Frame kinds.
 pub mod kind {
@@ -280,6 +286,7 @@ impl Request {
             Request::Subscribe(topic)
             | Request::Unsubscribe(topic)
             | Request::Query(Query::Topic(topic)) => match topic {
+                Topic::Marks { .. } => 5,
                 Topic::Browser { .. } => 3,
                 Topic::Compared { .. } | Topic::Review(_) => 2,
                 Topic::Ci => 1,
@@ -293,6 +300,11 @@ impl Request {
                 Mutation::Settings(edit) => {
                     edit.changes.iter().map(Setting::level).max().unwrap_or(0)
                 }
+                Mutation::OpenSessionLink { .. }
+                | Mutation::MoveLines { .. }
+                | Mutation::Commit { .. }
+                | Mutation::AppRollback => 6,
+                Mutation::MarkReviewed { .. } => 5,
                 Mutation::ReviewEdit { .. }
                 | Mutation::ReviewSend { .. }
                 | Mutation::AgentReviewReply {
@@ -401,6 +413,12 @@ pub enum Topic {
     },
     /// The saved review comments of the repository at this root.
     Review(PathBuf),
+    /// The marked files of [`Topic::Changes`] of `dir`, or of [`Topic::Compared`]: known only
+    /// while that is followed too.
+    Marks {
+        dir: PathBuf,
+        with: Option<CompareWith>,
+    },
     /// The page a session's browser tool has open under this name.
     Browser {
         session: SessionKey,
@@ -450,6 +468,7 @@ impl Topic {
             Topic::Inventory
                 | Topic::Changes(_)
                 | Topic::Compared { .. }
+                | Topic::Marks { .. }
                 | Topic::Browser { .. }
                 | Topic::Tree(_)
                 | Topic::Fleet
@@ -808,6 +827,7 @@ pub enum TopicValue {
     /// `None`: not computed yet.
     Compared(Option<Result<Compared, String>>),
     Review(Vec<Saved>),
+    Marks(Vec<FileMark>),
     Browser(BrowserView),
     Tree {
         revision: u64,
@@ -1135,6 +1155,14 @@ pub enum SessionRole {
     Tool,
 }
 
+/// Something a session waits for the user with, and since when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wait {
+    /// The dialog in [`ControllerInfo::pending_ui`]; `None` when omp only says that it waits.
+    pub ui: Option<u64>,
+    pub since_unix_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ControllerInfo {
     pub target: SessionTarget,
@@ -1149,6 +1177,9 @@ pub struct ControllerInfo {
     pub progress: Option<deck_core::ctl::Progress>,
     #[serde(default)]
     pub pending_ui: Vec<deck_core::ctl::PendingUi>,
+    /// What it waits for the user with, oldest first; empty from a gateway that does not say.
+    #[serde(default)]
+    pub waits: Vec<Wait>,
     #[serde(default)]
     pub current_thinking: Option<String>,
     /// The pages its browser tool has open; none while the setting is off.
@@ -1249,9 +1280,16 @@ pub struct AppUpdateView {
     #[serde(default)]
     pub applied_version: Option<String>,
     /// The install step runs (after the download, until `Applied`/`NeedsManual`/`Failed`); the
-    /// phase meanwhile keeps the last download progress.
+    /// phase meanwhile keeps the last download progress. Also while going back.
     #[serde(default)]
     pub installing: bool,
+    /// The kept release [`Mutation::AppRollback`] goes back to: older than what is installed.
+    #[serde(default)]
+    pub previous: Option<String>,
+    /// The version this owner went back from; `applied_version` is then older than it. A
+    /// desktop of this version running the replaced files restarts.
+    #[serde(default)]
+    pub rolled_back_from: Option<String>,
     #[serde(default)]
     pub relay: Option<RelayView>,
 }
@@ -1680,6 +1718,23 @@ pub enum Mutation {
         root: PathBuf,
         files: Vec<ChangedFile>,
     },
+    /// Stages picked lines of a file's change, or unstages them when `side` is the staged one.
+    /// Refused when its diff is not the one named by `seen`
+    /// ([`fingerprint`](deck_core::changes::fingerprint)) any more.
+    MoveLines {
+        root: PathBuf,
+        file: ChangedFile,
+        side: DiffSide,
+        seen: String,
+        picked: Picked,
+    },
+    /// Commits what is staged, when it is what the listing with this
+    /// [`Changes::index`](deck_core::changes::Changes::index) showed.
+    Commit {
+        root: PathBuf,
+        message: String,
+        index: String,
+    },
     WorktreeCreate {
         repo: PathBuf,
         branch: String,
@@ -1820,6 +1875,10 @@ pub enum Mutation {
     AppUpdateDownload,
     AppUpdateApply,
     AppUpdateInstall,
+    /// Put the release the last update replaced back ([`AppUpdateView::previous`]) and skip the
+    /// one installed now. Refused with the reason when that release could not work with what is
+    /// there now.
+    AppRollback,
     RelayUpdate,
     InboxOpen(SessionTarget),
     InboxDismiss(SessionTarget),
@@ -1918,6 +1977,15 @@ pub enum Mutation {
         root: PathBuf,
         edit: ReviewEdit,
     },
+    /// Marks files of the repository at `root` as reviewed ([`Topic::Marks`]), or takes the
+    /// marks back; done once that is on disk. `scope`: the changes they are listed in, `None` for
+    /// the uncommitted ones.
+    MarkReviewed {
+        root: PathBuf,
+        scope: Option<Scope>,
+        files: Vec<MarkFile>,
+        reviewed: bool,
+    },
     /// The saved comments `ids` of `root` as one prompt, like [`Mutation::Review`]; they leave
     /// the list once omp has the text.
     ReviewSend {
@@ -1938,6 +2006,13 @@ pub enum Mutation {
     OpenOnDesktop {
         file: PathBuf,
         split: Split,
+    },
+    /// Shows the session a link names ([`deck_core::links`]) in the desktop app, starting it when
+    /// no window is open. The window looks the session up and says so when it is not here.
+    OpenSessionLink {
+        session: String,
+        /// The desktop's permission to raise the window, from the click on the link.
+        token: Option<String>,
     },
     /// Closes the session file's tab in the desktop app (nothing to do without a window).
     CloseOnDesktop {
@@ -2149,6 +2224,8 @@ impl Mutation {
             Mutation::Unstage { .. } => "git-unstage",
             Mutation::Discard { .. } => "git-discard",
             Mutation::DeleteUntracked { .. } => "git-delete-untracked",
+            Mutation::MoveLines { .. } => "git-move-lines",
+            Mutation::Commit { .. } => "git-commit",
             Mutation::WorktreeCreate { .. } => "worktree-create",
             Mutation::WorktreeRemove { .. } => "worktree-remove",
             Mutation::RelocateSessions { .. } => "relocate-sessions",
@@ -2188,6 +2265,7 @@ impl Mutation {
             Mutation::AppUpdateDownload => "app-update-download",
             Mutation::AppUpdateApply => "app-update-apply",
             Mutation::AppUpdateInstall => "app-update-install",
+            Mutation::AppRollback => "app-rollback",
             Mutation::RelayUpdate => "relay-update",
             Mutation::InboxOpen(_) => "inbox-open",
             Mutation::InboxDismiss(_) => "inbox-dismiss",
@@ -2215,10 +2293,12 @@ impl Mutation {
             Mutation::DeviceSetPermissions { .. } => "device-permissions",
             Mutation::Review { .. } | Mutation::ReviewSend { .. } => "review",
             Mutation::ReviewEdit { .. } => "review-edit",
+            Mutation::MarkReviewed { .. } => "review-mark",
             Mutation::AgentToolDone { .. } => "agent-tool-done",
             Mutation::AgentReviewReply { .. } => "agent-review-reply",
             Mutation::AnswerUi { .. } => "answer-ui",
             Mutation::OpenOnDesktop { .. } => "open-on-desktop",
+            Mutation::OpenSessionLink { .. } => "open-session-link",
             Mutation::CloseOnDesktop { .. } => "close-on-desktop",
             Mutation::BackupConnectOnDesktop => "backup-connect-on-desktop",
             Mutation::WorktreeNew { .. } => "worktree-new",
@@ -2381,6 +2461,8 @@ pub enum LimitChange {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Done {
     Unit,
+    /// [`Mutation::Commit`]: the commit's short id.
+    Committed(String),
     OmpLogin {
         job: u64,
     },
@@ -2588,6 +2670,11 @@ pub enum ServerEvent {
     OpenSession {
         file: PathBuf,
         split: Split,
+    },
+    /// Show the session with this id, wherever its file is. Sent to the same GUI.
+    OpenSessionLink {
+        session: String,
+        token: Option<String>,
     },
     /// Launch a parallel session relative to the opener's tab.
     AgentOpenSession {

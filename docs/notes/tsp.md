@@ -63,6 +63,8 @@ is sent as a `rows` node (pre-rendered ANSI lines at `cols`), so nothing is lost
 - Blobs: `ESC _ tsp;b;mime=image/png;<base64> ESC \`, id = lowercase hex SHA-256 of the bytes, ≤ 16 MiB; query
   `{"q":"blobs","ids":[…]}` asks which the terminal already has; optional `TERN_BLOB_DIR` shared directory.
 - Reattach (spec "Persistence"): replay a synthetic `hello`, each `o`, `s`, one full `f` + `settle`s, `x keep`.
+- Tool cards (19.8): `tool` nodes carry the tool call id of the transcript as `key`. The node id is not that id. Grouped reads have no
+  `key`, only `at`, the time their first read returned (`live/find_source.rs` `card_of`). Older omp has neither.
 
 ## Input and events (input.md; `TspEvent` in `wire/src/tsp.ts`, 16 kinds)
 - The composer is omp's `editor` node in `dock`; plain keys still go to omp as PTY bytes and omp answers with
@@ -218,3 +220,25 @@ hello/ack harness and replays them through a fake omp.
   accents are fuchsia-like; test `the_btw_hue_never_matches_a_styles_accents_or_irc`), rail, `BTW` tag, every menu
   entry as a header button and in the right-click menu (generic: any node's `actions.menu`, `render::claim_menu`).
   Verified live on 19.1.1 (Xvfb): expand → active, right-click menu, Open in BTW history, fold button.
+
+## Plan review: comments and approval choices (omp 19.8.12, `openPlanReview`)
+- Overlay `omp.overlay.planReview` → `split` with `list omp.plan.toc` (items `h1`, `h2`, …) and `col omp.plan.body`
+  (`doc omp.plan.doc`), `row omp.plan.dock` (`buttons omp.plan.approve`, `menu` "Approve options", optional
+  `menu omp.plan.model` with ids `tier:<n>`, Save, Cancel) and `row omp.overlay.hints`.
+- A `doc` with `comment: true` takes comments. They come back in its `comments`: `{id, quote, at, note}`. Events:
+  - new: `comment {sf, id, quote, at, note}`; `quote` is an exact slice of the Markdown source, `at` its offset in
+    **UTF-16 units**;
+  - change: `comment {sf, id, comment: <comment id>, note}`; remove: `uncomment {sf, id, comment}`.
+  omp keeps comments in place when the plan is edited. With one or more comments the main button reads Refine
+  (`refine` sends quote + note to the model and leaves the plan open for the next version), without them Approve.
+- `menu` nodes: `items` are strings (`"-"` is a divider, else a header) or `{id, label, detail?, icon?, checked?,
+  radio?, disabled?, danger?}`. A pick is `action {id: <menu node>, act: <item id>}`. Approve options: `execute`,
+  `compact`, `keep`.
+- `jump: {heading, n}` on the doc: `heading` is the 0-based heading of the text, `n` grows with every request. A jump
+  that is there when the doc appears counts as shown.
+- OmpDeck: `omp_screen/plan.rs`. The selection is made in the drawn text and led back to the source by
+  `rich_markdown::Markdown::source_of`; a passage that moved is found again when it stands in the plan once, else the
+  comment is refused and its text kept. Refine, Approve, Edit, the menu and closing wait while a comment is unsaved.
+  omp numbers comments `c<n>` and always adds a new one for `comment` without `comment`, also with the same quote and note;
+  a change of an id it does not have does nothing. So a sent comment is matched by a new id, place and note, never by its text alone.
+  Gate against real omp: `OMPDECK_TEST_OMP=$(which omp) cargo test -p deck-core --test plan_comments_live`.

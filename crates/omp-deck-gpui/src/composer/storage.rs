@@ -93,6 +93,8 @@ fn decode_path(value: &Value) -> Option<PathBuf> {
 struct Draft {
     text: SharedString,
     attachments: Vec<PathBuf>,
+    /// One of the attachments has edits that are not in a file.
+    unfinished: Option<PathBuf>,
     anchor: usize,
     caret: usize,
     expanded: bool,
@@ -132,9 +134,17 @@ impl Draft {
             caret: revision.caret,
             expanded: composer.expanded,
             attachments: attachments.to_vec(),
+            unfinished: composer.unfinished.clone(),
             undo: recent(undo),
             redo: recent(redo),
         }
+    }
+
+    /// The picture that comes back without its edits: it is taken out, never sent as it was.
+    fn without_unfinished(&mut self) -> Option<PathBuf> {
+        let path = self.unfinished.take()?;
+        self.attachments.retain(|p| *p != path);
+        Some(path)
     }
 
     fn empty(&self) -> bool {
@@ -235,6 +245,7 @@ fn load(root: &Path, key: &DraftKey) -> io::Result<Option<Draft>> {
             .filter_map(decode_path)
             .filter(|path| path.is_absolute())
             .collect(),
+        unfinished: decode_path(&data["unfinished"]),
         undo: revisions("undo"),
         redo: revisions("redo"),
     }))
@@ -256,6 +267,7 @@ fn save(root: &Path, key: &DraftKey, draft: Draft) -> io::Result<()> {
         "caret": draft.caret,
         "expanded": draft.expanded,
         "attachments": draft.attachments.iter().map(|path| encode_path(path)).collect::<Vec<_>>(),
+        "unfinished": draft.unfinished.as_deref().map(encode_path),
         "undo": draft.undo.iter().map(encode_revision).collect::<Vec<_>>(),
         "redo": draft.redo.iter().map(encode_revision).collect::<Vec<_>>(),
     });
@@ -466,6 +478,7 @@ impl Composer {
             && !self.clipboard_pending()
             && self.attaching == 0
             && self.inflight.is_none()
+            && self.annotation.is_none()
             && self.saved_version == self.save_version
             && !self.save_failed
     }
@@ -484,8 +497,10 @@ impl Composer {
             let _ = cx.update(|window, cx| {
                 view.update(cx, |composer, cx| {
                     composer.loading = false;
+                    let mut lost = None;
                     let restored = match result {
-                        Ok(Ok(Some(draft))) => {
+                        Ok(Ok(Some(mut draft))) => {
+                            lost = draft.without_unfinished();
                             composer.text = draft.text;
                             composer.anchor = draft.anchor;
                             composer.caret = draft.caret;
@@ -502,13 +517,23 @@ impl Composer {
                             false
                         }
                     };
-                    if restored && composer.previous_key.is_some() {
+                    if restored && (composer.previous_key.is_some() || lost.is_some()) {
                         composer.persist_draft(cx);
                     }
                     let input = std::mem::take(&mut composer.loading_input);
                     let attachments = std::mem::take(&mut composer.loading_attachments);
                     composer.attach_checked(attachments, cx);
                     composer.insert_text(&input, window, cx);
+                    if let Some(path) = lost {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        composer.error = Some(
+                            format!(
+                                "{name} was being edited when OmpDeck closed and the edits are \
+                                 lost, so it was taken out of this message. Attach it again."
+                            )
+                            .into(),
+                        );
+                    }
                     if composer.clipboard_ready() {
                         cx.emit(super::Intent::Paste);
                     }
@@ -645,5 +670,27 @@ mod tests {
         assert!(load(dir.path(), &bob).is_err());
         save(dir.path(), &alice, Draft::default()).unwrap();
         assert!(load(dir.path(), &alice).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_picture_with_unsaved_edits_does_not_come_back_as_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = DraftKey::Path(dir.path().join("a.jsonl"));
+        let [secret, other] = ["secret.png", "other.png"].map(|name| dir.path().join(name));
+        let draft = |unfinished| Draft {
+            text: "see".into(),
+            attachments: vec![secret.clone(), other.clone()],
+            unfinished,
+            ..Draft::default()
+        };
+        save(dir.path(), &key, draft(Some(secret.clone()))).unwrap();
+        let mut back = load(dir.path(), &key).unwrap().unwrap();
+        assert_eq!(back.without_unfinished(), Some(secret.clone()));
+        assert_eq!(back.attachments, std::slice::from_ref(&other));
+        // Edits that were attached or discarded leave nothing behind.
+        save(dir.path(), &key, draft(None)).unwrap();
+        let mut back = load(dir.path(), &key).unwrap().unwrap();
+        assert_eq!(back.without_unfinished(), None);
+        assert_eq!(back.attachments, [secret, other]);
     }
 }

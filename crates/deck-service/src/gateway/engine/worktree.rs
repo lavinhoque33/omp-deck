@@ -23,6 +23,7 @@ use deck_core::worktree::{
 };
 
 mod recovery;
+pub(super) use recovery::{FILE as FINISHES, readable as readable_finishes};
 
 use super::mutate::Post;
 use super::sessions::{LaunchJob, Owner, omp_argv};

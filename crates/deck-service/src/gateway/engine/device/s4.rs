@@ -920,6 +920,7 @@ impl Engine {
                     // A refreshed token or key, or another transport: pushes still queued for
                     // the old registration are not sent.
                     self.notify.push.purge(device);
+                    self.notify.work.unsure(device);
                     self.dirty.mobile = true;
                 }
                 Ok(Some(Resp::Unit {}))
@@ -970,6 +971,7 @@ impl Engine {
                 }
                 // A queued notification may still contain a now-private title.
                 self.notify.push.purge(device);
+                self.notify.work.unsure(device);
                 self.dirty.mobile = true;
                 Ok(Some(Resp::Unit {}))
             }
@@ -1069,6 +1071,13 @@ impl Engine {
 
     /// Checks omp and OmpDeck for updates (each unless a check runs).
     fn device_update_check(&mut self) {
+        // Asking explicitly brings a skipped version back, as on the desktop.
+        if self.cfg.skipped_app_version.is_some() {
+            self.settings.submit(crate::settings::Edit {
+                base: self.cfg.clone(),
+                changes: vec![crate::settings::Setting::SkippedAppVersion(None)],
+            });
+        }
         let omp_view = self.sched.omp_view();
         if !omp_view.checking
             && let Some(omp) = self.omp.clone()
@@ -1843,7 +1852,11 @@ impl Engine {
                     feed: feed.clone(),
                     value: FeedValue::Updates {
                         omp: views::omp_update(&self.sched.omp_view(), canon),
-                        app: views::app_update(&app, canon),
+                        app: views::app_update(
+                            &app,
+                            self.cfg.skipped_app_version.as_deref(),
+                            canon,
+                        ),
                         relay: app
                             .relay
                             .map(|relay| Box::new(views::relay_update(relay, canon))),
@@ -1903,6 +1916,9 @@ impl Engine {
                 if !gates.push_answers {
                     push.prefs.answers = None;
                     push.prefs.quiet = None;
+                }
+                if !gates.ongoing {
+                    push.prefs.ongoing = None;
                 }
                 serde_json::to_vec(&api::Event::Feed {
                     feed: feed.clone(),

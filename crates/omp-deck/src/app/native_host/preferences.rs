@@ -114,6 +114,8 @@ pub struct PreferenceStatus<'a> {
     pub app_checkable: bool,
     /// Version of a known newer release that this install can apply by itself.
     pub app_install: Option<&'a str>,
+    /// Version of the release from before the last update, when going back to it can start now.
+    pub app_previous: Option<&'a str>,
     /// The gateway's lifetime mode (what mobile access is, `Off` while unknown).
     pub gateway_mode: GatewayMode,
     /// The gateway can take a mode change now.
@@ -239,9 +241,10 @@ impl Desktop {
             ),
             Phase::Applying => "Installing…".to_owned(),
             Phase::Restarting => "Restarting…".to_owned(),
+            Phase::Failed(e) if card.going_back => format!("Going back failed: {e}"),
             Phase::Failed(e) => format!("The update failed: {e}"),
             Phase::NeedsManual { .. } => {
-                "Downloaded. A command is needed to finish the update.".to_owned()
+                "Downloaded. A command is needed to finish the installation.".to_owned()
             }
             _ => match card.kind.and_then(app_update::cannot_update) {
                 Some(why) if matches!(card.state, app_update::CheckState::Unknown) => why,
@@ -278,6 +281,12 @@ impl Desktop {
                             .is_some_and(|k| app_update::cannot_update(k).is_none())
                 })
                 .map(|r| r.version.as_str()),
+            app_previous: app
+                .app_update
+                .tracker
+                .previous
+                .as_deref()
+                .filter(|_| !app_busy && app.go_back_blocked().is_none()),
             app_update,
             gateway_mode: mode,
             gateway_editable: link_up && gateway.is_some() && !pending,

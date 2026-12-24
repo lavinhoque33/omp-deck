@@ -713,6 +713,7 @@ fn replies() -> Vec<(&'static str, Reply)> {
                         truncated: false,
                         added: 1,
                         removed: 1,
+                        change: None,
                     },
                 },
             ),
@@ -1911,11 +1912,10 @@ fn unknown_tags_and_enum_values_anywhere_in_an_op_are_unsupported() {
             _ => {}
         }
     }
-    let review = review_vectors();
-    let review = review["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
+    let (review, marks) = (review_vectors(), marks_vectors());
+    let review = [&review, &marks]
+        .into_iter()
+        .flat_map(|v| v["messages"].as_array().unwrap())
         .filter(|m| m["type"] == "request")
         .map(|m| {
             let request = serde_json::from_str(m["json"].as_str().unwrap()).unwrap();
@@ -2471,6 +2471,12 @@ variants!(Op, Some("op"), {
     Op::ReviewText { .. } => Op::ReviewText { project: e(), comment: 1, text: e() },
     Op::ReviewRemove { .. } => Op::ReviewRemove { project: e(), comments: vec![1] },
     Op::ReviewSend { .. } => Op::ReviewSend { live: live(), comments: vec![1], send: false },
+    Op::ReviewMark { .. } => Op::ReviewMark {
+        project: e(),
+        with: None,
+        files: vec![MarkFile { file: e(), side: DiffSide::Unstaged, seen: None }],
+        reviewed: true,
+    },
 });
 
 fn e() -> String {
@@ -2513,6 +2519,7 @@ variants!(Feed, Some("feed"), {
     Feed::SessionIndex { .. } => Feed::SessionIndex { offset: 0 },
     Feed::Compared { .. } => Feed::Compared { project: e(), with: CompareWith::Branch {} },
     Feed::Review { .. } => Feed::Review { project: e() },
+    Feed::Marks { .. } => Feed::Marks { project: e(), with: None },
 });
 
 variants!(FeedValue, Some("feed"), {
@@ -2625,6 +2632,7 @@ variants!(FeedValue, Some("feed"), {
         files: vec![], base: None, error: None, truncated: false,
     },
     FeedValue::Review { .. } => FeedValue::Review { comments: vec![], truncated: false },
+    FeedValue::Marks { .. } => FeedValue::Marks { files: vec![], truncated: false },
 });
 
 variants!(Status, Some("state"), {
@@ -2721,6 +2729,7 @@ variants!(Resp, Some("type"), {
             truncated: false,
             added: 0,
             removed: 0,
+            change: None,
         },
     },
     Resp::Attached { .. } => Resp::Attached {
@@ -3293,6 +3302,10 @@ fn runs_vectors() -> Value {
     serde_json::from_str(include_str!("vectors/api-runs.json")).unwrap()
 }
 
+fn ongoing_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-ongoing.json")).unwrap()
+}
+
 fn push_answers_vectors() -> Value {
     serde_json::from_str(include_str!("vectors/api-push-answers.json")).unwrap()
 }
@@ -3329,9 +3342,47 @@ fn review_vectors() -> Value {
     serde_json::from_str(include_str!("vectors/api-review.json")).unwrap()
 }
 
+fn marks_vectors() -> Value {
+    serde_json::from_str(include_str!("vectors/api-review-marks.json")).unwrap()
+}
+
+#[test]
+fn a_mark_names_files_within_bounds() {
+    let mark = |with, files| Op::ReviewMark {
+        project: e(),
+        with,
+        files,
+        reviewed: true,
+    };
+    let file = |name: &str| MarkFile {
+        file: name.into(),
+        side: DiffSide::Unstaged,
+        seen: None,
+    };
+    assert_eq!(mark(None, vec![file("a")]).check(), Ok(()));
+    assert!(mark(None, vec![]).check().is_err());
+    assert!(mark(None, vec![file("")]).check().is_err());
+    assert!(
+        mark(None, vec![file("a"); MAX_MARK_FILES + 1])
+            .check()
+            .is_err()
+    );
+    let with = CompareWith::Commit {
+        id: "--output=x".into(),
+    };
+    assert!(mark(Some(with.clone()), vec![file("a")]).check().is_err());
+    let feed = Feed::Marks {
+        project: e(),
+        with: Some(with),
+    };
+    assert!(feed.check().is_err());
+}
+
 #[test]
 fn saved_review_messages_keep_their_bytes_and_bounds() {
-    for message in review_vectors()["messages"].as_array().unwrap() {
+    let (review, marks) = (review_vectors(), marks_vectors());
+    let files = [&review, &marks].into_iter();
+    for message in files.flat_map(|v| v["messages"].as_array().unwrap()) {
         let text = message["json"].as_str().unwrap();
         match message["type"].as_str().unwrap() {
             "request" => {
@@ -3434,6 +3485,7 @@ fn workspace_vectors_require_manage_for_every_write() {
         .chain(team_vectors()["messages"].as_array().unwrap())
         .chain(recovery_vectors()["messages"].as_array().unwrap())
         .chain(runs_vectors()["messages"].as_array().unwrap())
+        .chain(ongoing_vectors()["messages"].as_array().unwrap())
     {
         let text = message["json"].as_str().unwrap();
         if message["type"] == "reply" {
@@ -3508,7 +3560,9 @@ fn the_vectors_cover_every_variant() {
             .chain(team_vectors()["messages"].as_array().unwrap())
             .chain(admin_vectors()["messages"].as_array().unwrap())
             .chain(push_answers_vectors()["messages"].as_array().unwrap())
+            .chain(ongoing_vectors()["messages"].as_array().unwrap())
             .chain(review_vectors()["messages"].as_array().unwrap())
+            .chain(marks_vectors()["messages"].as_array().unwrap())
             .chain(
                 serde_json::from_str::<Value>(include_str!("vectors/api-live-audio.json")).unwrap()
                     ["messages"]

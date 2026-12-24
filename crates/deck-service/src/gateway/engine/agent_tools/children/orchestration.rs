@@ -126,8 +126,14 @@ pub(in crate::gateway) enum StatsUpdate {
     },
 }
 
-fn storage() -> Option<PathBuf> {
+pub(in crate::gateway::engine) fn storage() -> Option<PathBuf> {
     dirs::data_dir().map(|p| p.join("omp-deck/agent-children.json"))
+}
+/// Whether this version understands the file at [`storage`].
+pub(in crate::gateway::engine) fn readable(bytes: &[u8]) -> Result<(), String> {
+    serde_json::from_slice::<Vec<Link>>(bytes)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 fn header(file: &Path) -> Option<(PathBuf, String)> {
     let reader = BufReader::new(std::fs::File::open(file).ok()?.take(32 * 1024));

@@ -48,6 +48,9 @@ pub const AAD_PREFIX: &str = "ompdeck-android-push-v1:";
 /// How long Google keeps an undelivered message (`android.ttl`) and how long a message is valid
 /// (`expires_unix_ms`, inside the ciphertext).
 pub const TTL: Duration = Duration::from_secs(3600);
+/// The same for the ongoing notification: only its newest message counts, however late, and the
+/// phone believes it for as long.
+pub const WORK_TTL: Duration = Duration::from_secs(12 * 3600);
 /// The largest service account file read.
 const MAX_ACCOUNT_FILE: u64 = 64 * 1024;
 /// The largest answer read from Google.
@@ -333,6 +336,26 @@ pub struct Job {
     pub plaintext: Zeroizing<Vec<u8>>,
     /// The same expiry, for the sender: an expired push is not sent.
     pub expires_unix_ms: u64,
+    pub kind: Kind,
+}
+
+/// How Google treats a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Something happened: it wakes the phone.
+    Event,
+    /// The ongoing notification: it waits for a sleeping phone, and replaces the one before it.
+    /// Its number tells the one who sent it what became of it.
+    Work(u64),
+}
+
+impl Kind {
+    pub fn ttl(self) -> Duration {
+        match self {
+            Kind::Event => TTL,
+            Kind::Work(_) => WORK_TTL,
+        }
+    }
 }
 
 impl std::fmt::Debug for Job {
@@ -346,6 +369,10 @@ impl std::fmt::Debug for Job {
 impl Routed for Job {
     fn device(&self) -> &str {
         &self.device
+    }
+
+    fn replaces(&self) -> bool {
+        matches!(self.kind, Kind::Work(_))
     }
 }
 
@@ -381,6 +408,15 @@ pub fn seal(
 /// The FCM v1 request body for `job` under `nonce`.
 fn message(job: &Job, nonce: [u8; NONCE_LEN]) -> Option<Vec<u8>> {
     let ciphertext = seal(&job.key, &job.desktop, nonce, &job.plaintext)?;
+    let mut android = serde_json::json!({
+        "priority": "HIGH",
+        "ttl": format!("{}s", job.kind.ttl().as_secs()),
+    });
+    if let Kind::Work(_) = job.kind {
+        android["priority"] = "NORMAL".into();
+        // Per desktop: they may share the registration token.
+        android["collapse_key"] = format!("work-{}", job.desktop.get(..16)?).into();
+    }
     serde_json::to_vec(&serde_json::json!({
         "message": {
             "token": job.token,
@@ -390,10 +426,7 @@ fn message(job: &Job, nonce: [u8; NONCE_LEN]) -> Option<Vec<u8>> {
                 "nonce": URL_SAFE_NO_PAD.encode(nonce),
                 "ciphertext": URL_SAFE_NO_PAD.encode(ciphertext),
             },
-            "android": {
-                "priority": "HIGH",
-                "ttl": format!("{}s", TTL.as_secs()),
-            },
+            "android": android,
         }
     }))
     .ok()
@@ -419,7 +452,19 @@ impl std::fmt::Debug for Gone {
     }
 }
 
-pub type Report = Arc<dyn Fn(Gone) + Send + Sync>;
+/// What became of a push.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Gone(Gone),
+    /// The [`Kind::Work`] with this number: Google has it, or it was given up.
+    Work {
+        device: String,
+        number: u64,
+        sent: bool,
+    },
+}
+
+pub type Report = Arc<dyn Fn(Fate) + Send + Sync>;
 
 /// The handle; dropping it stops the thread after its current request.
 pub type Sender = queue::Handle<Job>;
@@ -730,11 +775,21 @@ impl queue::Worker<Job> for Android {
             "push to {}: the Android registration is unregistered; deleting it",
             job.device
         );
-        (self.report)(Gone {
+        (self.report)(Fate::Gone(Gone {
             device: job.device,
             token: job.token,
             key: URL_SAFE_NO_PAD.encode(*job.key),
-        });
+        }));
+    }
+
+    fn ended(&mut self, job: Job, sent: bool) {
+        if let Kind::Work(number) = job.kind {
+            (self.report)(Fate::Work {
+                device: job.device,
+                number,
+                sent,
+            });
+        }
     }
 }
 

@@ -9,6 +9,9 @@ use std::{borrow::Cow, ops::Range};
 
 pub(crate) type Highlights = Vec<(Range<usize>, HighlightStyle)>;
 pub(crate) type Links = Vec<(Range<usize>, String)>;
+/// Where shown text comes from: bytes of the projection, then bytes of the Markdown source.
+/// Equal lengths are the same text; otherwise the whole shown part stands for the whole source.
+pub(crate) type Origins = Vec<(Range<usize>, Range<usize>)>;
 
 pub(super) struct Shown {
     pub text: String,
@@ -273,7 +276,7 @@ fn terminal_window(prefix: &str, src: &str, paint: bool) -> Shown {
             return;
         }
         let range = start..shown.text.len();
-        let href = run.href.filter(|u| rich_markdown::web_link(u));
+        let href = run.href.filter(|u| rich_markdown::own_link(u));
         if let Some(url) = href {
             shown.links.push((range.clone(), url.to_owned()));
         }
@@ -938,8 +941,21 @@ pub(super) fn parse_markdown(
     let mut out = String::with_capacity(source.len());
     let mut spans = Vec::new();
     let mut links = Vec::new();
-    append_markdown(source, &[], blocks, &mut out, &mut spans, &mut links);
+    append_markdown(source, &[], blocks, &mut out, &mut spans, &mut links, None);
     (out, spans, links)
+}
+
+/// The source of `shown`, which the parser read from `source[at]`: the same characters where it
+/// kept them (inside a code span's backticks, after skipped markup), else all of `at`.
+fn origin(source: &str, at: Range<usize>, shown: &str, code: bool) -> Range<usize> {
+    let raw = &source[at.clone()];
+    if raw.ends_with(shown) {
+        at.end - shown.len()..at.end
+    } else if let Some(i) = raw.find(shown).filter(|_| code) {
+        at.start + i..at.start + i + shown.len()
+    } else {
+        at
+    }
 }
 
 /// Returns whether math or a color command was drawn, which only this projection understands.
@@ -950,6 +966,7 @@ pub(super) fn append_markdown(
     out: &mut String,
     spans: &mut Highlights,
     links: &mut Links,
+    mut origins: Option<&mut Origins>,
 ) -> bool {
     use crate::preview::markup::{self, MAX_IMAGE_TAG, Raw};
     use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
@@ -1012,6 +1029,16 @@ pub(super) fn append_markdown(
         let start = out.len();
         let mut inline_code = false;
         let mut opened = false;
+        // Bullets, rules and separators are drawn, not written.
+        let read = matches!(
+            &e,
+            Event::Text(_)
+                | Event::Code(_)
+                | Event::Html(_)
+                | Event::InlineHtml(_)
+                | Event::Start(Tag::Image { .. })
+        )
+        .then(|| offset.clone());
         if let Event::Start(
             tag @ (Tag::Paragraph | Tag::Heading { .. } | Tag::Item | Tag::TableCell),
         ) = &e
@@ -1334,6 +1361,13 @@ pub(super) fn append_markdown(
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => out.push_str(&s),
             _ => {}
         }
+        if let Some(origins) = &mut origins
+            && let Some(at) = read
+            && out.len() > start
+        {
+            let from = origin(source, at, &out[start..], inline_code);
+            origins.push((start..out.len(), from));
+        }
         if out.len() > start && diff_start.is_none() && inference.is_none() {
             let mut st = HighlightStyle::default();
             if bold > 0 {
@@ -1374,7 +1408,13 @@ pub(super) fn append_markdown(
             && let Some(span) = math::block(source, offset.start)
         {
             // Its lines may look like lists, headings or code; none of that is Markdown.
+            let from = out.len();
             math::project(source, &span, true, false, false, out, &mut bare);
+            if let Some(origins) = &mut origins
+                && out.len() > from
+            {
+                origins.push((from..out.len(), span.range.clone()));
+            }
             converted = true;
             let rest = &source[span.range.end..];
             raw_until = source.len() - rest.trim_start().len();
@@ -1403,6 +1443,19 @@ pub(super) fn append_markdown(
     }
     trim(spans, end);
     trim(links, end);
+    if let Some(origins) = origins {
+        while origins.last().is_some_and(|(shown, _)| shown.start >= end) {
+            origins.pop();
+        }
+        if let Some((shown, from)) = origins.last_mut()
+            && shown.end > end
+        {
+            if shown.len() == from.len() {
+                from.end -= shown.end - end;
+            }
+            shown.end = end;
+        }
+    }
     converted
 }
 

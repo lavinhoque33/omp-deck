@@ -2803,7 +2803,7 @@ toast delivery from the gateway.
   so a development build or another installation keeps running and a successor never loops. The phone stops offering a
   release that is already installed (download refused, device `latest` filtered against `applied_version`).
 - **GUI client.** `omp-deck` owns no controller/settings/notification/worker state: `gw.rs` (`Gw` facade, jobs as typed
-  requests), `activate.rs` (`--activate <ticket>`), frontend terminals via `deck_term::Frontend`. Tab close sends
+  requests), `app/desktop.rs` (`--activate <ticket>`, taken by the window itself), frontend terminals via `deck_term::Frontend`. Tab close sends
   `Mutation::Close` (view detach); kill is explicit. Drive login cancel is typed `GatewayError::Cancelled` in the protocol;
   the GUI compares `GatewayError::Cancelled.to_string()` because `Gw` carries `String` errors.
 - **Known GUI gaps.** Changes "Refresh" re-reads the cached topic (no force refresh endpoint); one Drive lane (busy → refusal
@@ -6184,6 +6184,8 @@ CI pins `OMP_VERSION: '19.8.9'`. Sessions may still run 19.5.x: every item keeps
   `©®™‼⁉ℹ↔↕↖↗↘↙↩↪⏏▪▫▶◀◻◼☑♠♣♥♦✔✖✳✴❇➡⤴⤵⬅⬆⬇〰〽㊗㊙Ⓜ`; all layout features; drop hinting, `FFTM` and `GDEF`; add a blank `m`
   (advance 512; GPUI refuses a face without one); hhea ascent 450, descent -105, line gap 0 (em 512); rename to
   "OmpDeck Emoji". Art CC-BY 4.0, `Twemoji-LICENSE.txt`.
+- Text shaped by hand (composer, plan comment and search fields) inherits no font: it uses `chrome::ui_face()`, otherwise
+  emoji are blank.
 
 ### Not drawn (cosmetic)
 - `expansion`, meter `parts`/`hatch`, `typeahead`, effort `levels`, tray `switchModel`/`batch` (its menu entry works), and
@@ -6374,7 +6376,16 @@ with scrollback, background job, end, exit), the shell cases in `deck-service/te
   the first says so and offers "Use it here".
 - A shell that fails within 3 s of its start, or whose connection broke, stays on screen with its last output. Any other exit removes it, and
   the last one of a folder hides the panel. The panel comes back at launch only when the folder still has a running shell.
-- "End" looks at what runs now and asks only then. Busy = a foreground or background job of the shell.
+- "End" looks at what runs now and asks only then, or when the shell's host does not answer (nobody can tell).
+- A shell asked for keeps its folder until it arrives (`ShellUi.starting`): it becomes that folder's shell, never the one on screen of a
+  folder the user went to meanwhile, and takes the keyboard only when it is asked for, not when it arrives.
+- **What a shell runs** (Linux, `platform::jobs`): the processes of its terminal session outside its own process group, those in it whose
+  output is the terminal (`set +m`; a prompt's helper never writes there), what those started in sessions of their own, and the shell itself once
+  it became another program (`exec`). Named after the oldest one that is not the shell's copy of itself. Elsewhere only the host's facts count.
+- **Ending it** hangs up on every process of that session, again after two seconds by force: `dash` does not pass a hang-up on to its
+  jobs, and a job may ignore one. The session is known by its number **and** the shell's start time, and signals go through pidfds, so
+  they cannot reach a process that got a freed number. What made a session of its own (`setsid`) goes on.
+- **A silent host is unknown, never idle and never gone.** `Namespace::infos` drops only daemons that are not running any more.
 - View ids have the top bit set (`is_shell_view`), so they never meet a tab's uid.
 - Keys without a chord and Alt+P go to the shell; the window's own shortcuts stay with the window. A terminal's line feed (Ctrl+J) is
   not Ctrl+Shift+J.
@@ -6386,8 +6397,82 @@ with scrollback, background job, end, exit), the shell cases in `deck-service/te
   scrollback in a debug build).
 
 ### Worktrees
-- Removal is refused while a shell started in the worktree is busy, or one from elsewhere runs something in it (the latter is Linux only: Windows
-  does not tell another process's folder). Idle shells of the worktree end with it, after its sessions moved.
+- Removal is refused while a shell started in the worktree is busy, one from elsewhere runs something in it (any process of it, also in the
+  background or behind another one), or a shell does not answer within 5 s. The second is Linux only: Windows does not tell another process's
+  folder. Idle shells of the worktree end with it, after its sessions moved.
+
+## Recorded changes, reviewed files, timeline, quota forecast, waiting sessions (user, 2026-12-23)
+Gates: `omp-deck` lib `recorded`, `changes`, `dashboard`, `needs_you`; `deck-core` lib `changes::ids`, `usage::forecast`,
+`agents::timeline`, test `agents`; `deck-service` lib `saved`, `waits`, tests `review`, `device_review`, `remote_device_s4`;
+`deck-remote` `wire_freeze` (`api-review-marks.json`); `pwa` `bun e2e/run.ts --review`.
+
+### Recorded changes (`omp-deck/src/recorded.rs`, `omp-deck-gpui/src/changes/recorded.rs`)
+- "Review changes" on a "Worked for" line shows what the tools of that stretch recorded, in the conversation and in a
+  subagent's transcript. It never reads the checkout; "Git changes" is the way to today's state. Keep the two apart.
+- What a record leaves out is said (`Gap`), never guessed: a patch without its start, a cut argument, a whole file written over
+  an unknown one, changes made by a subagent.
+- A failed edit can have changed something: per file with several of them (`perFileResults`), in part with one (`rejected`). What went through
+  is shown, a file that failed is not. A patch's own header lines (`---`, `+++`, `diff --git`) are not changes.
+- Built when it is opened, one at a time, dropped when it is closed. Only the paths per editing step are kept (the count on
+  the line). No second copy of patches.
+- It shares the side place with Changes and the browser. Changes keeps its file and scroll place behind it.
+- Selected lines go into the draft, never to omp by themselves.
+
+### Reviewed files (`deck_service::review::saved::marks`, `deck_core::changes::ids`)
+- A mark belongs to (comparison, path, change id). The id is made of the modes and blob ids of both sides, so staging a whole file
+  keeps the mark and any other change voids it. It never depends on file times.
+- A voided mark stays listed as "changed since", so the user sees which file to look at again. At most 5000 marks per
+  repository, the oldest go first. They live in `reviews.json` beside the comments and touch neither comments nor staging.
+- Whoever marks a file sends the id that was on screen (`seen`). The gateway refuses the mark when the file is another change by
+  now. A file whose id cannot be told (more than 1 GiB, or an untracked folder of more than 2000 files) cannot be marked.
+- A symlink's id is the one git gives it once it is staged. A content is taken from the cache only when it was read two seconds or more
+  after the file's last change: a rewrite of the same size and time is not taken for the old content.
+- Marks and taking them back end per repository in the order they were made.
+- The listing never waits for marks: it is published first, the marked files are read by a worker afterwards. Clients show marks
+  without a listing never, and a listing without its marks for that moment.
+- Topic and mutation raise the request level to 5. A desktop asks for marks and shows boxes, keys and "Next" only once its gateway
+  said that it is on that level (`ViewState.can_mark`): an older one hangs up on them.
+- Keys in Changes: `R` marks and goes on, `N` goes on, `Shift+R` takes the mark back. **`R` and the button mark only a change that is on
+  screen**, never one that loads, failed or cannot be told apart. The next file follows once the gateway saved the mark, and only if the user is
+  still there. A held key marks one file (GPUI on X11 does not tell a repeat, hence `ReviewPanel.r_down`). The boxes in the list mark
+  without a diff.
+- **A section's buttons act on all of it or are not there**: with reviewed files hidden, or a search, the list does not show what they
+  would reach. The count then reads "2 of 6".
+
+### Timeline (`deck_core::agents::timeline`, `omp-deck/src/dashboard/timeline.rs`, `omp-deck-gpui/src/fleet/timeline.rs`)
+- The source is omp's transcripts only: `tool_execution_start` and `toolResult` for calls, the launching call and `job_result`, a `wait`
+  result or `async-result` for jobs. Never enable the TSP `tray` for it: that replaces omp's HUD.
+- A time the file lacks is filled in from its neighbours, marked (`start_known` / `end_known`) and drawn dashed with "≈". Work of a
+  process that is gone never counts as running.
+- A subagent has a track of its own and is never also a job of its parent. A lane without a step in the shown stretch is left out.
+- omp gives a job's id to another job after a restart (19 of 2500 transcripts): a job is known by its id and the call that started it, and a
+  result belongs to the last job of that id.
+- Another session is another watcher: steps, choice, counts and "earlier" of the one before are gone at once, also when both
+  have an agent of the same name.
+- The watcher runs only while the tab is shown (`agents::follow`, shared with Activity). It reads the last 4 MiB of a transcript and
+  keeps 1000 steps and 400 jobs per track. Dropping it returns at once, also during a long read.
+- A step opens where it was made: in the agent's transcript, or for the main session in the conversation (`Conversation::show_call`).
+  A tool card carries its call id as `key`; grouped reads carry only the time their first read returned (`at`). See `tsp.md`.
+- Activity finds a failed call the same way (`tail::result_end`): by the flag of the result itself, not one inside its details.
+
+### Quota forecast (`deck_core::usage::forecast`)
+- One reading gives the average since the window began and nothing else, so only a window of a fixed length with a real reset has a
+  forecast. Rolling limits, calendar months, unused and exhausted limits have none.
+- No estimate in the first 5 % of a window, nor from a reading older than an hour or a fifth of the window. Within 5 points
+  of an even spread is "on pace". Only "ahead" has a time at which it runs out.
+- Per account and limit, never summed over accounts. It never changes an account or a preference.
+
+### Waiting sessions
+- The gateway knows since when a session waits (`engine/waits.rs`), per dialog of omp, so every client shows the same age. An age
+  under a minute is not shown. For a session joined later, a wait older than the gateway has no exact start.
+- Ctrl+Shift+N goes to the next waiting session, longest first, and wraps. It moves only on the user's key, keeps the draft
+  and a half-typed answer, and says so when nobody waits.
+- An agent is "waiting" when all its open calls are waits, or its turn is over while agents it started still run. "Failed" is
+  the agent's own end, not a failed step.
+
+### Keyboard after an overlay
+- An overlay (palette, picker, confirmation, …) over the dashboard, an agent's transcript or an expanded side page hands the
+  keyboard back to that page (`was_covered` in `chrome.rs`); the composer is not on screen there.
 
 ## Headless runs on a session whose model is gone (2026-12-23)
 - omp ≥ 18.6.3 opens no session without a UI when it cannot restore the session's saved model (provider logged out or in
@@ -6399,3 +6484,108 @@ with scrollback, background job, end, exit), the shell cases in `deck-service/te
 - Only after that refusal, never by default: every other session keeps opening with its own model.
 - `copy_session` needs none of it: omp writes the copy before it refuses, and a second run would make a second copy.
 - `omp::failure` reads named error classes (`<Class>Error: …`) out of a crash dump, not only `error:` / `Error:`.
+
+## Line staging, files, plan comments, going back, failed runs, session links, picture editor (user, 2026-12-23)
+Tier 2 of the comparison with Tern. Gates: `deck-core` lib `changes::partial`, `source`, `ci`, `links`, `selfupdate`, test
+`plan_comments_live` (real omp); `deck-service` lib `phone_work`, tests `session_link`, `gateway_app_update`, `worktree`,
+`remote_device_s4`; `deck-remote` `wire_freeze` (`api-ongoing.json`); `omp-deck` lib `files`, `ci`, `changes`; `omp-deck-gpui`
+`--bin omp-deck` (`files`, `plan`, `markup`, `links`, `questions`, `split`); Android `testDebugUnitTest`.
+All gateway additions raise the request level to **6** (`OpenSessionLink`, `MoveLines`, `Commit`, `AppRollback`).
+
+### Hunks, lines, commit (`deck_core::changes::partial`, `omp-deck-gpui/src/changes/commit.rs`)
+- A pick is old and new line numbers of the diff that was on screen, sent with that diff's fingerprint. The gateway reads the diff again
+  and refuses a pick made in another one. Never send patch text from a client.
+- Only the index changes (`git apply --cached`), never the file. A file without lines to choose from (binary, mode only, rename
+  only, conflict) says so and keeps its whole-file buttons.
+- A commit sends back the listing's digest of the index: what is committed is what the form showed, or nothing. Hooks and signing run as
+  the user set them. A failure keeps the message and shows what git or the hook said. No amend, no "commit all", no push.
+- `git commit` runs on a private copy of that index (`GIT_INDEX_FILE`), so what an agent or a shell stages meanwhile stays staged and is not in
+  the commit. What a hook stages is in the commit and is staged in the user's index too, except where that says something else by now.
+  `GIT_EDITOR` checks that commit, branch and merge state are still those the form showed. Left over: a switch to another branch at the same
+  commit while a signature is made puts the commit on that branch; that is git's own behaviour.
+- Reading an untracked file never follows a link, waits on a pipe or reads past the limit. A fingerprint is taken from the bytes, so two
+  files that are no valid UTF-8 never look the same.
+- Desktop only.
+
+### Files panel (`deck_core::source`, `app/files.rs`, `omp-deck-gpui/src/files/`)
+- Read only, in the window's own process through `gw.native`; the gateway and the phone have no part in it. Names and text come from what
+  git tracks or would track, outside a repository from the folder without hidden and build folders. Nothing a repository's config names is run
+  (no textconv, external diff or fsmonitor).
+- Limits: 8 MiB per file, 100 000 files, 2000 lines with hits. A cut search says so.
+- A search belongs to the folder and the words it was asked for. Typing on, another folder or closing the panel calls it off, also inside a
+  file; its results are never shown for anything else.
+- The open file is read again unless its `FileStamp` (`deck_core::source::stamp`: identity, size, change time) is the same **and** older than
+  two seconds. Size and modification time alone are not enough: both survive a rewrite.
+- Lines are drawn from the file's text and never copied for all of it. Beyond about 800 000 lines the list scrolls in steps of several lines.
+- It takes the shared side place, follows the active tab's folder unless pinned, and returns to a file at the first line that was visible.
+- **Ctrl+Shift+F belongs to the shell while the keyboard is in it**, else to this panel. Ctrl+F and Escape reach the project
+  shell through `controls.rs` `explorer_key`.
+- A link in an answer is a file when it is `file:///…` or has no scheme (`docs/guide.md`, `src/app.rs#L12`). It resolves against the active
+  tab's folder; a missing file is said. `//host`, `\\host`, `#x`, `?x` and other schemes never become files. Inline code is not
+  a link.
+
+### Plan comments (`omp-deck-gpui/src/omp_screen/plan.rs`)
+- omp owns the comments: it is told the passage by the plan's own Markdown (`quote`) and place (`at`, UTF-16 units). A passage that is not
+  where it was, or that occurs more than once, is refused and what the user wrote stays in the form. Never send a guessed quote.
+- A saved comment is recognized by its id: it was not there when it was sent, stands at the same place (unless the plan changed) and says the same.
+  Another comment with the same words closes nothing. Words typed while the form waits become a change of the comment that arrived.
+- When the plan loses the passage a form is about, the form stays with its words, says so, and offers to copy them or to put the comment on the
+  text that is selected now. When the comment being changed is gone, saving adds it again (omp ignores a change of a comment it does not have).
+- After eight seconds without an answer the form can be saved again. If omp was only slow there are two comments then; both can be removed.
+- Only dragging selects; a double click opens the section's editor as before. While a comment is unsaved, Refine, Approve, the options, close and
+  Edit wait and say why.
+- omp hides the outline once a plan has comments, and starts with the keyboard on the actions. Both are omp's.
+- The Decision center opens by itself for the active tab only when it can answer: a plan review or a live search is
+  answered where it is shown.
+
+### Going back (`deck_core::selfupdate::previous`, `gateway::go_back`)
+- An update keeps the files it replaces with their hashes, one release per installation, below `<local data>/omp-deck/previous/<id>`.
+  They wait in `pending.json` until a newer release is in place: an update that fails, is declined or stops halfway leaves the way back as it was.
+- **The kept release judges itself**: its gateway is run with `check --json` against today's files. A release without that command (0.42.0
+  and older) is not kept. A damaged copy or a refusal changes nothing.
+  A file of a newer format that cannot be read is named and blocks the way back. A session host that does not answer in two seconds also does.
+- It is admitted once no work of the gateway is unfinished; running sessions go on. From then on the gateway starts nothing new
+  (`Refusal::Maintenance`; windows wait and connect again once it is lifted), and the kept release is asked once more after the download.
+- The replacement is all or nothing and uses the update's own barrier (drain, replace, hand over). Afterwards the kept copy is gone and the release
+  that was left is `skipped_app_version` until the user checks for updates.
+- `omp-deck-gateway rollback` does the same without a window. A package install keeps the package when it is known, else fetches it, and can end in a
+  command for the user, which is not shown as a failure. `apt-get` and `rpm` refuse an older package unless told (`--allow-downgrades`,
+  `--oldpackage`). The package stays in `package/` so the command works; it then replaces the files under a running gateway, which its supervisor
+  notices.
+- What only the newer release knows in `state.json` is lost once the older one saves. The confirmation says so.
+
+### Failed runs (`deck_core::ci::failures`)
+- Read with the user's `gh` when the user asks, in the window's process: at most 6 failed jobs, for each the names of its failed steps and
+  the last 80 lines (8 KiB) up to the last error. Colours and GitHub's own markers are removed.
+- A log that is missing says why: GitHub has none (404 and 410 only), it has no line of the failed step, or it could not be read and `gh`'s own
+  words. Never call a login, network or rate limit problem "expired".
+- It goes to the clipboard or into the draft, never to omp by itself. In the draft each log stands in a fenced block under the job's name.
+- The draft is the one of the tab the run was opened from. It is refused when that tab shows another folder by now; a new conversation in the
+  same folder is fine, since the text only lands in a draft the user sees.
+
+### Session links (`deck_core::links`)
+- `omp-deck://session/<id>` carries an id and nothing else. It can show a session that is already here, never start, prompt or create one.
+- The link's process asks as `Role::Cli` and ends; the gateway gives it to the open window or starts one. The handler is registered for
+  the user when a link is copied, never at start. **Tests never register in the real home** (`xdg-mime` writes there).
+- With several windows it goes to the one that has the session in a tab, else the one in front, else the newest. "Open on desktop" from the phone
+  does the same. A window opened for one folder still lists every project's sessions, so it can show any of them.
+- The id is the one in the session file; the file's name counts only for a session the list does not know. A link of an empty or deleted session,
+  or from another computer, says so.
+- A window started for a notification or link takes its ticket itself (`AppInit.notified`). Before, a click with no window open did nothing.
+
+### Pane zoom and answers
+- Zoom is a view of the layout, not a layout: it is not persisted. Focusing another pane's tab shows that one; an empty pane or any change of
+  the layout ends it, also when a hidden pane closes.
+- The answer keys only scroll: to the start of each turn's answer (the last stretch of the agent's own words in it), never opening a fold. A
+  subagent's `yield` is its answer. A reply that was cut off counts; a turn stopped without a word has none.
+
+### Picture editor (`composer/{attachment,markup}.rs`)
+- The attached file is never written. The export is made from the pixels that were on screen, and until it exists the message cannot be sent.
+- **A redaction replaces pixels** with one opaque colour in the file that is sent: no blur, layer, transparency or metadata. Editing an edited
+  picture edits the exported file.
+- What is on screen is what is written: a mark that is still being drawn when Ctrl+Enter is pressed is part of it.
+- A saved draft leaves out a picture with marks that are in no file yet. After a restart or crash it is missing and named, never back as the
+  original. When the export fails (disk full, storage limit, too large) the editor stays open with its marks.
+
+### Ongoing notification (Android)
+- See `docs/android.md` and `docs/notes/mobile-pwa.md` "Ongoing work notification".

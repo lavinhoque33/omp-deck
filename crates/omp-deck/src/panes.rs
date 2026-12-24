@@ -93,6 +93,8 @@ pub struct Split {
     /// Counter of reservations, which live in `slots` as `TICKET_BASE + n` so they move with
     /// their pane when the layout changes.
     tickets: u64,
+    /// Only the focused pane is drawn, over the whole area. The layout stays as it is.
+    zoomed: bool,
 }
 
 /// Reservations are numbered from here; tab uids never get this high.
@@ -112,6 +114,7 @@ impl Default for Split {
             stamps: HashMap::new(),
             tick: 0,
             tickets: 0,
+            zoomed: false,
         }
     }
 }
@@ -134,6 +137,17 @@ impl Split {
 
     pub fn focused(&self) -> usize {
         self.focused
+    }
+
+    /// The focused pane fills the whole area.
+    pub fn zoomed(&self) -> bool {
+        self.zoomed
+    }
+
+    /// Fills the area with the focused pane, or shows the layout again exactly as it was. Moving
+    /// the focus to another pane's tab shows that one; changing the layout ends the zoom.
+    pub fn toggle_zoom(&mut self) {
+        self.zoomed = !self.zoomed && self.is_split() && self.focused_uid().is_some();
     }
 
     pub fn focused_uid(&self) -> Option<u64> {
@@ -177,6 +191,8 @@ impl Split {
         if slot != self.focused {
             self.focused = slot;
         }
+        // A pane without a tab has nothing to fill the area with.
+        self.zoomed &= self.focused_uid().is_some();
         self.touch(slot);
         true
     }
@@ -241,6 +257,7 @@ impl Split {
     }
 
     fn open_pane(&mut self, uid: Option<u64>, side: Side, keep_focus: bool) {
+        self.zoomed = false;
         let keep = self.focused_uid();
         let f = self.focused;
         let s = self.slots.clone();
@@ -329,12 +346,14 @@ impl Split {
         let ticket = self.new_ticket();
         self.slots[slot] = Some(ticket);
         self.stamps.remove(&uid);
-        if self.focused == slot
-            && let Some(other) = (0..self.slots.len())
+        if self.focused == slot {
+            self.zoomed = false;
+            if let Some(other) = (0..self.slots.len())
                 .filter(|i| self.slots[*i].is_some_and(|u| !is_ticket(u)))
                 .min_by_key(|i| i.abs_diff(slot))
-        {
-            self.focus_slot(other);
+            {
+                self.focus_slot(other);
+            }
         }
         Some(ticket)
     }
@@ -381,6 +400,7 @@ impl Split {
     /// Switch to the 2×2 grid, keeping the current panes in order and filling empty slots from
     /// `spare` (tabs not shown yet, in the order they should appear).
     pub fn make_grid(&mut self, spare: &[u64]) {
+        self.zoomed = false;
         let mut slots = self.slots.clone();
         slots.resize(MAX_PANES, None);
         let mut spare = spare.iter().copied().filter(|u| self.slot_of(*u).is_none());
@@ -419,6 +439,7 @@ impl Split {
             2 => SplitLayout::Columns2,
             _ => SplitLayout::Columns3,
         };
+        self.zoomed = false;
         self.ratios = default_ratios(self.layout);
         self.focused = if was_focused {
             // The neighbour that slid into the gap, preferring one that shows a tab.
@@ -453,6 +474,7 @@ impl Split {
     pub fn vacate(&mut self, uid: u64) {
         if let Some(slot) = self.slot_of(uid) {
             self.slots[slot] = None;
+            self.zoomed &= slot != self.focused;
         }
     }
 
@@ -568,6 +590,7 @@ impl Split {
             ratios,
             tick: 0,
             tickets: 0,
+            zoomed: false,
         };
         if !intact {
             // Collapse the panes that lost their tab, back to front so indices stay valid.
@@ -612,6 +635,77 @@ mod tests {
         assert_eq!(s.focused_uid(), Some(3));
         assert!(s.fill_reserved(ticket, 4));
         assert_eq!(s.slot_of(4), Some(slot));
+    }
+
+    #[test]
+    fn zoom_gives_back_the_exact_layout_whatever_happened_meanwhile() {
+        let mut s = two();
+        s.open_split(Some(3), Side::Right);
+        s.set_divider(0, 0.2);
+        s.set_divider(1, 0.7);
+        s.focus_uid(2);
+        let before = s.clone();
+        s.toggle_zoom();
+        assert!(s.zoomed());
+        // What a restart restores is the layout, not the zoom.
+        assert_eq!(s.to_state(&[1, 2, 3]), before.to_state(&[1, 2, 3]));
+        s.toggle_zoom();
+        assert_eq!(s, before);
+
+        // Another pane's tab fills the area in its turn; the panes stay where they are.
+        s.toggle_zoom();
+        s.show(3);
+        assert!(s.move_focus(Dir::Left));
+        assert!(s.zoomed());
+        assert_eq!((s.slots(), s.ratios()), (before.slots(), before.ratios()));
+        // A hidden tab that restarts keeps its pane, so the layout is the same.
+        assert!(s.reserve_slot_of(1).is_some());
+        assert!(s.zoomed());
+        // With one pane there is nothing to fill.
+        s.unsplit();
+        s.toggle_zoom();
+        assert!(!s.zoomed());
+    }
+
+    #[test]
+    fn changing_the_layout_or_losing_the_zoomed_tab_ends_the_zoom() {
+        let zoomed = || {
+            let mut s = two();
+            s.toggle_zoom();
+            assert!(s.zoomed());
+            s
+        };
+        let ends: [fn(&mut Split); 5] = [
+            |s| s.open_split(Some(3), Side::Down),
+            |s| s.make_grid(&[]),
+            |s| s.close_slot(1),
+            |s| {
+                s.reserve_slot_of(2);
+            },
+            |s| s.vacate(2),
+        ];
+        for (i, end) in ends.into_iter().enumerate() {
+            let mut s = zoomed();
+            end(&mut s);
+            assert!(!s.zoomed(), "{i}");
+        }
+        // A hidden pane that goes changes the layout too, also when more than one stays.
+        let mut s = two();
+        s.open_split(Some(3), Side::Right);
+        s.toggle_zoom();
+        assert!(s.zoomed() && s.remove_uid(1));
+        assert_eq!((s.layout(), s.focused_uid()), (Columns2, Some(3)));
+        assert!(!s.zoomed());
+        // An empty pane cannot be zoomed, and moving to one shows the layout.
+        let mut s = two();
+        s.open_split(None, Side::Right);
+        s.toggle_zoom();
+        assert!(s.zoomed());
+        let empty = s.slots().iter().position(Option::is_none).unwrap();
+        s.focus_slot(empty);
+        assert!(!s.zoomed());
+        s.toggle_zoom();
+        assert!(!s.zoomed());
     }
 
     #[test]

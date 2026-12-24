@@ -3,7 +3,9 @@ use crate::inventory::tip;
 use std::ops::Range;
 
 const FILE_H: f32 = 29.;
-const TREE_MIN: f32 = 137.;
+/// What the box that marks a file as reviewed takes from its row.
+const MARK: f32 = 20.;
+const TREE_MIN: f32 = 137. + MARK;
 
 #[derive(Debug)]
 enum TreeRow {
@@ -26,7 +28,10 @@ pub(super) struct Tree {
     pub(super) divider_drag: Option<DividerDrag>,
     folded: HashSet<Section>,
     folders: HashMap<Section, HashSet<String>>,
-    revision: Option<u64>,
+    /// The listing and marks `rows` were built from.
+    revision: Option<(u64, u64)>,
+    /// Lower-case words a file's path has to contain.
+    words: Vec<String>,
     rows: Vec<TreeRow>,
     scroll: UniformListScrollHandle,
     filtering: bool,
@@ -60,6 +65,19 @@ impl Tree {
         self.revision = None;
         self.wanted = Some(key.clone());
     }
+
+    /// Whether the search leaves `file` in.
+    fn finds(&self, file: &desktop::ChangedFile) -> bool {
+        if self.words.is_empty() {
+            return true;
+        }
+        let path = file.path.to_lowercase();
+        let old = file.orig_path.as_ref().map(|p| p.to_lowercase());
+        self.words
+            .iter()
+            .all(|w| path.contains(w) || old.as_ref().is_some_and(|p| p.contains(w)))
+    }
+
     fn max_width(available: Pixels) -> Pixels {
         (available - px(315.))
             .min(available * 0.50)
@@ -67,7 +85,7 @@ impl Tree {
     }
     pub(super) fn width(&self, available: Pixels) -> Pixels {
         self.wanted_width
-            .unwrap_or_else(|| (available * 0.24).min(px(325.)))
+            .unwrap_or_else(|| (available * 0.24).min(px(325.)) + px(MARK))
             .max(px(TREE_MIN))
             .min(Self::max_width(available))
     }
@@ -110,7 +128,10 @@ impl Deck {
             return None;
         }
         let i = *i;
+        let file = v.files.get(i)?;
         let mut items = vec![
+            Item::new(Act::OpenFile(i, None), "Open file", "file-text")
+                .enabled(!file.is_dir && !gone(file)),
             Item::new(Act::CopyPath(i), "Copy path", "clipboard"),
             Item::new(Act::OpenFolder(i), "Open folder", "folder"),
         ];
@@ -121,6 +142,22 @@ impl Deck {
             }
             item.danger = label.ends_with('…');
             items.push(item);
+        }
+        let key = FileKey {
+            section: *section,
+            path: v.files.get(i)?.path.clone(),
+        };
+        if v.can_mark {
+            let reviewed = v.standing(&key) == Some(Standing::Reviewed);
+            items.push(Item::new(
+                Act::Mark(vec![key], !reviewed),
+                if reviewed {
+                    "Mark as not reviewed"
+                } else {
+                    "Mark as reviewed"
+                },
+                "check",
+            ));
         }
         Some(popup.render(
             v.files.get(i)?.path.clone(),
@@ -135,7 +172,13 @@ impl Deck {
                         && d.desktop.changes().is_some_and(|v| {
                             v.listing_revision == rev
                                 && (v.busy.is_none()
-                                    || matches!(&a, Act::CopyPath(_) | Act::OpenFolder(_)))
+                                    || matches!(
+                                        &a,
+                                        Act::OpenFile(..)
+                                            | Act::CopyPath(_)
+                                            | Act::OpenFolder(_)
+                                            | Act::Mark(..)
+                                    ))
                         })
                     {
                         d.desktop.changes_action(a);
@@ -193,11 +236,12 @@ impl Deck {
             return div();
         };
         let tree = &mut self.review.tree;
-        if tree.revision != Some(v.listing_revision) {
-            tree.revision = Some(v.listing_revision);
+        let revision = Some((v.listing_revision, v.marks_revision));
+        if tree.revision != revision {
+            tree.revision = revision;
             let query = search.read(cx).value().to_lowercase();
-            let words: Vec<_> = query.split_whitespace().collect();
-            tree.filtering = !words.is_empty();
+            tree.words = query.split_whitespace().map(str::to_owned).collect();
+            tree.filtering = !tree.words.is_empty();
             tree.rows.clear();
             for group in &v.groups {
                 let section = group.section;
@@ -209,14 +253,8 @@ impl Deck {
                 let mut count = 0;
                 for &index in &group.files {
                     let file = &v.files[index];
-                    if tree.filtering {
-                        let path = file.path.to_lowercase();
-                        let old = file.orig_path.as_ref().map(|p| p.to_lowercase());
-                        if !words.iter().all(|word| {
-                            path.contains(word) || old.as_ref().is_some_and(|p| p.contains(word))
-                        }) {
-                            continue;
-                        }
+                    if !tree.finds(file) || (v.hide_reviewed && v.is_reviewed(section, index)) {
+                        continue;
                     }
                     count += 1;
                     if closed {
@@ -262,6 +300,9 @@ impl Deck {
                 Compare::Branch => "Nothing changed since the base",
                 Compare::Commit { .. } => "This commit changes no files",
             },
+            ChangesLoad::Ready if tree.rows.is_empty() && !tree.filtering => {
+                "Everything here is reviewed"
+            }
             ChangesLoad::Ready if tree.rows.is_empty() => "No matching files",
             _ => "",
         };
@@ -270,8 +311,9 @@ impl Deck {
         {
             tree.scroll.scroll_to_item_strict(pos, ScrollStrategy::Center);
         }
+        let width = tree.width(available);
         card_surface()
-            .w(tree.width(available))
+            .w(width)
             .flex_none()
             .h_full()
             .child(
@@ -288,7 +330,8 @@ impl Deck {
                                 .child(pill(v.files.len().to_string(), BLUE)),
                         )
                     })
-                    .child(search),
+                    .child(search)
+                    .children(review_progress(v, width < px(180.), cx)),
             )
             .when(!hint.is_empty(), |p| p.child(label(hint.to_owned()).p_2()))
             .when(!tree.rows.is_empty(), |p| {
@@ -354,7 +397,91 @@ impl Deck {
         cx.notify();
     }
 
-    fn bulk_key(&self, section: Section, destructive: bool, cx: &Context<Self>) -> Stateful<Div> {
+    /// Goes to the next file of the list that is not reviewed; whether there was one.
+    pub(super) fn next_unreviewed(&mut self, cx: &mut Context<Self>) -> bool {
+        let tree = &self.review.tree;
+        let next = self
+            .desktop
+            .changes()
+            .and_then(|v| v.next_unreviewed(|f| tree.finds(f)));
+        let Some(next) = next else {
+            return false;
+        };
+        self.review.jump = None;
+        self.review.tree.reveal(&next);
+        self.desktop.changes_action(Act::Select(next));
+        cx.notify();
+        true
+    }
+
+    /// Marks the shown file, or takes its mark back. With `advance` the next one that is not
+    /// reviewed follows, once the mark is saved ([`Self::advance_review`]).
+    pub(super) fn mark_shown(&mut self, reviewed: bool, advance: bool, cx: &mut Context<Self>) {
+        self.desktop
+            .changes_action(Act::MarkShown { reviewed, advance });
+        cx.notify();
+    }
+
+    /// Goes on when the mark of the shown file is saved, unless a comment is being written.
+    pub(super) fn advance_review(&mut self, cx: &mut Context<Self>) {
+        if !self.desktop.take_changes_advance() {
+            return;
+        }
+        let root = self.desktop.changes().and_then(|v| v.root.as_ref());
+        if root.is_some_and(|root| self.review.drafts.contains_key(root)) {
+            return;
+        }
+        if !self.next_unreviewed(cx) {
+            self.desktop
+                .note("That was the last one: every file here is reviewed");
+        }
+    }
+
+    /// Marks a file of the list.
+    fn mark_file(&mut self, key: FileKey, reviewed: bool, cx: &mut Context<Self>) {
+        self.desktop.changes_action(Act::Mark(vec![key], reviewed));
+        cx.notify();
+    }
+
+    /// The box that marks `key` as reviewed.
+    fn review_box(&self, key: FileKey, cx: &Context<Self>) -> Stateful<Div> {
+        let standing = self.desktop.changes().and_then(|v| v.standing(&key));
+        let state = match standing {
+            None => 0,
+            Some(Standing::Changed) => 1,
+            Some(Standing::Reviewed) => 2,
+        };
+        let uid = self.desktop.active();
+        crate::inventory::checkbox(state)
+            .id("file-reviewed")
+            .flex_none()
+            .cursor_pointer()
+            .hover(|s| s.border_color(rgb(BLUE)))
+            .when(state == 1, |b| {
+                b.border_color(rgb(GOLD)).text_color(rgb(GOLD))
+            })
+            .tooltip(tip(match state {
+                0 => "Mark as reviewed · R marks the open file and goes to the next",
+                1 => "Changed since you reviewed it. Mark as reviewed again",
+                _ => "Reviewed. Click to take the mark back",
+            }))
+            .on_click(cx.listener(move |d, _, _, cx| {
+                cx.stop_propagation();
+                if d.desktop.active() == uid {
+                    d.mark_file(key.clone(), state != 2, cx);
+                }
+            }))
+    }
+
+    /// The button for a whole section, where it has one ([`desktop::ChangesView::group_action`]).
+    fn bulk_key(
+        &self,
+        section: Section,
+        destructive: bool,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let v = self.desktop.changes()?;
+        v.group_action(section, destructive)?;
         let (glyph, title, color) = match (section, destructive) {
             (Section::Staged, _) => ("\u{e11c}", "Unstage all", GOLD),
             (Section::Conflicted, _) => ("\u{e06c}", "Mark all resolved (stage)", TEAL),
@@ -365,34 +492,32 @@ impl Deck {
             _ => ("\u{e13d}", "Stage all", TEAL),
         };
         let uid = self.desktop.active();
-        let revision = self.desktop.changes().map(|v| v.listing_revision);
-        (if color == RED {
+        let revision = v.listing_revision;
+        let button = if color == RED {
             crate::chrome::danger_button(title)
         } else {
             control(title)
-        })
-        .px_1()
-        .py_0()
-        .tooltip(tip(title))
-        .child(icon(glyph).text_color(rgb(color)))
-        .on_click(cx.listener(move |d, _, _, cx| {
-            let Some(v) = d.desktop.changes() else { return };
-            if d.desktop.active() != uid || Some(v.listing_revision) != revision || v.busy.is_some()
-            {
-                return;
-            }
-            let Some(group) = v.groups.iter().find(|g| g.section == section) else {
-                return;
-            };
-            let action = match (section, destructive) {
-                (Section::Staged, _) => Act::Unstage(group.files.clone()),
-                (Section::Changes, true) => Act::Discard(group.files.clone()),
-                (Section::Untracked, true) => Act::DeleteUntracked(group.files.clone()),
-                _ => Act::Stage(group.files.clone()),
-            };
-            d.desktop.changes_action(action);
-            cx.notify();
-        }))
+        };
+        Some(
+            button
+                .px_1()
+                .py_0()
+                .tooltip(tip(title))
+                .child(icon(glyph).text_color(rgb(color)))
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    let Some(v) = d.desktop.changes() else { return };
+                    if d.desktop.active() != uid
+                        || v.listing_revision != revision
+                        || v.busy.is_some()
+                    {
+                        return;
+                    }
+                    if let Some(action) = v.group_action(section, destructive) {
+                        d.desktop.changes_action(action);
+                        cx.notify();
+                    }
+                })),
+        )
     }
 
     fn file_row(&self, pos: usize, cx: &Context<Self>) -> Div {
@@ -412,6 +537,7 @@ impl Deck {
         let child = match item {
             &TreeRow::Section(section, count) => {
                 let closed = !filtering && tree.folded.contains(&section);
+                let hidden = v.hidden(section);
                 let title = control("section-fold")
                     .h_full()
                     .py_0()
@@ -432,7 +558,17 @@ impl Deck {
                         .flex_1()
                         .min_w_0(),
                     )
-                    .child(label(count.to_string()).flex_none())
+                    .child(if hidden > 0 && !filtering {
+                        label(format!("{count} of {}", count + hidden))
+                            .flex_none()
+                            .id("section-hidden")
+                            .tooltip(tip(
+                                "Reviewed files are hidden. Show them for actions on the whole section",
+                            ))
+                            .into_any_element()
+                    } else {
+                        label(count.to_string()).flex_none().into_any_element()
+                    })
                     .when(!filtering, |r| {
                         r.on_click(cx.listener(move |d, _, _, cx| {
                             if !d.review.tree.folded.remove(&section) {
@@ -442,24 +578,18 @@ impl Deck {
                             cx.notify();
                         }))
                     });
-                // Destructive group commands always act on the repository's whole section.
-                // Hide them while filtered so a result count cannot imply a narrower scope.
+                // Group commands always act on the repository's whole section. They are gone while
+                // files are left out, so a count cannot imply a narrower scope.
                 row()
                     .h_full()
                     .gap_0()
                     .rounded_md()
                     .bg(rgb(SELECT))
                     .child(title)
-                    .when(
-                        !filtering && v.busy.is_none() && section != Section::Compared,
-                        |r| {
-                            r.when(
-                                matches!(section, Section::Changes | Section::Untracked),
-                                |r| r.child(self.bulk_key(section, true, cx)),
-                            )
-                            .child(self.bulk_key(section, false, cx))
-                        },
-                    )
+                    .when(!filtering && v.busy.is_none(), |r| {
+                        r.children(self.bulk_key(section, true, cx))
+                            .children(self.bulk_key(section, false, cx))
+                    })
                     .into_any_element()
             }
             TreeRow::Folder(section, dir, depth) => {
@@ -614,6 +744,7 @@ impl Deck {
                     .gap_1()
                     .tooltip(tip(path_tip.as_deref().unwrap_or(&file.path)))
                     .when(v.selected.as_ref() == Some(&key), crate::chrome::chosen_row)
+                    .when(v.can_mark, |r| r.child(self.review_box(key.clone(), cx)))
                     .child(
                         label(letter.to_string())
                             .w(px(14.))
@@ -629,7 +760,11 @@ impl Deck {
                         .min_w_0()
                         .flex_1()
                         .truncate()
-                        .text_color(rgb(INK)),
+                        .text_color(rgb(if v.is_reviewed(section, i) {
+                            MUTED
+                        } else {
+                            INK
+                        })),
                     )
                     .when(requested, |r| {
                         r.child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(GOLD)))
@@ -654,6 +789,71 @@ impl Deck {
         };
         div().child(slot.child(child))
     }
+}
+
+/// How much of the listing is reviewed, with the ways through the rest.
+fn review_progress(v: &desktop::ChangesView, narrow: bool, cx: &Context<Deck>) -> Option<Div> {
+    let rows = v.rows();
+    if rows == 0 || !v.can_mark {
+        return None;
+    }
+    let hidden = v.hide_reviewed;
+    let whole = format!("{} of {rows} reviewed", v.reviewed);
+    let done = v.reviewed == rows;
+    // The checkboxes below say what is counted.
+    let count = if narrow && !done {
+        format!("{} of {rows}", v.reviewed)
+    } else {
+        whole.clone()
+    };
+    Some(
+        row()
+            .gap_1()
+            .min_w_0()
+            .child(
+                label(count)
+                    .id("review-count")
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .tooltip(tip(&whole))
+                    .when(done, |l| l.text_color(rgb(TEAL))),
+            )
+            .child(
+                crate::chrome::choice("review-hide", hidden)
+                    .flex_none()
+                    .px(px(5.))
+                    .py(px(2.))
+                    .child(icon(if hidden { "\u{e0bb}" } else { "\u{e0ba}" }))
+                    .tooltip(tip(if hidden {
+                        "Reviewed files are hidden. Click to show them"
+                    } else {
+                        "Hide reviewed files"
+                    }))
+                    .on_click(cx.listener(|d, _, _, cx| {
+                        d.desktop.changes_action(Act::ToggleReviewed);
+                        cx.notify();
+                    })),
+            )
+            .when(!done, |r| {
+                r.child(
+                    control("review-next")
+                        .py(px(1.))
+                        .child("Next")
+                        .tooltip(tip("Next file that is not reviewed · N"))
+                        .on_click(cx.listener(|d, _, _, cx| {
+                            d.next_unreviewed(cx);
+                        })),
+                )
+            }),
+    )
+}
+
+/// The file is not in the folder any more.
+pub(super) fn gone(file: &desktop::ChangedFile) -> bool {
+    use deck_core::changes::Change;
+    file.unstaged == Some(Change::Deleted)
+        || file.unstaged.is_none() && file.staged == Some(Change::Deleted)
 }
 
 type FileOp = (&'static str, fn(Vec<usize>) -> Act);

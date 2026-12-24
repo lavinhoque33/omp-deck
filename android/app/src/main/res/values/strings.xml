@@ -6,6 +6,20 @@
     <string name="notification_channel_description">Finished turns and prompts from your desktop sessions.</string>
     <string name="notification_public_text">Session activity</string>
 
+    <string name="work_channel_name">Work in progress</string>
+    <string name="work_channel_description">One silent notification per desktop while its sessions work.</string>
+    <string name="work_public_text">Work in progress</string>
+    <plurals name="work_working">
+        <item quantity="one">%1$d session working</item>
+        <item quantity="other">%1$d sessions working</item>
+    </plurals>
+    <plurals name="work_waiting">
+        <item quantity="one">%1$d waiting for you</item>
+        <item quantity="other">%1$d waiting for you</item>
+    </plurals>
+    <string name="work_open">Open</string>
+    <string name="work_needs">Needs you</string>
+
     <string name="answer_service">Sending your answer</string>
     <string name="answer_sending">Sending “%1$s”…</string>
     <string name="answer_answered">Answered: %1$s</string>

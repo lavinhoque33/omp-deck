@@ -294,3 +294,129 @@ fn a_saved_store_reads_back_without_forgotten_folders() {
         .replace("\"version\":1", "\"version\":2");
     assert!(Store::read(newer.as_bytes(), 0).is_err());
 }
+
+mod marking {
+    use super::super::marks::{Among, FileMark, Marking, Standing};
+    use super::*;
+    use deck_core::changes::{ChangeIds, DiffSide};
+
+    const STAGED: DiffSide = DiffSide::Staged;
+    const UNSTAGED: DiffSide = DiffSide::Unstaged;
+
+    fn ids(path: &str, sides: &[(DiffSide, &str)]) -> ChangeIds {
+        let sides = sides.iter().map(|(s, id)| (*s, (*id).to_owned())).collect();
+        ChangeIds::from([(path.to_owned(), sides)])
+    }
+
+    fn mark(side: DiffSide, ids: ChangeIds, reviewed: bool) -> Change {
+        let path = ids.keys().next().unwrap().clone();
+        Change::Mark(Marking {
+            among: Among::Uncommitted,
+            files: vec![(path, side)],
+            ids,
+            reviewed,
+        })
+    }
+
+    fn standing(s: &Store, now: &ChangeIds) -> Vec<(DiffSide, Standing)> {
+        let marks = s.standing(Path::new("/r"), &Among::Uncommitted, now);
+        let side = |m: FileMark| (m.side, m.standing);
+        marks.into_iter().map(side).collect()
+    }
+
+    #[test]
+    fn a_mark_counts_only_for_the_change_that_was_reviewed() {
+        use Standing::{Changed, Reviewed};
+        let root = Path::new("/r");
+        let mut s = Store::default();
+        let one = ids("f", &[(UNSTAGED, "1")]);
+        let two = ids("f", &[(UNSTAGED, "2")]);
+        assert_eq!(standing(&s, &one), []);
+        assert_eq!(
+            s.apply(root, mark(UNSTAGED, one.clone(), true), 1),
+            Ok(true)
+        );
+        assert_eq!(standing(&s, &one), [(UNSTAGED, Reviewed)]);
+        assert_eq!(standing(&s, &two), [(UNSTAGED, Changed)]);
+        // Staged whole: the same change on the other side.
+        let staged = ids("f", &[(STAGED, "1")]);
+        assert_eq!(standing(&s, &staged), [(STAGED, Reviewed)]);
+        // More on top of it is new, not "changed".
+        let more = ids("f", &[(STAGED, "1"), (UNSTAGED, "2")]);
+        assert_eq!(standing(&s, &more), [(STAGED, Reviewed)]);
+        // The same file in a branch's changes was never looked at.
+        assert!(s.standing(root, &Among::Branch, &one).is_empty());
+
+        // Reviewed again: the mark of the old change goes.
+        s.apply(root, mark(UNSTAGED, two.clone(), true), 2).unwrap();
+        assert_eq!(standing(&s, &two), [(UNSTAGED, Reviewed)]);
+        assert_eq!(standing(&s, &one), [(UNSTAGED, Changed)]);
+        assert_eq!(
+            s.apply(root, mark(UNSTAGED, two.clone(), true), 3),
+            Ok(false)
+        );
+        // Taking one side's mark back leaves the other's.
+        s.apply(root, mark(STAGED, more.clone(), true), 4).unwrap();
+        assert_eq!(
+            standing(&s, &more),
+            [(STAGED, Reviewed), (UNSTAGED, Reviewed)]
+        );
+        s.apply(root, mark(UNSTAGED, more.clone(), false), 5)
+            .unwrap();
+        assert_eq!(standing(&s, &more), [(STAGED, Reviewed)]);
+    }
+
+    #[test]
+    fn marks_and_comments_do_not_take_each_other_along() {
+        let root = Path::new("/r");
+        let mut s = Store::default();
+        let now = ids("f", &[(UNSTAGED, "1")]);
+        // Taking back what was never marked makes no place for the repository.
+        assert_eq!(
+            s.apply(root, mark(UNSTAGED, now.clone(), false), 1),
+            Ok(false)
+        );
+        assert!(s.roots.is_empty());
+        s.apply(root, mark(UNSTAGED, now.clone(), true), 1).unwrap();
+        let comment = Change::Add {
+            loc: None,
+            around: Around::default(),
+            body: "b".into(),
+        };
+        s.apply(root, comment, 2).unwrap();
+        let id = s.of(root)[0].id;
+        s.apply(root, Change::Remove(vec![id]), 3).unwrap();
+        assert_eq!(standing(&s, &now), [(UNSTAGED, Standing::Reviewed)]);
+        let bytes = serde_json::to_vec(&s).unwrap();
+        let mut back = Store::read(&bytes, 4).unwrap();
+        assert_eq!(standing(&back, &now), [(UNSTAGED, Standing::Reviewed)]);
+        back.apply(root, mark(UNSTAGED, now, false), 5).unwrap();
+        assert!(back.roots.is_empty());
+
+        let before_marks = br#"{"version":1,"roots":[{"path":"/r","touched_unix_ms":1,
+            "next_id":2,"comments":[{"id":1,"loc":null,"body":"b","created_unix_ms":1}]}]}"#;
+        assert_eq!(Store::read(before_marks, 2).unwrap().of(root).len(), 1);
+    }
+
+    #[test]
+    fn marks_alone_make_room_for_another_repository() {
+        let mut s = Store::default();
+        let now = ids("f", &[(UNSTAGED, "1")]);
+        for i in 0..MAX_ROOTS as u64 {
+            let root = PathBuf::from(format!("/r{i}"));
+            s.apply(&root, mark(UNSTAGED, now.clone(), true), 10 + i)
+                .unwrap();
+        }
+        s.apply(Path::new("/new"), mark(UNSTAGED, now.clone(), true), 999)
+            .unwrap();
+        assert_eq!(s.roots.len(), MAX_ROOTS);
+        assert!(
+            s.standing(Path::new("/r0"), &Among::Uncommitted, &now)
+                .is_empty()
+        );
+        assert!(
+            !s.standing(Path::new("/r1"), &Among::Uncommitted, &now)
+                .is_empty()
+        );
+    }
+}

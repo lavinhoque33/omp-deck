@@ -2,11 +2,38 @@ use super::{
     explorer::{self, Action, Finder, Indexed, Mode, Needle, Place, Scope, Topic},
     *,
 };
-use std::borrow::Cow;
+use desktop::fleet::Call;
+use std::{
+    borrow::Cow,
+    time::{Duration, SystemTime},
+};
 
 const TITLE: usize = 0;
 const INTENT: usize = 1;
 const TARGET: usize = 2;
+
+/// A card names its call, except one that shows several reads together: it says when the first
+/// of them returned.
+pub(super) fn card_of<'a>(snap: &'a Snap, call: &Call) -> Option<&'a SNode> {
+    /// A turn's calls are not written in the order they returned.
+    const SLACK: Duration = Duration::from_secs(1);
+    let cards = || {
+        (0..snap.node_count() as u32)
+            .rev()
+            .filter_map(|ord| snap.get(snap.id_at(ord)?))
+            .filter(|n| is_tool(n))
+    };
+    if let Some(card) = cards().find(|n| n.str("key") == Some(&call.id)) {
+        return Some(card);
+    }
+    let by = call.end.map(|end| {
+        let ms = end.duration_since(SystemTime::UNIX_EPOCH);
+        (ms.unwrap_or_default() + SLACK).as_millis() as f64
+    });
+    cards()
+        .filter(|n| n.str("name") == Some(&call.tool) && n.str("key").is_none())
+        .find(|n| n.num("at").is_some_and(|at| by.is_none_or(|by| at <= by)))
+}
 
 struct Source {
     topic: Option<Topic>,
@@ -349,9 +376,29 @@ impl Conversation {
         finder.render(
             scope,
             self.rows.len(),
+            true,
             |at, topic| self.snippet(at, topic),
             cx,
         )
+    }
+
+    /// Scrolls to the tool card `id` and unfolds what hides it; false when it is gone.
+    pub(crate) fn show_tool(&mut self, id: &str) -> bool {
+        let card = self.snap.get(id);
+        self.show(card.and_then(|n| self.place_of(n, TITLE)))
+    }
+
+    /// The same for the card of a call as the session file knows it.
+    pub(crate) fn show_call(&mut self, call: &Call) -> bool {
+        let card = card_of(&self.snap, call);
+        self.show(card.and_then(|n| self.place_of(n, TITLE)))
+    }
+
+    fn show(&mut self, at: Option<Place>) -> bool {
+        if let Some(at) = at {
+            self.jump(at);
+        }
+        at.is_some()
     }
 
     fn jump(&mut self, at: Place) {
@@ -420,6 +467,17 @@ impl Conversation {
         }
         self.work.open(at.row, &list);
         self.finder.get_mut().jump(&list, at);
+    }
+
+    fn go_to_answer(&mut self, list: &ListState, up: bool) {
+        let prompt = |row: usize| {
+            self.rows
+                .get(row)
+                .and_then(|(id, _)| self.snap.get(id))
+                .is_some_and(|n| n.role() == "omp.user")
+        };
+        let stops = self.work.answers(prompt);
+        self.finder.get_mut().answer(list, &stops, up);
     }
 
     pub(super) fn place_of(&self, node: &SNode, piece: usize) -> Option<Place> {
@@ -583,12 +641,25 @@ impl Deck {
             "f3" if !m.control && !m.alt && !m.platform && finder.finding() => {
                 Action::Step(m.shift)
             }
+            up @ ("up" | "down")
+                if m.control && m.shift && !m.alt && !m.platform && !m.function =>
+            {
+                Action::Answer(up == "up")
+            }
             _ => return false,
         };
         let ui = finder.ui();
         drop(finder);
         self.explorer_action(scope, ui, action, window, cx);
         true
+    }
+
+    pub(crate) fn step_answer(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(scope) = self.explorer_scope()
+            && let Some(ui) = self.explorer_finder(scope).map(|f| f.ui())
+        {
+            self.explorer_action(scope, ui, Action::Answer(up), window, cx);
+        }
     }
 
     pub(crate) fn explorer_action(
@@ -609,7 +680,9 @@ impl Deck {
                 let Some(list) = scroll_list(&self.live) else {
                     return;
                 };
-                if let Some(at) = self
+                if let Action::Answer(up) = action {
+                    self.live.go_to_answer(&list, up);
+                } else if let Some(at) = self
                     .live
                     .finder
                     .get_mut()

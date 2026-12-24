@@ -19,6 +19,7 @@ use deck_core::status::{self as core_status, StatusTarget};
 use deck_term::{ClipboardPolicy, TermOptions, Terminal, Wake};
 use serde::{Deserialize, Serialize};
 
+use super::waits::Waits;
 use super::{Engine, Fin, View, ViewOp};
 use crate::controller::{
     Delivery, ModelFacts, Rejected, RequestKey, SessionController, SessionKey, SessionTarget,
@@ -409,6 +410,9 @@ pub(super) struct Managed {
     /// 7501 reports and the document, not the title, so a change of it is its own reason to
     /// republish.
     published_activity: Activity,
+    /// When the gateway joined a session that already ran.
+    joined: Option<Instant>,
+    waits: Waits,
 }
 
 impl Managed {
@@ -593,6 +597,13 @@ struct ManifestEntry {
     label: String,
     #[serde(default)]
     view: SessionView,
+}
+
+/// Whether this version understands a [`MANIFEST`] file.
+pub(super) fn readable_manifest(bytes: &[u8]) -> Result<(), String> {
+    serde_json::from_slice::<Vec<ManifestEntry>>(bytes)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 impl LaunchJob {
@@ -866,6 +877,7 @@ impl Engine {
                         m.live.as_ref().is_some_and(|link| link.client.ui_hook()),
                     )
                     .to_vec(),
+                    waits: m.waits.list().to_vec(),
                     current_thinking: snapshot
                         .as_ref()
                         .and_then(|snapshot| snapshot.model.as_ref())
@@ -953,13 +965,13 @@ impl Engine {
         let Some(Attach { target, view: role }) = hello.attach else {
             return Err(Refusal::NotAllowed("not a view".to_owned()));
         };
-        self.attach_view(view, target, role, side, None)
+        self.attach_view(view, target, role, side, None, Some(hello.client_id))
             .map_err(|current| Refusal::Stale { current })?;
         Ok(self.welcome())
     }
 
-    /// Registers view `view` of `target` (`owner`: the device link it belongs to). `Err` holds
-    /// the session's current target when `target` is not current.
+    /// Registers view `view` of `target` for a device's link (`owner`) or a window's client id
+    /// (`window`). `Err` holds the session's current target when `target` is not current.
     pub(super) fn attach_view(
         &mut self,
         view: u64,
@@ -967,6 +979,7 @@ impl Engine {
         role: ViewRole,
         side: Arc<ViewSide>,
         owner: Option<u64>,
+        window: Option<String>,
     ) -> Result<(), Option<SessionTarget>> {
         let found = self.sess.find(&target.key);
         let current = found.map(|i| self.sess.managed[i].ctl.target().clone());
@@ -1018,6 +1031,7 @@ impl Engine {
                 role,
                 sub,
                 owner,
+                window,
             },
         );
         self.dirty.controllers = true;
@@ -1232,6 +1246,7 @@ impl Engine {
         self.follow_session_files();
         self.poll_copies(now);
         self.drive_live(now);
+        self.step_waits(now);
         self.ask_editors(now);
         self.poll_parking(now);
         self.update_status_target();
@@ -1240,6 +1255,29 @@ impl Engine {
         self.poll_live_cwds(now);
         if self.sess.manifest_dirty {
             self.save_manifest();
+        }
+    }
+
+    /// Since when each session waits for the user. Follows [`Self::drive_live`], whose snapshots
+    /// it reads.
+    fn step_waits(&mut self, now: Instant) {
+        for m in &mut self.sess.managed {
+            let exited = m.exited();
+            let link = m.live.as_ref().filter(|_| !exited);
+            let listed = link.is_some_and(|l| l.seen_ui_hook);
+            let pending = controller_pending_ui(link.and_then(|l| l.seen.1.as_deref()), listed);
+            let asks = !exited && m.ctl.activity() == Activity::Attention;
+            let joining = m
+                .joined
+                .is_some_and(|at| now.duration_since(at) < super::waits::JOINING);
+            let file = m.ctl.session_path().filter(|_| joining);
+            self.dirty.controllers |= m.waits.observe(asks, listed, pending, || {
+                // omp writes the call a dialog belongs to and then nothing until it is answered.
+                let now = crate::gateway::unix_ms();
+                file.and_then(|f| std::fs::metadata(f).ok()?.modified().ok())
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map_or(now, |t| (t.as_millis() as u64).min(now))
+            });
         }
     }
 
@@ -3027,6 +3065,8 @@ impl Engine {
                     model_at: None,
                     live_cwd: None,
                     published_activity,
+                    joined: (!created).then_some(now),
+                    waits: Waits::default(),
                 });
                 if let Some(key) = job.key {
                     self.job_finished(key, Ok(Done::Session(target, view)));

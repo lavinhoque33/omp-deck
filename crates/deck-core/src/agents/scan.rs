@@ -328,6 +328,17 @@ impl Facts {
                     .current
                     .as_deref()
                     .map(|text| (text, row.current_intent))
+            && inferred.waiting == row.waiting
+            && self.turn_over() == row.turn_over
+    }
+
+    fn turn_over(&self) -> bool {
+        matches!(self.last, Last::Stop | Last::YieldOk)
+    }
+
+    fn waits(&self) -> bool {
+        let tool = |desc: &str| desc.split(" · ").next().is_some_and(is_wait_tool);
+        !self.pending.is_empty() && self.pending.iter().all(|(_, desc, _)| tool(desc))
     }
 
     fn heap_weight(&self) -> usize {
@@ -641,6 +652,13 @@ struct Inferred<'a> {
     status: AgentStatus,
     error: Option<&'a str>,
     current: Option<(&'a str, bool)>,
+    waiting: bool,
+}
+
+/// omp's tools that do nothing but wait for other agents, jobs or messages. `task` is one while
+/// its agents run in the foreground.
+pub(super) fn is_wait_tool(name: &str) -> bool {
+    matches!(name, "wait" | "vibe_wait" | "task")
 }
 
 /// A finished-looking agent whose last entry is younger than this may still be writing its `.md`.
@@ -658,11 +676,12 @@ fn infer(
         status,
         error,
         current: None,
+        waiting: false,
     };
     if tombstone {
         return done(AgentStatus::Aborted, error);
     }
-    let finished = matches!(f.last, Last::Stop | Last::YieldOk);
+    let finished = f.turn_over();
     if f.exit == Some(Exit::Abnormal) && !finished && !matches!(f.last, Last::Error | Last::Aborted)
     {
         return done(AgentStatus::Interrupted, None);
@@ -677,6 +696,7 @@ fn infer(
                     status: AgentStatus::Running,
                     error: None,
                     current: None,
+                    waiting: false,
                 }
             } else {
                 done(AgentStatus::Done, None)
@@ -692,6 +712,7 @@ fn infer(
                     status: AgentStatus::Running,
                     error: None,
                     current: f.pending.last().map(|(_, d, intent)| (d.as_str(), *intent)),
+                    waiting: f.waits(),
                 }
             }
         }
@@ -977,6 +998,8 @@ fn summarize(
         error: inferred.error.map(str::to_owned),
         current: inferred.current.map(|(text, _)| text.to_owned()),
         current_intent: matches!(inferred.current, Some((_, true))),
+        waiting: inferred.waiting,
+        turn_over: facts.turn_over(),
         created: facts.created,
         last_activity: facts.last_ts,
         duration,

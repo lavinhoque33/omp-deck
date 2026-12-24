@@ -20,6 +20,8 @@ use crate::runtime::Runtime;
 const MAX_LINE_BYTES: usize = 1000;
 /// Lines highlighted of one block; the rest stays plain (the blocks draw at most 2000 rows).
 const MAX_LINES: usize = 3000;
+/// Lines highlighted of a whole file ([`Cache::file`]).
+const MAX_FILE_LINES: usize = 60_000;
 /// A parse state is kept every this many lines, to resume a re-parse from.
 const CHECKPOINT_EVERY: usize = 32;
 /// Results kept per view; past it the least recently used of those the frame does not draw go.
@@ -283,8 +285,37 @@ fn hash_line(s: &str) -> u64 {
 pub struct Source {
     pub lang: String,
     pub path: String,
-    pub lines: Vec<String>,
+    pub lines: Lines,
     pub resets: Vec<u32>,
+}
+
+/// The lines of a [`Source`].
+pub enum Lines {
+    Own(Vec<String>),
+    /// A file, which may have millions of them: not copied.
+    File(Arc<deck_core::source::Text>),
+}
+
+impl Lines {
+    fn len(&self) -> usize {
+        match self {
+            Lines::Own(lines) => lines.len(),
+            Lines::File(text) => text.len(),
+        }
+    }
+
+    fn get(&self, i: usize) -> &str {
+        match self {
+            Lines::Own(lines) => &lines[i],
+            Lines::File(text) => text.line(i).unwrap_or_default(),
+        }
+    }
+}
+
+impl FromIterator<String> for Lines {
+    fn from_iter<T: IntoIterator<Item = String>>(lines: T) -> Self {
+        Lines::Own(lines.into_iter().collect())
+    }
 }
 
 /// The syntax for a fence/`lang` tag or, failing that, a file path (`None`: plain text).
@@ -352,7 +383,7 @@ fn highlight(
     let Some(syntax) = resolve(set, &src.lang, &src.path) else {
         return Spans::default();
     };
-    let total = src.lines.len().min(MAX_LINES);
+    let total = src.lines.len().min(MAX_FILE_LINES);
     let reset_at = |i: usize| i == 0 || src.resets.binary_search(&(i as u32)).is_ok();
 
     let mut out = Spans {
@@ -366,7 +397,7 @@ fn highlight(
     if let Some(p) = prev.filter(|p| p.syntax.as_deref() == Some(syntax.name.as_str())) {
         let same = (0..total.min(p.lines.len()))
             .take_while(|&i| {
-                p.lines[i].hash == hash_line(&src.lines[i]) && p.lines[i].reset == reset_at(i)
+                p.lines[i].hash == hash_line(src.lines.get(i)) && p.lines[i].reset == reset_at(i)
             })
             .count();
         // A checkpoint holds the state after its line's reset: it serves the line right after
@@ -390,11 +421,11 @@ fn highlight(
     }
 
     let mut buf = String::new();
-    for (i, text) in src.lines.iter().enumerate().take(total).skip(start) {
+    for i in start..total {
         if i > start && i % CHECKPOINT_EVERY == 0 && stop() {
             break;
         }
-        let text = text.as_str();
+        let text = src.lines.get(i);
         let reset = reset_at(i);
         if reset {
             parse = ParseState::new(syntax);
@@ -598,6 +629,11 @@ pub struct Hl {
 }
 
 impl Hl {
+    /// How many lines of the very text asked for are parsed; `None` for an older result.
+    pub fn parsed(&self) -> Option<usize> {
+        self.exact.then_some(self.spans.lines.len())
+    }
+
     /// The tokens of line `i` of the text, `text` being what is drawn for it (`None`: plain — the
     /// line is past the parsed range, or this is an older result and the line changed since).
     pub fn line(&self, i: usize, text: &str) -> Option<&[Span]> {
@@ -620,6 +656,24 @@ impl Cache {
     /// The latest highlight available for `key`, asking the worker for generation `gen_` of it when
     /// that was not asked yet (`source` runs then and only then). `None` until a first result.
     pub(crate) fn get(
+        &self,
+        ctx: &Runtime,
+        key: &str,
+        gen_: u64,
+        source: impl FnOnce() -> Source,
+    ) -> Option<Hl> {
+        self.file(ctx, key, gen_, || {
+            let mut source = source();
+            if let Lines::Own(lines) = &mut source.lines {
+                lines.truncate(MAX_LINES);
+            }
+            source
+        })
+    }
+
+    /// [`Self::get`] for a whole file. The worker stops after a while: the next generation of the
+    /// same text goes on from there ([`Hl::parsed`]).
+    pub(crate) fn file(
         &self,
         ctx: &Runtime,
         key: &str,
@@ -810,7 +864,7 @@ mod tests {
         let mk = |lines: &[String]| Source {
             lang: "rust".into(),
             path: String::new(),
-            lines: lines.to_vec(),
+            lines: Lines::Own(lines.to_vec()),
             resets: Vec::new(),
         };
         let set = set();
@@ -839,7 +893,7 @@ mod tests {
         let mk = |resets: Vec<u32>| Source {
             lang: "rust".into(),
             path: String::new(),
-            lines: lines.clone(),
+            lines: Lines::Own(lines.clone()),
             resets,
         };
         let set = set();
@@ -865,7 +919,7 @@ mod tests {
         let src = Source {
             lang: "rust".into(),
             path: String::new(),
-            lines: lines.clone(),
+            lines: Lines::Own(lines.clone()),
             resets: Vec::new(),
         };
         let set = set();
@@ -893,7 +947,7 @@ mod tests {
         let src = Source {
             lang: "rust".into(),
             path: String::new(),
-            lines: vec![long.clone(), "let a = 1;".into()],
+            lines: Lines::Own(vec![long.clone(), "let a = 1;".into()]),
             resets: Vec::new(),
         };
         let s = run_on(&src, None);
@@ -905,7 +959,7 @@ mod tests {
         Source {
             lang: String::new(),
             path: String::new(),
-            lines: vec!["x".into()],
+            lines: Lines::Own(vec!["x".into()]),
             resets: Vec::new(),
         }
     }
@@ -1017,7 +1071,7 @@ mod tests {
         let src = Source {
             lang: "rust".into(),
             path: String::new(),
-            lines: vec!["/* open".into(), "let x = 1;".into()],
+            lines: Lines::Own(vec!["/* open".into(), "let x = 1;".into()]),
             resets: vec![1],
         };
         let s = run_on(&src, None);

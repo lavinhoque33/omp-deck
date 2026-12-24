@@ -19,12 +19,14 @@ pub use crate::{
     app::native_host::{inventory, trails},
     changes_view::{
         ChangesAction, Commits, Compare, DiffModel, DiffPane, FileKey, LoadState as ChangesLoad,
-        Row as DiffModelRow, RowKind, Section, ViewState as ChangesView, letter as change_letter,
+        Row as DiffModelRow, RowKind, Section, ShownDiff, ViewState as ChangesView,
+        letter as change_letter,
     },
     checkpoints_view::Preview as CheckpointPreview,
     review::{About, Loc, Place, Saved},
 };
 pub use app::browser::BrowserPanel;
+pub use app::files;
 pub use app::native_host::fleet;
 pub use app::native_host::usage;
 pub use app::native_host::{DestinationField, SaveSlot};
@@ -32,8 +34,11 @@ pub use app::native_host::{advanced, backups, extensions};
 pub use app::phone;
 pub use app::shell::{ShellPanel, ShellState, ShellTab, ShellWish, is_shell_view};
 pub use app_update::{Phase as UpdatePhase, SettingsCard as UpdateCard, UpdateAction};
+pub use deck_core::changes::ChangedFile;
 pub use deck_core::ctl::browser;
+pub use deck_core::source;
 pub use deck_service::gateway::protocol::BrowserView;
+pub use deck_service::review::saved::marks::Standing;
 pub mod updates {
     pub use crate::app_update::{
         CheckState, cannot_update, is_package, mib, percent, relay_busy, relay_state_text,
@@ -46,8 +51,8 @@ pub use chat_view::{
     partial_tool_data, prose_tool, read_document, thinking_level, toast_of, url_ranges,
 };
 pub use chat_view::{
-    ComposerSel, Hl, Source, SyntaxCache, Tok, caret_edit, clean, events as chat_events, line_at,
-    node_plain, snap, span_text, utf16_to_char, word_at,
+    ComposerSel, Hl, Source, SourceLines, SyntaxCache, Tok, caret_edit, clean,
+    events as chat_events, line_at, node_plain, snap, span_text, utf16_to_char, word_at,
 };
 pub use chat_view::{PickerEntry, PickerItems, ordered, prop, prop_value, refresh_items};
 pub use panes::Dir;
@@ -86,6 +91,7 @@ mod panes;
 mod plugins_page;
 mod progress_view;
 mod quote;
+pub mod recorded;
 mod resume_model;
 mod review;
 mod running_model;
@@ -114,7 +120,6 @@ mod worktree_ui;
 
 use deck_core::config::{AppConfig, config_dir};
 
-pub use crate::app::AppInit;
 pub use crate::app::native_host::{
     Desktop, DockSession, InboxGroup, InboxId, InboxRow, InboxTone, NativeAction, NativePalette,
     NativeTab, PalettePreview, PaletteRow, PaletteRun, SessionRuns, WindowEffect,
@@ -122,6 +127,7 @@ pub use crate::app::native_host::{
 pub use crate::app::native_host::{
     NotifyToggle, PreferenceChange, PreferencePage, PreferenceStatus,
 };
+pub use crate::app::{AppInit, ci};
 pub use crate::{panes::Side, sidebar::SidebarAction, transfer::TransferKind};
 
 pub fn bundled_fonts() -> impl Iterator<Item = &'static [u8]> {
@@ -179,6 +185,10 @@ pub fn startup() -> anyhow::Result<Option<AppInit>> {
     notify::init_process();
     let cli = match cli::parse(std::env::args().skip(1)) {
         Ok(Parsed::Run(cli)) => cli,
+        Ok(Parsed::Link(session)) => {
+            activate::open_session(session, deck_service::gateway::Profile::default_for_user())?;
+            return Ok(None);
+        }
         Ok(Parsed::Help) => {
             print!("{}", cli::HELP);
             return Ok(None);
@@ -195,10 +205,12 @@ pub fn startup() -> anyhow::Result<Option<AppInit>> {
     if let Some(root) = &cli.sessions_root {
         profile.sessions_root.clone_from(root);
     }
-    if let Some(ticket) = &cli.activate {
-        activate::run(ticket, profile)?;
-        return Ok(None);
-    }
+    // Only the own, valid, private ticket file is read, once. Its session carries the identity of
+    // the gateway that wrote it; under another one the window opens without it.
+    let notified = match &cli.activate {
+        Some(ticket) => Some(deck_service::gateway::activation::consume(ticket, &profile)?.target),
+        None => None,
+    };
 
     // Native window geometry and appearance are read once, read-only, before the window exists.
     // Every later setting goes through the gateway's settings service (the single writer).
@@ -220,6 +232,7 @@ pub fn startup() -> anyhow::Result<Option<AppInit>> {
         profile,
         folder,
         start_dir,
+        notified,
     }))
 }
 

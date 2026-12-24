@@ -674,6 +674,20 @@ pub enum Change {
     Value { value: Value },
 }
 
+/// The mutually exclusive payloads of TSP `comment`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Comment {
+    /// The comment `comment` of the document gets another text.
+    Note { comment: String, note: String },
+    /// A new comment on `quote`, source text that starts at the UTF-16 offset `at`.
+    Quote {
+        quote: String,
+        at: u32,
+        note: String,
+    },
+}
+
 /// Verb `e` (terminal → program): every event of `TspEvent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "lowercase")]
@@ -749,6 +763,18 @@ pub enum Event {
         id: String,
         #[serde(flatten)]
         data: Change,
+    },
+    /// A comment on a passage of a `doc` whose `comment` is `true`.
+    Comment {
+        sf: String,
+        id: String,
+        #[serde(flatten)]
+        data: Comment,
+    },
+    Uncomment {
+        sf: String,
+        id: String,
+        comment: String,
     },
     Hold {
         sf: String,
@@ -907,6 +933,9 @@ mod tests {
             r#"{"ev":"change","sf":"s","id":"doc","text":"edited"}"#,
             r#"{"ev":"change","sf":"s","id":"row","item":"on","value":false}"#,
             r#"{"ev":"hold","sf":"s","id":"editor","key":"space","on":false}"#,
+            r#"{"ev":"comment","sf":"s","id":"doc","quote":"Do **it**","at":7,"note":"How?"}"#,
+            r#"{"ev":"comment","sf":"s","id":"doc","comment":"c1","note":"Why?"}"#,
+            r#"{"ev":"uncomment","sf":"s","id":"doc","comment":"c1"}"#,
         ] {
             let e: Event = serde_json::from_str(input).unwrap();
             assert_eq!(serde_json::to_string(&e).unwrap(), input);

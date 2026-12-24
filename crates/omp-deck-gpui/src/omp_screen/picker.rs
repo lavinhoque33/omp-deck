@@ -152,7 +152,8 @@ impl Deck {
             .id(("choices", n.ord as usize))
             .min_w_0()
             .gap_1()
-            .max_h(px(185.))
+            // The plan's outline has the height of the plan beside it.
+            .when(n.role() != "omp.plan.toc", |l| l.max_h(px(185.)))
             .map(crate::scrollbar::vertical);
         if n.role() == "omp.approval.code" {
             // Nobody should approve a command without seeing that it goes on.

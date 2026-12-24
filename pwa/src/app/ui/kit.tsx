@@ -6,7 +6,7 @@ import { ACTION_LABEL, downloadFraction, updateOffer } from '../native-update.ts
 import { applyUpdate, cancelUpdate, updates } from '../update.ts';
 import { install, installHelp, promptInstall } from '../install.ts';
 import type { Tab } from '../nav.ts';
-import { hasBookmarks, hasS4, hasSavedReview } from '../client.ts';
+import { hasBookmarks, hasReviewMarks, hasS4, hasSavedReview } from '../client.ts';
 import { useClient, useClientState, useDesktops, useDesktopsState, useNativeUpdate, useNow } from './hooks.ts';
 
 // ---- sheets ---------------------------------------------------------------------------------------
@@ -168,6 +168,11 @@ export function useS4(): boolean {
 /** The desktop keeps review comments and shows what a branch or commit changed. */
 export function useSavedReview(): boolean {
   return useClientState((state) => hasSavedReview(state.welcome));
+}
+
+/** The desktop keeps which files are reviewed. */
+export function useReviewMarks(): boolean {
+  return useClientState((state) => hasReviewMarks(state.welcome));
 }
 
 /** The desktop shows and sets bookmarks (omp session pins). */

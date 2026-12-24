@@ -3,8 +3,86 @@
 //! (`pwa/src/app/screens/conversation/pending.ts`) so both clients answer omp the same way; the
 //! gateway validates every answer again ([`deck_service::ui_answer::value_for`]).
 
-use deck_core::ctl::{PendingUi, PendingUiKind, UiApprove, UiForm, UiFormField, UiQuestion};
+use deck_core::ctl::{
+    PendingUi, PendingUiKind, UiApprove, UiExtension, UiForm, UiFormField, UiQuestion,
+};
+use deck_service::controller::SessionTarget;
+use deck_service::gateway::protocol::ControllerInfo;
 use deck_service::ui_answer::{ApproveDecision, AskAnswer, FormAnswer, UiAnswer};
+use std::time::{Duration, SystemTime};
+
+/// One thing a session waits for the user with.
+#[derive(Clone, Copy)]
+pub struct Waiting<'a> {
+    pub controller: &'a ControllerInfo,
+    /// The dialog, when it can be answered away from its session; otherwise only in its tab.
+    pub ui: Option<&'a PendingUi>,
+    /// `None`: a gateway from before it kept track.
+    pub since_unix_ms: Option<u64>,
+}
+
+impl Waiting<'_> {
+    /// How long it has been waiting, from the first full minute on: "5m", "3h".
+    pub fn age(&self, now: SystemTime) -> Option<String> {
+        let since = SystemTime::UNIX_EPOCH + Duration::from_millis(self.since_unix_ms?);
+        (now.duration_since(since).ok()? >= Duration::from_secs(60))
+            .then(|| crate::sidebar::format_age(now, since))
+    }
+}
+
+/// Everything that waits for the user, longest wait first.
+pub fn waiting(controllers: &[ControllerInfo]) -> Vec<Waiting<'_>> {
+    let mut rows = Vec::new();
+    for controller in controllers {
+        let mut add = |ui, since_unix_ms| {
+            rows.push(Waiting {
+                controller,
+                ui,
+                since_unix_ms,
+            });
+        };
+        if controller.pending_ui.is_empty() {
+            if let Some(wait) = controller.waits.first() {
+                add(None, Some(wait.since_unix_ms));
+            }
+            continue;
+        }
+        for p in &controller.pending_ui {
+            let since = controller.waits.iter().find(|w| w.ui == Some(p.id));
+            let since = since.map(|w| w.since_unix_ms);
+            match p.extension {
+                // The user opened it.
+                Some(UiExtension::Search { .. }) => {}
+                Some(UiExtension::Plan { .. }) => add(None, since),
+                _ => add(Some(p), since),
+            }
+        }
+    }
+    rows.sort_by_key(|r| r.since_unix_ms.unwrap_or(u64::MAX));
+    rows
+}
+
+/// The session to look at after `current`, in the order of [`waiting`] and around its end. The
+/// longest waiting one when `current` waits for nothing.
+pub fn next_waiting<'a>(
+    rows: &[Waiting<'a>],
+    current: Option<&SessionTarget>,
+) -> Option<Waiting<'a>> {
+    let mut sessions: Vec<Waiting<'a>> = Vec::new();
+    for row in rows {
+        if sessions
+            .iter()
+            .all(|s| s.controller.target != row.controller.target)
+        {
+            sessions.push(*row);
+        }
+    }
+    let at = sessions
+        .iter()
+        .position(|s| Some(&s.controller.target) == current);
+    let next = at.map_or(0, |i| (i + 1) % sessions.len());
+    sessions.get(next).copied()
+}
 
 /// One question's draft of an `ask` dialog.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -517,6 +595,98 @@ mod tests {
             declinable: false,
             extension: None,
         }
+    }
+
+    fn session(name: &str, dialogs: &[u64], waits: &[(Option<u64>, u64)]) -> ControllerInfo {
+        let mut info: ControllerInfo = serde_json::from_value(serde_json::json!({
+            "target": SessionTarget {
+                epoch: deck_service::controller::ServiceEpoch([1; 16]),
+                key: deck_service::controller::SessionKey::tmux("omp-deck-test-1", name),
+                generation: 1,
+            },
+            "role": "Session", "label": name, "cwd": "/p", "session_path": null,
+            "backend": "Direct", "title": null, "activity": "Idle", "exit_code": null,
+            "status": "Idle", "busy": false, "current_model": null, "pending_switch": null,
+            "assumed_switch": null, "ctl_expect": true, "live_control": true,
+            "spawned_unix_ms": 1, "ctl_key": null, "live_cwd": null, "requests": [],
+            "views": 0, "controlled": false,
+        }))
+        .unwrap();
+        info.pending_ui = dialogs
+            .iter()
+            .map(|&id| PendingUi {
+                id,
+                ..ui(PendingUiKind::Confirm)
+            })
+            .collect();
+        info.waits = waits
+            .iter()
+            .map(|&(ui, since_unix_ms)| deck_service::gateway::protocol::Wait { ui, since_unix_ms })
+            .collect();
+        info
+    }
+
+    #[test]
+    fn the_cycle_visits_every_waiting_session_once_longest_wait_first() {
+        let all = [
+            session("idle", &[], &[]),
+            session("late", &[7], &[(Some(7), 900)]),
+            session("two", &[1, 2], &[(Some(1), 500), (Some(2), 100)]),
+            session("tab", &[], &[(None, 300)]),
+        ];
+        let rows = waiting(&all);
+        let named: Vec<_> = rows
+            .iter()
+            .map(|r| (r.controller.label.as_str(), r.ui.map(|p| p.id)))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("two", Some(2)),
+                ("tab", None),
+                ("two", Some(1)),
+                ("late", Some(7))
+            ]
+        );
+        let next = |i: usize| {
+            next_waiting(&rows, Some(&all[i].target))
+                .map(|r| r.controller.label.as_str())
+                .unwrap()
+        };
+        assert_eq!(
+            [next(0), next(2), next(3), next(1)],
+            ["two", "tab", "late", "two"]
+        );
+        assert!(next_waiting(&waiting(&all[..1]), None).is_none());
+    }
+
+    #[test]
+    fn dialogs_of_a_gateway_without_ages_come_last_and_a_search_is_nobodys_turn() {
+        let mut search = session("search", &[3], &[]);
+        search.pending_ui[0].extension = Some(UiExtension::Search {
+            query: String::new(),
+            revision: 1,
+            more: false,
+            error: None,
+            placeholder: String::new(),
+            loading: false,
+        });
+        let all = [
+            session("old gateway", &[1], &[]),
+            search,
+            session("known", &[2], &[(Some(2), 60_000)]),
+        ];
+        let rows = waiting(&all);
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let ages: Vec<_> = rows
+            .iter()
+            .map(|r| (r.controller.label.as_str(), r.age(at(60 + 300))))
+            .collect();
+        assert_eq!(
+            ages,
+            [("known", Some("5m".to_owned())), ("old gateway", None)]
+        );
+        assert_eq!(rows[0].age(at(90)), None, "less than a minute");
     }
 
     fn opt(label: &str) -> UiOption {

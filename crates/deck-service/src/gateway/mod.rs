@@ -8,6 +8,7 @@
 //! - [`jobs`]: the typed executors of every operation family over the real core/service code.
 //! - [`journal`]: the private durable record of accepted mutations (never replayed).
 //! - [`lifetime`]: modes, OS supervision (`omp-deck-gateway supervise`) and the maintenance barrier.
+//! - `go_back`: going back to the release an update replaced.
 //! - [`running`]: which backend sessions are alive and what they hold.
 //! - [`desktop`]: the OS notification adapter (delivery and activation, never classification).
 //! - [`remote`]: mobile access: the gateway key, relay settings, paired devices, the pairing
@@ -23,6 +24,7 @@ pub mod cli;
 pub mod client;
 pub mod desktop;
 mod engine;
+mod go_back;
 pub mod jobs;
 pub mod journal;
 pub mod lifetime;

@@ -314,6 +314,7 @@ fn card(
         "Git changes" => ("\u{e0e2}", BLUE),
         "GitHub runs" => ("\u{e0e3}", BLUE),
         "Agent's browser" | "Browser" => ("\u{e0e8}", BLUE),
+        "Files" => ("\u{e0cb}", BLUE),
         "Shell" => ("\u{e181}", BLUE),
         "Working directory" => ("\u{e0d7}", BLUE),
         "Context" | "Tokens" => ("\u{e06b}", BLUE),
@@ -540,7 +541,8 @@ fn usage(deck: &Deck, fallback: impl FnOnce() -> String) -> Div {
                             })
                             .when_some(quota.reset.as_ref(), |section, reset| {
                                 section.child(note(reset.clone()))
-                            }),
+                            })
+                            .children(quota.forecast.as_ref().map(crate::usage::forecast)),
                     );
                 }
                 if page.unlimited {

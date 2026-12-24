@@ -170,6 +170,29 @@ fn count(v: Option<f64>) -> Option<u64> {
     v.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64)
 }
 
+/// A tool result's details within [`MAX_DETAILS`]. An edit gives up its copies of the whole file
+/// first and then its diffs, so that the files it changed stay known.
+fn bounded_details(mut details: Value) -> Option<Value> {
+    fn without(details: &mut Value, keys: &[&str]) {
+        let Value::Object(top) = details else { return };
+        for key in keys {
+            top.remove(*key);
+        }
+        if let Some(Value::Array(files)) = top.get_mut("perFileResults") {
+            files.iter_mut().for_each(|file| without(file, keys));
+        }
+    }
+    let fits = |d: &Value| serde_json::to_vec(d).is_ok_and(|b| b.len() <= MAX_DETAILS);
+    without(&mut details, &["oldText", "newText"]);
+    if !fits(&details) {
+        without(&mut details, &["diff"]);
+        if !fits(&details) {
+            return None;
+        }
+    }
+    Some(details)
+}
+
 /// Cuts every string leaf to [`MAX_ARG_LEAF`] bytes (`…` appended); `None` when the result is
 /// still over [`MAX_ARGS_VALUE`] serialized.
 fn structured_args(mut args: Value) -> Option<Value> {
@@ -859,9 +882,7 @@ fn map_message(line: &[u8], out: &mut Vec<TranscriptItem>) {
         MessageRole::ToolResult => {
             let images = images_of(m.content.as_ref());
             let (text, truncated) = cap_bytes(text_of(m.content, "\n"), MAX_TOOL_RESULT);
-            let details = m
-                .details
-                .filter(|d| serde_json::to_vec(d).is_ok_and(|b| b.len() <= MAX_DETAILS));
+            let details = m.details.and_then(bounded_details);
             out.push(TranscriptItem::ToolResult {
                 call_id: m.tool_call_id.unwrap_or_default(),
                 name: m.tool_name.unwrap_or_default(),

@@ -13,7 +13,7 @@ use gpui::*;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const SENT_HOLD: Duration = Duration::from_secs(6);
@@ -24,6 +24,9 @@ pub(super) struct Inbox {
     source: Option<Arc<Vec<ControllerInfo>>>,
     active: Option<Key>,
     selected: Option<Key>,
+    /// Dialogs listed by any session, and what the queue shows of them and of sessions waiting
+    /// in their own tab.
+    dialogs: usize,
     count: usize,
     drafts: HashMap<Key, State>,
     focus: Option<FocusHandle>,
@@ -86,6 +89,12 @@ fn visit_asks<'a>(
 impl Inbox {
     pub fn count(&self) -> usize {
         self.count
+    }
+
+    /// How long the user has been waited for, from the first full minute on.
+    pub fn age(&self) -> Option<String> {
+        let source = self.source.as_deref()?;
+        model::waiting(source).first()?.age(SystemTime::now())
     }
 
     pub(super) fn replacement<'a>(&self, snap: &'a desktop::snap::Snap) -> Option<&'a str> {
@@ -167,10 +176,12 @@ impl Inbox {
         active: Option<&SessionTarget>,
     ) {
         let entries = source.as_deref().map(Vec::as_slice).unwrap_or_default();
-        let current = entries
+        let waiting = model::waiting(entries);
+        // What is answered in the tab (a plan review) is not covered by a note saying so.
+        let current = waiting
             .iter()
-            .find(|c| Some(&c.target) == active)
-            .and_then(|c| Some((c.target.clone(), c.pending_ui.first()?.id)));
+            .filter(|w| Some(&w.controller.target) == active)
+            .find_map(|w| Some((w.controller.target.clone(), w.ui?.id)));
         if current != self.active && current.is_some() {
             if !self.open {
                 self.focus = None;
@@ -179,11 +190,12 @@ impl Inbox {
             self.select(current.clone());
         }
         self.active = current;
-        let count = entries.iter().map(|c| c.pending_ui.len()).sum();
-        if count == 0 && self.count != 0 {
+        let dialogs = entries.iter().map(|c| c.pending_ui.len()).sum();
+        if dialogs == 0 && self.dialogs != 0 {
             self.open = false;
         }
-        self.count = count;
+        self.dialogs = dialogs;
+        self.count = waiting.len();
         self.drafts
             .retain(|k, _| find_request(entries, k).is_some());
         if self
@@ -192,9 +204,9 @@ impl Inbox {
             .is_none_or(|k| find_request(entries, k).is_none())
         {
             self.select(
-                entries
+                waiting
                     .iter()
-                    .find_map(|c| Some((c.target.clone(), c.pending_ui.first()?.id))),
+                    .find_map(|w| Some((w.controller.target.clone(), w.ui?.id))),
             );
         }
         if !self.open {
@@ -457,5 +469,47 @@ impl Deck {
             .detach();
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ControllerInfo, Inbox};
+    use std::sync::Arc;
+
+    fn session(dialog: serde_json::Value) -> ControllerInfo {
+        serde_json::from_value(serde_json::json!({
+            "target": super::SessionTarget {
+                epoch: deck_service::controller::ServiceEpoch([1; 16]),
+                key: deck_service::controller::SessionKey::tmux("omp-deck-test-1", "s"),
+                generation: 1,
+            },
+            "role": "Session", "label": "s", "cwd": "/p", "session_path": null,
+            "backend": "Direct", "title": null, "activity": "Idle", "exit_code": null,
+            "status": "Idle", "busy": false, "current_model": null, "pending_switch": null,
+            "assumed_switch": null, "ctl_expect": true, "live_control": true,
+            "spawned_unix_ms": 1, "ctl_key": null, "live_cwd": null, "requests": [],
+            "views": 0, "controlled": false, "pending_ui": [dialog],
+        }))
+        .expect("session")
+    }
+
+    #[test]
+    fn a_plan_review_is_not_covered_by_the_decision_center() {
+        let shown = |dialog| {
+            let session = session(dialog);
+            let target = session.target.clone();
+            let mut inbox = Inbox::default();
+            inbox.sync(Some(Arc::new(vec![session])), Some(&target));
+            (inbox.open, inbox.count())
+        };
+        let plan = serde_json::json!({
+            "id": 1, "kind": "select", "title": "Plan",
+            "extension": { "kind": "plan", "revision": 1, "refine": null },
+        });
+        // Counted, and answered where it is shown.
+        assert_eq!(shown(plan), (false, 1));
+        let question = serde_json::json!({ "id": 1, "kind": "confirm", "title": "Go on?" });
+        assert_eq!(shown(question), (true, 1));
     }
 }

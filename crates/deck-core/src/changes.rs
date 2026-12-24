@@ -6,15 +6,23 @@
 //! ever means itself. Write actions re-verify the repository root first, so a stale panel can
 //! never act on a different repository than the one it displays.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use crate::git::{self, GitBytes, native};
 
+mod ids;
+mod partial;
 mod scope;
 
+pub use ids::{ChangeIds, Hashes, change_ids, too_large};
+pub(crate) use partial::hunk_numbers;
+pub use partial::{Picked, commit, fingerprint, move_lines};
 pub use scope::{
     BranchBase, CommitInfo, History, Scope, branch_base, history, scoped_diff, scoped_list,
     scoped_patch,
@@ -87,6 +95,9 @@ pub struct Changes {
     /// `None` = detached HEAD.
     pub branch: Option<String>,
     pub files: Vec<ChangedFile>,
+    /// Names what is staged, on top of which commit and branch: [`commit`] wants it back.
+    #[serde(default)]
+    pub index: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +106,14 @@ pub enum ChangesError {
     Git { command: String, stderr: String },
     #[error("the repository at the panel's root changed or is gone")]
     RootChanged,
+    #[error("this file changed after its diff was read; nothing was moved. Look at it again")]
+    Stale,
+    #[error(
+        "what is staged, or the branch, changed after this list was read; nothing was committed. Look at it again"
+    )]
+    StagedChanged,
+    #[error("this file can only be staged or unstaged as a whole: {0}")]
+    ByFileOnly(&'static str),
     #[error("conflicted files cannot be discarded; resolve them first")]
     Conflicted,
     #[error("{0}")]
@@ -129,6 +148,20 @@ pub struct FileDiff {
     pub truncated: bool,
     pub added: u32,
     pub removed: u32,
+    /// Which change this shows ([`change_ids`]), when it was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    /// Names the bytes behind `text` when some of them are no UTF-8 and stand there as
+    /// replacement characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<String>,
+}
+
+impl FileDiff {
+    /// What [`move_lines`] wants back to know this diff again.
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&self.text, self.exact.as_deref())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -161,24 +194,35 @@ pub fn list(cwd: &Path) -> Result<Option<Changes>, ChangesError> {
     let Some(root) = root_of(cwd)? else {
         return Ok(None);
     };
-    let status = git::run_bytes(
-        git::command(
-            &root,
-            &["status", "--porcelain=v2", "-z", "--branch", "-unormal"],
-            true,
-        ),
-        SCAN_TIMEOUT,
-        64 * 1024 * 1024,
-    )?;
-    if !status.ok() {
-        return Err(failed("git status", &status));
-    }
-    let (branch, files) = parse_status(&status.stdout);
+    let (branch, files, index) = status(&root, None)?;
     Ok(Some(Changes {
         root,
         branch,
         files,
+        index,
     }))
+}
+
+/// Branch, changed files and [`Changes::index`] of the work tree `root`, by its own index or
+/// another file's.
+fn status(
+    root: &Path,
+    index: Option<&Path>,
+) -> Result<(Option<String>, Vec<ChangedFile>, String), ChangesError> {
+    let mut cmd = git::command(
+        root,
+        &["status", "--porcelain=v2", "-z", "--branch", "-unormal"],
+        true,
+    );
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    let out = git::run_bytes(cmd, SCAN_TIMEOUT, 64 * 1024 * 1024)?;
+    if out.ok() {
+        Ok(parse_status(&out.stdout))
+    } else {
+        Err(failed("git status", &out))
+    }
 }
 
 fn failed(command: &str, out: &GitBytes) -> ChangesError {
@@ -226,17 +270,22 @@ fn file_from(path: &[u8]) -> ChangedFile {
     }
 }
 
-/// Parses `status --porcelain=v2 -z --branch` output: `(branch, files)`. Malformed records are
-/// skipped with a log line.
-fn parse_status(bytes: &[u8]) -> (Option<String>, Vec<ChangedFile>) {
+/// Parses `status --porcelain=v2 -z --branch` output: `(branch, files, index)`, the last one as in
+/// [`Changes::index`]. Malformed records are skipped with a log line.
+fn parse_status(bytes: &[u8]) -> (Option<String>, Vec<ChangedFile>, String) {
     let mut branch = None;
     let mut files = Vec::new();
+    let mut index = Sha256::new();
     let mut records = bytes.split(|&b| b == 0).filter(|r| !r.is_empty());
     while let Some(rec) = records.next() {
         let Some(&kind) = rec.first() else { continue };
         // Fields are space separated; the path is the last one and may itself contain spaces.
         let fields = match kind {
             b'#' => {
+                if rec.starts_with(b"# branch.head ") || rec.starts_with(b"# branch.oid ") {
+                    index.update(rec);
+                    index.update([0]);
+                }
                 if let Some(head) = rec.strip_prefix(b"# branch.head ") {
                     let head = String::from_utf8_lossy(head).into_owned();
                     branch = (head != "(detached)").then_some(head);
@@ -270,6 +319,18 @@ fn parse_status(bytes: &[u8]) -> (Option<String>, Vec<ChangedFile>) {
         }
         let xy = parts[1];
         let mut f = file_from(parts[fields - 1]);
+        if xy[0] != b'.' {
+            // Everything but the state and mode of the file on disk.
+            for (i, part) in parts.iter().enumerate() {
+                let part = match i {
+                    1 => &part[..1],
+                    5 => continue,
+                    _ => part,
+                };
+                index.update(part);
+                index.update([0]);
+            }
+        }
         match kind {
             b'u' => f.conflicted = true,
             _ => {
@@ -284,7 +345,7 @@ fn parse_status(bytes: &[u8]) -> (Option<String>, Vec<ChangedFile>) {
         }
         files.push(f);
     }
-    (branch, files)
+    (branch, files, format!("{:x}", index.finalize()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -295,31 +356,34 @@ pub fn diff(root: &Path, file: &ChangedFile, side: DiffSide) -> Result<FileDiff,
     check_operand(&file.os_path)?;
     match side {
         DiffSide::Untracked => synthesize_untracked(root, file),
-        DiffSide::Staged | DiffSide::Unstaged => {
-            let mut args: Vec<OsString> = DIFF_FLAGS.iter().map(OsString::from).collect();
-            if side == DiffSide::Staged {
-                args.push("--cached".into());
-            }
-            args.push("--".into());
-            args.push(file.os_path.clone());
-            if side == DiffSide::Staged
-                && let Some(orig) = &file.orig_path
-            {
-                // Both names, so rename detection pairs them.
-                args.insert(args.len() - 2, "-M".into());
-                args.push(orig.into());
-            }
-            let out = git::run_bytes(
-                literal(git::command(root, &args, true)),
-                SCAN_TIMEOUT,
-                (MAX_DIFF_BYTES + 1) as u64,
-            )?;
-            if !out.ok() {
-                return Err(failed("git diff", &out));
-            }
-            Ok(finish_diff(&out.stdout))
-        }
+        DiffSide::Staged | DiffSide::Unstaged => Ok(finish_diff(&raw_diff(root, file, side)?)),
     }
+}
+
+/// What git prints for `file`, up to one byte more than is shown. `side` is not `Untracked`.
+fn raw_diff(root: &Path, file: &ChangedFile, side: DiffSide) -> Result<Vec<u8>, ChangesError> {
+    let mut args: Vec<OsString> = DIFF_FLAGS.iter().map(OsString::from).collect();
+    if side == DiffSide::Staged {
+        args.push("--cached".into());
+    }
+    args.push("--".into());
+    args.push(file.os_path.clone());
+    if side == DiffSide::Staged
+        && let Some(orig) = &file.orig_path
+    {
+        // Both names, so rename detection pairs them.
+        args.insert(args.len() - 2, "-M".into());
+        args.push(orig.into());
+    }
+    let out = git::run_bytes(
+        literal(git::command(root, &args, true)),
+        SCAN_TIMEOUT,
+        (MAX_DIFF_BYTES + 1) as u64,
+    )?;
+    if !out.ok() {
+        return Err(failed("git diff", &out));
+    }
+    Ok(out.stdout)
 }
 
 fn literal(mut cmd: std::process::Command) -> std::process::Command {
@@ -332,6 +396,7 @@ fn finish_diff(stdout: &[u8]) -> FileDiff {
     let over_bytes = stdout.len() > MAX_DIFF_BYTES;
     let kept = &stdout[..stdout.len().min(MAX_DIFF_BYTES)];
     let text = String::from_utf8_lossy(kept);
+    let exact = matches!(text, Cow::Owned(_)).then(|| partial::digest(kept));
     let mut out = String::new();
     let mut truncated = over_bytes;
     // A cut in the middle of a line leaves a partial last line: drop it.
@@ -381,6 +446,8 @@ fn finish_diff(stdout: &[u8]) -> FileDiff {
         truncated,
         added,
         removed,
+        change: None,
+        exact,
     }
 }
 
@@ -447,6 +514,8 @@ fn synthesize_untracked(root: &Path, file: &ChangedFile) -> Result<FileDiff, Cha
     }
     diff.text = text;
     diff.truncated = budget.truncated;
+    // Of its last file only.
+    diff.exact = None;
     Ok(diff)
 }
 
@@ -494,16 +563,25 @@ fn synth_file(
         // Sockets, FIFOs, vanished entries: nothing to show.
         return Ok(false);
     };
+    Ok(synth_content(rel, mode, &content, text, budget, diff))
+}
+
+/// [`synth_file`] of a file with `content`.
+fn synth_content(
+    rel: &OsStr,
+    mode: &str,
+    content: &[u8],
+    text: &mut String,
+    budget: &mut Budget,
+    diff: &mut FileDiff,
+) -> bool {
     if content[..content.len().min(BINARY_SNIFF)].contains(&0) {
-        return Ok(true);
+        return true;
     }
-    let mut content = content;
-    let mut cut = false;
-    if content.len() > MAX_DIFF_BYTES {
-        content.truncate(MAX_DIFF_BYTES);
-        cut = true;
-    }
-    let body = String::from_utf8_lossy(&content);
+    let mut cut = content.len() > MAX_DIFF_BYTES;
+    let content = &content[..content.len().min(MAX_DIFF_BYTES)];
+    let body = String::from_utf8_lossy(content);
+    diff.exact = matches!(body, Cow::Owned(_)).then(|| partial::digest(content));
     let mut body: &str = &body;
     if cut {
         body = body.rfind('\n').map_or("", |i| &body[..=i]);
@@ -555,7 +633,7 @@ fn synth_file(
     budget.bytes += chunk.len();
     budget.lines += chunk.matches('\n').count();
     text.push_str(&chunk);
-    Ok(false)
+    false
 }
 
 #[cfg(unix)]
@@ -659,6 +737,23 @@ fn check_operand(path: &OsStr) -> Result<(), ChangesError> {
     Ok(())
 }
 
+/// `operands` in runs that fit a command line.
+fn batches<'a, 'b>(mut operands: &'a [&'b OsStr]) -> impl Iterator<Item = &'a [&'b OsStr]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let fits = operands
+            .iter()
+            .take_while(|o| {
+                bytes += o.len() + 1;
+                bytes <= MAX_OPERAND_BYTES
+            })
+            .count();
+        let (batch, rest) = operands.split_at(fits.max(1).min(operands.len()));
+        operands = rest;
+        (!batch.is_empty()).then_some(batch)
+    })
+}
+
 /// Runs `git <verb…> -- <operands>` in batches that fit a command line; the first failure wins.
 fn run_batched(
     root: &Path,
@@ -666,24 +761,14 @@ fn run_batched(
     operands: &[&OsStr],
     timeout: Duration,
 ) -> Result<(), ChangesError> {
-    let mut start = 0;
-    while start < operands.len() {
-        let mut end = start;
-        let mut bytes = 0;
-        while end < operands.len()
-            && (end == start || bytes + operands[end].len() < MAX_OPERAND_BYTES)
-        {
-            bytes += operands[end].len() + 1;
-            end += 1;
-        }
+    for batch in batches(operands) {
         let mut args: Vec<&OsStr> = verb.iter().map(OsStr::new).collect();
         args.push(OsStr::new("--"));
-        args.extend_from_slice(&operands[start..end]);
+        args.extend_from_slice(batch);
         let out = git::run_bytes(literal(git::command(root, &args, false)), timeout, 1 << 20)?;
         if !out.ok() {
             return Err(failed(&format!("git {}", verb[0]), &out));
         }
-        start = end;
     }
     Ok(())
 }
@@ -862,4 +947,4 @@ fn unquote_c(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

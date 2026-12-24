@@ -22,6 +22,18 @@ pub(super) struct UsageUi {
     calendar: calendar::CalendarUi,
 }
 
+/// Whether a limit lasts until its reset, under its reset time.
+pub(crate) fn forecast(line: &usage::ForecastLine) -> Div {
+    label(line.text.clone())
+        .min_w_0()
+        .whitespace_normal()
+        .text_color(rgb(match line.tone {
+            usage::ForecastTone::Quiet => MUTED,
+            usage::ForecastTone::Fine => TEAL,
+            usage::ForecastTone::Short => GOLD,
+        }))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PageKey {
     Quota,

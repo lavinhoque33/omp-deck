@@ -22,7 +22,7 @@ use deck_core::omp::{
     SettingsCatalog,
 };
 use deck_core::sessions::{SessionsRoot, find_copy, find_fork, sessions_under};
-use deck_core::shell::{ShellInfo, Shells};
+use deck_core::shell::{Inside, Shells};
 use deck_core::worktree::{self, Removal, Removed, Worktree};
 
 use super::protocol::{
@@ -40,7 +40,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn failed(e: impl std::fmt::Display) -> GatewayError {
+pub(super) fn failed(e: impl std::fmt::Display) -> GatewayError {
     GatewayError::Failed(e.to_string())
 }
 
@@ -227,6 +227,24 @@ pub fn plan_view(p: &PreparedRestore) -> RestorePlanView {
     }
 }
 
+/// Which change of `file` a diff read right after this shows. Read first: should the file change
+/// in between, the diff is newer than its id, and marking it as reviewed is refused.
+fn change_of(
+    root: &Path,
+    scope: Option<&changes::Scope>,
+    file: &changes::ChangedFile,
+    side: changes::DiffSide,
+) -> Option<String> {
+    let mut ids = changes::change_ids(root, scope, &[file], &mut Default::default())
+        .inspect_err(|e| log::debug!("the change of {}: {e}", file.path))
+        .ok()?;
+    let sides = ids.remove(&file.path)?;
+    sides
+        .into_iter()
+        .find(|(s, _)| *s == side)
+        .map(|(_, id)| id)
+}
+
 /// Read-only queries that block. `None`: not a worker query (the engine answers it).
 pub fn query(ctx: &JobCtx, q: &Query) -> Option<Result<Answer, GatewayError>> {
     let r = match q {
@@ -253,13 +271,19 @@ pub fn query(ctx: &JobCtx, q: &Query) -> Option<Result<Answer, GatewayError>> {
             .omp()
             .and_then(|o| o.load_settings().map_err(failed))
             .map(|c| Answer::OmpSettings(sanitize(c))),
-        Query::Diff { root, file, side } => changes::diff(root, file, *side)
-            .map(Answer::Diff)
-            .map_err(failed),
+        Query::Diff { root, file, side } => {
+            let change = change_of(root, None, file, *side);
+            changes::diff(root, file, *side)
+                .map(|d| Answer::Diff(changes::FileDiff { change, ..d }))
+                .map_err(failed)
+        }
         Query::Patch { root } => changes::patch(root).map(Answer::Patch).map_err(failed),
-        Query::ScopedDiff { root, file, scope } => changes::scoped_diff(root, file, scope)
-            .map(Answer::Diff)
-            .map_err(failed),
+        Query::ScopedDiff { root, file, scope } => {
+            let change = change_of(root, Some(scope), file, changes::DiffSide::Unstaged);
+            changes::scoped_diff(root, file, scope)
+                .map(|d| Answer::Diff(changes::FileDiff { change, ..d }))
+                .map_err(failed)
+        }
         Query::ScopedPatch { root, scope } => changes::scoped_patch(root, scope)
             .map(Answer::Patch)
             .map_err(failed),
@@ -552,20 +576,37 @@ pub fn switch_branch(dir: &Path, branch: &str) -> Result<Done, GatewayError> {
         .map_err(failed)
 }
 
-/// Why a folder cannot be removed under the user's own shells inside it (`inside`): one of them
-/// is running something.
-fn busy_shell(inside: &[ShellInfo]) -> Option<String> {
-    let job = inside.iter().find_map(|s| s.job.as_ref())?;
-    // Not the whole command line: this text also reaches the phone.
-    let program = job.command.split_whitespace().next().unwrap_or("a command");
-    Some(format!(
-        "a shell in it is still running “{program}”. End that shell first, or let it finish"
-    ))
+/// The idle shells in `dir`, or why it cannot be removed under the user's own shells: one of
+/// them runs something there, or it is not known whether one does. Blocking.
+fn idle_shells(shells: &Shells, dir: &Path) -> Result<Vec<String>, String> {
+    let inside = shells
+        .inside(dir)
+        .map_err(|e| format!("whether a shell still works in it cannot be told: {e}"))?;
+    let mut idle = Vec::new();
+    for (name, stands) in inside {
+        match stands {
+            Inside::Idle => idle.push(name),
+            Inside::Runs(command) => {
+                // Not the whole command line: this text also reaches the phone.
+                let program = command.split_whitespace().next().unwrap_or("a command");
+                return Err(format!(
+                    "a shell in it is still running “{program}”. End that shell first, or let it finish"
+                ));
+            }
+            Inside::Silent => {
+                return Err(
+                    "one of your shells does not tell what it is doing, so it may still work in it. Try again, or end that shell first"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    Ok(idle)
 }
 
-/// [`busy_shell`] of `dir`, asked now. Blocking.
+/// Why `dir` cannot be removed under the user's own shells now. Blocking.
 pub fn shell_in_the_way(shells: Option<&Shells>, dir: &Path) -> Option<String> {
-    busy_shell(&shells?.inside(dir))
+    idle_shells(shells?, dir).err()
 }
 
 /// Ends the idle shells in `dir`, which is about to go away; refuses while one is busy.
@@ -573,13 +614,9 @@ fn end_shells(shells: Option<&Shells>, dir: &Path) -> Result<(), GatewayError> {
     let Some(shells) = shells else {
         return Ok(());
     };
-    let inside = shells.inside(dir);
-    if let Some(why) = busy_shell(&inside) {
-        return Err(GatewayError::Refused(why));
-    }
-    for s in &inside {
-        if let Err(e) = shells.end(&s.name) {
-            log::warn!("ending shell {} before a removal: {e}", s.name);
+    for name in idle_shells(shells, dir).map_err(GatewayError::Refused)? {
+        if let Err(e) = shells.end(&name) {
+            log::warn!("ending shell {name} before a removal: {e}");
         }
     }
     Ok(())
