@@ -26,9 +26,13 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
 pub(crate) fn init() -> TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     git(dir.path(), &["init", "-q", "-b", "main"]);
-    // The library's own git runs (restore, add, …) must see LF-only checkouts whatever the
-    // machine's `core.autocrlf` is (windows-latest sets it to true system-wide).
-    git(dir.path(), &["config", "core.autocrlf", "false"]);
+    // The library's own git runs (commit, restore, …) must not depend on the machine: CI has no
+    // identity, and windows-latest sets `core.autocrlf` system-wide.
+    let config = dir.path().join(".git/config");
+    let mut text = fs::read_to_string(&config).expect("read");
+    text.push_str("[core]\n\tautocrlf = false\n[commit]\n\tgpgsign = false\n");
+    text.push_str("[user]\n\tname = T\n\temail = t@example.com\n");
+    fs::write(&config, text).expect("write");
     dir
 }
 

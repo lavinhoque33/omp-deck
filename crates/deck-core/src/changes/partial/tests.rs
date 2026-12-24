@@ -377,9 +377,6 @@ fn random_picks_move_what_they_say() {
 fn a_commit_takes_what_was_staged_when_the_user_looked() {
     let dir = init();
     let d = dir.path();
-    git(d, &["config", "user.name", "T"]);
-    git(d, &["config", "user.email", "t@example.com"]);
-    git(d, &["config", "commit.gpgsign", "false"]);
     write(d, "a.txt", "a\n");
     write(d, "b.txt", "b\n");
     commit_all(d);
@@ -444,9 +441,6 @@ fn script(path: &Path, body: &str) {
 fn to_commit() -> tempfile::TempDir {
     let dir = init();
     let d = dir.path();
-    git(d, &["config", "user.name", "T"]);
-    git(d, &["config", "user.email", "t@example.com"]);
-    git(d, &["config", "commit.gpgsign", "false"]);
     write(d, "a.txt", "a\n");
     write(d, "b.txt", "b\n");
     commit_all(d);
@@ -512,8 +506,6 @@ fn a_place_that_changed_after_the_check_is_not_committed_to() {
 fn the_first_commit_of_a_repository_works() {
     let dir = init();
     let d = dir.path();
-    git(d, &["config", "user.name", "T"]);
-    git(d, &["config", "user.email", "t@example.com"]);
     write(d, "a.txt", "a\n");
     git(d, &["add", "a.txt"]);
     commit(d, "first", &listed(d).index).expect("commit");

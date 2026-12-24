@@ -247,13 +247,19 @@ fn a_pipe_is_not_waited_for() {
 fn marks_say_what_a_line_is_since_the_last_commit() {
     let dir = init();
     let d = dir.path();
-    write(d, "a:b [x].txt", "1\n2\n3\n4\n5\n6\n");
+    // Characters git's path patterns and revisions give a meaning; Windows allows no colon.
+    let name = if cfg!(windows) {
+        "a b [x].txt"
+    } else {
+        "a:b [x].txt"
+    };
+    write(d, name, "1\n2\n3\n4\n5\n6\n");
     commit_all(d);
-    let path = d.join("a:b [x].txt");
+    let path = d.join(name);
     assert_eq!(marks(&path), Marks::default());
-    write(d, "a:b [x].txt", "1\ntwo\n3\nnew\n4\n6\n");
+    write(d, name, "1\ntwo\n3\nnew\n4\n6\n");
     git(d, &["add", "."]);
-    write(d, "a:b [x].txt", "1\ntwo\n3\nnew\n4\n6\nlast\n");
+    write(d, name, "1\ntwo\n3\nnew\n4\n6\nlast\n");
     let m = marks(&path);
     let of: Vec<Option<Mark>> = (0..=8).map(|line| m.of(line)).collect();
     use Mark::{Added, Changed, Removed};
@@ -274,7 +280,7 @@ fn marks_say_what_a_line_is_since_the_last_commit() {
     assert_eq!(m.starts, [2, 4, 5, 7]);
     write(d, "sub/new.txt", "x\n");
     assert!(marks(&d.join("sub/new.txt")).untracked);
-    write(d, "a:b [x].txt", "3\n4\n5\n6\n");
+    write(d, name, "3\n4\n5\n6\n");
     assert_eq!(marks(&path).of(0), Some(Removed));
 }
 
