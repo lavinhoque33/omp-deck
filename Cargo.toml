@@ -80,6 +80,12 @@ suppaftp = { version = "12.2", default-features = false, features = ["rustls-rin
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "3"
 
+# Tests inherit this. With full debug info each deck-service test binary was about 450 MB, and cargo keeps every
+# old copy: target/ reached 138 GB in three days. Line tables keep file:line in backtraces; for a debugger that
+# shows variables, build with CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
 
