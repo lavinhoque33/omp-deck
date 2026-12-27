@@ -496,6 +496,10 @@ impl Facts {
                 .error_message
                 .map(|e| cap_bytes(e, MAX_ERROR).0)
                 .or_else(|| self.last_error.take());
+        } else {
+            // An answer after the exit: omp opened the agent again (any message wakes a parked
+            // one). A turn the exit cut off is written after it too, but as aborted.
+            self.exit = None;
         }
     }
 

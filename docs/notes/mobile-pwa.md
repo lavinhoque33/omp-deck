@@ -290,6 +290,12 @@ Desktop: `gateway/engine/phone_work.rs`. Phone: `push/Notifier.kt`, `PushWork` i
 | `updates` | — | `{ omp: OmpUpdateView, app: AppUpdateView }` |
 | `device` | — | `{ name, permissions, push: PushStateView, gateway_version, mode }` |
 
+Agent status (`agents`, and the counts in `cards`; 2026-12-27): the transcript's status set right by omp's own registry
+from live control, by the rule the desktop rows use (`AgentStatus::with_live`). A woken agent's transcript reads
+"finished" until its first answer (median 6 s, p90 17 s), so files alone lag. omp's `activity` replaces `current` while
+the agent runs. A session this gateway runs counts as alive until its process exits: omp closes the session file between
+writes, so an unopened file proves nothing. Without live control the files alone decide.
+
 ### Additive fields (no gate)
 
 - `Welcome.push_key: String`: the VAPID public key (base64url of the 65-byte uncompressed P-256 point).

@@ -555,32 +555,11 @@ pub fn overlay(base: &Arc<AgentsSnapshot>, live: &LiveSnapshot) -> Arc<AgentsSna
         let Some(l) = by_id.get(a.id.as_str()) else {
             continue;
         };
-        let (status, current) = match l.status {
-            LiveStatus::Running => (
-                AgentStatus::Running,
-                l.activity.clone().or_else(|| a.current.clone()),
-            ),
-            LiveStatus::Aborted => (AgentStatus::Aborted, a.current.clone()),
-            // Between turns: the file may still look "running" (or "aborted", after a revive)
-            // until its last entry settles; the agent is waiting for input, not working.
-            LiveStatus::Idle => (
-                if matches!(a.status, AgentStatus::Running | AgentStatus::Aborted) {
-                    AgentStatus::Done
-                } else {
-                    a.status
-                },
-                a.current.clone(),
-            ),
-            // Parked agents keep whatever the files say.
-            LiveStatus::Parked => (
-                if a.status == AgentStatus::Running {
-                    AgentStatus::Done
-                } else {
-                    a.status
-                },
-                a.current.clone(),
-            ),
-        };
+        let status = a.status.with_live(l.status);
+        let current = (l.activity.as_ref())
+            .filter(|_| status == AgentStatus::Running)
+            .or(a.current.as_ref())
+            .cloned();
         if status != a.status || current != a.current {
             edits.push((i, status, current));
         }

@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use deck_core::agents::{AgentStatus, TranscriptItem, TranscriptWindow};
+use deck_core::agents::{TranscriptItem, TranscriptWindow};
 use deck_core::changes::{ChangedFile, Changes};
+use deck_core::ctl::LiveSnapshot;
 use deck_core::fleet::{FleetSession, FleetTarget};
 use deck_core::omp::DeleteTarget;
 use deck_core::sessions::{ProjectGroup, SessionEntry};
@@ -22,6 +23,7 @@ use deck_remote::api::{
 };
 use deck_term::InputMeta;
 
+use super::sessions::Managed;
 use super::spelling::{self, Canon, same_spelling};
 use super::{ClientState, Conn, Engine, Fin, Sink, ViewOp};
 use crate::controller::{
@@ -271,11 +273,16 @@ impl DeviceConn {
                     true
                 }
                 (Feed::Inbox {}, Topic::Notifications) => true,
-                (Feed::Cards { .. }, Topic::Fleet) => true,
+                (Feed::Cards { .. }, Topic::Fleet | Topic::Live(_)) => true,
                 // The cards' targets (session files, liveness) follow the sessions.
-                (Feed::Cards { .. }, Topic::Sessions | Topic::Running) => {
+                (Feed::Cards { .. }, Topic::Sessions | Topic::Running | Topic::Controllers) => {
                     follow = true;
                     false
+                }
+                (Feed::Agents { .. }, Topic::Sessions | Topic::Running | Topic::Controllers)
+                | (Feed::Context { .. }, Topic::Sessions) => {
+                    follow = true;
+                    true
                 }
                 (Feed::Transcript { .. }, Topic::Transcript(p))
                 | (Feed::Checkpoints { .. }, Topic::Checkpoints(p))
@@ -319,10 +326,6 @@ impl DeviceConn {
                 (Feed::Worktrees { .. }, Topic::Sessions) => {
                     follow = true;
                     false
-                }
-                (Feed::Agents { .. } | Feed::Context { .. }, Topic::Sessions) => {
-                    follow = true;
-                    true
                 }
                 _ => false,
             };
@@ -860,20 +863,21 @@ fn live_session(
     }
 }
 
-fn card(id: &str, s: &FleetSession) -> api::Card {
+fn card(id: &str, s: &FleetSession, live: Option<&LiveSnapshot>) -> api::Card {
     let mut agents = api::AgentCounts {
         running: 0,
         done: 0,
         failed: 0,
         total: count(s.agents.len()),
     };
+    let live = views::live_agents(live);
     for a in s.agents.iter() {
-        match a.status {
-            AgentStatus::Running => agents.running += 1,
-            AgentStatus::Done => agents.done += 1,
-            AgentStatus::Failed | AgentStatus::Aborted | AgentStatus::Interrupted => {
-                agents.failed += 1;
-            }
+        match views::agent_status(a, live.get(a.id.as_str()).copied()) {
+            api::AgentStatus::Running => agents.running += 1,
+            api::AgentStatus::Done | api::AgentStatus::Parked => agents.done += 1,
+            api::AgentStatus::Failed
+            | api::AgentStatus::Aborted
+            | api::AgentStatus::Interrupted => agents.failed += 1,
         }
     }
     api::Card {
@@ -1564,13 +1568,32 @@ impl Engine {
         self.sessions_watch.latest().unwrap_or_default()
     }
 
+    /// The sessions running on the session file `path`.
+    fn running_on<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Managed> {
+        self.sess.managed.iter().filter(move |m| {
+            !m.exited() && m.ctl.session_path().is_some_and(|p| same_spelling(p, path))
+        })
+    }
+
+    /// omp's latest live-control snapshot of the session file `path`.
+    fn live_of_file(&self, path: &Path) -> Option<Arc<LiveSnapshot>> {
+        self.running_on(path)
+            .find_map(|m| m.live.as_ref()?.client.latest())
+    }
+
+    /// Whether the omp that owns the session file `path` runs. omp closes the file between
+    /// writes, so an unopened one says nothing about a session this gateway runs.
+    fn omp_runs(&self, path: &Path) -> bool {
+        self.running_on(path).next().is_some()
+            || (self.running.latest()).is_some_and(|r| r.holder(path).is_some())
+    }
+
     /// The topics and fleet targets a device's feeds follow.
     fn device_interest(
         &self,
         feeds: &BTreeMap<Feed, FeedState>,
     ) -> (BTreeSet<Topic>, Vec<FleetTarget>) {
         let groups = self.groups();
-        let running = self.running.latest();
         let mut subs = BTreeSet::new();
         let mut fleet: Vec<FleetTarget> = Vec::new();
         for (feed, st) in feeds {
@@ -1587,9 +1610,7 @@ impl Engine {
                         fleet.push(FleetTarget {
                             session: s.path.clone(),
                             cwd: s.cwd.clone(),
-                            owner_alive: running
-                                .as_deref()
-                                .is_some_and(|r| r.holder(&s.path).is_some()),
+                            owner_alive: self.omp_runs(&s.path),
                         });
                     }
                 }
@@ -1778,7 +1799,7 @@ impl Engine {
                     .filter_map(|id| {
                         let s = resolve_session(&groups, id).ok()?;
                         let f = snap.sessions.iter().find(|f| f.session == s.path)?;
-                        Some(card(id, f))
+                        Some(card(id, f, self.live_of_file(&s.path).as_deref()))
                     })
                     .collect();
                 fit_feed(feed, &cards, |cards, truncated| FeedValue::Cards {
@@ -3674,9 +3695,9 @@ mod tests {
             cost,
             ..Default::default()
         };
-        assert_eq!(card("s", &fleet(0.25)).cost, Some(0.25));
+        assert_eq!(card("s", &fleet(0.25), None).cost, Some(0.25));
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert_eq!(card("s", &fleet(bad)).cost, None);
+            assert_eq!(card("s", &fleet(bad), None).cost, None);
         }
         let model = |cost: f64| deck_core::omp::ModelInfo {
             cost_input: Some(cost),

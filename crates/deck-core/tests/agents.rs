@@ -886,6 +886,63 @@ fn trailing_bookkeeping_does_not_inflate_duration_or_last_activity() {
         .unwrap();
     assert_eq!(last.as_millis(), 1_792_576_921_000);
 }
+
+/// omp parks a finished agent (writing `session_exit`) and opens it again for the next message,
+/// which is rarely a user message. The exit belongs to the finished run, not to the new one.
+#[test]
+fn an_agent_woken_after_its_exit_is_followed_again() {
+    let message = r#"{"type":"custom_message","customType":"irc","content":"go on","display":true,"id":"c1","parentId":"x","timestamp":"2026-10-21T11:00:00.000Z"}"#;
+    let calls = r#"{"type":"message","id":"b1","parentId":"c1","timestamp":"2026-10-21T11:00:02.000Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"w1","name":"bash","arguments":{"command":"make"}}],"stopReason":"toolUse"}}"#;
+    let finish = concat!(
+        r#"{"type":"message","id":"r1","parentId":"b1","timestamp":"2026-10-21T11:00:03.000Z","message":{"role":"toolResult","toolCallId":"w1","toolName":"bash","content":[{"type":"text","text":"ok"}],"isError":false}}"#,
+        "\n",
+        r#"{"type":"message","id":"b2","parentId":"r1","timestamp":"2026-10-21T11:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Done."}],"stopReason":"stop"}}"#,
+    );
+    let killed = r#"{"type":"custom","customType":"session_exit","data":{"reason":"sigterm","kind":"signal"},"id":"x2","parentId":"b1","timestamp":"2026-10-21T11:00:03.000Z"}"#;
+    // Parked after its answer, and cut off by a signal.
+    for (id, before) in [
+        ("DoneAgent", AgentStatus::Done),
+        ("InterruptedAgent", AgentStatus::Interrupted),
+    ] {
+        let (d, session) = store();
+        let path = d.path().join(format!("sess/{id}.jsonl"));
+        let mut scanner = AgentsScanner::new(session.clone());
+        let mut status = |line: &str, alive: bool| {
+            append(&path, format!("{line}\n").as_bytes());
+            find(&scanner.scan(alive), id).status
+        };
+        // A message alone may wait in the queue: only an answer proves that the agent works.
+        assert_eq!(status(message, true), before, "{id}: message only");
+        assert_eq!(status(calls, true), AgentStatus::Running, "{id}: at work");
+        assert_eq!(
+            status("", false),
+            AgentStatus::Interrupted,
+            "{id}: omp gone"
+        );
+        assert_eq!(status(finish, true), AgentStatus::Done, "{id}: finished");
+
+        // Cut off again: the new exit counts.
+        let (d, session) = store();
+        let path = d.path().join(format!("sess/{id}.jsonl"));
+        append(&path, format!("{message}\n{calls}\n{killed}\n").as_bytes());
+        let snap = AgentsScanner::new(session).scan(true);
+        assert_eq!(find(&snap, id).status, AgentStatus::Interrupted, "{id}");
+    }
+
+    // omp closes a cut-off turn with an aborted answer after the exit: that is no new run.
+    let (d, session) = store();
+    append(
+        &d.path().join("sess/InterruptedAgent.jsonl"),
+        concat!(
+            r#"{"type":"message","id":"r1","parentId":"x","timestamp":"2026-10-21T10:04:31.000Z","message":{"role":"toolResult","toolCallId":"tu5","toolName":"bash","content":[{"type":"text","text":"Interrupted"}],"isError":true}}"#, "\n",
+            r#"{"type":"message","id":"b1","parentId":"r1","timestamp":"2026-10-21T10:04:31.100Z","message":{"role":"assistant","content":[],"stopReason":"aborted","errorMessage":"Interrupted"}}"#, "\n",
+        )
+        .as_bytes(),
+    );
+    let snap = AgentsScanner::new(session).scan(true);
+    assert_eq!(find(&snap, "InterruptedAgent").status, AgentStatus::Aborted);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Activity feed
 

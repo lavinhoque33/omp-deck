@@ -1716,24 +1716,11 @@ impl Engine {
                 let path = st.path.as_deref()?;
                 let snap = self.fleet_latest()?;
                 let f = snap.sessions.iter().find(|f| f.session == path)?;
-                let live = self
-                    .sess
-                    .managed
-                    .iter()
-                    .filter(|m| {
-                        m.ctl
-                            .session_path()
-                            .is_some_and(|p| super::same_spelling(p, path))
-                    })
-                    .find_map(|m| m.live.as_ref()?.client.latest());
+                let live = self.live_of_file(path);
+                let live = views::live_agents(live.as_deref());
                 let list: Vec<api::AgentView> = views::agent_order(&f.agents)
                     .into_iter()
-                    .map(|a| {
-                        let l = live
-                            .as_deref()
-                            .and_then(|s| s.agents.iter().find(|x| x.id == a.id));
-                        views::agent(a, l, canon)
-                    })
+                    .map(|a| views::agent(a, live.get(a.id.as_str()).copied(), canon))
                     .collect();
                 fit_feed(feed, &list, |agents, truncated| FeedValue::Agents {
                     session: session.clone(),
@@ -2038,11 +2025,7 @@ impl Engine {
                 fleet.push(deck_core::fleet::FleetTarget {
                     session: path.clone(),
                     cwd: g.cwd.clone(),
-                    owner_alive: self
-                        .running
-                        .latest()
-                        .as_deref()
-                        .is_some_and(|r| r.holder(path).is_some()),
+                    owner_alive: self.omp_runs(path),
                 });
             }
             Feed::Worktrees { .. } => {

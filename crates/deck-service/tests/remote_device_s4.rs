@@ -2128,6 +2128,238 @@ exec sleep 120
         })
     }
 
+    /// Resumes `SEED` from the phone; the running session and the folder its live-control
+    /// socket belongs in.
+    fn resume_scripted(sb: &Sandbox, d: &mut Device, seq: &mut u64) -> (api::LiveRef, PathBuf) {
+        let DoneView::Session { live } = done(journaled(
+            d,
+            seq,
+            Op::Resume {
+                session: SEED.into(),
+            },
+        )) else {
+            panic!("no resumed session");
+        };
+        let marker = sb.agent().join("ctl-path");
+        let ctl = wait_for("the scripted session's control dir", STEP, || {
+            let shown = std::fs::read_to_string(&marker).ok()?;
+            (!shown.trim().is_empty()).then(|| PathBuf::from(shown.trim()))
+        });
+        (live, ctl)
+    }
+
+    /// omp's agent registry behind a live-control socket: every link gets the current agents
+    /// and each later change.
+    struct Registry {
+        /// The links and the snapshot a new one starts with.
+        state: Arc<std::sync::Mutex<(Vec<UnixStream>, String)>>,
+        source: PathBuf,
+    }
+
+    impl Registry {
+        fn snapshot(source: &Path, agents: Value) -> String {
+            let v = json!({
+                "t":"agents", "pid":std::process::id(), "agents":agents, "mainIdle":true,
+                "sessionFile":source
+            });
+            format!("{v}\n")
+        }
+
+        fn serve(ctl: &Path, source: &Path, agents: Value) -> Registry {
+            let listener = UnixListener::bind(ctl.join("ctl.sock")).unwrap();
+            let first = Registry::snapshot(source, agents);
+            let state = Arc::new(std::sync::Mutex::new((Vec::new(), first)));
+            let shared = state.clone();
+            // Ends with this case's own process.
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    {
+                        let mut state = shared.lock().unwrap();
+                        let hello = json!({"t":"hello","v":1,"pid":std::process::id()});
+                        let _ = stream.write_all(format!("{hello}\n{}", state.1).as_bytes());
+                        state.0.push(stream.try_clone().unwrap());
+                    }
+                    let shared = shared.clone();
+                    std::thread::spawn(move || {
+                        for line in lines.map_while(Result::ok) {
+                            let cmd: Value = serde_json::from_str(&line).unwrap();
+                            let reply = json!({"t":"reply","rid":cmd["rid"],"ok":true});
+                            let _one_writer = shared.lock().unwrap();
+                            if stream.write_all(format!("{reply}\n").as_bytes()).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            Registry {
+                state,
+                source: source.to_owned(),
+            }
+        }
+
+        fn says(&self, agents: Value) {
+            let mut state = self.state.lock().unwrap();
+            state.1 = Registry::snapshot(&self.source, agents);
+            let (links, line) = &mut *state;
+            links.retain_mut(|s| s.write_all(line.as_bytes()).is_ok());
+        }
+    }
+
+    /// The phone's agent list and card counts follow omp's own registry, also while nothing is
+    /// written to a transcript, and a running omp that has no session file open is still alive.
+    #[test]
+    fn phone_agents_follow_omps_own_status() {
+        if !support::isolated_device_test("tree_nav::phone_agents_follow_omps_own_status") {
+            return;
+        }
+        let sb = Sandbox::new("ta", OMP_CONFIG);
+        sb.report_failures();
+        install_script(&sb);
+        sb.seed_session(SEED);
+        let dir = sb.profile.sessions_root.join("--proj--");
+        let source = dir.join(format!("{SEED}.jsonl"));
+        std::fs::create_dir(dir.join(SEED)).unwrap();
+        let answer = |stop: &str| {
+            let content = match stop {
+                "stop" => json!([{"type":"text","text":"Done."}]),
+                _ => {
+                    json!([{"type":"toolCall","id":"t1","name":"bash","arguments":{"command":"make"}}])
+                }
+            };
+            format!(
+                r#"{{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-10-29T00:00:02Z","message":{{"role":"assistant","content":{content},"stopReason":"{stop}"}}}}"#
+            )
+        };
+        let parked = r#"{"type":"custom","customType":"session_exit","data":{"reason":"dispose","kind":"normal"},"id":"x1","parentId":"a1","timestamp":"2026-10-29T00:00:03Z"}"#;
+        for (id, rest) in [
+            // Finished and parked by omp.
+            ("Worker", format!("{}\n{parked}", answer("stop"))),
+            // At work, and missing from omp's registry: only its transcript speaks.
+            ("Busy", answer("toolUse")),
+        ] {
+            std::fs::write(
+                dir.join(SEED).join(format!("{id}.jsonl")),
+                format!(
+                    "{}\n{}\n{rest}\n",
+                    json!({"type":"session","version":3,"id":id,"cwd":sb.proj(),"timestamp":"2026-10-29T00:00:00Z"}),
+                    r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-10-29T00:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Build it"}]}}"#,
+                ),
+            )
+            .unwrap();
+        }
+        let relay = Relay::start(sb.root.join("relay"));
+        let client = sb.client();
+        wait_for("the gateway link", STEP, || {
+            matches!(client.link(), Link::Up(_)).then_some(())
+        });
+        run(
+            &client,
+            Mutation::RelaySet {
+                url: relay.url(),
+                room_key: SecretText::new(relay.key.encode()),
+            },
+        )
+        .unwrap();
+        wait_mobile(&client, "the relay link", |m| m.link == RelayLink::Up);
+        let permissions = Permissions {
+            control: true,
+            manage: true,
+        };
+        let phone = pair(&client, &relay, "Agents phone", permissions);
+        let mut d = Device::connect_with(&relay, &phone, "Agents phone", &[api::FEATURE_S4]);
+        let mut seq = d.welcome.next_seq;
+        let (live, ctl) = resume_scripted(&sb, &mut d, &mut seq);
+        let worker = |status: &str, activity: Option<&str>| json!([{"id":"Worker","name":"task","status":status,"activity":activity}]);
+        let omp = Registry::serve(&ctl, &source, worker("parked", None));
+        for feed in [
+            Feed::Agents {
+                session: SEED.into(),
+            },
+            Feed::Cards {
+                sessions: vec![SEED.into()],
+            },
+        ] {
+            assert!(matches!(
+                d.call(&mut [], None, Op::Subscribe { feed }),
+                ReplyResult::Ok(Resp::Unit {})
+            ));
+        }
+        // Both feeds must arrive at `Worker`, `Busy` and the counts (running, done, failed).
+        let shows = |d: &mut Device,
+                     what: &str,
+                     worker: (api::AgentStatus, Option<&str>),
+                     busy: api::AgentStatus,
+                     counts: (u32, u32, u32)| {
+            d.take(&mut [], &format!("the list: {what}"), STEP, |r| {
+                let Event::Feed {
+                    value: FeedValue::Agents { agents, .. },
+                    ..
+                } = event(r)?
+                else {
+                    return None;
+                };
+                let of = |id: &str| agents.iter().find(|a| a.id == id);
+                let (w, b) = (of("Worker")?, of("Busy")?);
+                ((w.status, w.current.as_deref()) == worker && b.status == busy).then_some(())
+            });
+            d.take(&mut [], &format!("the card: {what}"), STEP, |r| {
+                let Event::Feed {
+                    value: FeedValue::Cards { cards, .. },
+                    ..
+                } = event(r)?
+                else {
+                    return None;
+                };
+                let n = cards.first()?.agents;
+                ((n.running, n.done, n.failed) == counts).then_some(())
+            });
+            d.records.retain(|r| {
+                !matches!(
+                    event(r),
+                    Some(Event::Feed {
+                        value: FeedValue::Agents { .. } | FeedValue::Cards { .. },
+                        ..
+                    })
+                )
+            });
+        };
+        use api::AgentStatus as S;
+        shows(&mut d, "parked", (S::Parked, None), S::Running, (1, 1, 0));
+        // From here on no transcript is written.
+        for _ in 0..2 {
+            omp.says(worker("running", Some("Reading the log")));
+            shows(
+                &mut d,
+                "woken",
+                (S::Running, Some("Reading the log")),
+                S::Running,
+                (2, 0, 0),
+            );
+            omp.says(worker("parked", None));
+            shows(
+                &mut d,
+                "parked again",
+                (S::Parked, None),
+                S::Running,
+                (1, 1, 0),
+            );
+        }
+        omp.says(worker("running", Some("Reading the log")));
+        shows(
+            &mut d,
+            "woken last",
+            (S::Running, Some("Reading the log")),
+            S::Running,
+            (2, 0, 0),
+        );
+        // The session ends: its last words no longer count, only the files do.
+        done(journaled(&mut d, &mut seq, Op::Kill { live }));
+        shows(&mut d, "ended", (S::Done, None), S::Interrupted, (0, 1, 1));
+    }
+
     #[test]
     fn scripted_phone_tree_and_fork_resume() {
         if !support::isolated_device_test("tree_nav::scripted_phone_tree_and_fork_resume") {
@@ -2195,20 +2427,7 @@ exec sleep 120
             ],
         );
         let mut seq = d.welcome.next_seq;
-        let DoneView::Session { live } = done(journaled(
-            &mut d,
-            &mut seq,
-            Op::Resume {
-                session: SEED.into(),
-            },
-        )) else {
-            panic!("no resumed session");
-        };
-        let marker = sb.agent().join("ctl-path");
-        let ctl = wait_for("the scripted session's control dir", STEP, || {
-            let shown = std::fs::read_to_string(&marker).ok()?;
-            (!shown.trim().is_empty()).then(|| PathBuf::from(shown.trim()))
-        });
+        let (live, ctl) = resume_scripted(&sb, &mut d, &mut seq);
         let listener = UnixListener::bind(ctl.join("ctl.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));

@@ -5,10 +5,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use deck_core::agents::AgentSummary;
+use deck_core::agents::{AgentRow, AgentSummary};
 use deck_core::backup::server::Protocol;
 use deck_core::backup::{BackupFile, Destination, ProjectBackup, ProjectRestorePlan};
-use deck_core::ctl::{ContextBreakdown, LiveAgent, LiveStatus, PendingUi, PendingUiKind};
+use deck_core::ctl::{
+    ContextBreakdown, LiveAgent, LiveSnapshot, LiveStatus, PendingUi, PendingUiKind,
+};
 use deck_core::inventory::{InventoryEntry, SessionStats};
 use deck_core::omp::SettingsCatalog;
 use deck_core::usage::forecast::{Forecast, Pace};
@@ -677,31 +679,54 @@ pub(super) fn agent_order(agents: &[AgentSummary]) -> Vec<&AgentSummary> {
     out
 }
 
-pub(super) fn agent(a: &AgentSummary, live: Option<&LiveAgent>, canon: &Canon) -> api::AgentView {
+/// omp's own entries for a session's subagents, by id; empty without live control.
+pub(super) fn live_agents(live: Option<&LiveSnapshot>) -> HashMap<&str, &LiveAgent> {
+    live.into_iter()
+        .flat_map(|s| &s.agents)
+        .map(|l| (l.id.as_str(), l))
+        .collect()
+}
+
+/// What a device says `a` is doing: its files, set right by omp's own registry like a desktop
+/// row.
+pub(super) fn agent_status(a: &AgentRow, live: Option<&LiveAgent>) -> api::AgentStatus {
     use deck_core::agents::AgentStatus as S;
-    let parked = live.is_some_and(|l| l.status == LiveStatus::Parked);
+    let live = live.map(|l| l.status);
+    if live == Some(LiveStatus::Parked) {
+        return api::AgentStatus::Parked;
+    }
+    match live.map_or(a.status, |l| a.status.with_live(l)) {
+        S::Running => api::AgentStatus::Running,
+        S::Done => api::AgentStatus::Done,
+        S::Failed => api::AgentStatus::Failed,
+        S::Aborted => api::AgentStatus::Aborted,
+        S::Interrupted => api::AgentStatus::Interrupted,
+    }
+}
+
+pub(super) fn agent(a: &AgentSummary, live: Option<&LiveAgent>, canon: &Canon) -> api::AgentView {
+    let status = agent_status(a, live);
+    let running = status == api::AgentStatus::Running;
+    // omp's own words for what a running agent does are newer than its file.
+    let activity = live.and_then(|l| l.activity.as_deref()).filter(|_| running);
     api::AgentView {
         id: a.id.clone(),
         parent: a.parent_id.clone(),
         depth: u32::try_from(a.depth).unwrap_or(u32::MAX),
         label: cut(&a.task_gist, api::MAX_UI_TEXT),
         agent: a.agent.clone(),
-        status: match a.status {
-            S::Running => api::AgentStatus::Running,
-            _ if parked => api::AgentStatus::Parked,
-            S::Done => api::AgentStatus::Done,
-            S::Failed => api::AgentStatus::Failed,
-            S::Aborted => api::AgentStatus::Aborted,
-            S::Interrupted => api::AgentStatus::Interrupted,
-        },
+        status,
         model: a.model.clone(),
         thinking: a.thinking.clone(),
-        error: a
-            .error
-            .as_deref()
+        // The error of an earlier turn says nothing about an agent that works again.
+        error: (a.error.as_deref())
+            .filter(|_| !running && status != api::AgentStatus::Done)
             .map(|e| cut(&canon.scrub(e), api::MAX_UI_TEXT)),
-        current: a.current.as_deref().map(|c| cut(c, api::MAX_UI_TEXT)),
-        current_intent: a.current_intent,
+        current: activity
+            .or(a.current.as_deref())
+            .map(|c| cut(c, api::MAX_UI_TEXT)),
+        current_intent: a.current_intent
+            && activity.is_none_or(|t| a.current.as_deref() == Some(t)),
         created_unix_ms: a.created.map(unix_ms),
         last_activity_unix_ms: a.last_activity.map(unix_ms),
         duration_ms: a
@@ -1575,10 +1600,8 @@ mod tests {
         assert!(!raster_image("", png));
     }
 
-    #[test]
-    fn agents_list_parents_before_children_newest_first() {
-        let at = |s: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
-        let mk = |id: &str, parent: Option<&str>, created: u64| deck_core::agents::AgentRow {
+    fn agent_row(id: &str, parent: Option<&str>, created: u64) -> AgentRow {
+        AgentRow {
             id: id.to_owned(),
             parent_id: parent.map(str::to_owned),
             depth: usize::from(parent.is_some()),
@@ -1596,7 +1619,7 @@ mod tests {
             current_intent: false,
             waiting: false,
             turn_over: false,
-            created: at(created),
+            created: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(created)),
             last_activity: None,
             duration: None,
             requests: 0,
@@ -1605,7 +1628,72 @@ mod tests {
             cost: 0.0,
             context_tokens: None,
             output_path: None,
+        }
+    }
+
+    #[test]
+    fn omps_own_status_corrects_an_agents_files() {
+        use api::AgentStatus as V;
+        use deck_core::agents::AgentStatus as S;
+        const FILES: [S; 5] = [S::Running, S::Done, S::Failed, S::Aborted, S::Interrupted];
+        let says = |status| LiveAgent {
+            id: "A".to_owned(),
+            name: "task".to_owned(),
+            parent: None,
+            status,
+            activity: Some("Reading the log".to_owned()),
+            live: true,
+            streaming: None,
+            session_file: None,
+            model: None,
+            unread: None,
         };
+        // Per file status, in the order of `FILES`.
+        for (live, want) in [
+            (
+                None,
+                [V::Running, V::Done, V::Failed, V::Aborted, V::Interrupted],
+            ),
+            (Some(LiveStatus::Running), [V::Running; 5]),
+            (
+                Some(LiveStatus::Idle),
+                [V::Done, V::Done, V::Failed, V::Done, V::Interrupted],
+            ),
+            (Some(LiveStatus::Parked), [V::Parked; 5]),
+            (Some(LiveStatus::Aborted), [V::Aborted; 5]),
+        ] {
+            let live = live.map(says);
+            for (file, want) in FILES.into_iter().zip(want) {
+                let mut row = agent_row("A", None, 1);
+                row.status = file;
+                row.error = Some("overloaded".to_owned());
+                row.current = Some("bash · make".to_owned());
+                row.current_intent = true;
+                let v = agent(&row.into(), live.as_ref(), &Canon::default());
+                assert_eq!(v.status, want, "{file:?} with {live:?}");
+                assert_eq!(
+                    v.error.is_some(),
+                    !matches!(want, V::Running | V::Done),
+                    "{file:?} with {live:?}"
+                );
+                // omp's words only while the agent runs, and never as the file's own intent.
+                let own = live.is_some() && want == V::Running;
+                let shown = if own {
+                    "Reading the log"
+                } else {
+                    "bash · make"
+                };
+                assert_eq!(
+                    (v.current.as_deref(), v.current_intent),
+                    (Some(shown), !own)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agents_list_parents_before_children_newest_first() {
+        let mk = agent_row;
         let list = vec![
             mk("A", None, 1).into(),
             mk("A.x", Some("A"), 5).into(),

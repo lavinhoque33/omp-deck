@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::ctl::LiveStatus;
+
 pub mod activity;
 mod follow;
 pub mod markup;
@@ -34,6 +36,25 @@ pub enum AgentStatus {
     Failed,
     Aborted,
     Interrupted,
+}
+
+impl AgentStatus {
+    /// This status, read from the agent's files, set right by what omp says of the agent now:
+    /// omp knows what runs, what waits between turns and what was killed; how a turn ended is
+    /// only in the files.
+    pub fn with_live(self, live: LiveStatus) -> AgentStatus {
+        match live {
+            LiveStatus::Running => AgentStatus::Running,
+            LiveStatus::Aborted => AgentStatus::Aborted,
+            // Between turns: the file may still look "running" (or "aborted", after a revive)
+            // until its last entry settles; the agent is waiting for input, not working.
+            LiveStatus::Idle if matches!(self, AgentStatus::Running | AgentStatus::Aborted) => {
+                AgentStatus::Done
+            }
+            LiveStatus::Parked if self == AgentStatus::Running => AgentStatus::Done,
+            LiveStatus::Idle | LiveStatus::Parked => self,
+        }
+    }
 }
 
 /// An immutable row shared across roster revisions, including the fleet and live overlays.
