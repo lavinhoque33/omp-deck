@@ -1,0 +1,77 @@
+/* Settings → Task agents: the definitions, their editor and the model picker. */
+
+/* ---- the list ---- */
+.agent-tools { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.agent-tools .grow { width: 0; }
+.agent-tools .button { flex: none; }
+.agent-tools .icon-btn { min-width: 44px; min-height: 44px; }
+.definitions .hub-row { align-items: flex-start; padding: 13px 14px; }
+.definitions .hub-row > svg { margin-top: 2px; }
+.definitions .hub-row > svg:last-child { align-self: center; margin-top: 0; }
+.definitions .hub-row.idle :is(b, small, svg) { opacity: .62; }
+.definitions .hub-row .grow, .definitions .settings-label { white-space: normal; overflow-wrap: anywhere; }
+.definitions small { display: block; margin-top: 4px; font-size: 13px; line-height: 1.45; color: var(--muted); }
+.definitions small.agent-model-line { font-size: 12.5px; color: var(--accent); }
+.agent-marks { display: grid; justify-items: end; gap: 5px; flex: none; }
+.agent-marks:empty { display: none; }
+
+/* ---- the editor ---- */
+.agent-editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; padding: 0; margin: 0; border: 0; font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; }
+.agent-editor + .agent-editor { margin-top: 14px; }
+.agent-editor > p { margin: 0; font-size: 14px; }
+.agent-editor small { display: block; font-size: 13px; line-height: 1.45; color: var(--muted); }
+.agent-editor h4 { display: flex; align-items: center; gap: 8px; margin: 4px 0 -4px; font-size: 14px; font-weight: 600; color: var(--muted); }
+.agent-editor summary { padding: 12px 0; font-size: 14px; color: var(--accent); cursor: pointer; }
+.agent-editor > label { display: grid; gap: 6px; min-width: 0; font-size: 14px; }
+.agent-editor textarea { height: auto; resize: vertical; }
+.agent-editor .input { min-width: 0; width: 100%; font-size: 16px; }
+.agent-editor .set-row { border-bottom: 0; padding: 4px 2px; }
+
+.agent-chain { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--r); background: var(--bg); }
+.agent-chain li { display: flex; align-items: center; gap: 11px; padding: 11px 12px; }
+.agent-chain li + li { border-top: 1px solid var(--border); }
+.agent-chain b, .agent-pick b { display: block; font-size: 15px; font-weight: 600; color: var(--strong); }
+.agent-number { display: grid; place-items: center; flex: none; width: 25px; height: 25px; border: 1px solid var(--border); border-radius: 50%; background: var(--raised); color: var(--muted); font-size: 12px; }
+.agent-chain li:first-child .agent-number { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); }
+
+.agent-models { display: grid; grid-template-columns: minmax(0, 1fr); gap: 11px; }
+.agent-models > p { margin: 0; }
+.agent-entry { border: 1px solid var(--border); border-radius: var(--r); background: var(--bg); overflow: hidden; }
+.agent-entry-head { display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 12px; }
+.agent-entry-head .chip { margin-right: auto; font-size: 12px; }
+.agent-entry-head .icon-btn { min-width: 44px; min-height: 40px; }
+.agent-pick { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 56px; padding: 9px 12px; border-top: 1px solid var(--border); background: var(--raised); text-align: left; }
+.agent-pick > svg { color: var(--muted); }
+.agent-pick:active:not(:disabled) { background: color-mix(in srgb, var(--accent) 12%, var(--raised)); }
+.agent-pick:focus-visible { outline-offset: -2px; }
+.agent-level { display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 12px; border-top: 1px solid var(--border); font-size: 14px; color: var(--muted); }
+.agent-level .input { flex: 1; }
+.agent-add { gap: 8px; border-style: dashed; color: var(--accent); }
+
+/* ---- the picker: a full sheet whose list scrolls below the search ---- */
+.screen .sheet:has(.model-picker) { height: calc(88dvh / var(--phone-scale, 1)); }
+.screen .sheet:has(.model-picker) .sheet-body { display: flex; flex: 1; padding: 0; overflow: hidden; }
+/* Opaque in every theme (a sheet may be a gradient): rows pass under the headers. */
+.model-picker { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--surface); }
+.picker-search { display: flex; gap: 8px; padding: 12px clamp(10px, 4vw, 18px); border-bottom: 1px solid var(--border); }
+.picker-search .icon-btn { min-width: 44px; min-height: 44px; }
+.model-picker .picker-note { margin: 0; padding: 11px clamp(10px, 4vw, 18px); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.model-picker-list { position: relative; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: calc(18px + env(safe-area-inset-bottom)); }
+.picker-head { position: sticky; top: 0; z-index: 1; margin: 0; background: var(--surface); border-bottom: 1px solid var(--border); font-size: 15px; font-weight: 600; color: var(--strong); }
+h4.picker-head:not(:has(button)), .picker-head button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 50px; padding: 8px clamp(10px, 4vw, 18px); text-align: left; overflow-wrap: anywhere; }
+.picker-head:has([aria-expanded='true']), h4.picker-head:not(:has(button)) { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); }
+.picker-head .count { font-size: 12px; font-variant-numeric: tabular-nums; }
+.picker-head svg { color: var(--muted); transition: transform .12s ease-out; }
+.picker-head [aria-expanded='true'] svg { transform: rotate(90deg); }
+.picker-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 54px; padding: 8px clamp(10px, 4vw, 18px) 8px clamp(20px, 7vw, 30px); border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); font-size: 15px; line-height: 1.35; text-align: left; overflow-wrap: anywhere; }
+.picker-row small { display: block; margin-top: 2px; font-size: 12.5px; color: var(--muted); }
+.picker-row > svg { color: var(--accent); }
+.picker-row[aria-pressed='true'] { background: color-mix(in srgb, var(--accent) 11%, transparent); box-shadow: inset 3px 0 var(--accent); }
+.picker-row:active:not(:disabled), .picker-head button:active { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.picker-row:disabled { opacity: .5; }
+.picker-row.custom { padding-left: clamp(10px, 4vw, 18px); color: var(--accent); }
+.picker-more { width: 100%; min-height: 48px; border-bottom: 1px solid var(--border); font-size: 14px; color: var(--accent); }
+.model-picker :is(.picker-row, .picker-more, .picker-head button):focus-visible { outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) {
+  .picker-head svg { transition: none; }
+}

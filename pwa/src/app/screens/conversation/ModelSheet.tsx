@@ -193,7 +193,7 @@ export function ModelSheet({
             </div>
           ))}
           {empty && <p className="muted small">No models match.</p>}
-          {models.truncated && <p className="muted small">The list was cut; filter to find others.</p>}
+          {models.truncated && <p className="muted small">The desktop has more models than it can send. Pick one that is missing here on the desktop.</p>}
         </div>
       )}
     </Sheet>

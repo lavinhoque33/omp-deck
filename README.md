@@ -1094,8 +1094,14 @@ Open a child's chat or review its changes without starting a merge.
 **Agents → Task agents** (also in **Settings**) shows personal and built-in definitions. Select
 a project to include its agents. With **Manage**, choose a primary model and ordered fallbacks,
 set effort, enable or disable an agent across projects, or customize a built-in as an editable
-copy. Custom files support prompt edits and confirmed deletion. If a file changes on the desktop,
-reload the definitions before editing again. Both screens require a desktop that supports them.
+copy. Custom files support prompt edits and confirmed deletion. Both screens require a desktop
+that supports them.
+
+The model picker lists model roles, your favorites and every provider on the desktop with its
+number of models. Tap one to open it, or search all of them. To use a pattern or a model that is
+not listed, type it and choose **Use “…”**. **Effort** offers only the levels the model has. Edits
+in progress survive a dropped connection, and the editor says when the agent changed on the desktop
+in the meantime.
 
 In **Inbox**, **Priority** puts questions and approvals first. Open **Inbox options** for
 **Newest first**, **By project**, a project filter or refresh. The view is remembered on this

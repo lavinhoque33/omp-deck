@@ -1049,6 +1049,22 @@ export function models(): api.Model[] {
   ];
 }
 
+/** A catalogue as large as a desktop with an aggregator sends: over a thousand models in one provider, and others after it. */
+export function manyModels(): api.Model[] {
+  const like = models()[0]!;
+  const provider = (name: string, count: number, family: string) => Array.from({ length: count }, (_, i): api.Model => {
+    const id = i % 7 ? `${family}-${i + 1}` : `${family}-labs/${family}-reasoning-preview-2026-10-${i + 1}:thinking:1024`;
+    return { ...like, selector: `${name}/${id}`, provider: name, id, name: i % 7 ? `${family} ${i + 1}` : `${family} Labs: Reasoning Preview With a Long Name ${i + 1}` };
+  });
+  return [
+    ...models().filter(m => m.provider === 'anthropic'),
+    ...provider('commandcode', 119, 'Glyph'),
+    ...provider('nanogpt', 1360, 'Router'),
+    { ...like, selector: 'openai-codex/gpt-6.3-astra', provider: 'openai-codex', id: 'gpt-6.3-astra', name: 'GPT 6.3 Astra', thinking: ['low', 'medium', 'high', 'xhigh'] },
+    ...provider('opencode-go', 34, 'Muse'),
+  ];
+}
+
 /** What the terminal view shows first (ANSI). */
 export function terminalSnapshot(title: string): string {
   return [

@@ -417,26 +417,117 @@ try {
     await scenario('team: ordered fallbacks, effort, built-in override and enable state', 'route=settings&section=task-agents', async page => {
       const tap = (name: string) => page.getByRole('button', { name, exact: true }).tap();
       const scout = page.locator('.definitions .hub-row', { hasText: 'scout' });
+      const enabled = page.getByRole('switch', { name: 'Enabled' });
       await scout.tap();
-      await tap('Override models');
-      await tap('Choose primary');
-      await page.getByLabel('Primary', { exact: true }).fill('@smol');
+      await tap('Edit models');
+      // A built-in starts from what it runs on now.
+      await page.getByRole('button', { name: 'Primary model: @smol' }).waitFor();
+      if (await page.getByRole('button', { name: 'Save models' }).isEnabled()) throw new Error('Nothing to save yet');
       await tap('Add fallback');
-      await page.getByLabel('Fallback 1', { exact: true }).fill('openai/gpt-5');
-      await page.getByLabel('Fallback 1 effort').selectOption('high');
+      await page.locator('.picker-head', { hasText: 'openai' }).tap();
+      await page.locator('.picker-row', { hasText: 'GPT-5.1' }).tap();
+      const effort = page.getByLabel('Fallback 1 effort');
+      if ((await effort.locator('option').allTextContents()).join() !== 'Default,auto,off,minimal,low,medium,high') throw new Error('Efforts of another model');
+      await effort.selectOption('high');
       await tap('Move Fallback 1 up');
+      // A replaced model keeps an effort it has too.
+      await tap('Primary model: GPT-5.1');
+      await page.getByLabel('Search models').fill('opus');
+      await page.locator('.picker-row', { hasText: 'Claude Opus 4.5' }).tap();
       await tap('Save models');
-      await scout.getByText('Override · openai/gpt-5:high, @smol').waitFor();
+      await scout.getByText('Claude Opus 4.5 · high · +1 fallback').waitFor();
+      await scout.getByText('Override', { exact: true }).waitFor();
+      const saved = teamGateway.definitions.flatMap(d => d.agents).find(a => a.name === 'scout')?.model_override;
+      if (saved !== 'anthropic/claude-opus-4-5:high, @smol') throw new Error(`Saved ${saved}`);
       await scout.tap();
-      await tap('Disable across projects');
+      await enabled.tap();
       await scout.getByText('Off').waitFor();
       await scout.tap();
-      await tap('Enable across projects');
+      await enabled.tap();
       await scout.getByText('Off').waitFor({ state: 'detached' });
       await scout.tap();
       await tap('Remove override');
       await scout.getByText('@smol', { exact: true }).waitFor();
     });
+
+    teamGateway.models = fixtures.manyModels();
+    teamGateway.modelFavorites = ['opencode-go/Muse-2', 'gone/retired'];
+    await scenario('team: every provider of a large catalogue, without overlap, and an edit that outlives a reconnect', 'route=settings&section=task-agents', async page => {
+      const tap = (name: string) => page.getByRole('button', { name, exact: true }).tap();
+      const heads = page.locator('.picker-head');
+      const rows = page.locator('.picker-row');
+      const laidOut = async () => {
+        const problem = await page.evaluate(() => {
+          const list = document.querySelector('.model-picker-list')!;
+          if (list.scrollWidth > list.clientWidth) return 'The list scrolls sideways';
+          if (list.closest('.sheet')!.getBoundingClientRect().bottom - list.getBoundingClientRect().bottom > 2) return 'The list ends above the bottom of the sheet';
+          const boxes = [...list.querySelectorAll('.picker-row, .picker-more')].map(row => ({ row, box: row.getBoundingClientRect() }));
+          for (const [i, { row, box }] of boxes.entries()) {
+            if (row.scrollHeight > row.clientHeight + 1 || box.height < 44) return `Clipped: ${row.textContent}`;
+            const next = boxes[i + 1];
+            if (next && next.box.top < box.bottom - 0.5) return `Overlap: ${row.textContent}`;
+          }
+          return null;
+        });
+        if (problem) throw new Error(problem);
+      };
+      await page.locator('.definitions .hub-row', { hasText: 'scout' }).tap();
+      await tap('Edit models');
+      await tap('Add fallback');
+      await page.locator('.model-picker-list[aria-busy=false]').waitFor();
+      const providers = ['Model roles1', 'Favorites2', 'anthropic3', 'commandcode119', 'nanogpt1,360', 'openai-codex1', 'opencode-go34'];
+      if ((await heads.allTextContents()).join() !== providers.join()) throw new Error(`Sections: ${await heads.allTextContents()}`);
+      const height = (await page.getByRole('dialog').boundingBox())!.height;
+      await page.screenshot({ path: join(OUT, 'agent-picker.png'), scale: 'css' });
+      await heads.filter({ hasText: 'nanogpt' }).tap();
+      if (await rows.count() !== 100) throw new Error('A long provider is not cut to a page');
+      await laidOut();
+      await page.screenshot({ path: join(OUT, 'agent-picker-open.png'), scale: 'css' });
+      await tap('Show all 1,360 in nanogpt');
+      if (await rows.count() !== 1360) throw new Error('Models missing');
+      await rows.last().scrollIntoViewIfNeeded();
+      await laidOut();
+      // Another provider opens at its own header, not where the long list was.
+      await heads.filter({ hasText: 'opencode-go' }).tap();
+      await rows.first().waitFor();
+      const [list, head] = [await page.locator('.model-picker-list').boundingBox(), await heads.filter({ hasText: 'opencode-go' }).boundingBox()];
+      if (await rows.count() !== 34 || head!.y < list!.y - 1 || head!.y > list!.y + list!.height - 50) throw new Error('The opened provider is out of sight');
+      await laidOut();
+      const search = page.getByLabel('Search models');
+      await search.fill('astra');
+      await rows.filter({ hasText: 'GPT 6.3 Astra' }).waitFor();
+      if (Math.abs((await page.getByRole('dialog').boundingBox())!.height - height) > 1) throw new Error('The sheet jumps while searching');
+      await search.fill('no-such-model');
+      await page.getByText('No listed model matches.').waitFor();
+      // A refresh that fails says so and keeps the list.
+      await search.fill('');
+      await page.context().setOffline(true);
+      smoke.disconnectDevices();
+      await tap('Refresh models');
+      await page.getByText('Could not refresh the models').waitFor();
+      if (await heads.count() !== providers.length) throw new Error('A failed refresh emptied the list');
+      await page.context().setOffline(false);
+      await page.waitForFunction(() => document.querySelector('.offline, .recovery-banner') === null);
+      // Android's Back presses Close: it leaves the picker, not the edit.
+      await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).tap();
+      await page.getByRole('button', { name: 'Primary model: @smol' }).waitFor();
+      await tap('Add fallback');
+      await search.fill('claude-*');
+      await page.getByRole('button', { name: /Use “claude-\*”/ }).tap();
+      await page.getByRole('button', { name: 'Fallback 1 model: claude-*' }).waitFor();
+      // The connection drops and comes back while editing.
+      const listing = teamGateway.agentListing;
+      smoke.disconnectDevices();
+      await page.waitForFunction(() => document.querySelector('.agent-editor:disabled') !== null);
+      await page.locator('.agent-editor:enabled').waitFor();
+      if (teamGateway.agentListing === listing) throw new Error('No new listing after the reconnect');
+      await tap('Save models');
+      await page.getByText('@smol · +1 fallback').waitFor();
+      const saved = teamGateway.definitions.flatMap(d => d.agents).find(a => a.name === 'scout')?.model_override;
+      if (saved !== '@smol, claude-*') throw new Error(`Saved ${saved}`);
+    });
+    teamGateway.models = fixtures.models();
+    teamGateway.modelFavorites = [];
 
     await scenario('team: project copy, create, prompt, cancel and delete', 'route=agents', async page => {
       const tap = (name: string) => page.getByRole('button', { name, exact: true }).tap();
@@ -444,7 +535,7 @@ try {
       await page.getByLabel('Project scope').selectOption('p-ompdeck');
       await page.locator('.definitions .hub-row', { hasText: 'reviewer' }).tap();
       await tap('Customize');
-      await page.getByLabel('Save in').selectOption('p-ompdeck');
+      await page.getByLabel('Save in').selectOption({ label: '~/PersProject/OmpDeck' });
       await tap('Create copy');
       await page.getByText('Replaced', { exact: true }).waitFor();
       await tap('New agent');
@@ -463,6 +554,7 @@ try {
       await page.getByText('Check builds and tests').waitFor();
       await tap('Delete agent');
       await tap('Cancel');
+      await page.screenshot({ path: join(OUT, 'agent-sheet.png'), scale: 'css' });
       await tap('Delete agent');
       await tap('Confirm deletion');
       await page.getByRole('dialog').waitFor({ state: 'detached' });

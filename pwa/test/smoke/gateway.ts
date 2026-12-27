@@ -133,6 +133,9 @@ export class SmokeGateway {
   })));
   preference: api.AccountChange | null = null;
   definitions = fx.definitions();
+  /** Task agent listings sent so far: each names its entries anew, and only the last one's names are taken back. */
+  agentListing = 0;
+  models = fx.models();
   team = fx.teamRows();
   adminSupported = true;
   quota = 5;
@@ -556,7 +559,7 @@ export class SmokeConnection {
       case 'outcome':
         return { ok: { type: 'outcome', outcome: gw.outcomes.get(op.seq) ?? { state: 'unknown' } } };
       case 'models':
-        return { ok: { type: 'models', models: fx.models(), truncated: false, favorites: gw.modelFavorites, provider: gw.modelProvider } };
+        return { ok: { type: 'models', models: gw.models, truncated: false, favorites: gw.modelFavorites, provider: gw.modelProvider } };
       case 'diff':
         return { ok: { type: 'diff', diff: { ...fx.diff(), change: `${op.file}#1` } } };
       case 'compared_diff':
@@ -639,9 +642,12 @@ export class SmokeConnection {
             { path: 'crates/deck-core/src/command.rs', old_path: null, added: 36, removed: 0, status: 'A' },
             { path: 'tests/launcher.rs', old_path: null, added: 8, removed: 2, status: 'M' },
           ] } };
-      case 'agent_catalog':
-        return { ok: { type: 'agent_catalog', dirs: gw.definitions.filter(d => d.scope !== 'Project' || d.id === op.project),
+      case 'agent_catalog': {
+        const named = `${++gw.agentListing}~`;
+        return { ok: { type: 'agent_catalog', dirs: gw.definitions.filter(d => d.scope !== 'Project' || d.id === op.project)
+          .map(d => ({ ...d, id: named + d.id, agents: d.agents.map(a => ({ ...a, id: named + a.id })) })),
           roles: ['@smol = anthropic/claude-haiku-4-5'], settings_error: null, truncated: false } };
+      }
       case 'omp_settings':
         return { ok: { type: 'omp_settings', groups: fx.ompSettings(), truncated: false } };
       case 'backup_list':
@@ -981,9 +987,10 @@ export class SmokeConnection {
       }
       case 'agent_change': {
         const c = op.change;
-        const dir = gw.definitions.find(d => d.id === op.target || d.agents.some(a => a.id === op.target));
-        if (!dir) throw new Error('Unknown agent directory');
-        const agent = dir.agents.find(a => a.id === op.target);
+        const [listing, target] = op.target.split('~');
+        const dir = gw.definitions.find(d => d.id === target || d.agents.some(a => a.id === target));
+        if (!dir || listing !== String(gw.agentListing)) throw new Error('Reload Task agents before editing');
+        const agent = dir.agents.find(a => a.id === target);
         if (c.type === 'create' || c.type === 'customize') {
           if (dir.agents.some(a => a.name === c.name)) throw new Error('Already exists');
           const source = gw.definitions.find(d => d.scope === 'Bundled')!.agents.find(a => a.name === c.name);

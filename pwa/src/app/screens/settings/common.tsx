@@ -28,6 +28,8 @@ const paths = {
   copy: 'M9 9h11v12H9zM5 15H3V3h11v2',
   back: 'M15 5l-7 7 7 7',
   next: 'M9 5l7 7-7 7',
+  up: 'M12 19V5m-6 6 6-6 6 6',
+  down: 'M12 5v14m-6-6 6 6 6-6',
   terminal: 'M4 5l7 7-7 7m9 0h7',
   conversation: 'M4 4h16v13H9l-5 4zM8 9h8M8 13h5',
   navigation: 'M12 22a10 10 0 1 0 0-20 10 10 0 1 0 0 20ZM16 8l-2.5 5.5L8 16l2.5-5.5Z',
@@ -79,6 +81,14 @@ export function SectionScreen({ title, aside, local, children }: {
   );
 }
 
+export function errorText(error: unknown): string {
+  return error instanceof ClientError && error.api !== null
+    ? describeApiError(error.api)
+    : error instanceof Error
+      ? error.message
+      : String(error);
+}
+
 /**
  * Sends a non-journaled request and returns its reply, or null after reporting the problem as a
  * notice (offline, not permitted, refused).
@@ -87,13 +97,7 @@ export async function ask(client: Client, op: api.Op, what: string): Promise<api
   try {
     return await client.request(op);
   } catch (error) {
-    const text =
-      error instanceof ClientError && error.api !== null
-        ? describeApiError(error.api)
-        : error instanceof Error
-          ? error.message
-          : String(error);
-    client.notify(`${what}: ${text}`, 'error');
+    client.notify(`${what}: ${errorText(error)}`, 'error');
     return null;
   }
 }

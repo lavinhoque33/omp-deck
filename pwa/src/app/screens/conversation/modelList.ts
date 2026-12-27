@@ -30,7 +30,12 @@ export interface ModelListView {
   groups: ProviderGroup[];
 }
 
-/** Case-insensitive AND of whitespace-separated words over `haystack`. */
+/** The lower-case words of a search. */
+export function searchWords(query: string): string[] {
+  return query.toLowerCase().split(/\s+/).filter((word) => word.length > 0);
+}
+
+/** Case-insensitive AND of `words` (see `searchWords`) over `haystack`. */
 export function matchesWords(words: readonly string[], haystack: string): boolean {
   const text = haystack.toLowerCase();
   return words.every((word) => text.includes(word));
@@ -49,10 +54,10 @@ export function buildModelList(
     else entry.count += 1;
   }
   const provider = savedProvider === null ? null : (providers.find((entry) => entry.value === savedProvider)?.value ?? null);
-  const words = query.toLowerCase().split(/\s+/).filter((word) => word.length > 0);
+  const words = searchWords(query);
   const visible = (model: api.Model): boolean =>
     (provider === null || model.provider === provider) &&
-    matchesWords(words, `${model.provider} ${model.id} ${model.name}`);
+    matchesWords(words, `${model.provider} ${model.id} ${model.name} ${model.selector}`);
 
   const starred: FavoriteEntry[] = [];
   const seen = new Set<string>();
