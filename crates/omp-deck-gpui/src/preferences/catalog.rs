@@ -10,6 +10,7 @@ pub(super) enum Section {
     Appearance,
     Notifications,
     AgentTools,
+    OmpOverrides,
     Handoff,
     Memory,
     Mobile,
@@ -17,11 +18,12 @@ pub(super) enum Section {
 }
 
 impl Section {
-    pub(super) const ALL: [Section; 8] = [
+    pub(super) const ALL: [Section; 9] = [
         Section::General,
         Section::Appearance,
         Section::Notifications,
         Section::AgentTools,
+        Section::OmpOverrides,
         Section::Handoff,
         Section::Memory,
         Section::Mobile,
@@ -34,6 +36,7 @@ impl Section {
             Section::Appearance => "Appearance",
             Section::Notifications => "Notifications",
             Section::AgentTools => "Agent tools",
+            Section::OmpOverrides => "OMP overrides",
             Section::Handoff => "Handoff",
             Section::Memory => "Device memory",
             Section::Mobile => "Mobile access",
@@ -48,6 +51,9 @@ impl Section {
             Section::Notifications => "What the bell and desktop pop-ups tell you about sessions",
             Section::AgentTools => {
                 "What agents of OmpDeck's sessions can call, and what OmpDeck does around their work"
+            }
+            Section::OmpOverrides => {
+                "Optional extensions for this omp profile, including terminal sessions"
             }
             Section::Handoff => {
                 "Choose who summarizes each model’s conversation without switching the session"
@@ -65,6 +71,7 @@ impl Section {
             Section::Appearance => "\u{e1dd}",
             Section::Notifications => "\u{e059}",
             Section::AgentTools => "\u{e425}",
+            Section::OmpOverrides => "\u{e29b}",
             Section::Handoff => "\u{e03e}",
             Section::Memory => "\u{e0a9}",
             Section::Mobile => "\u{e088}",
@@ -100,6 +107,7 @@ pub(super) enum Id {
     Tool(usize),
     GuessWorktree,
     HonorSubagentEffort,
+    AnthropicRenewal,
     HandoffEnabled,
     HandoffFullContext,
     HandoffRules,
@@ -532,6 +540,14 @@ pub(super) static ITEMS: &[Item] = &[
         "Checkpoint the repo before agent edits",
         "Snapshot the working tree before each turn's first edit, so the Changes panel can roll back to it.",
         "rollback snapshot"
+    ),
+    item!(
+        Id::AnthropicRenewal,
+        OmpOverrides,
+        "Anthropic",
+        "Recover Claude access after resubscribing",
+        "After an hour, check for an active personal Pro or Max plan and allow one retry of a blocked login. Quota limits stay in place. Restart existing omp sessions to apply changes.",
+        "anthropic oauth subscription renewal auto recovery policy block"
     ),
     item!(
         Id::HandoffEnabled,

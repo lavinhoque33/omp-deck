@@ -54,6 +54,7 @@ pub enum PreferenceChange {
     AttachmentQuota(u32),
     AgentTools(AgentTools),
     HonorSubagentEffort(bool),
+    AnthropicRenewal(bool),
     Handoff(deck_core::config::HandoffConfig),
     HandoffEnabled(bool),
     HandoffFullContext(bool),
@@ -132,7 +133,57 @@ pub struct GatewayFact {
     pub detail: Option<String>,
 }
 
+const RENEWAL: &[u8] = include_bytes!("anthropic-renewal.ts");
+
+fn renewal_enabled(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::{fs, io};
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(meta)
+            if meta.is_file()
+                && meta.len() == RENEWAL.len() as u64
+                && fs::read(path)? == RENEWAL =>
+        {
+            Ok(true)
+        }
+        Ok(_) => Err(io::Error::other(format!(
+            "Custom extension at {}. Manage it manually.",
+            path.display()
+        ))),
+    }
+}
+
+fn set_renewal(path: &std::path::Path, enabled: bool) -> std::io::Result<()> {
+    use std::{fs, io::Write};
+    if renewal_enabled(path)? == enabled {
+        return Ok(());
+    }
+    if !enabled {
+        return fs::remove_file(path);
+    }
+    fs::create_dir_all(path.parent().unwrap())?;
+    let mut file = fs::File::create_new(path)?;
+    if let Err(error) = file.write_all(RENEWAL) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl Desktop {
+    fn renewal_path(&self) -> std::path::PathBuf {
+        self.app
+            .root
+            .agent_dir()
+            .join("extensions/anthropic-renewal.ts")
+    }
+
+    pub fn anthropic_renewal(&self) -> Result<bool, String> {
+        renewal_enabled(&self.renewal_path()).map_err(|e| e.to_string())
+    }
+
     /// The settings the app runs with.
     pub fn take_preferences(&mut self) -> Option<PreferencePage> {
         if !self.app.settings_open {
@@ -337,6 +388,15 @@ impl Desktop {
             PreferenceChange::Checkpoints(v) => A::Checkpoints(v),
             PreferenceChange::BrowserView(v) => A::BrowserView(v),
             PreferenceChange::HonorSubagentEffort(v) => A::HonorSubagentEffort(v),
+            PreferenceChange::AnthropicRenewal(enabled) => {
+                if let Err(e) = set_renewal(&self.renewal_path(), enabled) {
+                    self.app.toasts.error(
+                        &self.app.ctx,
+                        format!("Could not change Claude recovery: {e}"),
+                    );
+                }
+                return;
+            }
             PreferenceChange::Handoff(v) => A::Handoff(v),
             PreferenceChange::HandoffEnabled(enabled) => {
                 let mut next = self.app.cfg.handoff.clone();

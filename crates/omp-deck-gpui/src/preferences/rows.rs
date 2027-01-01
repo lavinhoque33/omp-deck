@@ -356,6 +356,20 @@ impl Deck {
                     cx,
                 )
                 .into_any_element(),
+            Id::AnthropicRenewal => {
+                if let Some(Err(message)) = env.renewal {
+                    extra = Some(warn(message.clone()).into_any_element());
+                }
+                let on = matches!(env.renewal, Some(Ok(true)));
+                self.toggle(
+                    i,
+                    on,
+                    matches!(env.renewal, Some(Ok(_))),
+                    Change::AnthropicRenewal(!on),
+                    cx,
+                )
+                .into_any_element()
+            }
             Id::HandoffEnabled => self
                 .toggle(
                     i,

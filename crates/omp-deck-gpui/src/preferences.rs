@@ -37,11 +37,13 @@ pub(super) struct Preferences {
     scroll: ScrollHandle,
     drawer: bool,
     modified: bool,
+    renewal: Result<bool, String>,
 }
 
 struct Env<'a> {
     cfg: &'a AppConfig,
     status: PreferenceStatus<'a>,
+    renewal: Option<&'a Result<bool, String>>,
     scale: f32,
 }
 
@@ -150,6 +152,7 @@ impl Deck {
             scroll: ScrollHandle::new(),
             drawer: false,
             modified: false,
+            renewal: self.desktop.anthropic_renewal(),
         });
     }
 
@@ -306,7 +309,11 @@ impl Deck {
                 }));
             }
         } else {
+            let renewal = matches!(change, PreferenceChange::AnthropicRenewal(_));
             self.desktop.change_preference(change);
+            if renewal && let Some(p) = &mut self.preferences {
+                p.renewal = self.desktop.anthropic_renewal();
+            }
         }
         cx.notify();
     }
@@ -713,6 +720,7 @@ impl Deck {
         Env {
             cfg,
             status: self.desktop.preference_status(),
+            renewal: self.preferences.as_ref().map(|p| &p.renewal),
             scale: self
                 .preferences
                 .as_ref()

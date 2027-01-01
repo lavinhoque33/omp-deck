@@ -94,6 +94,9 @@ pub(super) fn change(id: Id, env: &Env<'_>) -> Option<Change> {
             d.follow_agent_worktree,
             Change::FollowAgentWorktree
         ),
+        Id::AnthropicRenewal => {
+            matches!(env.renewal, Some(Ok(true))).then_some(Change::AnthropicRenewal(false))
+        }
         Id::HandoffEnabled => c.handoff.enabled.then_some(Change::HandoffEnabled(false)),
         Id::HandoffFullContext => changed!(
             c.handoff.full_context,

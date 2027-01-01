@@ -366,6 +366,12 @@ Sessions, chat, terminal and agents on your phone — see [Mobile companion](#mo
   Files omp skips, agents that replace others and model overrides in omp's config are marked. Changes apply
   to the next task an agent runs, in running sessions too.
 
+  **Settings → OMP overrides → Recover Claude access after resubscribing** installs an optional
+  extension for the current omp profile, including command-line sessions. For a login blocked
+  for at least an hour, it checks the matching Anthropic account for an active personal Pro or
+  Max plan and allows one retry per week without clearing quota limits. Turn it off to remove
+  the extension. Restart existing omp sessions after changing the switch.
+
   **Settings → Agent tools → Subagents → Honor configured subagent effort** is on by default.
   Each subagent then thinks at its own level on the primary model and on fallback, even when
   the parent’s is lower or off. It turns off omp’s **Cap Subagent Effort at Parent** in sessions
